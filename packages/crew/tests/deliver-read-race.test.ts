@@ -21,7 +21,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { registerRoutes } from '../src/api/routes.js';
+import { registerRoutes, type RuntimeDeps } from '../src/api/routes.js';
 import { GateCache } from '../src/api/gate-cache.js';
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
 import { MembershipIndex } from '../src/projects/membership-index.js';
@@ -89,7 +89,7 @@ afterEach(async () => {
 function harness(
   views: SessionView[],
   workOutput: (unitId: string) => Promise<string | null>,
-  opts: { settleMs?: number; recordThrowsOnce?: boolean } = {},
+  opts: { settleMs?: number; recordThrowsOnce?: boolean; deliverExec?: RuntimeDeps['deliverExec'] } = {},
 ) {
   const index = new DeliveryIndex();
   const records: Array<[string, DeliveryRecord]> = [];
@@ -122,7 +122,12 @@ function harness(
     new ElicitationCache(),
     { bus: null, index: new MembershipIndex(), log: () => undefined },
     { audit: AuditLog.noop(), authMode: 'off' },
-    { deliveryIndex: index, deliveryResolver: resolver, ...(opts.settleMs !== undefined ? { deliverySettleMs: opts.settleMs } : {}) },
+    {
+      deliveryIndex: index,
+      deliveryResolver: resolver,
+      ...(opts.settleMs !== undefined ? { deliverySettleMs: opts.settleMs } : {}),
+      ...(opts.deliverExec !== undefined ? { deliverExec: opts.deliverExec } : {}),
+    },
   );
   return { index, resolver, records, workOutputSpy, adapter };
 }
@@ -300,5 +305,85 @@ describe('crew#851 — a pushed + PR-opened run is never read as stranded in the
     expect(h.resolver.pending(view('run-x', worktree, 'failed'))).toBe(true);
     h.index.set('run-x', PR_URL);
     expect(h.resolver.pending(view('run-x', worktree))).toBe(false);
+  });
+});
+
+describe('crew#2016 — a post-hoc deliver in the completion window waits for the terminal delivery read', () => {
+  // POST /runs/:id/deliver runs the deliver script outside the engine (no `unitDispatched`), and the script can rebase
+  // the run branch. Its idempotency check reads the index, which is empty until the terminal frame's read lands. So it
+  // waits for that read (the same shared promise) before anything can move the branch.
+  it('waits for the in-flight read and replays its URL; the deliver script never runs', async () => {
+    const worktree = mkdtempSync(join(tmpdir(), 'crew-2016-wt-'));
+    scratch.push(worktree);
+    const output = deferred<string | null>();
+    const deliverExec = vi.fn(async () => ({ status: 0, output: 'https://github.com/o/r/pull/2' }));
+    const h = harness([view('run-a', worktree)], () => output.promise, { deliverExec });
+    await app!.ready();
+    const frame = h.resolver.resolve('run-a'); // the terminal frame's read, still in flight
+    const post = app!.inject({ method: 'POST', url: '/api/v1/runs/run-a/deliver' });
+    await new Promise((r) => setImmediate(r));
+    output.resolve(DELIVER_TRANSCRIPT);
+    await frame;
+    const res = await post;
+    expect(res.statusCode).toBe(200);
+    expect((res.json() as { prUrl: string }).prUrl).toBe(PR_URL);
+    expect(deliverExec).not.toHaveBeenCalled();
+    expect(h.workOutputSpy).toHaveBeenCalledTimes(1); // one shared read
+  });
+
+  it('a read that does not land within the bound refuses 409 and spawns nothing', async () => {
+    const worktree = mkdtempSync(join(tmpdir(), 'crew-2016-wt-'));
+    scratch.push(worktree);
+    const output = deferred<string | null>();
+    const deliverExec = vi.fn(async () => ({ status: 0, output: 'https://github.com/o/r/pull/2' }));
+    const h = harness([view('run-a', worktree)], () => output.promise, { settleMs: 50, deliverExec });
+    await app!.ready();
+    const res = await app!.inject({ method: 'POST', url: '/api/v1/runs/run-a/deliver' });
+    expect(res.statusCode).toBe(409);
+    expect((res.json() as { error: string }).error).toMatch(/still being recorded/);
+    expect(deliverExec).not.toHaveBeenCalled();
+    output.resolve(DELIVER_TRANSCRIPT);
+    await h.resolver.resolve('run-a');
+    // Once the read lands, the same request replays the URL.
+    const again = await app!.inject({ method: 'POST', url: '/api/v1/runs/run-a/deliver' });
+    expect(again.statusCode).toBe(200);
+    expect((again.json() as { prUrl: string }).prUrl).toBe(PR_URL);
+    expect(deliverExec).not.toHaveBeenCalled();
+  });
+
+  it('a run that turns terminal between reads is judged on ONE view: no lift under the delivery read (codex r2)', async () => {
+    // The first read sees the run still executing (Deliver pushed, the terminal flip not yet seen); every later read sees
+    // it completed while the terminal read is in flight. The route must not wave the lift through on a later, unguarded
+    // view: it refuses the executing view, or waits and replays. The script never runs.
+    const worktree = mkdtempSync(join(tmpdir(), 'crew-2016-wt-'));
+    scratch.push(worktree);
+    const output = deferred<string | null>();
+    const deliverExec = vi.fn(async () => ({ status: 0, output: 'https://github.com/o/r/pull/2' }));
+    const h = harness([view('run-a', worktree)], () => output.promise, { deliverExec });
+    let reads = 0;
+    h.adapter.sessionsDetail.mockImplementation(async () => [view('run-a', worktree, ++reads === 1 ? 'executing' : 'completed')]);
+    await app!.ready();
+    const res = await app!.inject({ method: 'POST', url: '/api/v1/runs/run-a/deliver' });
+    expect(deliverExec).not.toHaveBeenCalled();
+    expect(res.statusCode).toBe(409);
+    output.resolve(DELIVER_TRANSCRIPT);
+    await h.resolver.resolve('run-a');
+    const again = await app!.inject({ method: 'POST', url: '/api/v1/runs/run-a/deliver' });
+    expect(again.statusCode).toBe(200);
+    expect((again.json() as { prUrl: string }).prUrl).toBe(PR_URL);
+    expect(deliverExec).not.toHaveBeenCalled();
+  });
+
+  it('a read that lands with no delivery leaves the post-hoc lift to run as before', async () => {
+    const worktree = mkdtempSync(join(tmpdir(), 'crew-2016-wt-'));
+    scratch.push(worktree);
+    const deliverExec = vi.fn(async () => ({ status: 0, output: 'https://github.com/o/r/pull/2' }));
+    const h = harness([view('run-a', worktree)], async () => 'no delivery in this transcript', { deliverExec });
+    await app!.ready();
+    const res = await app!.inject({ method: 'POST', url: '/api/v1/runs/run-a/deliver' });
+    expect(deliverExec).toHaveBeenCalledTimes(1);
+    expect(res.statusCode).toBe(200);
+    expect((res.json() as { prUrl: string }).prUrl).toBe('https://github.com/o/r/pull/2');
+    expect(h.workOutputSpy).toHaveBeenCalledTimes(1);
   });
 });
