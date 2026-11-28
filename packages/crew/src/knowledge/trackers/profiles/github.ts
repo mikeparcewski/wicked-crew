@@ -4,7 +4,7 @@
  * pinned by tests/pm-bindings-golden.test.ts.
  */
 
-import { isObj, type LinkedTracker, payloadOf, type PmItem, PM_COMMENTS_MAX, PM_PAGE_MAX, type PmToolBinding, refuse, str, unknownShape, vendorText } from '../bindings.js';
+import { isObj, type LinkedTracker, payloadOf, type PmItem, PM_COMMENTS_MAX, PM_PAGE_MAX, type PmToolBinding, refuse, str, unknownShape, vendorText } from '../binding-kit.js';
 import type { PmProfile } from './types.js';
 
 export const GITHUB_TENANT = 'github.com';

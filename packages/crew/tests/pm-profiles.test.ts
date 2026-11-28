@@ -5,9 +5,11 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { McpServerConfigSchema } from '../src/api/mcp.js';
 import type { McpRegistryFile } from '../src/mcp/registry-store.js';
-import { trackerIdOf, trackerLinkIdOf } from '../src/knowledge/registry/entry.js';
-import { bindingFor, bindingInForce, bindingOnSave, bindingPolicy, boundToolNames } from '../src/knowledge/trackers/bindings.js';
+import { recordShapeProblem } from '../src/mcp/registry.js';
+import { pmOf, trackerIdOf, trackerLinkIdOf } from '../src/knowledge/registry/entry.js';
+import { bindingFor, bindingInForce, bindingOnSave, bindingPolicy, boundToolNames, vendorBindsTenant } from '../src/knowledge/trackers/bindings.js';
 import { PmGate } from '../src/knowledge/trackers/gate-pm.js';
 import { pmEntriesOf } from '../src/knowledge/trackers/set.js';
 
@@ -37,16 +39,18 @@ const fake = vi.hoisted(() => {
       },
     ],
   };
-  return { profile, text };
+  // A second fake whose tenant is a call argument, proven only on its vendor's own https server.
+  const argProfile = { system: 'ado' as const, version: 1, tenant: { proof: 'arg' as const, arg: 'org', vendorOrigins: ['https://vendor.example'] }, bindings: [] };
+  return { profile, argProfile, text };
 });
 
-vi.mock('../src/knowledge/trackers/profiles/index.js', () => ({ PROFILES: Object.freeze([fake.profile]) }));
+vi.mock('../src/knowledge/trackers/profiles/index.js', () => ({ PROFILES: Object.freeze([fake.profile, fake.argProfile]) }));
 
 const P = 'proj_p';
 const SRC = '11111111-0000-4000-8000-00000000f001';
 const stamp = '2026-11-28T00:00:00.000Z';
 
-function registry(policy: string): McpRegistryFile {
+function registry(policy: string, tool = 'get_work_item'): McpRegistryFile {
   const trackerId = trackerIdOf(SRC, 'gitlab.example', 'grp/sub/app');
   return {
     version: 1,
@@ -67,7 +71,7 @@ function registry(policy: string): McpRegistryFile {
         agents: { see: true, query: true, projects: [P], everyProject: false },
         tools: [
           {
-            name: 'get_work_item',
+            name: tool,
             description: null,
             inputSchema: { type: 'object' },
             outputSchema: null,
@@ -133,5 +137,39 @@ describe('crew#2011 P1: the gate reads the profile registry', () => {
     const r = await gateOver(file, sent).unitCall(scope, e!, 'get_work_item', { project: 'grp/sub/app', iid: 7 }, 'call-2');
     expect(r).toMatchObject({ ok: true, isError: true, answer: { refused: 'tool_unbound' } });
     expect(sent).toEqual([]);
+  });
+
+  it('a tool the profile does not bind, stored with a plausible policy string, is not in force: nothing is sent', async () => {
+    const sent: Array<{ tool: string; args: unknown }> = [];
+    const file = registry('gitlab/delete_work_item@3', 'delete_work_item');
+    const [e] = pmEntriesOf(file);
+    expect(bindingPolicy({ system: 'gitlab', tool: 'delete_work_item' })).toBe('gitlab/delete_work_item@none');
+    const r = await gateOver(file, sent).unitCall(scope, e!, 'delete_work_item', { project: 'grp/sub/app', iid: 7 }, 'call-3');
+    expect(r).toMatchObject({ ok: true, isError: true, answer: { refused: 'tool_unbound' } });
+    expect(sent).toEqual([]);
+  });
+
+  it('registration and a stored record admit the systems with a profile, and only those', () => {
+    const body = (system: unknown) => ({ name: 'gl', kind: 'mcp-stdio', command: '/bin/echo', args: [], pm: { system } });
+    expect(McpServerConfigSchema.safeParse(body('gitlab')).success).toBe(true);
+    // jira has no profile in this registry: refused at registration, on disk, and by pmOf.
+    for (const bad of ['jira', 'linear', 42]) expect(McpServerConfigSchema.safeParse(body(bad)).success).toBe(false);
+    const rec = registry('gitlab/get_work_item@3').servers[0]!;
+    expect(recordShapeProblem(rec)).toBeNull();
+    for (const bad of ['jira', 'linear', 42, null]) expect(recordShapeProblem({ ...rec, pm: { system: bad } })).toBe('a pm marker naming a system this release does not govern');
+    expect(pmOf({ kind: 'mcp-stdio', pm: { system: 'jira' } })).toBeNull();
+    expect(pmOf({ kind: 'mcp-stdio', pm: { system: 'gitlab' } })).toEqual({ system: 'gitlab' });
+  });
+
+  it("the vendor proves the tenant only for an `arg` profile, on its own https origin, with no userinfo", () => {
+    const http = (url: string) => ({ kind: 'mcp-http', url });
+    expect(vendorBindsTenant(http('https://vendor.example/mcp'), 'ado')).toBe(true);
+    expect(vendorBindsTenant(http('http://vendor.example/mcp'), 'ado')).toBe(false);
+    expect(vendorBindsTenant(http('https://u:p@vendor.example/mcp'), 'ado')).toBe(false);
+    expect(vendorBindsTenant(http('https://other.example/mcp'), 'ado')).toBe(false);
+    expect(vendorBindsTenant({ kind: 'mcp-stdio', url: 'https://vendor.example/mcp' }, 'ado')).toBe(false);
+    // An `origin` profile, and a system with no profile (Atlassian's own server included), prove nothing this way.
+    expect(vendorBindsTenant(http('https://vendor.example/mcp'), 'gitlab')).toBe(false);
+    expect(vendorBindsTenant(http('https://mcp.atlassian.com/v1/mcp'), 'jira')).toBe(false);
   });
 });

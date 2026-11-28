@@ -16,7 +16,11 @@ const LINKED: LinkedTracker[] = [
   { trackerId: 'trk_app', tenant: 'github.com', key: 'owner/app' },
   { trackerId: 'trk_lib', tenant: 'github.com', key: 'Owner/Lib' },
 ];
-const ONE_SITE = LINKED.filter((t) => t.tenant === SITE_ID || t.tenant === 'github.com');
+/** Per system: the linked sets each tool is asked under (all of them mixed; then one system's own, on one site). */
+const SETS: Record<'jira' | 'github', Array<[string, LinkedTracker[]]>> = {
+  jira: [['all', LINKED], ['jira-one-site', LINKED.filter((t) => t.tenant === SITE_ID)], ['none', []]],
+  github: [['all', LINKED], ['github', LINKED.filter((t) => t.tenant === 'github.com')], ['none', []]],
+};
 
 const ASKS: Record<string, Array<Record<string, unknown>>> = {
   getJiraIssue: [{ issueIdOrKey: 'SQR-1' }, { issueIdOrKey: 'SQR-1', cloudId: SITE_ID, fields: ['summary', 'status'], extra: 1 }, { issueIdOrKey: 'SQR-1', cloudId: 'c2' }, { issueIdOrKey: 'OTHER-1' }, { issueIdOrKey: '10036' }, { issueIdOrKey: 'PROJB-2' }, {}],
@@ -28,13 +32,17 @@ const ASKS: Record<string, Array<Record<string, unknown>>> = {
   search_issues: [{ query: 'is:open bug' }, { query: 'bug repo:owner/app' }, { query: 'bug repo:other/x' }, { query: 'bug org:owner' }, { query: 'bug -repo:owner/app' }, { query: 'bug repo:"owner/app"' }, { query: '' }, { query: 'bug', owner: 'owner', repo: 'app', perPage: 500, sort: 'created', order: 'desc', page: 3 }, { query: 'bug', owner: 'nope', repo: 'x' }],
 };
 
-const SHAPES: Record<string, Record<string, unknown>> = {
-  ...Object.fromEntries(Object.entries(atlassianV2).map(([k, v]) => [`atlassianV2.${k}`, v as Record<string, unknown>])),
-  ...Object.fromEntries(Object.entries(githubMcp).map(([k, v]) => [`githubMcp.${k}`, v as Record<string, unknown>])),
+const ODD: Record<string, Record<string, unknown>> = {
   nothing: {},
   notJson: { content: [{ type: 'text', text: 'not json' }] },
   twoBlocks: { content: [{ type: 'text', text: '{}' }, { type: 'text', text: '[]' }] },
 };
+/** Per system: its own vendor's recorded shapes, the other vendor's issue answer, and shapes no reader knows. */
+const SHAPES: Record<'jira' | 'github', Record<string, Record<string, unknown>>> = {
+  jira: { ...Object.fromEntries(Object.entries(atlassianV2).map(([k, v]) => [`atlassianV2.${k}`, v as Record<string, unknown>])), 'githubMcp.issue': githubMcp.issue as Record<string, unknown>, ...ODD },
+  github: { ...Object.fromEntries(Object.entries(githubMcp).map(([k, v]) => [`githubMcp.${k}`, v as Record<string, unknown>])), 'atlassianV2.issue': atlassianV2.issue as Record<string, unknown>, ...ODD },
+};
+const ALL_SHAPES: Record<string, Record<string, unknown>> = { ...SHAPES.jira, ...SHAPES.github };
 
 const OPTS = { none: undefined, bound: { vendorBindsTenant: true, soleSite: SITE_ID }, boundElsewhere: { vendorBindsTenant: true, soleSite: 'c2' } };
 
@@ -50,23 +58,33 @@ function record(): string[] {
     for (const tool of boundToolNames(system)) {
       const b = bindingFor(system, tool)!;
       line(`${system}/${tool} disclosure`, b.disclosure);
-      for (const [l, linked] of [['all', LINKED], ['one-site', ONE_SITE], ['none', []]] as const) {
+      // Every distinct argument object a binding prepares is answered with every shape (once, whatever asked for it).
+      const answered = new Set<string>();
+      for (const [l, linked] of SETS[system]) {
         for (const [i, args] of ASKS[tool]!.entries()) {
           const prepared = b.bindArgs(args, linked);
           line(`${system}/${tool} ask ${i} linked ${l}`, prepared);
-          // Every shape is answered for the first ask of each tool (the others record their argument object only).
-          if (!prepared.ok || i > 0 || l === 'none') continue;
-          for (const [name, shape] of Object.entries(SHAPES)) for (const [o, x] of Object.entries(opts)) line(`${system}/${tool} ask ${i} linked ${l} answer ${name} opts ${o}`, b.project(shape, prepared, x));
+          if (!prepared.ok || answered.has(JSON.stringify(prepared))) continue;
+          answered.add(JSON.stringify(prepared));
+          for (const [name, shape] of Object.entries(SHAPES[system])) for (const [o, x] of Object.entries(opts)) line(`${system}/${tool} ask ${i} linked ${l} answer ${name} opts ${o}`, b.project(shape, prepared, x));
         }
       }
     }
   }
-  for (const [name, shape] of Object.entries(SHAPES)) for (const system of ['jira', 'github', null] as const) line(`readPayload ${name} system ${String(system)}`, readPayload(shape, 'the tracker', system));
+  for (const [name, shape] of Object.entries(ALL_SHAPES)) for (const system of ['jira', 'github', null] as const) line(`readPayload ${name} system ${String(system)}`, readPayload(shape, 'the tracker', system));
   return out;
 }
 
 describe('crew#2011: the Jira and GitHub bindings answer exactly what main answered', () => {
   it('every outgoing argument object, refusal and projected answer equals the golden recorded on main', async () => {
     await expect(`${record().join('\n')}\n`).toMatchFileSnapshot('./fixtures/pm/bindings-golden-2547289d.txt');
+  });
+
+  it('the golden is not vacuous: every bound tool, and both issue_read methods, answered items for some recorded shape', () => {
+    const lines = record();
+    const answered = (prefix: string): boolean => lines.some((l) => l.startsWith(prefix) && l.includes(' answer ') && /\t\{"ok":true,"items":\[\{/.test(l));
+    for (const system of ['jira', 'github'] as const) for (const tool of boundToolNames(system)) expect({ tool, answered: answered(`${system}/${tool} `) }).toEqual({ tool, answered: true });
+    // The comments method of issue_read (ask 2) is answered on its own, not only the issue read.
+    expect(lines.some((l) => l.startsWith('github/issue_read ask 2 ') && l.includes(' answer githubMcp.comments ') && l.includes('"comments":[{'))).toBe(true);
   });
 });

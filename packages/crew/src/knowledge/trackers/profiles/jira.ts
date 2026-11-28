@@ -5,7 +5,7 @@
  * argument object, refusal and answer is pinned by tests/pm-bindings-golden.test.ts.
  */
 
-import { adfText, isObj, type LinkedTracker, payloadOf, type PmItem, PM_COMMENTS_MAX, PM_PAGE_MAX, type PmToolBinding, type Prepared, refuse, str, tenantProves, unknownShape, vendorText } from '../bindings.js';
+import { adfText, isObj, type LinkedTracker, payloadOf, type PmItem, PM_COMMENTS_MAX, PM_PAGE_MAX, type PmToolBinding, type Prepared, refuse, str, tenantProves, unknownShape, vendorText } from '../binding-kit.js';
 import type { PmProfile } from './types.js';
 
 /** The Atlassian vendor server's origin: the only one whose answers may prove a site by the `cloudId` crew bound. */

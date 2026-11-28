@@ -8,7 +8,7 @@
  */
 
 import type { PmSystem } from '../../registry/entry.js';
-import type { PmToolBinding } from '../bindings.js';
+import type { PmToolBinding } from '../binding-kit.js';
 
 /**
  * How the vendor's server proves the tenant a call ran on:
@@ -16,13 +16,15 @@ import type { PmToolBinding } from '../bindings.js';
  * - `arg`: a call argument the gate sets from the linked tracker (Jira's `cloudId`), trusted only on `vendorOrigins`;
  * - `launch`: fixed when the server starts (Azure DevOps' organization).
  */
-export interface PmTenantProof {
-  proof: 'origin' | 'arg' | 'launch';
-  /** `arg` only: the argument that names the tenant. */
-  arg?: string;
-  /** `arg` only: the vendor's own server origins, the only ones that run each call against the tenant crew set. */
-  vendorOrigins?: readonly string[];
-}
+export type PmTenantProof =
+  | { proof: 'origin' | 'launch' }
+  | {
+      proof: 'arg';
+      /** The argument that names the tenant. */
+      arg: string;
+      /** The vendor's own server origins (https), the only ones that run each call against the tenant crew set. */
+      vendorOrigins: readonly string[];
+    };
 
 export interface PmProfile {
   system: PmSystem;

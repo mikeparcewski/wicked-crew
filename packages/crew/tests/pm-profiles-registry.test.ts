@@ -1,0 +1,62 @@
+// crew#2011 P1: the profile registry itself. It loads in any import order (a DAG: binding-kit <- profiles <- index <-
+// bindings), under vitest and under plain Node ESM; it is frozen all the way down; and a malformed list throws when it
+// loads rather than binding something crew did not intend.
+
+import { execFileSync } from 'node:child_process';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import { describe, expect, it, vi } from 'vitest';
+
+import { vendorBindsTenant } from '../src/knowledge/trackers/bindings.js';
+import { checkProfiles, PROFILES } from '../src/knowledge/trackers/profiles/index.js';
+import type { PmProfile } from '../src/knowledge/trackers/profiles/types.js';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const TRACKERS = join(HERE, '..', 'src', 'knowledge', 'trackers');
+const FIRST = ['profiles/jira.ts', 'profiles/github.ts', 'profiles/index.ts', 'bindings.ts', 'binding-kit.ts', '../registry/entry.ts'];
+
+describe('crew#2011 P1: the profile registry', () => {
+  it.each(FIRST)('loads with %s imported first (vitest)', async (first) => {
+    vi.resetModules();
+    await import(pathToFileURL(join(TRACKERS, first)).href);
+    const idx = (await import('../src/knowledge/trackers/profiles/index.js')) as { PROFILES: readonly PmProfile[] };
+    const b = (await import('../src/knowledge/trackers/bindings.js')) as typeof import('../src/knowledge/trackers/bindings.js');
+    expect(idx.PROFILES.map((p) => p.system)).toEqual(['github', 'jira']);
+    expect(b.boundToolNames('jira')).toHaveLength(5);
+  });
+
+  it('loads with each module imported first under plain Node ESM', () => {
+    for (const first of FIRST) {
+      const code = `await import(${JSON.stringify(pathToFileURL(join(TRACKERS, first)).href)}); const { PROFILES } = await import(${JSON.stringify(pathToFileURL(join(TRACKERS, 'profiles/index.ts')).href)}); process.stdout.write(PROFILES.map((p) => p.system).join(','));`;
+      const out = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], { cwd: join(HERE, '..'), encoding: 'utf8', timeout: 30_000 });
+      expect({ first, out }).toEqual({ first, out: 'github,jira' });
+    }
+  });
+
+  it('is frozen all the way down', () => {
+    expect(Object.isFrozen(PROFILES)).toBe(true);
+    for (const p of PROFILES) {
+      expect([p.system, Object.isFrozen(p), Object.isFrozen(p.tenant), Object.isFrozen(p.bindings), p.bindings.every((b) => Object.isFrozen(b))]).toEqual([p.system, true, true, true, true]);
+      if (p.tenant.proof === 'arg') expect(Object.isFrozen(p.tenant.vendorOrigins)).toBe(true);
+    }
+    const jira = PROFILES.find((p) => p.system === 'jira')!;
+    expect(() => (jira.tenant as unknown as { vendorOrigins: string[] }).vendorOrigins.push('https://evil.example')).toThrow();
+    expect(vendorBindsTenant({ kind: 'mcp-http', url: 'https://evil.example/mcp' }, 'jira')).toBe(false);
+  });
+
+  it('a malformed list throws when it loads', () => {
+    const b = (system: string, tool: string) => ({ system, tool, disclosure: 'rows', bindArgs: () => ({ ok: false, code: 'x', reason: 'x' }), project: () => ({ ok: false, code: 'x', reason: 'x' }) });
+    const p = (over: Record<string, unknown> = {}) => ({ system: 'gitlab', version: 1, tenant: { proof: 'origin' }, bindings: [b('gitlab', 't')], ...over }) as unknown as PmProfile;
+    expect(() => checkProfiles([p()])).not.toThrow();
+    expect(() => checkProfiles(PROFILES)).not.toThrow();
+    expect(() => checkProfiles([])).toThrow(/empty/);
+    expect(() => checkProfiles([p(), p()])).toThrow(/two profiles/);
+    expect(() => checkProfiles([p({ system: 'linear' })])).toThrow(/not a PM system/);
+    for (const version of [0, 1.5, -1, Number.NaN]) expect(() => checkProfiles([p({ version })])).toThrow(/version/);
+    expect(() => checkProfiles([p({ bindings: [b('jira', 't')] })])).toThrow(/binding of jira/);
+    expect(() => checkProfiles([p({ bindings: [b('gitlab', 't'), b('gitlab', 't')] })])).toThrow(/twice/);
+    expect(() => checkProfiles([p({ tenant: { proof: 'arg', arg: 'org', vendorOrigins: ['http://vendor.example'] } })])).toThrow(/vendor origins/);
+    expect(() => checkProfiles([p({ tenant: { proof: 'arg', arg: '', vendorOrigins: ['https://vendor.example'] } })])).toThrow(/tenant argument/);
+  });
+});
