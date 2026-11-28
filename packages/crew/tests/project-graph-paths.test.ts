@@ -12,11 +12,11 @@
  * path segment is REJECTED rather than sanitized — two ids sanitizing into one directory is the same
  * silent-overwrite class this whole feature exists to close.
  */
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect } from 'vitest';
 import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
 
-import { setCrewStateHome } from '../src/projects/state-home.js';
+import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
 import { useUnconfiguredTempHome } from './setup/temp-home.js';
 import {
   assertProjectIdIsPathSafe,
@@ -103,13 +103,17 @@ describe('repoLabel', () => {
 });
 
 describe('project graph paths', () => {
-  const env = { WICKED_CREW_PROJECT_GRAPH_ROOT: join(sep, 'tmp', 'pg') } as NodeJS.ProcessEnv;
+  // The graphs follow the state home (crew#2013 retired WICKED_CREW_PROJECT_GRAPH_ROOT).
+  const armedStateHome = crewStateHome();
+  afterEach(() => {
+    setCrewStateHome(armedStateHome);
+  });
 
   describe('with no state home configured (crew#986: under a temp HOME, never the live one)', () => {
     useUnconfiguredTempHome();
     it('defaults under the daemon state directory, NOT under any repo checkout', () => {
       setCrewStateHome(undefined);
-      const root = projectGraphRoot({} as NodeJS.ProcessEnv);
+      const root = projectGraphRoot();
       expect(root).toBe(join(homedir(), '.wicked-crew', 'project-graphs'));
       // The failure this pins: a project graph written into a member repo's working tree, which is
       // what `.codegraph/estate.db` does per-repo and what was just cleaned out of six checkouts.
@@ -117,15 +121,12 @@ describe('project graph paths', () => {
     });
   });
 
-  it('honours WICKED_CREW_PROJECT_GRAPH_ROOT', () => {
-    expect(projectGraphRoot(env)).toBe(join(sep, 'tmp', 'pg'));
-  });
-
   it('puts the database and its manifest in ONE per-project directory', () => {
-    const dir = projectGraphDir('proj_178751942378800000', env);
-    expect(dir).toBe(join(sep, 'tmp', 'pg', 'proj_178751942378800000'));
-    expect(projectGraphDb('proj_178751942378800000', env)).toBe(join(dir, 'code-graph.db'));
-    expect(projectGraphManifest('proj_178751942378800000', env)).toBe(join(dir, 'manifest.json'));
+    setCrewStateHome(join(sep, 'tmp', 'state'));
+    const dir = projectGraphDir('proj_178751942378800000');
+    expect(dir).toBe(join(sep, 'tmp', 'state', 'project-graphs', 'proj_178751942378800000'));
+    expect(projectGraphDb('proj_178751942378800000')).toBe(join(dir, 'code-graph.db'));
+    expect(projectGraphManifest('proj_178751942378800000')).toBe(join(dir, 'manifest.json'));
   });
 
   it('accepts the ids the daemon actually mints, including the synthesized default', () => {
@@ -140,7 +141,7 @@ describe('project graph paths', () => {
       expect(() => assertProjectIdIsPathSafe(bad), JSON.stringify(bad)).toThrow(
         /cannot address a project graph directory/,
       );
-      expect(() => projectGraphDb(bad, env)).toThrow();
+      expect(() => projectGraphDb(bad)).toThrow();
     }
   });
 });

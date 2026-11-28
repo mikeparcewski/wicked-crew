@@ -44,6 +44,7 @@ import {
 import { DRAFT_COMPLETED, STATUS_POSTED, INTERACTIVE_PRODUCER } from '../src/interactive/draft-events.js';
 import { mkdirSync as mkdirp } from 'node:fs';
 import { projectGraphDb, projectGraphManifest, repoLabel } from '../src/projects/graph-paths.js';
+import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import type { CoreEvent, LaunchRunInput, WorkflowDef } from '../src/core/types.js';
 import { removeScratch } from './setup/scratch.js';
@@ -932,11 +933,13 @@ describe('startInteractiveChatSubscriber (real bus, fake engine)', () => {
   // asserted absent above) — only the index tools get attached. Binding is read from the on-disk
   // manifest, never indexed.
   describe('project-graph binding (grounding follow-on #1)', () => {
+    // The graphs follow the state home (crew#2013): point it at this test's scratch dir.
+    const armedStateHome = crewStateHome();
     beforeEach(() => {
-      process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'] = join(dir, 'project-graphs');
+      setCrewStateHome(dir);
     });
     afterEach(() => {
-      delete process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'];
+      setCrewStateHome(armedStateHome);
     });
 
     /** A built project graph holding `repos` — the db AND the manifest, because `projectGraphStatus`

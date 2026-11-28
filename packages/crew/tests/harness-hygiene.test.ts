@@ -79,9 +79,8 @@ describe('hermetic env arming (tests/setup/hermetic-home.ts)', () => {
     expectArmed('WICKED_CREW_SYSTEM_SETTINGS', join(homedir(), '.config/wicked-core'));
   });
 
-  it('the audit log and project-graph root are armed away from the real ~/.wicked-crew', () => {
+  it('the audit log is armed away from the real ~/.wicked-crew (the project graphs follow the armed state home)', () => {
     expectArmed('WICKED_CREW_AUDIT_LOG', join(homedir(), '.wicked-crew'));
-    expectArmed('WICKED_CREW_PROJECT_GRAPH_ROOT', join(homedir(), '.wicked-crew'));
   });
 
   it('the evals knowledge db is armed away from the real ~/.wicked-estate', () => {

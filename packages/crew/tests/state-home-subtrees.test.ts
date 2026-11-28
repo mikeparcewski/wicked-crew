@@ -291,7 +291,7 @@ describe("OS file-manager metadata list (crew-statehome-os-metadata): crew's lis
 
 describe('DYNAMIC — a booted daemon creates nothing under the state home the registry does not classify', () => {
   // (No skills-root override to clear: the root has none — `<state home>/skills`, codex round 5.)
-  const OVERRIDES = ['WICKED_CREW_AUDIT_LOG', 'WICKED_CREW_PROJECT_GRAPH_ROOT', 'WICKED_CREW_PROJECT_SETTINGS'] as const;
+  const OVERRIDES = ['WICKED_CREW_AUDIT_LOG', 'WICKED_CREW_PROJECT_SETTINGS'] as const;
   const saved = new Map<string, string | undefined>();
   /** The state home the harness armed — restored after (never unset: an unset window is the disease, crew#396). */
   const armedStateHome = crewStateHome();

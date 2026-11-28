@@ -88,12 +88,11 @@ beforeAll(async () => {
   scratch = mkdtempSync(join(tmpdir(), 'recon-fanout-'));
 
   // Lane isolation (the campaign-dag.test.ts idiom): the engine's side-channels stay in scratch.
-  for (const key of ['WICKED_ESTATE_DB', 'WICKED_ESTATE_REPO_GRAPH_ROOT', 'WICKED_CREW_PROJECT_GRAPH_ROOT']) {
+  for (const key of ['WICKED_ESTATE_DB', 'WICKED_ESTATE_REPO_GRAPH_ROOT']) {
     savedEnv[key] = process.env[key];
   }
   process.env['WICKED_ESTATE_DB'] = join(scratch, 'estate-emit.db');
   process.env['WICKED_ESTATE_REPO_GRAPH_ROOT'] = join(scratch, 'repo-graphs');
-  process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'] = join(scratch, 'project-graphs');
 
   makeRepo(join(scratch, 'repos', 'alpha'));
   makeRepo(join(scratch, 'repos', 'beta'));

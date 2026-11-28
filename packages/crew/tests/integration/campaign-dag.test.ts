@@ -58,12 +58,11 @@ beforeAll(async () => {
 
   // Lane isolation: keep the engine's side-channels (apps emit store, minted repo graphs) inside
   // the scratch dir — never the developer's real ~/.wicked-estate / ~/.something-wicked state.
-  for (const key of ['WICKED_ESTATE_DB', 'WICKED_ESTATE_REPO_GRAPH_ROOT', 'WICKED_CREW_PROJECT_GRAPH_ROOT']) {
+  for (const key of ['WICKED_ESTATE_DB', 'WICKED_ESTATE_REPO_GRAPH_ROOT']) {
     savedEnv[key] = process.env[key];
   }
   process.env['WICKED_ESTATE_DB'] = join(scratch, 'estate-emit.db');
   process.env['WICKED_ESTATE_REPO_GRAPH_ROOT'] = join(scratch, 'repo-graphs');
-  process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'] = join(scratch, 'project-graphs');
 
   adapter = new CoreAdapter({ dbPath: join(scratch, 'core.db'), stub: true });
   baseSkillOff(); // run mechanics, not grounding — no published generation here (see tests/setup/base-skill-off.ts)

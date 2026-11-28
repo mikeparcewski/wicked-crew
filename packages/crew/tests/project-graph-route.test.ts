@@ -29,6 +29,10 @@ import { attributeHits, CO_LOCATION_NOTE } from '../src/projects/graph.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import type { Project, ProjectMember, RepoEntry } from '../src/core/types.js';
 import { removeScratch } from './setup/scratch.js';
+import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
+
+/** The harness-armed state home, restored after each test that moves it (never left unset, crew#986). */
+const armedStateHome = crewStateHome();
 
 const PROJECT_ID = 'proj_test_graph';
 
@@ -132,13 +136,13 @@ let fixture: Fixture;
 
 beforeEach(() => {
   const graphRoot = mkdtempSync(join(tmpdir(), 'crew-project-graph-'));
-  process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'] = graphRoot;
+  setCrewStateHome(graphRoot); // the graphs follow the state home (crew#2013)
   fixture = { app: undefined as unknown as FastifyInstance, graphRoot };
 });
 
 afterEach(async () => {
   await fixture.app?.close();
-  delete process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'];
+  setCrewStateHome(armedStateHome);
   removeScratch(fixture.graphRoot);
 });
 
