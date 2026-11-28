@@ -184,7 +184,7 @@ import { DEFAULT_PROJECT_ID as WORKING_DOC_DEFAULT_PROJECT } from '../projects/d
 import { busRows, openPlanGateRisk } from '../team/routes.js';
 import { isSteeringAuthorRun } from './steering-landing.js';
 import { applyWorkerConfigRoot } from './seat-signin.js';
-import { applyCouncilSettings } from '../core/council-settings.js';
+import { applyEnvSettings } from '../core/env-settings.js';
 import { builtinPresetSkillRefs, coreSkillRefs, registeredSkillRefs } from '../skills/core-closure.js';
 import type { PluginSource } from '../skills/plugin-source.js';
 import { assertSkillsRootFenced } from '../skills/root-fence.js';
@@ -716,8 +716,9 @@ export async function createServer(
   // back to the engine default ~/.wicked-worker when the process booted without one.
   const bootSettings = await adapter.getSettings();
   applyWorkerConfigRoot(bootSettings.worker_config_root);
-  // Council size + spawn stagger (wicked-core#888): the same boot + on-change env seam.
-  applyCouncilSettings(bootSettings);
+  // The Advanced settings (crew#2013) — council size and stagger included: the same boot + on-change
+  // env seam. A variable the host environment set is left alone (core/env-settings.ts).
+  applyEnvSettings(bootSettings);
 
   // The skills seam (skills keystone): boot-time only — there is NO skills setting to re-apply on
   // PUT /settings (codex round 5: `skills_root` and its env override are retired). The store hangs

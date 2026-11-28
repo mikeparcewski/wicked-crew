@@ -86,6 +86,7 @@ const ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set(['planning', 'distribut
 import { resolveProjectGraphBinding, type ProjectGraphBinding } from '../projects/graph.js';
 import { applyGovernanceStoreEnv, isStoreSpec, type GovernanceStoreLocation } from './governance-store.js';
 import { isCouncilSize, isCouncilStaggerMs } from './council-settings.js';
+import { ADVANCED_ENV_KEYS, envSettingProblem } from './env-settings.js';
 import { QE_OFF_REASON, launchRequiresQe, qeAcceptanceMode, qeSettingSkipReason } from './qe-acceptance-setting.js';
 import { applyVaultBinEnv, BOOT_VAULT_BIN, resolveShippedVaultBin, type VaultBinInputs, type VaultBinPosture } from './vault-bin.js';
 import { withFolderFindings } from './repoPaths.js';
@@ -4684,6 +4685,13 @@ export class CoreAdapter {
       }
       // onboardingAutoCapture (crew#552): a boolean only; anything else reads as the shipped default.
       if ('onboardingAutoCapture' in parsed && typeof parsed.onboardingAutoCapture !== 'boolean') delete parsed.onboardingAutoCapture;
+      // The Advanced settings (crew#2013): the same checks PUT /settings applies. A hand-edited value
+      // the API would refuse is dropped, so the default holds and nothing bad is exported as env.
+      for (const key of ADVANCED_ENV_KEYS) {
+        if (key in parsed && envSettingProblem(key, (parsed as Record<string, unknown>)[key]) !== null) {
+          delete (parsed as Record<string, unknown>)[key];
+        }
+      }
       // baseSkillRef / baseSkillPolicy (crew#554): the same shapes PUT /settings admits — a string
       // skill name (`""` = off) and `'require'`, the ONLY policy. A hand-edited baseSkillRef of any
       // other shape falls back to the shipped default rather than exporting garbage as the engine's

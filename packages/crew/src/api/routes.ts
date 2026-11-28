@@ -123,7 +123,8 @@ import { REPLACES_KEY, refuseStaleReplacement, replacesOf } from '../learnings/r
 import { matchRulesForJob, stripRulesBrief, withRulesBrief } from '../decisions/rules-brief.js';
 import { SeatHealthTracker } from './seat-health.js';
 import { applyWorkerConfigRoot, signedInHeuristic } from './seat-signin.js';
-import { applyCouncilSettings, isCouncilSize, isCouncilStaggerMs } from '../core/council-settings.js';
+import { isCouncilSize, isCouncilStaggerMs } from '../core/council-settings.js';
+import { ADVANCED_ENV_KEYS, applyEnvSettings, envSettingProblem, isAdvancedEnvKey, isEnvSettingKey, pinnedEnvSettings } from '../core/env-settings.js';
 import { defaultLaunchRoster, markOptIn } from '../core/opt-in-seats.js';
 import { chatSeatAdmission, homeless, type StandingSeat } from './seat-standing.js';
 import {
@@ -10874,7 +10875,8 @@ export function registerRoutes(
   // now says where its settings file actually is (`WICKED_CREW_SYSTEM_SETTINGS` honoured) as the
   // additive `path` (api-types 0.38.0 `SettingsResponse.path?`; adjudicated §4.6 — `path`, not
   // `settings_path`).
-  app.get(`${V}/settings`, async () => ({ settings: await adapter.getSettings(), path: settingsFilePath() }));
+  // crew#2013: `environment` names the Advanced settings the host environment pins (read-only in studio).
+  app.get(`${V}/settings`, async () => ({ settings: await adapter.getSettings(), path: settingsFilePath(), environment: pinnedEnvSettings() }));
   // studio#1324: whether this daemon's port starts at login (`serve --install-service`), for Settings' status row. The
   // port is the one this daemon listens on (the default when it is not listening, as under inject).
   app.get(`${V}/settings/start-on-login`, { config: { manifest: { responseType: 'StartOnLoginStatus', statusCodes: [200] } } }, async () => {
@@ -10906,6 +10908,34 @@ export function registerRoutes(
       return reply
         .code(400)
         .send({ error: 'councilSpawnStaggerMs must be an integer between 0 and 30000' });
+    }
+    // Advanced settings (crew#2013): each is exported as an env variable the engine or crew reads
+    // (core/env-settings.ts). A bad value is a 400 naming the key; `null` clears the key. They
+    // change what helpers can see and reach (the inherit toggle hands a helper this computer's own
+    // accounts), so only a PERSON may change them: a worker's bearer gets 403.
+    const advancedNamed = ADVANCED_ENV_KEYS.filter((k) => Object.hasOwn(patch, k));
+    for (const key of advancedNamed) {
+      const v = (patch as Record<string, unknown>)[key];
+      if (v === null) continue;
+      const problem = envSettingProblem(key, v);
+      if (problem !== null) return reply.code(400).send({ error: problem });
+    }
+    if (advancedNamed.length > 0 && !isHumanOperator(actorOf(req))) {
+      return reply.code(403).send({ error: `Only a person can change the advanced settings (${advancedNamed.join(', ')})` });
+    }
+    // A key the host environment pins is read-only: the environment wins, never silently overridden.
+    {
+      const pinned = pinnedEnvSettings();
+      const key = Object.keys(patch).find((k) => isEnvSettingKey(k) && pinned[k] !== undefined);
+      if (key !== undefined && isEnvSettingKey(key)) {
+        const env = pinned[key]!.env;
+        return reply.code(409).send({
+          error: `${key} is set by this computer's environment (${env.join(', ')}); change it there`,
+          code: 'env_pinned',
+          key,
+          env,
+        });
+      }
     }
     if (Object.hasOwn(patch, 'worker_config_root')) {
       const root = patch.worker_config_root;
@@ -11158,6 +11188,7 @@ export function registerRoutes(
       'baseSkillPolicy',
       'councilSize',
       'councilSpawnStaggerMs',
+      ...ADVANCED_ENV_KEYS,
       // J6 M1: `requirementsGraph` (the minimum and the page knobs) is no longer a setting: a patch naming it is
       // dropped like any unknown key. The answer is `{ settings }` only; the audit record lists it as ignored.
     ];
@@ -11170,7 +11201,8 @@ export function registerRoutes(
       // content-type parsers, which can produce non-plain objects. Own properties only, and the
       // same spelling the `ignored` filter below uses, so the two can never disagree about what
       // "present" means.
-      if (Object.hasOwn(patch, key)) (safe as Record<string, unknown>)[key] = patch[key];
+      // An Advanced setting's `null` clears it (crew#2013): kept as undefined, so the write drops the key.
+      if (Object.hasOwn(patch, key)) (safe as Record<string, unknown>)[key] = patch[key] === null && isAdvancedEnvKey(key) ? undefined : patch[key];
     }
     for (const key of studioKeys) {
       (safe as Record<string, unknown>)[key] = (patch as Record<string, unknown>)[key];
@@ -11206,8 +11238,9 @@ export function registerRoutes(
     // WICKED_WORKER_HOME per worker spawn — never cached — so this alone makes the change live
     // at the next spawn: no daemon restart, no engine restart.
     applyWorkerConfigRoot(settings.worker_config_root);
-    // …and the council size + stagger, read by the engine per council (wicked-core#888).
-    applyCouncilSettings(settings);
+    // …and the Advanced settings, council size and stagger included (crew#2013, wicked-core#888): each
+    // read where it is used, so this alone makes a change live from the next spawn, turn or check.
+    applyEnvSettings(settings);
     // Re-judge and re-export the BASE skill (crew#554) — the engine reads WICKED_BASE_SKILL_REF at
     // intake, per launch, so this alone makes a changed name or policy live at the next launch.
     // Only when the patch named either key: an unrelated settings write must not re-log the seam.
