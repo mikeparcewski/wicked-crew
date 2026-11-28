@@ -91,8 +91,13 @@ export function qeAcceptanceNotRequired(decision: QeAcceptanceDecision): QeAccep
 }
 
 /** The check a delivery ran, from the acceptance view resolved with the requirement FORCED on (a
- *  contract that requires QE acceptance owes a verdict even when no phase raises `verified_evidence`). */
-export function qeAcceptanceFromView(view: AcceptanceView): QeAcceptanceCheck {
+ *  contract that requires QE acceptance owes a verdict even when no phase raises `verified_evidence`).
+ *  (crew#1950) Only the gate and the attributed verdict are read, so the ledger half of the view
+ *  (`readAcceptanceLedger`) is enough. */
+export function qeAcceptanceFromView(view: {
+  gate: AcceptanceView['gate'];
+  acceptance: { verdict: Pick<NonNullable<NonNullable<AcceptanceView['acceptance']>['verdict']>, 'id' | 'verdict' | 'reviewer'> | null } | null;
+}): QeAcceptanceCheck {
   const verdict = view.acceptance?.verdict ?? null;
   // The gate combines walkthrough seals with the repo ledger, and a walkthrough-only requirement
   // leaves the ledger optional there. `qe_acceptance` is the LEDGER's attributed PASS: the gate must
