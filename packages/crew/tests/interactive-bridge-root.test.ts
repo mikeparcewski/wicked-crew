@@ -411,7 +411,7 @@ describe('bridge pool keying + discovery (§7.2)', () => {
       const otherPort = await fakeBridge(other);
       const pool = new InteractiveBridgePool({});
 
-      // Two projects, both unbound → both resolve to the same root → the same bridge.
+      // Two unbound resolutions (no binding, a null binding) → the same default root → the same bridge.
       const a = await pool.ensure(resolveInteractiveRoot({ interactiveRoot: null }, dir, HOME));
       const b = await pool.ensure(resolveInteractiveRoot({}, dir, HOME));
       expect(a.port).toBe(sharedPort);
@@ -529,6 +529,8 @@ describe('the root move owes the operator ONE boot notice (D-L7-1 / BC-49)', () 
     expect(notice).toContain(`The default is now ${defaultInteractiveRoot(stateHome)}`);
     expect(notice).toContain('NOT moved');
     expect(notice).toContain("interactiveRoot");
+    // Unfiled documents can't be bound (the default project is not editable): the notice says where to move them.
+    expect(notice).toContain(`stop the daemon and move them into ${defaultInteractiveRoot(stateHome)} (Unfiled)`);
   });
 
 });

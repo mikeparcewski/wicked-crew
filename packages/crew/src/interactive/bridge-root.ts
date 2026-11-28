@@ -139,7 +139,7 @@ export function legacyHomeDocsNotice(home: string = homedir(), stateHome: string
   return (
     `${count} interactive document${count === 1 ? '' : 's'} found under ${legacy} — the pre-0.7.35 default docs root. ` +
     `The default is now ${current} (one per daemon state home) and existing documents are NOT moved. ` +
-    `To keep serving them, bind a project's interactiveRoot to that directory.`
+    `To keep serving them, stop the daemon and move them into ${current} (Unfiled), or bind a project's interactiveRoot to that directory.`
   );
 }
 

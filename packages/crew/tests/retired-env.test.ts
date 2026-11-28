@@ -19,9 +19,8 @@ describe('retired environment variables (crew#2013)', () => {
   it('the wicked-estate binary is WICKED_ESTATE_BIN, the name the engine reads; WICKED_ESTATE_EXE is ignored', () => {
     expect(estateExe({ WICKED_ESTATE_BIN: '/opt/estate/wicked-estate' })).toBe('/opt/estate/wicked-estate');
     expect(estateExe({ WICKED_ESTATE_EXE: '/opt/old/wicked-estate' })).toBe('wicked-estate');
-    // Blank is unset, as the engine's indexer_bin reads it (round 1).
+    // Empty is unset, exactly as the engine's indexer_bin reads it.
     expect(estateExe({ WICKED_ESTATE_BIN: '' })).toBe('wicked-estate');
-    expect(estateExe({ WICKED_ESTATE_BIN: '  ' })).toBe('wicked-estate');
   });
 
   it('WICKED_INTERACTIVE_ROOT no longer moves any docs root; a project binding still does', () => {
