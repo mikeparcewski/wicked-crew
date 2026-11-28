@@ -1,7 +1,8 @@
 // crew#2013: a host that still sets a retired variable is told once at boot, by name, with what
 // replaced it. The variable is not read (no fallback); the notice is how the operator finds out. A store
-// file a variable named is copied to the state home once, before any store loads (R-B on crew#2015).
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+// file a variable named is copied to the state home once, before any store loads (R-B on crew#2015); it
+// wins over a different state-home file, which is kept beside it (R-B round 2).
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -63,15 +64,59 @@ describe('retireEnv (crew#2013)', () => {
     expect(store.list()).toHaveLength(first.list().length);
   });
 
-  it('a store file already under the state home is kept: nothing is copied over it', () => {
-    const old = join(scratch, 'old.json');
-    writeFileSync(old, '{"old":true}');
+  // R-B round 2: on main the variable's file was the one the daemon read and wrote, even when a file
+  // already sat under the state home. A stale state-home file must not win over it.
+  const disabledSchedules = (path: string): string => {
+    const s = new ScheduleStore(path);
+    s.seedDefault(new Date('2026-11-01T00:00:00Z'));
+    s.update(s.list()[0]!.id, { enabled: false }, new Date('2026-11-01T00:00:00Z'));
+    return readFileSync(path, 'utf8');
+  };
+  const asides = (): string[] => readdirSync(HOME).filter((f) => f.startsWith('daemon-schedules.json.replaced-'));
+
+  it('the file the variable named wins over a different one already under the state home, which is kept beside it', () => {
+    const old = join(scratch, 'old', 'schedules.json');
+    const live = disabledSchedules(old);
+    const dest = join(HOME, 'daemon-schedules.json');
+    const stale = new ScheduleStore(dest);
+    stale.seedDefault(new Date('2026-10-01T00:00:00Z')); // every default enabled
+    const staleText = readFileSync(dest, 'utf8');
+
+    const [note] = retireEnv({ WICKED_CREW_SCHEDULES: old }, HOME);
+    expect(readFileSync(dest, 'utf8')).toBe(live);
+    expect(asides()).toHaveLength(1);
+    const aside = join(HOME, asides()[0]!);
+    expect(readFileSync(aside, 'utf8')).toBe(staleText); // nothing lost
+    expect(note).toContain(`copied ${old} to ${dest}`);
+    expect(note).toContain(`kept as ${aside}`);
+    const store = new ScheduleStore(dest);
+    store.seedDefault(new Date('2026-11-02T00:00:00Z'));
+    expect(store.list().filter((s) => !s.enabled)).toHaveLength(1);
+  });
+
+  it('copies once: a later boot with the variable still set never copies the old file over newer state', () => {
+    const old = join(scratch, 'old', 'schedules.json');
+    disabledSchedules(old);
+    retireEnv({ WICKED_CREW_SCHEDULES: old }, HOME);
+    const dest = join(HOME, 'daemon-schedules.json');
+    const store = new ScheduleStore(dest);
+    for (const s of store.list()) store.update(s.id, { enabled: true }, new Date('2026-11-03T00:00:00Z'));
+    const newer = readFileSync(dest, 'utf8');
+
+    const [note] = retireEnv({ WICKED_CREW_SCHEDULES: old }, HOME);
+    expect(readFileSync(dest, 'utf8')).toBe(newer);
+    expect(note).toContain(`${old} was copied to ${dest} at an earlier boot`);
+    expect(asides()).toHaveLength(0);
+  });
+
+  it('a state-home file that already matches is left in place, with nothing set aside', () => {
+    const old = join(scratch, 'old', 'schedules.json');
+    const live = disabledSchedules(old);
     mkdirSync(HOME, { recursive: true });
-    const dest = join(HOME, 'daemon-insights.json');
-    writeFileSync(dest, '{"current":true}');
-    const [note] = retireEnv({ WICKED_CREW_INSIGHTS: old }, HOME);
-    expect(note).toContain(`${dest}, which already exists and is used; ${old} is not read`);
-    expect(readFileSync(dest, 'utf8')).toBe('{"current":true}');
+    writeFileSync(join(HOME, 'daemon-schedules.json'), live);
+    retireEnv({ WICKED_CREW_SCHEDULES: old }, HOME);
+    expect(readFileSync(join(HOME, 'daemon-schedules.json'), 'utf8')).toBe(live);
+    expect(asides()).toHaveLength(0);
   });
 
   it('the interactive notice names the default docs root', () => {

@@ -1,9 +1,10 @@
 // Retired environment variables (crew#2013, DES-2013 §7): each was a second path for one concern,
 // or a hatch that contradicted a guard, and none is read any more. A host that still sets one is
-// told once at boot, by name, with what replaced it. This is a notice, not a fallback: the value is
-// never used. The engine runs in this process, so its retired names are listed here too.
+// told at boot, by name, with what replaced it. This is a notice, not a fallback: no store, root or
+// binary is resolved from the value. The one use is the boot copy below, which carries a store file the
+// value named into the state home once. The engine runs in this process, so its retired names are here too.
 
-import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { defaultInteractiveRoot } from '../interactive/bridge-root.js';
 import { crewStateHome } from '../projects/state-home.js';
@@ -16,19 +17,30 @@ interface Retired {
 
 /**
  * A store file that followed a variable and now lives only under the state home. At boot, before any
- * store loads, the file the variable named is COPIED to the state home once, when nothing is there yet
- * (R-B: asking a person to move it while the daemon runs could lose it to the next store write). The
- * old file is left as it was and is never read again; the notice says which of the three cases held.
+ * store loads, the file the variable named is COPIED to the state home, once (R-B: asking a person to
+ * move it while the daemon runs could lose it to the next store write). Until now the variable's file
+ * was the one the daemon read and wrote, so it wins: a different file already under the state home is
+ * kept beside it as `<file>.replaced-<time>`, never overwritten in place (R-B round 2). A marker
+ * (`<file>.copied-from`) records the copy, so a later boot with the variable still set never copies the
+ * old file over newer state. The old file is left as it was and is never read again.
  */
 const moved = (name: string, what: string, file: string): Retired => ({
   name,
   instead: (v, home) => {
     const dest = join(home, file);
-    if (existsSync(dest)) return `the ${what} file is ${dest}, which already exists and is used; ${v} is not read`;
+    const marker = `${dest}.copied-from`;
+    if (existsSync(marker)) return `${v} was copied to ${dest} at an earlier boot, and ${dest} is the ${what} file; ${v} is not read`;
     if (!existsSync(v)) return `the ${what} file is ${dest}; ${v} does not exist, so there was nothing to copy`;
     mkdirSync(home, { recursive: true });
+    let kept = '';
+    if (existsSync(dest) && !readFileSync(dest).equals(readFileSync(v))) {
+      const aside = `${dest}.replaced-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+      renameSync(dest, aside);
+      kept = `; the ${what} file that was already there is kept as ${aside}`;
+    }
     copyFileSync(v, dest);
-    return `copied ${v} to ${dest}, the ${what} file from now on; ${v} is left as it was and is no longer read`;
+    writeFileSync(marker, `${v}\n`);
+    return `copied ${v} to ${dest}, the ${what} file from now on${kept}; ${v} is left as it was and is no longer read`;
   },
 });
 
