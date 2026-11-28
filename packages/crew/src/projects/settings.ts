@@ -45,7 +45,7 @@ export interface ProjectSettings {
 }
 
 /**
- * Where the store lives. Precedence mirrors `projectGraphRoot` exactly: the explicit
+ * Where the store lives: the explicit
  * `WICKED_CREW_PROJECT_SETTINGS` env override (the more specific instruction, and what the test
  * suite pins), then the daemon's state home — the `--db` parent when the bootstrap configured
  * one (crew#353), the historical `~/.wicked-crew` default otherwise.

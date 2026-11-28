@@ -26,6 +26,9 @@ import type { Campaign } from '../../src/core/types.js';
 import { removeScratch } from '../setup/scratch.js';
 import { baseSkillOff } from '../setup/base-skill-off.js';
 import { quiesceCampaign } from '../setup/quiesce.js';
+import { crewStateHome, setCrewStateHome } from '../../src/projects/state-home.js';
+
+const armedStateHome = crewStateHome();
 
 const require = createRequire(import.meta.url);
 const { Core } = require('wicked-core-ts') as { Core: { prototype: Record<string, unknown> } };
@@ -93,6 +96,8 @@ beforeAll(async () => {
   }
   process.env['WICKED_ESTATE_DB'] = join(scratch, 'estate-emit.db');
   process.env['WICKED_ESTATE_REPO_GRAPH_ROOT'] = join(scratch, 'repo-graphs');
+  // The project graphs follow the state home (crew#2013): keep them in scratch too.
+  setCrewStateHome(scratch);
 
   makeRepo(join(scratch, 'repos', 'alpha'));
   makeRepo(join(scratch, 'repos', 'beta'));
@@ -110,6 +115,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!supported) return;
+  setCrewStateHome(armedStateHome);
   try {
     await app.close();
   } finally {

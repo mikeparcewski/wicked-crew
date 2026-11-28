@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url';
 import { CoreAdapter } from '../src/core/adapter.js';
 import { createServer } from '../src/api/server.js';
 import { resolveMemoryDbPath } from '../src/core/estate-mcp-client.js';
+import { projectGraphRoot } from '../src/projects/graph-paths.js';
 import { crewStateHome } from '../src/projects/state-home.js';
 import { resolveSkillsRoot } from '../src/skills/store.js';
 import { removeScratch } from './setup/scratch.js';
@@ -81,6 +82,8 @@ describe('hermetic env arming (tests/setup/hermetic-home.ts)', () => {
 
   it('the audit log is armed away from the real ~/.wicked-crew (the project graphs follow the armed state home)', () => {
     expectArmed('WICKED_CREW_AUDIT_LOG', join(homedir(), '.wicked-crew'));
+    expect(projectGraphRoot()).toBe(join(crewStateHome(), 'project-graphs'));
+    expect(relative(join(homedir(), '.wicked-crew'), projectGraphRoot()).startsWith('..')).toBe(true);
   });
 
   it('the evals knowledge db is armed away from the real ~/.wicked-estate', () => {

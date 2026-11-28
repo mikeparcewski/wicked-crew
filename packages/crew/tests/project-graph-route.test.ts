@@ -104,14 +104,14 @@ function staleRepo(id: string): RepoEntry {
 
 interface Fixture {
   app: FastifyInstance;
-  graphRoot: string;
+  stateHome: string;
 }
 
 function build(opts: {
   members?: ProjectMember[];
   repos?: RepoEntry[];
   projectExists?: boolean;
-  graphRoot: string;
+  stateHome: string;
 }): FastifyInstance {
   const adapter = {
     projectGet: vi.fn(async (id: string) => (opts.projectExists === false ? null : project(id))),
@@ -127,7 +127,7 @@ function build(opts: {
     bus: null,
     index: new MembershipIndex(),
     log: () => undefined,
-    settings: new ProjectSettingsStore(join(opts.graphRoot, 'settings.json')),
+    settings: new ProjectSettingsStore(join(opts.stateHome, 'settings.json')),
   });
   return app;
 }
@@ -135,20 +135,20 @@ function build(opts: {
 let fixture: Fixture;
 
 beforeEach(() => {
-  const graphRoot = mkdtempSync(join(tmpdir(), 'crew-project-graph-'));
-  setCrewStateHome(graphRoot); // the graphs follow the state home (crew#2013)
-  fixture = { app: undefined as unknown as FastifyInstance, graphRoot };
+  const stateHome = mkdtempSync(join(tmpdir(), 'crew-project-graph-'));
+  setCrewStateHome(stateHome); // the graphs follow the state home (crew#2013)
+  fixture = { app: undefined as unknown as FastifyInstance, stateHome };
 });
 
 afterEach(async () => {
   await fixture.app?.close();
   setCrewStateHome(armedStateHome);
-  removeScratch(fixture.graphRoot);
+  removeScratch(fixture.stateHome);
 });
 
 describe('GET /projects/:id/graph — the graph reports its own standing', () => {
   it('a project with NO repo members says so, and names the fix', async () => {
-    fixture.app = build({ members: [], graphRoot: fixture.graphRoot });
+    fixture.app = build({ members: [], stateHome: fixture.stateHome });
     const res = await fixture.app.inject({ method: 'GET', url: `/api/v1/projects/${PROJECT_ID}/graph` });
     expect(res.statusCode).toBe(200);
     const { status } = res.json() as { status: Record<string, unknown> };
@@ -168,7 +168,7 @@ describe('GET /projects/:id/graph — the graph reports its own standing', () =>
     fixture.app = build({
       members: [repoMember('wicked-ledger'), repoMember('wicked-vault')],
       repos: [repo('wicked-ledger'), repo('wicked-vault')],
-      graphRoot: fixture.graphRoot,
+      stateHome: fixture.stateHome,
     });
     const res = await fixture.app.inject({ method: 'GET', url: `/api/v1/projects/${PROJECT_ID}/graph` });
     expect(res.statusCode).toBe(200);
@@ -192,7 +192,7 @@ describe('GET /projects/:id/graph — the graph reports its own standing', () =>
     fixture.app = build({
       members: [repoMember('wicked-ledger'), repoMember('deleted-repo')],
       repos: [repo('wicked-ledger')],
-      graphRoot: fixture.graphRoot,
+      stateHome: fixture.stateHome,
     });
     const res = await fixture.app.inject({ method: 'GET', url: `/api/v1/projects/${PROJECT_ID}/graph` });
     const { status } = res.json() as { status: Record<string, unknown> };
@@ -211,7 +211,7 @@ describe('GET /projects/:id/graph — the graph reports its own standing', () =>
     fixture.app = build({
       members: [repoMember('deleted-repo')],
       repos: [],
-      graphRoot: fixture.graphRoot,
+      stateHome: fixture.stateHome,
     });
     const res = await fixture.app.inject({ method: 'GET', url: `/api/v1/projects/${PROJECT_ID}/graph` });
     const { status } = res.json() as { status: Record<string, unknown> };
@@ -226,7 +226,7 @@ describe('GET /projects/:id/graph — the graph reports its own standing', () =>
     fixture.app = build({
       members: [repoMember('wicked-ledger')],
       repos: [staleRepo('wicked-ledger')],
-      graphRoot: fixture.graphRoot,
+      stateHome: fixture.stateHome,
     });
     const res = await fixture.app.inject({ method: 'GET', url: `/api/v1/projects/${PROJECT_ID}/graph` });
     expect(res.statusCode).toBe(200);
@@ -244,7 +244,7 @@ describe('GET /projects/:id/graph — the graph reports its own standing', () =>
     fixture.app = build({
       members: [repoMember('wicked-ledger')],
       repos: [unresolvableRepo('wicked-ledger')],
-      graphRoot: fixture.graphRoot,
+      stateHome: fixture.stateHome,
     });
     const res = await fixture.app.inject({ method: 'GET', url: `/api/v1/projects/${PROJECT_ID}/graph` });
     expect(res.statusCode).toBe(503);
@@ -256,7 +256,7 @@ describe('GET /projects/:id/graph — the graph reports its own standing', () =>
   });
 
   it('the synthesized default project can never have a graph, and says why', async () => {
-    fixture.app = build({ graphRoot: fixture.graphRoot });
+    fixture.app = build({ stateHome: fixture.stateHome });
     const res = await fixture.app.inject({ method: 'GET', url: '/api/v1/projects/default/graph' });
     expect(res.statusCode).toBe(200);
     const { status } = res.json() as { status: Record<string, unknown> };
@@ -266,7 +266,7 @@ describe('GET /projects/:id/graph — the graph reports its own standing', () =>
   });
 
   it('an unknown project is a 404, not an empty graph', async () => {
-    fixture.app = build({ projectExists: false, graphRoot: fixture.graphRoot });
+    fixture.app = build({ projectExists: false, stateHome: fixture.stateHome });
     const res = await fixture.app.inject({ method: 'GET', url: `/api/v1/projects/nope/graph` });
     expect(res.statusCode).toBe(404);
     expect((res.json() as { error: string }).error).toMatch(/not found/);
@@ -280,7 +280,7 @@ describe('the query routes refuse rather than answer emptily', () => {
   ];
 
   it('requires a name, exactly as /repos/:id/graph/blast-radius does', async () => {
-    fixture.app = build({ graphRoot: fixture.graphRoot });
+    fixture.app = build({ stateHome: fixture.stateHome });
     for (const url of [
       `/api/v1/projects/${PROJECT_ID}/graph/blast-radius`,
       `/api/v1/projects/${PROJECT_ID}/graph/search?name=%20`,
@@ -292,7 +292,7 @@ describe('the query routes refuse rather than answer emptily', () => {
   });
 
   it('404s with the CAUSE when the project has no repo members', async () => {
-    fixture.app = build({ members: [], graphRoot: fixture.graphRoot });
+    fixture.app = build({ members: [], stateHome: fixture.stateHome });
     for (const url of urls()) {
       const res = await fixture.app.inject({ method: 'GET', url });
       expect(res.statusCode).toBe(404);
@@ -309,7 +309,7 @@ describe('the query routes refuse rather than answer emptily', () => {
     fixture.app = build({
       members: [repoMember('wicked-ledger')],
       repos: [repo('wicked-ledger')],
-      graphRoot: fixture.graphRoot,
+      stateHome: fixture.stateHome,
     });
     for (const url of urls()) {
       const res = await fixture.app.inject({ method: 'GET', url });
@@ -324,7 +324,7 @@ describe('the query routes refuse rather than answer emptily', () => {
     fixture.app = build({
       members: [repoMember('wicked-ledger')],
       repos: [staleRepo('wicked-ledger')],
-      graphRoot: fixture.graphRoot,
+      stateHome: fixture.stateHome,
     });
     for (const url of urls()) {
       const res = await fixture.app.inject({ method: 'GET', url });
@@ -334,7 +334,7 @@ describe('the query routes refuse rather than answer emptily', () => {
   });
 
   it('refuses a refresh of the synthesized default project', async () => {
-    fixture.app = build({ graphRoot: fixture.graphRoot });
+    fixture.app = build({ stateHome: fixture.stateHome });
     const res = await fixture.app.inject({
       method: 'POST',
       url: '/api/v1/projects/default/graph/refresh',
