@@ -257,14 +257,17 @@ export class AskPathIndex {
   }
 }
 
-/** The one answer step shape an ask adds per message (DES-ASK-TEAM-CHAT-001 §3, §4.4). */
-export const ASK_TURN_BUDGET_SECS = 600;
-export function answerStep(stepId: string, text: string): { catalog: string; id: string; [k: string]: unknown } {
+/**
+ * The one answer step shape an ask adds per message (DES-ASK-TEAM-CHAT-001 §3, §4.4). `budgetSecs` is
+ * the turn budget the route read once for this message (chat-turns.ts `chatTurnBudgetSecs`: the saved
+ * chatTurnSecs, crew#2013), the same value it hands the turn index.
+ */
+export function answerStep(stepId: string, text: string, budgetSecs: number): { catalog: string; id: string; [k: string]: unknown } {
   return {
     catalog: 'understand',
     id: stepId,
     gate: { human_confirm: { unconditional: true } },
-    budget_secs: ASK_TURN_BUDGET_SECS,
+    budget_secs: budgetSecs,
     instructions: text,
   };
 }
