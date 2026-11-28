@@ -159,7 +159,7 @@ import { buildRequirementsMaps, publishRequirementsMaps, REQUIREMENTS_MAP_DIR } 
 import { ASK_TURN_BUDGET_SECS, AskPathIndex, isAskTurn } from './ask-paths.js';
 import { chatTurnStep, resolveChatWorkflow, servedChatWorkflows, writeCapableStep, type ChatWorkflow } from './chat-workflow.js';
 import { reassignRefusedSeats } from '../core/reassign-refusal.js';
-import { allowedRootsFor, isInsideRoot, mayBeInsideRoot, openWithSystemDefault, relativeInside } from './open-path.js';
+import { allowedRootsFor, isInsideRoot, mayBeInsideRoot, openWithSystemDefault, relativeUnder } from './open-path.js';
 import {
   InvalidDiffBaseError,
   MERGE_BASE_LITERAL,
@@ -3326,12 +3326,12 @@ export function registerRoutes(
     const branch = typeof recorded.run_branch === 'string' && recorded.run_branch !== '' ? recorded.run_branch : `wicked/${id}`;
     const base = typeof recorded.base_commit === 'string' && recorded.base_commit !== '' ? recorded.base_commit : null;
     if (target === undefined) return { root, branch, base, rel: undefined };
-    // The relative path comes from the same real paths the containment judged (an alias spelling of the root maps
-    // to the same path, codex r1 on crew#2006).
+    // The path below the root as spelled: an alias spelling of the root maps to the same path (codex r1 on crew#2006),
+    // and a symlink in the checkout names itself, never its target (R-B on crew#2006).
     const workdir = session.workdir;
-    const inWorktree = typeof workdir === 'string' && workdir.length > 0 ? relativeInside(workdir, target) : null;
+    const inWorktree = typeof workdir === 'string' && workdir.length > 0 ? relativeUnder(workdir, target) : null;
     if (inWorktree !== null) return { root, branch, base, rel: inWorktree };
-    const inRepo = relativeInside(root, target);
+    const inRepo = relativeUnder(root, target);
     if (inRepo !== null) return { root, branch, base, rel: inRepo };
     return { outside: root };
   };

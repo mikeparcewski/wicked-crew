@@ -106,6 +106,9 @@ describe('GET /runs/:id/diff — branch fallback for a reaped worktree (F-7R2-01
     git(repo, 'update-index', '--add', '--cacheinfo', `160000,${mainTip},vendored`);
     git(repo, 'commit', '-q', '-m', 'files run');
     git(repo, 'checkout', '-q', 'main');
+    // The registered checkout (main) has its own, untracked `link.ts` pointing at base.txt: a path through it names
+    // `link.ts` in the run branch, never base.txt (R-B on crew#2006).
+    symlinkSync('base.txt', join(repo, 'link.ts'));
     mkdirSync(join(base, 'worktrees', 'run-swept'), { recursive: true });
     writeFileSync(join(base, 'worktrees', 'run-swept', 'committed.txt'), 'uncommitted leftover\n');
     // Another spelling of the scratch dir (a link to it), as macOS's /var -> /private/var is.
@@ -240,6 +243,16 @@ describe('GET /runs/:id/diff — branch fallback for a reaped worktree (F-7R2-01
     expect((await getFile('run-files', join(repo, 'base.txt'))).json()).toMatchObject({ content: 'the run changed this\n', source: 'branch' });
     // A worktree being swept (no .git link) still has an uncommitted leftover on disk: the branch answers.
     expect((await getFile('run-swept', join(base, 'worktrees', 'run-swept', 'committed.txt'))).json()).toMatchObject({ content: 'committed run work\n', source: 'branch' });
+  });
+
+  it('crew#2006 (R-B): a symlink in the registered checkout names itself in the run branch, never its target', async () => {
+    // The run branch's link.ts is a symlink (400); the checkout's link.ts points at base.txt, which the run changed.
+    const file = await getFile('run-files', join(repo, 'link.ts'));
+    expect(file.statusCode).toBe(400);
+    expect(file.body).not.toContain('the run changed this');
+    const diff = (await getDiff('run-files', { path: join(repo, 'link.ts') })).json() as Body;
+    expect(diff.diff).toContain('link.ts');
+    expect(diff.diff).not.toContain('base.txt');
   });
 
   it('crew#2006 (codex r1): a run id is never read as revision syntax', async () => {
