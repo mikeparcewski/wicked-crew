@@ -625,7 +625,9 @@ export function noUnitDispatchedAfterDeliver(view: SessionView, events: readonly
  *   - the engine's run log cannot be read (no `eventsOf`, a `null` log, a failed read), or it shows a
  *     later unit dispatched after the deliver unit ({@link noUnitDispatchedAfterDeliver} is false), so
  *     the local branch may no longer be the pushed tip,
- *   - the SHA could not be read.
+ *   - the SHA could not be read,
+ *   - (crew#2016) the run log, read again after the SHA, holds a dispatch of this run the first read did not, or
+ *     cannot be read: the run was continued while the branch was read, so the SHA may not be the pushed tip.
  * A `null` keeps the run a contributor at join time — reading the commit must never block or distort
  * the delivery record.
  */
@@ -654,9 +656,31 @@ export async function deliveredCommitFor(
     typeof session.run_branch === 'string' && session.run_branch !== ''
       ? session.run_branch
       : `wicked/${view.session.id}`;
-  return exec !== undefined
-    ? readDeliveredCommit(root, branch, exec)
-    : readDeliveredCommit(root, branch);
+  const sha = exec !== undefined
+    ? await readDeliveredCommit(root, branch, exec)
+    : await readDeliveredCommit(root, branch);
+  if (sha === null) return null;
+  // (crew#2016) The run may have been continued while the root and the branch were read: a resume, a gate approval,
+  // the boot resume or a reassign. Each dispatch goes through the engine's one funnel, which records `unitDispatched`
+  // before the unit runs, and a read flushes the log first. So read the log again: any new dispatch of this run since
+  // the decision, or a re-read that fails, means the SHA may not be the pushed tip. Record no commit then.
+  let again: readonly RecordedEvent[] | null;
+  try {
+    again = await eventsOf(view.session.id);
+  } catch {
+    return null;
+  }
+  if (again == null || dispatchCount(again, view.session.id) !== dispatchCount(events, view.session.id)) return null;
+  return sha;
+}
+
+/** How many `unitDispatched` frames of `runId` a run log holds (crew#2016). */
+function dispatchCount(events: readonly RecordedEvent[] | null, runId: string): number {
+  let n = 0;
+  for (const e of events ?? []) {
+    if (e.type === 'unitDispatched' && (e as RecordedEvent & { session?: unknown }).session === runId) n += 1;
+  }
+  return n;
 }
 
 /**
