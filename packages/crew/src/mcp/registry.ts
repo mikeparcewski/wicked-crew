@@ -50,7 +50,7 @@ import type {
   McpRegistryRestoreResponse,
   TrackerLink,
 } from '../core/types.js';
-import { agentAccessOf, effectiveDisclosure, effectiveReadAccepted, hasPmMarker, legacyEntryId, pmOf, type PmSystem, proposedDisclosure, type ToolboxSourceEntry, type ToolDisclosure, type ToolDisclosureClass, trackersOf } from '../knowledge/registry/entry.js';
+import { agentAccessOf, effectiveDisclosure, effectiveReadAccepted, hasPmMarker, legacyEntryId, PM_SYSTEMS_REGISTERED, pmOf, type PmSystem, proposedDisclosure, type ToolboxSourceEntry, type ToolDisclosure, type ToolDisclosureClass, trackersOf } from '../knowledge/registry/entry.js';
 import { bindingFor, bindingInForce, bindingOnSave } from '../knowledge/trackers/bindings.js';
 import { PROJECTION_UNKNOWN, type TrackerProjectionLookup, trackerLinkViews } from '../knowledge/trackers/view.js';
 import { checkSourceDocument, DeploymentPolicyError, policyVersionOf } from '../knowledge/registry/policy.js';
@@ -1874,7 +1874,7 @@ export function recordShapeProblem(raw: unknown): string | null {
   if (s['agents'] !== undefined && (typeof s['agents'] !== 'object' || s['agents'] === null)) return 'agents is not an object';
   if (s['pm'] !== undefined && (typeof s['pm'] !== 'object' || s['pm'] === null || (s['kind'] !== 'mcp-http' && s['kind'] !== 'mcp-stdio'))) return 'a pm marker on a server that is not an MCP server';
   // A marker this release cannot read would leave the entry ungoverned: refused as a record crew could not have written.
-  if (s['pm'] !== undefined && !['github', 'jira'].includes(String((s['pm'] as Record<string, unknown>)['system']))) return 'a pm marker naming a system this release does not govern';
+  if (s['pm'] !== undefined && !(PM_SYSTEMS_REGISTERED as readonly string[]).includes(String((s['pm'] as Record<string, unknown>)['system']))) return 'a pm marker naming a system this release does not govern';
   const authRef = s['auth'] === null || s['auth'] === undefined ? '' : (s['auth'] as Record<string, unknown>)['ref'];
   if (typeof authRef === 'string' && authRef.startsWith('gh-cli:')) {
     const pmSystem = typeof s['pm'] === 'object' && s['pm'] !== null ? (s['pm'] as Record<string, unknown>)['system'] : null;

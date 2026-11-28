@@ -104,7 +104,7 @@ import { foldMcpUsage, MCP_USAGE_DECISIONS, MCP_USAGE_DEFAULT_DAYS, MCP_USAGE_MA
 import type { McpUpstreamConfig } from '../mcp/probe.js';
 import { parseBaseUrl, REST_SPEC_MAX_BYTES } from '../mcp/rest.js';
 import { NO_CONFIRMATION, validateAllowRanges } from '../sources/dialer.js';
-import type { ToolboxSourceEntry } from '../knowledge/registry/entry.js';
+import { PM_SYSTEMS_REGISTERED, type PmSystem, type ToolboxSourceEntry } from '../knowledge/registry/entry.js';
 import { API_PREFIX } from './api-prefix.js';
 import type { AuditLog } from './audit.js';
 import { trustAtLeast, viewOf } from './auth.js';
@@ -200,9 +200,9 @@ export const McpServerConfigSchema = z.strictObject({
   secret: secretValue.optional(),
   /**
    * (DES-PM-001 §3) `mcp-http` / `mcp-stdio` only: this server is a project-management system's own MCP server. A
-   * human operator's only (403 `pm_source_human_only`). `gitlab` and `ado` are wave PM-2.
+   * human operator's only (403 `pm_source_human_only`). The systems are those with a profile (crew#2011).
    */
-  pm: z.strictObject({ system: z.enum(['github', 'jira']) }).optional(),
+  pm: z.strictObject({ system: z.enum(PM_SYSTEMS_REGISTERED as readonly PmSystem[] as [PmSystem, ...PmSystem[]]) }).optional(),
 })
   .superRefine((c, ctx) => {
     const issue = (path: string, message: string): void => ctx.addIssue({ code: 'custom', path: [path], message });

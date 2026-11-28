@@ -21,9 +21,19 @@
  * unavailable to agents. Jira's account metadata (`atlassianUserInfo`, `getAccessibleAtlassianResources`) is bound as
  * `structure`: the account id, and the sites of the linked trackers only.
  * Vendor text (titles, bodies, comments, labels) is untrusted: it rides inside the gate's envelope as data.
+ *
+ * (crew#2011) Each vendor's bindings live in its PROFILE (./profiles/<system>.ts), and `PROFILES` (./profiles/index.ts)
+ * is the one list of PM systems: `bindingFor`, `boundToolNames` and the policy version read it. This file keeps the
+ * generic parts every profile uses: the payload reader, vendor text, outlines and error words.
  */
 
 import type { PmSystem, ToolBinding } from '../registry/entry.js';
+import { PROFILES } from './profiles/index.js';
+import type { PmProfile } from './profiles/types.js';
+
+// The vendor halves moved to their profiles (crew#2011 P1): re-exported here, so no importer changes.
+export { ATLASSIAN_MCP_ORIGIN, atlassianSiteIdsOf, boundJql, JIRA_ISSUE_KEY, jiraCategory, jiraProof, jiraSitesOf } from './profiles/jira.js';
+export { GITHUB_TENANT, githubUrlIdentity, repoKey, searchQualifiers } from './profiles/github.js';
 
 /** One tracker of L(u, S): a linked (tenant, key) of one source. */
 export interface LinkedTracker {
@@ -33,9 +43,6 @@ export interface LinkedTracker {
   /** Jira: the site's host (`acme.atlassian.net`), confirmed at link time; an issue's own address must name it. */
   siteHost?: string | null;
 }
-
-/** Bumped when a binding's rules change: stored bindings of an older version are no longer in force. */
-export const BINDING_POLICY_VERSION = 1;
 
 /** A unit asks for at most this many issues per call. */
 export const PM_PAGE_MAX = 50;
@@ -68,7 +75,7 @@ export interface ProjectOpts {
 }
 
 /** Whether an item without an address may be admitted on the tenant crew bound (both conditions of {@link ProjectOpts}). */
-const tenantProves = (opts: ProjectOpts | undefined, tenant: string): boolean => opts?.vendorBindsTenant === true && typeof opts.soleSite === 'string' && opts.soleSite === tenant;
+export const tenantProves = (opts: ProjectOpts | undefined, tenant: string): boolean => opts?.vendorBindsTenant === true && typeof opts.soleSite === 'string' && opts.soleSite === tenant;
 
 export interface PmToolBinding {
   system: PmSystem;
@@ -79,23 +86,24 @@ export interface PmToolBinding {
   project(result: Record<string, unknown>, prepared: Extract<Prepared, { ok: true }>, opts?: ProjectOpts): Projected;
 }
 
-/** The Atlassian vendor server's origin: the only one whose answers may prove a site by the `cloudId` crew bound. */
-export const ATLASSIAN_MCP_ORIGIN = 'https://mcp.atlassian.com';
-
-/** Whether an entry's server is Atlassian's own remote MCP server (an https `mcp-http` entry on its origin). */
+/**
+ * Whether an entry's server is its vendor's own remote MCP server (an https `mcp-http` entry on one of the profile's
+ * `tenant.vendorOrigins`, Atlassian's for Jira): the only kind that runs each call against the tenant crew set.
+ */
 export function vendorBindsTenant(config: { kind: string; url?: string | null }, system: PmSystem): boolean {
-  if (system !== 'jira' || config.kind !== 'mcp-http' || typeof config.url !== 'string') return false;
+  const origins = profileFor(system)?.tenant.vendorOrigins ?? [];
+  if (origins.length === 0 || config.kind !== 'mcp-http' || typeof config.url !== 'string') return false;
   try {
     const u = new URL(config.url);
-    return u.origin === ATLASSIAN_MCP_ORIGIN && u.username === '' && u.password === '';
+    return origins.includes(u.origin) && u.username === '' && u.password === '';
   } catch {
     return false;
   }
 }
 
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-const str = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
-const refuse = (code: string, reason: string): { ok: false; code: string; reason: string } => ({ ok: false, code, reason });
+export const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+export const str = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
+export const refuse = (code: string, reason: string): { ok: false; code: string; reason: string } => ({ ok: false, code, reason });
 
 /** Vendor text as kept: control characters out (newlines stay), cut to `max`. */
 export function vendorText(v: unknown, max = PM_TEXT_MAX): string | null {
@@ -307,631 +315,21 @@ export function unknownShape(who: string, what: string, payload: unknown): { ok:
   return refuse('unknown_shape', `${who} answered ${what} in a shape crew does not know (got ${outlineOf(payload)})`);
 }
 
-// ── Jira (the Atlassian remote MCP server; tenant = the site's cloudId) ─────────────────────────────────
-
-/** A Jira issue key: project key (letters, digits, `_`; Jira keys have no hyphen) and a number. */
-export const JIRA_ISSUE_KEY = /^([A-Z][A-Z0-9_]{0,19})-([1-9][0-9]{0,9})$/;
-
-/** The tenant a Jira call goes to: the `cloudId` asked for when it is a linked tenant, else the one linked tenant. */
-function jiraTenant(args: Record<string, unknown>, linked: readonly LinkedTracker[], keyFilter?: string): Prepared | { ok: true; tenant: string } {
-  const pool = keyFilter === undefined ? linked : linked.filter((t) => t.key === keyFilter);
-  const tenants = [...new Set(pool.map((t) => t.tenant))];
-  const asked = str(args['cloudId']);
-  if (asked !== null) {
-    if (!tenants.includes(asked)) return refuse('outside_linked_set', keyFilter === undefined ? 'that Jira site is not linked to this step' : `${keyFilter} is not linked on that Jira site`);
-    return { ok: true, tenant: asked };
-  }
-  if (tenants.length === 1) return { ok: true, tenant: tenants[0]! };
-  if (tenants.length === 0) return refuse('outside_linked_set', keyFilter === undefined ? 'no Jira project is linked to this step' : `${keyFilter} is not a Jira project linked to this step`);
-  return refuse('tenant_required', `${keyFilter ?? 'the linked projects'} are on ${tenants.length} Jira sites: pass cloudId, one of ${tenants.join(', ')}`);
+/** The profile of a PM system, or `null`: a system with no profile is no PM system. */
+export function profileFor(system: PmSystem): PmProfile | null {
+  return PROFILES.find((p) => p.system === system) ?? null;
 }
-
-/** The kept fields of one Jira issue (no URLs, no `self`, no site detail). A node with no `fields` keeps its own. */
-function jiraIssueValue(issue: Record<string, unknown>, tenant: string, siteHost: string | null | undefined): Record<string, unknown> {
-  const f = isObj(issue['fields']) ? issue['fields'] : issue;
-  const name = (v: unknown): string | null => (isObj(v) ? str(v['name']) ?? str(v['displayName']) : null);
-  const status = isObj(f['status']) ? f['status'] : null;
-  const category = status !== null ? jiraCategory(status['statusCategory']) : null;
-  const commentsRaw = isObj(f['comment']) && Array.isArray(f['comment']['comments']) ? (f['comment']['comments'] as unknown[]) : [];
-  // An embedded comment is kept only when nothing it says contradicts the issue: an address on another site, or a
-  // parent issue other than this one.
-  const issueId = str(issue['id']) ?? (typeof issue['id'] === 'number' ? String(issue['id']) : null);
-  const comments = commentsRaw
-    .filter(isObj)
-    .filter((c) => jiraProof(c, tenant, siteHost) !== 'contradicted' && commentParents(c).every((x) => x === issueId || x === issue['key']))
-    .filter((c) => !jiraCommentRestricted(c))
-    .slice(-PM_COMMENTS_MAX)
-    .map((c) => ({ author: name(c['author']), created: str(c['created']), body: adfText(c['body'], 1_500) }));
-  return {
-    key: String(issue['key']),
-    summary: vendorText(f['summary'], 400),
-    status: name(f['status']),
-    statusCategory: category,
-    issuetype: name(f['issuetype']),
-    // (crew#1901) The parent's key only (never its fields): product publish reads back the link it set.
-    parent: isObj(f['parent']) && typeof f['parent']['key'] === 'string' && JIRA_ISSUE_KEY.test(f['parent']['key']) ? f['parent']['key'] : null,
-    priority: name(f['priority']),
-    assignee: name(f['assignee']),
-    reporter: name(f['reporter']),
-    labels: Array.isArray(f['labels']) ? (f['labels'] as unknown[]).filter((l): l is string => typeof l === 'string').slice(0, 20) : [],
-    created: str(f['created']),
-    updated: str(f['updated']),
-    description: adfText(f['description']),
-    ...(comments.length > 0 ? { comments } : {}),
-  };
-}
-
-/** A Jira status category (`{key: 'new'}`, or the key alone) as todo/doing/done. */
-export function jiraCategory(v: unknown): 'todo' | 'doing' | 'done' | null {
-  const k = String(isObj(v) ? (v['key'] ?? '') : (v ?? '')).toLowerCase();
-  return k === 'new' || k === 'todo' || k === 'to_do' ? 'todo' : k === 'indeterminate' || k === 'in_progress' ? 'doing' : k === 'done' ? 'done' : null;
-}
-
-/** A comment Jira limits to a role or group, or a JSM internal note: withheld (the token's owner sees it; a project's agents may not). */
-function jiraCommentRestricted(c: Record<string, unknown>): boolean {
-  return (isObj(c['visibility']) && Object.keys(c['visibility']).length > 0) || c['jsdPublic'] === false;
-}
-
-/** The issue an address names: `/browse/<KEY>`, or `/issue/<id or key>` (a REST URL), from the parsed path. */
-function addressIssue(a: string): string | null {
-  try {
-    const path = new URL(a).pathname;
-    return /\/browse\/([A-Z][A-Z0-9_]{0,19}-[1-9][0-9]{0,9})\/?$/.exec(path)?.[1] ?? /\/issue\/([A-Za-z0-9_-]{1,40})(?:\/|$)/.exec(path)?.[1] ?? null;
-  } catch {
-    return null;
-  }
-}
-
-/** Every parent issue a comment names (its `self` path, `issueId`, `issueKey`): all must be the issue asked for. */
-function commentParents(c: Record<string, unknown>): string[] {
-  const out: string[] = [];
-  if (typeof c['self'] === 'string') {
-    const m = addressIssue(c['self']);
-    if (m !== null) out.push(m);
-  }
-  for (const k of ['issueId', 'issueKey']) if (typeof c[k] === 'string' || typeof c[k] === 'number') out.push(String(c[k]));
-  return out;
-}
-
-/** An address on a Jira answer: `self` (a REST URL) and `webUrl` (a browse URL), when the answer carries them. */
-function jiraAddresses(x: Record<string, unknown>): string[] {
-  return [x['self'], x['webUrl']].filter((v) => v !== undefined && v !== null).map((v) => (typeof v === 'string' ? v : ''));
-}
-
-/**
- * Whether an answer's own addresses PROVE it is on the site crew called: the gateway form names the cloudId
- * (`https://api.atlassian.com/ex/jira/<cloudId>/…`), the site form the site's host confirmed at link time
- * (`https://acme.atlassian.net/…`). `absent`: it carries none; `contradicted`: one names another site or cannot be judged.
- */
-export function jiraProof(x: Record<string, unknown>, tenant: string, siteHost: string | null | undefined): 'proved' | 'absent' | 'contradicted' {
-  const addrs = jiraAddresses(x);
-  if (addrs.length === 0) return 'absent';
-  for (const a of addrs) {
-    // Judged on the parsed URL; a path with dot segments or encoded separators cannot be judged.
-    if (/%2e|%2f|%5c|\\|\/\.\.?(?:\/|$)/i.test(a)) return 'contradicted';
-    let u: URL;
-    try {
-      u = new URL(a);
-    } catch {
-      return 'contradicted';
-    }
-    if (u.protocol !== 'https:' || u.username !== '' || u.password !== '') return 'contradicted';
-    const host = u.host.toLowerCase();
-    if (host === 'api.atlassian.com') {
-      const gw = /^\/ex\/jira\/([A-Za-z0-9-]{1,64})\//.exec(u.pathname);
-      if (gw === null || gw[1] !== tenant) return 'contradicted';
-      continue;
-    }
-    if (siteHost == null || host !== siteHost.toLowerCase()) return 'contradicted';
-  }
-  return 'proved';
-}
-
-/**
- * Whether a Jira issue answered for `tenant` is inside the linked set; its tracker when it is. The key's project must be
- * a linked key on `tenant` (and the issue's own `fields.project`, when named, the same project). Then its SITE must be
- * proved, one of two ways (DES-PM-001 §3.1, revised for the Atlassian v2 server, which answers no `self`):
- *
- * - its own address (`self`, `webUrl`) names the site, as {@link jiraProof} reads it; an address that names another
- *   site, or that cannot be judged, is never admitted, whatever else holds;
- * - it carries NO address, and `bound` holds: the call went to Atlassian's own server with the `cloudId` crew set from
- *   the linked tracker, the credential reaches that ONE site and no other (read from the vendor just now: so a server
- *   that ran the call on another site has no other site to have read), and the whole answer carries no address either
- *   (a server that addresses some items and not others is not trusted for the rest).
- *
- * A credential that reaches several sites gets no tenant proof: an address-free answer from it is `site_unproven`.
- * On any other server (a proxy, a fake) an issue without an address proves nothing and is not admitted.
- */
-function jiraAdmit(issue: unknown, tenant: string, linked: readonly LinkedTracker[], bound: boolean): { tracker: LinkedTracker; key: string } | { unproven: true } | null {
-  if (!isObj(issue)) return null;
-  const key = str(issue['key']);
-  const m = key === null ? null : JIRA_ISSUE_KEY.exec(key);
-  if (m === null || key === null) return null;
-  const f = isObj(issue['fields']) ? issue['fields'] : issue;
-  // When the answer names the issue's project, it must be the key's own project.
-  const pk = isObj(f['project']) ? str(f['project']['key']) : null;
-  if (pk !== null && pk !== m[1]) return null;
-  const tracker = linked.find((t) => t.tenant === tenant && t.key === m[1]);
-  if (tracker === undefined) return null;
-  const proof = jiraProof(issue, tenant, tracker.siteHost);
-  // An address that names an issue must name THIS one: a key must be its key; an id, its own id (when it says one).
-  const id = str(issue['id']) ?? (typeof issue['id'] === 'number' ? String(issue['id']) : null);
-  for (const a of jiraAddresses(issue)) {
-    const named = addressIssue(a);
-    if (named === null || named === key) continue;
-    if (JIRA_ISSUE_KEY.test(named) || (id !== null && named !== id)) return null;
-  }
-  if (proof === 'proved' || (proof === 'absent' && bound)) return { tracker, key };
-  return proof === 'absent' ? { unproven: true } : null;
-}
-
-/** Why an address-free answer is not shown. */
-const UNPROVEN = (what: string): string =>
-  `Jira answered ${what} without an address, so crew cannot prove the site; it trusts the site it named only on Atlassian's own server and when the credential reaches that one site (use a token or account that reaches only the linked site); nothing is shown`;
-
-const admitted = (a: ReturnType<typeof jiraAdmit>): a is { tracker: LinkedTracker; key: string } => a !== null && 'tracker' in a;
-
-/** A Jira issue key asked for: one key of a linked project, and the tenant it is linked on. */
-function jiraKeyArgs(args: Record<string, unknown>, linked: readonly LinkedTracker[]): { ok: true; key: string; project: string; tenant: string } | { ok: false; code: string; reason: string } {
-  const key = str(args['issueIdOrKey']);
-  const m = key === null ? null : JIRA_ISSUE_KEY.exec(key);
-  if (m === null || key === null) return refuse('bad_request', 'issueIdOrKey is a Jira issue key such as PROJA-12 (a numeric id or a URL cannot be checked against the linked projects)');
-  const t = jiraTenant(args, linked, m[1]);
-  if (!t.ok) return t;
-  return { ok: true, key, project: m[1]!, tenant: t.tenant };
-}
-
-const jiraGetIssue: PmToolBinding = {
-  system: 'jira',
-  tool: 'getJiraIssue',
-  disclosure: 'rows',
-  bindArgs(args, linked) {
-    const k = jiraKeyArgs(args, linked);
-    if (!k.ok) return k;
-    const out: Record<string, unknown> = { cloudId: k.tenant, issueIdOrKey: k.key };
-    if (Array.isArray(args['fields']) && (args['fields'] as unknown[]).every((x) => typeof x === 'string')) out['fields'] = (args['fields'] as string[]).slice(0, 50);
-    return { ok: true, args: out, tenant: k.tenant, trackers: linked.filter((x) => x.tenant === k.tenant && x.key === k.project) };
-  },
-  project(result, prepared, opts) {
-    const p = payloadOf(result, 'jira');
-    if (!p.ok) return p;
-    if (!isObj(p.payload) || str(p.payload['key']) === null) return unknownShape('the tracker', 'the issue', p.payload);
-    const a = jiraAdmit(p.payload, prepared.tenant, prepared.trackers, tenantProves(opts, prepared.tenant));
-    // Said apart, so a server that answers no address at all is seen at once: nothing can prove its site.
-    if (a !== null && 'unproven' in a) return refuse('site_unproven', UNPROVEN('the issue'));
-    // The issue asked for is not the one answered, or not a linked one: nothing of it is shown.
-    if (!admitted(a) || a.key !== prepared.args['issueIdOrKey']) return refuse('outside_linked_set', 'the tracker answered an issue outside the projects linked to this step, so nothing is shown');
-    return { ok: true, items: [{ trackerId: a.tracker.trackerId, ref: a.key, value: jiraIssueValue(p.payload, prepared.tenant, a.tracker.siteHost) }], next: null };
-  },
-};
-
-/** The JQL a unit may run: `project in (<linked keys>) AND (<its JQL>)`, its ORDER BY kept last. */
-export function boundJql(jql: string, keys: readonly string[]): string {
-  // Found on a copy with quoted strings blanked (same length), so `"order by milk"` is text, not the clause.
-  const blanked = jql.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, (m) => ' '.repeat(m.length));
-  const at = blanked.search(/\border\s+by\b(?![\s\S]*\border\s+by\b)/i);
-  const where = (at === -1 ? jql : jql.slice(0, at)).trim();
-  const order = at === -1 ? '' : ` ${jql.slice(at).trim()}`;
-  const inList = `project in (${keys.map((k) => `"${k}"`).join(', ')})`;
-  return `${where === '' ? inList : `${inList} AND (${where})`}${order}`;
-}
-
-/** The issue list of a Jira search answer: `issues: [...]` (REST, the v2 text) or `issues: {nodes: [...]}` (the v2 envelope). */
-function jiraIssueList(p: unknown): unknown[] | null {
-  if (!isObj(p)) return null;
-  const i = p['issues'];
-  if (Array.isArray(i)) return i;
-  if (isObj(i) && Array.isArray(i['nodes'])) return i['nodes'] as unknown[];
-  return null;
-}
-
-const jiraSearch: PmToolBinding = {
-  system: 'jira',
-  tool: 'searchJiraIssuesUsingJql',
-  disclosure: 'rows',
-  bindArgs(args, linked) {
-    const jql = typeof args['jql'] === 'string' ? args['jql'] : '';
-    if (jql.length > 4_000) return refuse('bad_request', 'jql is at most 4000 characters');
-    const t = jiraTenant(args, linked);
-    if (!t.ok) return t;
-    const trackers = linked.filter((x) => x.tenant === t.tenant);
-    const keys = [...new Set(trackers.map((x) => x.key))].sort();
-    const max = typeof args['maxResults'] === 'number' && Number.isInteger(args['maxResults']) && args['maxResults'] > 0 ? Math.min(args['maxResults'], PM_PAGE_MAX) : 20;
-    const out: Record<string, unknown> = { cloudId: t.tenant, jql: boundJql(jql, keys), maxResults: max };
-    if (Array.isArray(args['fields']) && (args['fields'] as unknown[]).every((x) => typeof x === 'string')) out['fields'] = (args['fields'] as string[]).slice(0, 50);
-    return { ok: true, args: out, tenant: t.tenant, trackers };
-  },
-  project(result, prepared, opts) {
-    const p = payloadOf(result, 'jira');
-    if (!p.ok) return p;
-    const list = jiraIssueList(p.payload);
-    if (list === null) return unknownShape('the tracker', 'its search', p.payload);
-    // The tenant proof holds only for an answer with no address anywhere: one that addresses some items proves each.
-    const bound = tenantProves(opts, prepared.tenant) && !list.some((i) => isObj(i) && jiraAddresses(i).length > 0);
-    const items: PmItem[] = [];
-    let unproven = 0;
-    for (const issue of list) {
-      const a = jiraAdmit(issue, prepared.tenant, prepared.trackers, bound);
-      if (!admitted(a)) {
-        if (a !== null) unproven++;
-        continue;
-      }
-      items.push({ trackerId: a.tracker.trackerId, ref: a.key, value: jiraIssueValue(issue as Record<string, unknown>, prepared.tenant, a.tracker.siteHost) });
-    }
-    // Nothing admitted, and the linked items were answered without an address: say so, rather than an empty page that
-    // reads as "no issues".
-    if (items.length === 0 && unproven > 0) return refuse('site_unproven', UNPROVEN('its issues'));
-    // Vendor cursors are not passed on: a cursor is the vendor's text, which nothing here can judge (narrow the JQL).
-    return { ok: true, items: items.slice(0, PM_PAGE_MAX), next: null };
-  },
-};
-
-/**
- * An issue's comments (`listJiraIssueComments`): bound like `getJiraIssue` (the key's project linked, crew sets the
- * site), one item per call (the issue) carrying its comments. A comment's own address, when it has one, must name the
- * site; one Jira limits to a role or group, or a JSM internal note, is withheld and counted.
- */
-const jiraComments: PmToolBinding = {
-  system: 'jira',
-  tool: 'listJiraIssueComments',
-  disclosure: 'rows',
-  bindArgs(args, linked) {
-    const k = jiraKeyArgs(args, linked);
-    if (!k.ok) return k;
-    const out: Record<string, unknown> = { cloudId: k.tenant, issueIdOrKey: k.key };
-    out['maxResults'] = typeof args['maxResults'] === 'number' && Number.isInteger(args['maxResults']) && args['maxResults'] > 0 ? Math.min(args['maxResults'], PM_COMMENTS_MAX) : PM_COMMENTS_MAX;
-    if (typeof args['startAt'] === 'number' && Number.isInteger(args['startAt']) && args['startAt'] >= 0 && args['startAt'] <= 100_000) out['startAt'] = args['startAt'];
-    if (args['orderBy'] === 'created' || args['orderBy'] === '-created' || args['orderBy'] === '+created') out['orderBy'] = args['orderBy'];
-    return { ok: true, args: out, tenant: k.tenant, trackers: linked.filter((x) => x.tenant === k.tenant && x.key === k.project) };
-  },
-  project(result, prepared, opts) {
-    const p = payloadOf(result, 'jira');
-    if (!p.ok) return p;
-    const list = Array.isArray(p.payload) ? p.payload : isObj(p.payload) && Array.isArray(p.payload['comments']) ? (p.payload['comments'] as unknown[]) : null;
-    if (list === null) return unknownShape('the tracker', 'the comments', p.payload);
-    const tracker = prepared.trackers[0];
-    const key = String(prepared.args['issueIdOrKey']);
-    if (tracker === undefined) return refuse('outside_linked_set', `${key} is not a Jira project linked to this step`);
-    // Every place the answer names its issue must name the one asked for.
-    for (const k of ['issueKey', 'key']) {
-      const named = isObj(p.payload) ? p.payload[k] : undefined;
-      if (named !== undefined && named !== key) return refuse('outside_linked_set', 'the tracker answered the comments of another issue, so nothing is shown');
-    }
-    // crew asks for at most 20: an answer this long is not the page asked for, and is not read in part.
-    if (list.length > 200) return refuse('unknown_shape', `the tracker answered ${list.length} comments for a page of ${String(prepared.args['maxResults'])}, so nothing is shown`);
-    const bound = tenantProves(opts, prepared.tenant) && !list.some((c) => isObj(c) && jiraAddresses(c).length > 0);
-    // Every comment that names its issue (`.../issue/<id>/comment/<id>`, an `issueId`) must name the same one: an answer
-    // that mixes issues is not the one issue crew asked for.
-    const parents = new Set<string>();
-    const comments: Array<Record<string, unknown>> = [];
-    let withheld = 0;
-    let cut = 0;
-    for (const c of list) {
-      if (!isObj(c)) continue;
-      const proof = jiraProof(c, prepared.tenant, tracker.siteHost);
-      if (proof === 'contradicted') return refuse('outside_linked_set', 'the tracker answered a comment from another site, so nothing is shown');
-      if (proof === 'absent' && !bound) return refuse('site_unproven', UNPROVEN('the comments'));
-      // Every parent a comment names, by id or key: one issue across the answer, and a key named must be the one asked.
-      for (const x of commentParents(c)) {
-        if (JIRA_ISSUE_KEY.test(x) ? x !== key : false) return refuse('outside_linked_set', 'the tracker answered comments of another issue, so nothing is shown');
-        if (!JIRA_ISSUE_KEY.test(x)) parents.add(x);
-      }
-      if (parents.size > 1) return refuse('outside_linked_set', 'the tracker answered comments of more than one issue, so nothing is shown');
-      if (jiraCommentRestricted(c)) {
-        withheld++;
-        continue;
-      }
-      if (comments.length >= PM_COMMENTS_MAX) {
-        cut++;
-        continue;
-      }
-      const author = isObj(c['author']) ? str(c['author']['displayName']) ?? str(c['author']['name']) : null;
-      comments.push({ author, created: str(c['created']), updated: str(c['updated']), body: adfText(c['body'], 1_500), ...(str(c['parentId']) !== null || typeof c['parentId'] === 'number' ? { reply: true } : {}) });
-    }
-    const pl = isObj(p.payload) ? p.payload : {};
-    const total = typeof pl['total'] === 'number' && Number.isInteger(pl['total']) ? pl['total'] : null;
-    // A page crew cut is not the last one, whatever the vendor said.
-    const isLast = cut > 0 ? false : typeof pl['isLast'] === 'boolean' ? pl['isLast'] : null;
-    return { ok: true, items: [{ trackerId: tracker.trackerId, ref: key, value: { key, comments, total, isLast, ...(withheld > 0 ? { withheld } : {}), ...(cut > 0 ? { cut } : {}) } }], next: null };
-  },
-};
-
-/** The account a Jira credential belongs to (`atlassianUserInfo`): its `accountId` alone, no issue rows. */
-const jiraAccount: PmToolBinding = {
-  system: 'jira',
-  tool: 'atlassianUserInfo',
-  disclosure: 'structure',
-  bindArgs(_args, linked) {
-    const tenants = [...new Set(linked.map((t) => t.tenant))];
-    if (tenants.length === 0) return refuse('outside_linked_set', 'no Jira project is linked to this step');
-    return { ok: true, args: {}, tenant: tenants[0]!, trackers: [...linked] };
-  },
-  project(result, prepared) {
-    const p = payloadOf(result, 'jira');
-    if (!p.ok) return p;
-    const id = isObj(p.payload) ? str(p.payload['accountId']) ?? str(p.payload['account_id']) : null;
-    if (id === null || id.length > 128) return unknownShape('the tracker', 'its account', p.payload);
-    return { ok: true, items: [{ trackerId: prepared.trackers[0]!.trackerId, ref: 'account', value: { accountId: id } }], next: null };
-  },
-};
-
-/** The Jira sites of an answer to `getAccessibleAtlassianResources` (v2 `{resources}`, REST array); `null`: not that shape. */
-export function jiraSitesOf(p: unknown): Array<{ id: string; label: string; host: string | null }> | null {
-  const list = siteListOf(p);
-  if (list === null) return null;
-  const host = (u: unknown): string | null => {
-    try {
-      const x = new URL(String(u));
-      return x.protocol === 'https:' && x.username === '' && x.password === '' ? x.host.toLowerCase() : null;
-    } catch {
-      return null;
-    }
-  };
-  const out = new Map<string, { id: string; label: string; host: string | null }>();
-  // Every host each site id is named at, across ALL entries (whatever their products): two hosts confirm none.
-  const hosts = new Map<string, Set<string | null>>();
-  for (const s of list) {
-    const id = isObj(s) ? siteIdOf(s) : null;
-    if (id !== null && id !== false) hosts.set(id, (hosts.get(id) ?? new Set()).add(host((s as Record<string, unknown>)['url'])));
-  }
-  let readable = 0;
-  for (const s of list) {
-    if (!isObj(s)) continue;
-    const id = siteIdOf(s);
-    if (id === false) return null;
-    if (id === null) continue;
-    readable++;
-    // A site the answer says has no Jira (a Confluence-only site, an empty product list; the REST shape's entry whose
-    // scopes are all another product's) is no tracker's site.
-    const products = Array.isArray(s['products']) ? (s['products'] as unknown[]) : null;
-    if (products !== null && !products.some((x) => /^jira/i.test(String(isObj(x) ? x['id'] ?? x['key'] ?? x['name'] ?? '' : x)))) continue;
-    const scopes = products === null && Array.isArray(s['scopes']) ? (s['scopes'] as unknown[]) : null;
-    if (scopes !== null && scopes.length > 0 && !scopes.some((x) => typeof x === 'string' && /jira/i.test(x))) continue;
-    const named = [...(hosts.get(id) ?? [])];
-    // One site named at two hosts (or once without one): no host is confirmed; a site-form address then proves nothing.
-    const h = named.length === 1 ? named[0]! : null;
-    const was = out.get(id);
-    const name = typeof s['name'] === 'string' && s['name'].trim() !== '' ? vendorText(s['name'], 100) : null;
-    out.set(id, { id, label: name ?? was?.label ?? h ?? named.find((x) => x !== null) ?? id, host: h });
-  }
-  // Entries, none of them readable as a site: not a shape crew knows.
-  if (list.length > 0 && readable === 0) return null;
-  return [...out.values()];
-}
-
-/** Every distinct site id an answer to `getAccessibleAtlassianResources` names, whatever its products; `null`: not that shape. */
-export function atlassianSiteIdsOf(p: unknown): string[] | null {
-  const list = siteListOf(p);
-  if (list === null) return null;
-  const ids = new Set<string>();
-  for (const s of list) {
-    const id = isObj(s) ? siteIdOf(s) : null;
-    if (id === null || id === false) return null;
-    ids.add(id);
-  }
-  return [...ids];
-}
-
-/** The ONE site list of an answer (an array, or `resources` / `sites` / `accessibleResources`); two lists = `null`. */
-function siteListOf(p: unknown): unknown[] | null {
-  if (Array.isArray(p)) return p;
-  if (!isObj(p)) return null;
-  const lists = [p['resources'], p['sites'], p['accessibleResources']].filter(Array.isArray);
-  return lists.length === 1 ? (lists[0] as unknown[]) : null;
-}
-
-/** A site entry's id (`cloudId`, or `id`); `false` when both are named and disagree, `null` when neither is one. */
-function siteIdOf(s: Record<string, unknown>): string | null | false {
-  const a = str(s['cloudId']);
-  const b = str(s['id']);
-  if (a !== null && b !== null && a !== b) return false;
-  const id = a ?? b;
-  return id !== null && /^[A-Za-z0-9-]{1,64}$/.test(id) ? id : null;
-}
-
-/** The sites of `getAccessibleAtlassianResources`, cut to the tenants linked to this step: `{cloudId, url}` each. */
-const jiraSites: PmToolBinding = {
-  system: 'jira',
-  tool: 'getAccessibleAtlassianResources',
-  disclosure: 'structure',
-  bindArgs(_args, linked) {
-    const tenants = [...new Set(linked.map((t) => t.tenant))];
-    if (tenants.length === 0) return refuse('outside_linked_set', 'no Jira project is linked to this step');
-    return { ok: true, args: {}, tenant: tenants[0]!, trackers: [...linked] };
-  },
-  project(result, prepared) {
-    const p = payloadOf(result, 'jira');
-    if (!p.ok) return p;
-    const sites = jiraSitesOf(p.payload);
-    if (sites === null) return unknownShape('the tracker', 'its sites', p.payload);
-    const items: PmItem[] = [];
-    for (const s of sites) {
-      const t = prepared.trackers.find((x) => x.tenant === s.id);
-      // A site no tracker of this step is linked on is not shown (the credential may reach many).
-      if (t === undefined) continue;
-      // The site's address must be the host confirmed at link time, when one was.
-      const host = t.siteHost != null ? (s.host === t.siteHost.toLowerCase() ? t.siteHost : null) : s.host;
-      if (t.siteHost != null && host === null) continue;
-      items.push({ trackerId: t.trackerId, ref: `site:${s.id}`, value: { cloudId: s.id, ...(host !== null ? { url: `https://${host}` } : {}) } });
-    }
-    return { ok: true, items, next: null };
-  },
-};
-
-// ── GitHub (github/github-mcp-server; tenant = the host) ────────────────────────────────────────────────
-
-export const GITHUB_TENANT = 'github.com';
-const REPO_PART = /^[A-Za-z0-9_.-]{1,100}$/;
-
-/** `owner/repo` lower-cased, or `null` when it is not one. */
-export function repoKey(owner: unknown, repo: unknown): string | null {
-  if (typeof owner !== 'string' || typeof repo !== 'string' || !REPO_PART.test(owner) || !REPO_PART.test(repo)) return null;
-  return `${owner}/${repo}`.toLowerCase();
-}
-
-/** The owner/repo and issue number an `html_url` names (`https://github.com/o/r/issues/7`, `…#issuecomment-1`). */
-export function githubUrlIdentity(url: unknown): { repo: string; number: number } | null {
-  if (typeof url !== 'string') return null;
-  const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})\/(?:issues|pull)\/([1-9][0-9]{0,9})(?:[#?].*)?$/.exec(url);
-  return m === null ? null : { repo: `${m[1]}/${m[2]}`.toLowerCase(), number: Number(m[3]) };
-}
-
-function githubTracker(repo: string | null, linked: readonly LinkedTracker[]): LinkedTracker | null {
-  if (repo === null) return null;
-  return linked.find((t) => t.tenant === GITHUB_TENANT && t.key.toLowerCase() === repo) ?? null;
-}
-
-function githubIssueValue(i: Record<string, unknown>, number: number): Record<string, unknown> {
-  const login = (v: unknown): string | null => (isObj(v) ? str(v['login']) : str(v));
-  const labels = Array.isArray(i['labels']) ? (i['labels'] as unknown[]).map((l) => (isObj(l) ? str(l['name']) : str(l))).filter((l): l is string => l !== null).slice(0, 20) : [];
-  return {
-    number,
-    title: vendorText(i['title'], 400),
-    state: str(i['state']),
-    ...(str(i['state_reason']) !== null ? { stateReason: str(i['state_reason']) } : {}),
-    author: login(i['user']),
-    labels,
-    assignees: Array.isArray(i['assignees']) ? (i['assignees'] as unknown[]).map(login).filter((x): x is string => x !== null).slice(0, 20) : [],
-    created: str(i['created_at']),
-    updated: str(i['updated_at']),
-    closed: str(i['closed_at']),
-    comments: typeof i['comments'] === 'number' ? i['comments'] : null,
-    body: vendorText(i['body']),
-    url: String(i['html_url']),
-  };
-}
-
-/** One GitHub issue admitted by its own `html_url`; a pull request in an issue list is not an issue of the tracker. */
-function githubAdmit(i: unknown, linked: readonly LinkedTracker[], want?: { repo: string; number?: number }): PmItem | null {
-  if (!isObj(i)) return null;
-  const id = githubUrlIdentity(i['html_url']);
-  if (id === null || !/\/issues\//.test(String(i['html_url']))) return null;
-  if (i['number'] !== undefined && i['number'] !== id.number) return null;
-  if (want !== undefined && (want.repo !== id.repo || (want.number !== undefined && want.number !== id.number))) return null;
-  const t = githubTracker(id.repo, linked);
-  if (t === null) return null;
-  return { trackerId: t.trackerId, ref: `${t.key}#${id.number}`, value: githubIssueValue(i, id.number) };
-}
-
-function githubRepoArgs(args: Record<string, unknown>, linked: readonly LinkedTracker[]): { ok: true; repo: string; tracker: LinkedTracker } | { ok: false; code: string; reason: string } {
-  const repo = repoKey(args['owner'], args['repo']);
-  if (repo === null) return refuse('bad_request', 'owner and repo name a GitHub repository');
-  const t = githubTracker(repo, linked);
-  if (t === null) return refuse('outside_linked_set', `${repo} is not a GitHub tracker linked to this step`);
-  return { ok: true, repo, tracker: t };
-}
-
-const githubIssueRead: PmToolBinding = {
-  system: 'github',
-  tool: 'issue_read',
-  disclosure: 'rows',
-  bindArgs(args, linked) {
-    const method = args['method'];
-    if (method !== 'get' && method !== 'get_comments') return refuse('method_unbound', 'issue_read is bound for method get and get_comments only');
-    const r = githubRepoArgs(args, linked);
-    if (!r.ok) return r;
-    const n = args['issue_number'];
-    if (typeof n !== 'number' || !Number.isInteger(n) || n < 1) return refuse('bad_request', 'issue_number is a positive integer');
-    const [owner, repo] = r.tracker.key.split('/');
-    const out: Record<string, unknown> = { method, owner, repo, issue_number: n };
-    if (method === 'get_comments') out['perPage'] = typeof args['perPage'] === 'number' && args['perPage'] > 0 ? Math.min(Math.trunc(args['perPage']), PM_COMMENTS_MAX) : PM_COMMENTS_MAX;
-    if (method === 'get_comments' && typeof args['page'] === 'number' && Number.isInteger(args['page']) && args['page'] > 0) out['page'] = args['page'];
-    return { ok: true, args: out, tenant: GITHUB_TENANT, trackers: [r.tracker] };
-  },
-  project(result, prepared) {
-    const p = payloadOf(result, 'github');
-    if (!p.ok) return p;
-    const repo = prepared.trackers[0]!.key.toLowerCase();
-    const number = prepared.args['issue_number'] as number;
-    if (prepared.args['method'] === 'get') {
-      if (!isObj(p.payload)) return unknownShape('the tracker', 'the issue', p.payload);
-      const item = githubAdmit(p.payload, prepared.trackers, { repo, number });
-      if (item === null) return refuse('outside_linked_set', 'the tracker answered an issue outside the repositories linked to this step, so nothing is shown');
-      return { ok: true, items: [item], next: null };
-    }
-    const list = Array.isArray(p.payload) ? p.payload : isObj(p.payload) && Array.isArray(p.payload['comments']) ? (p.payload['comments'] as unknown[]) : null;
-    if (list === null) return unknownShape('the tracker', 'the comments', p.payload);
-    const comments: Array<Record<string, unknown>> = [];
-    let dropped = 0;
-    for (const c of list.slice(0, 200)) {
-      if (comments.length >= PM_COMMENTS_MAX) break;
-      const id = isObj(c) ? githubUrlIdentity(c['html_url']) : null;
-      if (!isObj(c) || id === null || id.repo !== repo || id.number !== number) {
-        dropped++;
-        continue;
-      }
-      comments.push({ author: isObj(c['user']) ? str(c['user']['login']) : null, created: str(c['created_at']), body: vendorText(c['body'], 1_500), url: String(c['html_url']) });
-    }
-    void dropped;
-    return { ok: true, items: [{ trackerId: prepared.trackers[0]!.trackerId, ref: `${prepared.trackers[0]!.key}#${number}`, value: { number, comments } }], next: null };
-  },
-};
-
-/**
- * The scope qualifiers of a GitHub search query (`repo:`, `org:`, `user:`, `owner:`), anywhere: quoted values and
- * negations included (`-repo:x`, `repo:"x"`), so the caller can refuse what it cannot bound. A qualifier inside a
- * quoted phrase is text, not a qualifier, but GitHub's parser is not ours to guess: it is reported too.
- */
-export function searchQualifiers(q: string): Array<{ kind: string; value: string; negated: boolean; quoted: boolean }> {
-  const out: Array<{ kind: string; value: string; negated: boolean; quoted: boolean }> = [];
-  for (const m of q.matchAll(/(-)?\b(repo|org|user|owner)\s*:\s*("?)([^\s"]*)/gi)) out.push({ kind: m[2]!.toLowerCase(), value: m[4]!.toLowerCase(), negated: m[1] === '-', quoted: m[3] === '"' });
-  return out;
-}
-
-const githubSearchIssues: PmToolBinding = {
-  system: 'github',
-  tool: 'search_issues',
-  disclosure: 'rows',
-  bindArgs(args, linked) {
-    const q = typeof args['query'] === 'string' ? args['query'].trim() : '';
-    if (q === '' || q.length > 1_000) return refuse('bad_request', 'query is a GitHub issue search of at most 1000 characters');
-    const repos = linked.filter((t) => t.tenant === GITHUB_TENANT);
-    const keys = repos.map((t) => t.key.toLowerCase());
-    if (keys.length === 0) return refuse('outside_linked_set', 'no GitHub repository is linked to this step');
-    const quals = searchQualifiers(q);
-    if (quals.some((x) => x.kind !== 'repo')) return refuse('outside_linked_set', 'a search here names repositories with repo: only (org:, user: and owner: reach past the linked set)');
-    if (quals.some((x) => x.negated || x.quoted || x.value === '')) return refuse('outside_linked_set', 'a search here names its repositories as plain repo:owner/name qualifiers (no negation, no quotes)');
-    if (quals.some((x) => !keys.includes(x.value))) return refuse('outside_linked_set', 'the query names a repository that is not linked to this step');
-    // `owner`/`repo` arguments become a qualifier on the server: judged the same way, then folded into the query.
-    const add = new Set<string>();
-    if (args['owner'] !== undefined || args['repo'] !== undefined) {
-      const r = githubRepoArgs(args, linked);
-      if (!r.ok) return r;
-      if (!quals.some((x) => x.value === r.repo)) add.add(r.tracker.key.toLowerCase());
-    }
-    // A query that names no repository gets every linked one (GitHub ORs repo: qualifiers, ANDs the rest).
-    if (quals.length === 0 && add.size === 0) for (const k of keys) add.add(k);
-    const query = [q, ...[...add].map((k) => `repo:${k}`)].join(' ');
-    const out: Record<string, unknown> = { query, perPage: typeof args['perPage'] === 'number' && args['perPage'] > 0 ? Math.min(Math.trunc(args['perPage']), PM_PAGE_MAX) : 20 };
-    for (const k of ['sort', 'order'] as const) if (typeof args[k] === 'string' && (args[k] as string).length <= 40) out[k] = args[k];
-    if (typeof args['page'] === 'number' && Number.isInteger(args['page']) && args['page'] > 0) out['page'] = args['page'];
-    return { ok: true, args: out, tenant: GITHUB_TENANT, trackers: repos };
-  },
-  project(result, prepared) {
-    const p = payloadOf(result, 'github');
-    if (!p.ok) return p;
-    if (!isObj(p.payload) || !Array.isArray(p.payload['items'])) return unknownShape('the tracker', 'its search', p.payload);
-    const items: PmItem[] = [];
-    for (const i of p.payload['items'] as unknown[]) {
-      const item = githubAdmit(i, prepared.trackers);
-      if (item !== null) items.push(item);
-    }
-    return { ok: true, items: items.slice(0, PM_PAGE_MAX), next: null };
-  },
-};
-
-// `list_issues` is NOT bound: the server's GraphQL path answers issues without `html_url` (its MinimalIssue leaves it
-// empty), so no item could prove its repository; `search_issues` (repo: qualifiers, `html_url`) serves listing.
-const BINDINGS: readonly PmToolBinding[] = [jiraGetIssue, jiraSearch, jiraComments, jiraAccount, jiraSites, githubIssueRead, githubSearchIssues];
 
 /** Crew's binding for a PM tool, or `null`: such a tool is unavailable to agents. */
 export function bindingFor(system: PmSystem, tool: string): PmToolBinding | null {
-  return BINDINGS.find((b) => b.system === system && b.tool === tool) ?? null;
+  return profileFor(system)?.bindings.find((b) => b.system === system && b.tool === tool) ?? null;
 }
 
-/** The policy string a binding is stored under (`jira/getJiraIssue@1`). */
+/** The policy string a binding is stored under (`jira/getJiraIssue@1`): its profile's version. */
 export function bindingPolicy(b: Pick<PmToolBinding, 'system' | 'tool'>): string {
-  return `${b.system}/${b.tool}@${BINDING_POLICY_VERSION}`;
+  const p = profileFor(b.system);
+  // A binding with no profile has no policy in force: a version no profile has, so no stored binding matches it.
+  return `${b.system}/${b.tool}@${p === null ? 'none' : p.version}`;
 }
 
 /** The binding a save stores for a tool of a PM entry: crew's current one, bound to the saved schema; `null` = none. */
@@ -950,5 +348,5 @@ export function bindingInForce(system: PmSystem, t: { name: string; schemaHash: 
 
 /** Every tool name crew binds for `system` (the sheet and the tests). */
 export function boundToolNames(system: PmSystem): string[] {
-  return BINDINGS.filter((b) => b.system === system).map((b) => b.tool);
+  return (profileFor(system)?.bindings ?? []).filter((b) => b.system === system).map((b) => b.tool);
 }
