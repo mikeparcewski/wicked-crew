@@ -17,7 +17,6 @@ import { execFile, spawn } from 'node:child_process';
 import { isGitHubLogin, parseGhAuthStatusLogins } from '../core/deliver.js';
 import { ghChildEnv } from '../core/deliver-credentials.js';
 import { childEnvWithBootEstateDb } from '../core/governance-store.js';
-import type { McpAuthConfig } from '../core/types.js';
 
 export const KEYCHAIN_SERVICE = 'wicked-mcp';
 const KEYCHAIN_PREFIX = `keychain:${KEYCHAIN_SERVICE}/`;
@@ -113,16 +112,6 @@ export interface SecretStore {
 }
 
 export class SecretStoreError extends Error {}
-
-/**
- * (crew#2011, DES-2011 §4.2) The value crew SENDS for a server's `auth`: the secret as stored, or with
- * `encode: 'basic-user'` base64 of `crew:<value>` (the Azure DevOps MCP server's `-a pat` reads that). It is applied
- * where a call's secret is resolved (`McpRegistry.callSecret`, the registry's probe, the PM gate), never in a
- * transport: every caller then injects AND scrubs one value, the one that was sent, so no scrub list can miss it.
- */
-export function injectedSecret(auth: McpAuthConfig | null | undefined, secret: string): string {
-  return auth?.encode === 'basic-user' ? Buffer.from(`crew:${secret}`, 'utf8').toString('base64') : secret;
-}
 
 /** Resolve a reference to its value, or `null` when it is unset. Never logs the value. */
 export async function resolveSecret(ref: string, store: SecretStore, env: NodeJS.ProcessEnv = process.env, gh: GhRunner = defaultGhRunner): Promise<string | null> {

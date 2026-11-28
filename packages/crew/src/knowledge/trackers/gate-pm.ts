@@ -35,7 +35,8 @@ import type { McpRegistryStore, McpToolRecord } from '../../mcp/registry-store.j
 import { agentMay, neededFor } from '../gate/access.js';
 import type { GateListedTool, GateUnitResult, GateUnitScope } from '../gate/gate.js';
 import type { SourceAgentQueryEntry, SourceReadLog } from '../gate/record.js';
-import { ghCliErrorOf, injectedSecret } from '../../mcp/secrets.js';
+import { injectedSecret } from '../../mcp/inject.js';
+import { ghCliErrorOf } from '../../mcp/secrets.js';
 import { GateBusyError, type GateSchedulers, DEFAULT_LIMITS } from '../gate/scheduler.js';
 import { effectiveDisclosure } from '../registry/entry.js';
 import { atlassianSiteIdsOf, bindingInForce, type PmItem, type ProjectOpts, readPayload, vendorBindsTenant } from './bindings.js';

@@ -16,6 +16,7 @@ export type { AppSourceRegistry } from '../../crew/src/apps/exec/sources.js';
 export { QUERY_EXT, type AppFiles } from '../../crew/src/apps/check.js';
 export { parseSpec } from '../../crew/src/apps/spec.js';
 export { McpRegistryError } from '../../crew/src/mcp/registry.js';
+export { injectedSecret } from '../../crew/src/mcp/inject.js';
 export type { McpUpstreamConfig } from '../../crew/src/mcp/probe.js';
 export type { McpToolRecord } from '../../crew/src/mcp/registry-store.js';
 export { describeSource, sourceDescriptorHash } from '../../crew/src/sources/kinds.js';

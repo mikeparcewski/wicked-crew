@@ -63,7 +63,8 @@ import { type AddressPolicy, classifyAddress, exactRangesFor, NO_CONFIRMATION } 
 import { CREW_SOURCE, type SourceDescription, sourceDescriptorHash, sqlFromToolboxEntry, toolboxEntryFromSql } from '../sources/kinds.js';
 import { SourceCatalogStore, type StoredDescription } from '../sources/store.js';
 import { ghAccountState } from '../core/deliver-credentials.js';
-import { ghCliErrorOf, type GhRunner, injectedSecret, KEYCHAIN_SERVICE, keychainRef, parseSecretRef, resolveSecret, secretIsSet, type SecretStore } from './secrets.js';
+import { injectedSecret } from './inject.js';
+import { ghCliErrorOf, type GhRunner, KEYCHAIN_SERVICE, keychainRef, parseSecretRef, resolveSecret, secretIsSet, type SecretStore } from './secrets.js';
 
 /** How long a preview can be saved. */
 export const PREVIEW_TTL_MS = 15 * 60 * 1000;
