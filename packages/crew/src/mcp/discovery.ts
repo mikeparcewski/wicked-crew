@@ -12,7 +12,7 @@
  * - A file that is absent or does not parse contributes nothing; discovery never fails a request.
  */
 
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
 
 import type { McpDiscoveredServer } from '../core/types.js';
@@ -31,12 +31,12 @@ function jsonKeys(...path: string[]): Parser {
   };
 }
 
-/** Keys an opencode server entry has; a `servers` value with none of them is opencode 2.x's wrapper. */
-const OPENCODE_SERVER_KEYS = ['type', 'command', 'url', 'enabled', 'environment', 'headers', 'oauth', 'timeout'];
-
 /**
  * opencode server names: each key of `mcp` (1.x), except a `servers` key whose value is the 2.x wrapper
  * `mcp.servers.<name>` (as wicked-installer writes it), whose keys are the names (crew#2009).
+ * The wrapper is told apart by its values, not its key names: every value of the wrapper is a server
+ * entry (an object), while a 1.x server that is itself named `servers` holds a string `type`. So a 2.x
+ * server named `type` or `command` is still one name in the wrapper.
  */
 export function opencodeServerNames(text: string): string[] {
   const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -47,8 +47,8 @@ export function opencodeServerNames(text: string): string[] {
   for (const [key, value] of Object.entries(mcp)) {
     if (key !== 'servers') names.push(key);
     else if (!isObject(value)) continue;
-    else if (OPENCODE_SERVER_KEYS.some((k) => k in value)) names.push(key);
-    else names.push(...Object.keys(value));
+    else if (Object.values(value).every(isObject)) names.push(...Object.keys(value));
+    else names.push(key);
   }
   return [...new Set(names)];
 }
@@ -80,17 +80,25 @@ const SOURCES: ReadonlyArray<Source> = [
 
 /** A seat's root dirs in the worker home: `<cli>`, and each instance root `<cli>-<n>` (core#591). */
 function seatRoots(workerHome: string, cli: string): string[] {
-  let entries: string[];
+  let entries: Dirent[];
   try {
-    entries = readdirSync(workerHome);
+    entries = readdirSync(workerHome, { withFileTypes: true });
   } catch {
     return [];
   }
-  return entries.filter((e) => e === cli || (e.startsWith(`${cli}-`) && /^[A-Za-z0-9_]+$/.test(e.slice(cli.length + 1)))).sort();
+  // core `seat_instance_root_name` / `instance_root_base`: `<cli>-<n>` and an alias seat's `<cli>-<alias>-<n>`, all
+  // `[a-z0-9_-]` (uppercase is refused there). A symlinked root is skipped: core refuses one (`refuse_symlinked_home`),
+  // so no seat loads what it points at.
+  return entries
+    .filter((e) => e.isDirectory())
+    .map((e) => e.name)
+    .filter((n) => n === cli || (n.startsWith(`${cli}-`) && /^[a-z0-9_-]+$/.test(n.slice(cli.length + 1))))
+    .sort();
 }
 
 export interface DiscoveryRoots {
-  /** The worker home (`WICKED_WORKER_HOME`); `null` = none configured. */
+  /** The worker home base the engine resolves (`WICKED_WORKER_HOME`, else `~/.wicked-worker`: `engineWorkerHome`);
+   *  `null` = none. */
   workerHome: string | null;
 }
 

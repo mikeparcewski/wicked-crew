@@ -182,7 +182,7 @@ import { jobTitle as workingDocTitle } from './job-title.js';
 import { DEFAULT_PROJECT_ID as WORKING_DOC_DEFAULT_PROJECT } from '../projects/default-project.js';
 import { busRows, openPlanGateRisk } from '../team/routes.js';
 import { isSteeringAuthorRun } from './steering-landing.js';
-import { applyWorkerConfigRoot } from './seat-signin.js';
+import { applyWorkerConfigRoot, engineWorkerHome } from './seat-signin.js';
 import { applyCouncilSettings } from '../core/council-settings.js';
 import { builtinPresetSkillRefs, coreSkillRefs, registeredSkillRefs } from '../skills/core-closure.js';
 import type { PluginSource } from '../skills/plugin-source.js';
@@ -2748,7 +2748,7 @@ export async function createServer(
     toolboxProbe: (config, secret) => (toolboxProber === null ? Promise.resolve({ ok: false as const, error: 'the data gate is not ready' }) : toolboxProber.toolboxProbe(config, secret)),
     probe: probeMcpServer,
     // Read the worker home at request time: `PUT /settings` can move it (applyWorkerConfigRoot).
-    discover: (managed) => discoverMcpServers({ workerHome: process.env['WICKED_WORKER_HOME'] ?? null }, managed),
+    discover: (managed) => discoverMcpServers({ workerHome: engineWorkerHome(process.env['WICKED_WORKER_HOME']) }, managed),
   });
   // S3: every brokered call is judged by the in-process engine (the token registry is the
   // engine's, process-global), recorded to `<state home>/mcp/calls.ndjson`, and published on /ws

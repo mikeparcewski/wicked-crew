@@ -11,7 +11,7 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Writable } from 'node:stream';
@@ -27,7 +27,8 @@ import { LOCAL_ACTOR } from '../src/api/auth.js';
 import { registerMcpRoutes } from '../src/api/mcp.js';
 import type { Actor, McpPreviewResponse, McpServer, McpServersResponse, McpServerTestResponse, McpTool } from '../src/core/types.js';
 import { deriveToolClass, parseMcpSubject } from '../src/mcp/classify.js';
-import { codexServerNames, discoverMcpServers } from '../src/mcp/discovery.js';
+import { codexServerNames, discoverMcpServers, opencodeServerNames } from '../src/mcp/discovery.js';
+import { engineWorkerHome } from '../src/api/seat-signin.js';
 import { probeMcpServer } from '../src/mcp/probe.js';
 import { McpRegistry, PREVIEW_TTL_MS } from '../src/mcp/registry.js';
 import { McpRegistryStore } from '../src/mcp/registry-store.js';
@@ -577,6 +578,35 @@ describe('discovery: names only', () => {
       { name: 'flat', cli: 'opencode', origin: 'worker', source: '<worker home>/opencode-2/config/opencode/opencode.json', managed: false },
       { name: 'servers', cli: 'opencode', origin: 'worker', source: '<worker home>/opencode-2/config/opencode/opencode.json', managed: false },
     ]);
+  });
+
+  it('crew#2009 round 1: seat roots follow core\'s naming, a symlinked root is skipped, the default worker home is the engine\'s', () => {
+    const worker = join(base, 'worker-2009-r1');
+    const outside = join(base, 'outside-2009-r1');
+    const put = (root: string, rel: string, value: unknown): void => {
+      mkdirSync(dirname(join(root, rel)), { recursive: true });
+      writeFileSync(join(root, rel), JSON.stringify(value));
+    };
+    // An alias seat's instance root (core instance_root_base: `my-claude#2` running claude -> `claude-my-claude-2`).
+    put(worker, 'claude-my-claude-2/.claude.json', { mcpServers: { aliased: { command: 'x' } } });
+    // core refuses an uppercase instance suffix, so no seat loads this root.
+    put(worker, 'claude-A/.claude.json', { mcpServers: { upper: { command: 'x' } } });
+    // A symlinked seat root: core refuses it (refuse_symlinked_home), so what it points at is never loaded.
+    put(outside, '.claude.json', { mcpServers: { linked: { command: 'x' } } });
+    symlinkSync(outside, join(worker, 'claude-9'));
+    expect(discoverMcpServers({ workerHome: worker }, new Set()).map((d) => `${d.name}@${d.source}`)).toEqual([
+      'aliased@<worker home>/claude-my-claude-2/.claude.json',
+    ]);
+
+    // opencode 2.x: a server named like a config key stays one name in the wrapper.
+    expect(opencodeServerNames(JSON.stringify({ mcp: { servers: { command: { type: 'local', command: ['x'] }, estate: { type: 'local', command: ['y'] } } } })))
+      .toEqual(['command', 'estate']);
+    expect(opencodeServerNames(JSON.stringify({ mcp: { servers: {} } }))).toEqual([]);
+
+    // The worker home the engine resolves when none is configured.
+    expect(engineWorkerHome(undefined, '/h')).toBe(join('/h', '.wicked-worker'));
+    expect(engineWorkerHome('', '/h')).toBe(join('/h', '.wicked-worker'));
+    expect(engineWorkerHome('/w', '/h')).toBe('/w');
   });
 
   it('the registry listing carries discovery through, names only', async () => {
