@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Added
+
+- **MCP sources**: a source's secret can be sent as a `<user>:<token>` pair (crew#2011). `auth.encode: 'basic-user'` on an `mcp-stdio` or `mcp-http` server makes crew inject base64 of `crew:<value>` instead of the value as stored, which is what the Azure DevOps MCP server's `-a pat` mode reads from `PERSONAL_ACCESS_TOKEN`. The operator pastes the raw PAT; answers are scrubbed of the value both as stored and as sent. Any other source kind refuses `auth.encode` with a 400. api-types adds `McpAuthConfig.encode` and `McpAuthEncoding`.
+
 ### Fixed
 
 - **gates**: the Deliver gate of a run that requires QE acceptance reads quickly when many runs are working. Its `GET /runs/:id/gate` ran the QE acceptance check twice per read, and each check went through the engine's queue for the repo list and scanned every conformance claim, neither of which the check uses. On the train-19 check with 10 runs at once, a Deliver read took up to 77 s while plan and floor gate reads stayed under about 1 s. The read now runs the check once, reads only the run's QE ledger and its event log, and reads the repo list only for a run with no evidence root. The answer is the same, with one exception: a run whose QE ledger is in its evidence root is no longer refused because the repo list can't be read, since that ledger never depends on the repo list. `Server-Timing` names the check's inner reads (`qe-events`, `qe-ledger`, `qe-repo`). `GET /runs/:id/acceptance` is unchanged (crew#1950).
