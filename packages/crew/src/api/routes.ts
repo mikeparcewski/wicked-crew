@@ -5297,6 +5297,21 @@ export function registerRoutes(
     },
     async (req, reply) => {
       const { id } = req.params as { id: string };
+      // (crew#2016) The script below runs outside the engine (no `unitDispatched`) and can rebase the run branch. While
+      // the terminal frame's delivery read for this run is in flight the index is still empty, so the idempotency check
+      // would let the script move the branch under that read. Wait for the read (the SAME shared promise, bounded) first:
+      // a delivery it records is replayed below and nothing is spawned; one that does not land in the bound is a 409.
+      if (deliveryResolver !== undefined && deliveryIndex.urlFor(id) === undefined && deliveryIndex.pushedFor(id) === undefined) {
+        const pre = await adapter.runView(id);
+        if (pre !== undefined && deliveryResolver.pending(pre)) {
+          const landed = await deliveryResolver.settle([pre], runtime.deliverySettleMs);
+          if (!landed || deliveryResolver.pending(pre)) {
+            return reply.code(409).send({
+              error: `run ${id}'s delivery is still being recorded — retry in a moment`,
+            });
+          }
+        }
+      }
       // Idempotency first: a recorded delivery answers the SAME URL — `gh pr create` is never
       // re-run on a delivered run, so a double-click (or a retry after a slow response) cannot
       // double-open. The index only ever holds real runs, so this needs no store round-trip.

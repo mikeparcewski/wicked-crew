@@ -560,8 +560,8 @@ export async function readDeliveredCommit(
  * Was the deliver unit's push still the branch tip when this terminal frame fired (CS11, cs11-b
  * review P1/correctness)? TRUE only when BOTH records say so:
  *   - every unit after the deliver unit still reads `pending` (the CS11 check), AND
- *   - the engine's run log (`adapter.runEvents`) shows the deliver unit dispatched and NO unit with a
- *     greater `ord` dispatched after the deliver unit's last dispatch (crew#2008).
+ *   - the engine's run log (`adapter.runEvents`) shows the deliver unit dispatched and NO other unit
+ *     dispatched after the deliver unit's last dispatch (crew#2008; any `ord`, an earlier one too, crew#2016).
  *
  * (crew#2008) Status alone cannot say a later phase ran: the plan stamps every unit `distributed`
  * (wicked-core `apply_distributions`), a send-back's rewind stamps every unit after its target `pending`
@@ -596,20 +596,22 @@ export function noUnitDispatchedAfterDeliver(view: SessionView, events: readonly
   if (deliver === null || events == null) return false;
   if (!(view.units ?? []).every((u) => u.ord <= deliver.ord || u.status === 'pending')) return false;
   const runId = view.session.id;
-  // Walk in the reader's order (emission order): after the deliver unit's LAST dispatch, no later ord.
+  // Walk in the reader's order (emission order): after the deliver unit's LAST dispatch, no other unit dispatched.
+  // (crew#2016) Any other ord counts, an earlier one too: a rewind that re-runs an earlier phase after the push can
+  // commit on the branch as well.
   let deliverSeen = false;
-  let laterSinceDeliver = false;
+  let otherSinceDeliver = false;
   for (const e of events) {
     const f = e as RecordedEvent & { session?: unknown; ord?: unknown };
     if (f.type !== 'unitDispatched' || f.session !== runId || typeof f.ord !== 'number') continue;
     if (f.ord === deliver.ord) {
       deliverSeen = true;
-      laterSinceDeliver = false;
-    } else if (f.ord > deliver.ord) {
-      laterSinceDeliver = true;
+      otherSinceDeliver = false;
+    } else {
+      otherSinceDeliver = true;
     }
   }
-  return deliverSeen && !laterSinceDeliver;
+  return deliverSeen && !otherSinceDeliver;
 }
 
 /**
@@ -649,6 +651,8 @@ export async function deliveredCommitFor(
     return null;
   }
   if (!noUnitDispatchedAfterDeliver(view, events)) return null;
+  // (crew#2016) The baseline, counted now: a reader that hands back a live array must not move it.
+  const dispatchesAtDecision = dispatchCount(events, view.session.id);
   const root = await repoRootOf(repoRef);
   if (root == null) return null;
   const session = view.session as typeof view.session & { run_branch?: string };
@@ -661,16 +665,20 @@ export async function deliveredCommitFor(
     : await readDeliveredCommit(root, branch);
   if (sha === null) return null;
   // (crew#2016) The run may have been continued while the root and the branch were read: a resume, a gate approval,
-  // the boot resume or a reassign. Each dispatch goes through the engine's one funnel, which records `unitDispatched`
-  // before the unit runs, and a read flushes the log first. So read the log again: any new dispatch of this run since
-  // the decision, or a re-read that fails, means the SHA may not be the pushed tip. Record no commit then.
+  // the boot resume or a reassign. Each of those dispatches through the engine's one funnel, which records
+  // `unitDispatched` before the unit runs, and a read flushes the log first. So read the log again: any new dispatch of
+  // this run since the decision, or a re-read that fails, means the SHA may not be the pushed tip. Record no commit then.
+  // Not seen here: a post-hoc `POST /runs/:id/deliver` (no engine dispatch). That route waits for this run's terminal
+  // delivery read before its script runs (routes.ts, crew#2016). A dispatch between the caller's view and the first log
+  // read is in both reads; the resolver re-reads the view for that ({@link DeliveryResolver}).
   let again: readonly RecordedEvent[] | null;
   try {
     again = await eventsOf(view.session.id);
   } catch {
     return null;
   }
-  if (again == null || dispatchCount(again, view.session.id) !== dispatchCount(events, view.session.id)) return null;
+  if (again == null) return null;
+  if (dispatchCount(again, view.session.id) !== dispatchesAtDecision || !noUnitDispatchedAfterDeliver(view, again)) return null;
   return sha;
 }
 
@@ -820,6 +828,22 @@ export class DeliveryResolver {
     }
   }
 
+  /** (crew#2016) Does the run still read as `before` did: same status, same cursor, the deliver unit still `done`? */
+  private async sameRun(before: SessionView): Promise<boolean> {
+    let after: SessionView | undefined;
+    try {
+      after = await this.deps.viewOf(before.session.id);
+    } catch {
+      return false;
+    }
+    if (after === undefined) return false;
+    return (
+      after.session.status === before.session.status &&
+      after.session.unit_ix === before.session.unit_ix &&
+      deliverUnitOf(after)?.status === 'done'
+    );
+  }
+
   private async read(runId: string): Promise<void> {
     try {
       // Resume/retry re-terminals: already resolved once, and a terminal run's PR URL never
@@ -852,6 +876,10 @@ export class DeliveryResolver {
         if (this.deps.deliveredCommit !== undefined) {
           try {
             commit = await this.deps.deliveredCommit(view);
+            // (crew#2016) A dispatch between this view and the commit read's first log read sits in both of its log
+            // reads. The run itself shows it: a continuation flips the status, moves the cursor or rewinds Deliver.
+            // Any change, or a view that cannot be read: the delivery is recorded without a commit.
+            if (commit !== null && !(await this.sameRun(view))) commit = null;
           } catch (err) {
             this.deps.log?.(
               `[runs] delivered-commit read for ${runId} failed (record kept without a commit): ${
