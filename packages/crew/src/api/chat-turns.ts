@@ -111,11 +111,12 @@ export class ChatTurnIndex {
   /** chatId → live turns (a seat is in at most one — `inFlight` refuses the second). */
   private readonly turns = new Map<string, ChatTurn[]>();
   private readonly now: () => number;
-  private readonly staleAfterMs: number;
+  /** A fixed window (tests); unset, the window follows the saved turn budget when each turn opens. */
+  private readonly staleAfterMs: number | undefined;
 
   constructor(opts: { now?: () => number; staleAfterMs?: number } = {}) {
     this.now = opts.now ?? Date.now;
-    this.staleAfterMs = opts.staleAfterMs ?? chatTurnStaleAfterMs();
+    this.staleAfterMs = opts.staleAfterMs;
   }
 
   /** Drop turns whose frames were lost (see the module doc); returns the survivors. */
@@ -171,7 +172,7 @@ export class ChatTurnIndex {
       staleAfterMs:
         budgetSecs !== undefined && Number.isFinite(budgetSecs) && budgetSecs > 0
           ? CHAT_TURN_STALE_BUDGETS * budgetSecs * 1000
-          : this.staleAfterMs,
+          : (this.staleAfterMs ?? chatTurnStaleAfterMs()),
     };
     const list = this.live(chatId);
     list.push(turn);

@@ -1278,6 +1278,8 @@ export function runLiveness(input: {
   gate: OpenGateLike | null;
   quietAfterMs: number;
   stallAfterMs: number;
+  /** crew#2007: the watchdog's reading that the seat prints only reconnect lines (`reconnecting(runId)`). */
+  reconnecting?: { since: number; line: string } | null;
 }): SystemRun {
   const { view, now, evidence, gate } = input;
   const s = view.session as SessionView['session'] & { title?: string; created_at?: number };
@@ -1324,6 +1326,13 @@ export function runLiveness(input: {
     liveness = 'working';
     reason = evidence.source === 'process' ? 'working: its processes are busy' : `working: last event ${minutesWord(quietForMs as number)} ago`;
   }
+  // crew#2007: a seat printing only "Reconnecting..." cannot reach its model; its lines moved no clock above.
+  const seatLine = input.reconnecting?.line;
+  const reconnecting = seatLine !== undefined && (liveness === 'stalled' || liveness === 'quiet' || liveness === 'working');
+  if (reconnecting) {
+    const line = seatLine.replace(/\s+/g, ' ').trim();
+    reason += `: the seat is reconnecting to its model ("${line.length > 120 ? `${line.slice(0, 119)}…` : line}")`;
+  }
   return {
     runId: s.id,
     title: str(s.title) ?? s.problem.slice(0, 60),
@@ -1340,6 +1349,7 @@ export function runLiveness(input: {
     stallAfterMs: input.stallAfterMs,
     ...(gate !== null ? { gate } : {}),
     createdAt: createdMs !== null ? iso(createdMs) : null,
+    ...(reconnecting ? { reconnecting: true as const } : {}),
   };
 }
 

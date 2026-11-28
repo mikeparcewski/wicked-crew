@@ -289,6 +289,25 @@ describe('POST /chats/:id/messages — an ask starts a PATH; refuse mid-turn; co
     expect(turns.turnsOf('e057')[0]?.staleAfterMs).toBe(3 * 600 * 1000);
   });
 
+  it('crew#2013: the saved chat turn budget (WICKED_CHAT_TURN_SECS) is the answer step\'s budget and the turn\'s window, read per message', async () => {
+    vi.stubEnv('WICKED_CHAT_TURN_SECS', '120');
+    try {
+      opened('e057', ['claude', 'opencode'], 'claude');
+      await send({ text: 'Q1' });
+      const step = (launched[0]!['plan'] as { steps: Array<{ budget_secs: number }> }).steps[0]!;
+      expect(step.budget_secs).toBe(120);
+      expect(turns.turnsOf('e057')[0]?.staleAfterMs).toBe(3 * 120 * 1000);
+      answered();
+      runStatus = 'awaiting_human';
+      vi.stubEnv('WICKED_CHAT_TURN_SECS', '900'); // saved again between messages
+      expect((await send({ text: 'Q2' })).statusCode).toBe(202);
+      expect((proposed[0] as { plan: { steps: Array<{ budget_secs: number }> } }).plan.steps[0]!.budget_secs).toBe(900);
+      expect(turns.turnsOf('e057')[0]?.staleAfterMs).toBe(3 * 900 * 1000);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('a random pick sends NO primary and answers with no voice yet (the engine picks; the relay fills `pa` from path.started)', async () => {
     opened('e057', ['claude', 'opencode']);
     const first = await send({ text: 'Q1' });
