@@ -13014,6 +13014,10 @@ export interface SystemRun {
   gate?: { interactionId: string | null; ord: number | null; kind: string | null; prompt: string | null; receivedAt?: string | null };
   /** ISO-8601 the run was launched, when known. */
   createdAt: string | null;
+  /** (api-types next, wicked-crew#2007) `true` while the run's seat prints nothing but its CLI's reconnect line
+   *  (it cannot reach its model): those lines are not output, so `lastEventAt` and the verdict ignore them and
+   *  `reason` quotes the line. ABSENT otherwise, and on a held or waiting run. */
+  reconnecting?: true;
 }
 
 // ── infra[] ──

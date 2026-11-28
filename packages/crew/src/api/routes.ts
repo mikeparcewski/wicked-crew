@@ -1584,6 +1584,8 @@ interface RuntimeServices {
   runEvidence?: (runId: string) => { at: number; source: 'relay' | 'process' } | undefined;
   /** The watchdog's quiet-clock start for a run it observes (crew#1501); absent before its first sweep. */
   runClockStart?: (runId: string) => number | undefined;
+  /** crew#2007: the watchdog's reading that a run's seat prints only reconnect lines; absent ⇒ never said. */
+  runReconnecting?: (runId: string) => { since: number; line: string } | undefined;
   /** DES-SYSTEM-VIEW: the system snapshot's command runner (the gateway inspect, estate stats, the
    *  vault version). Injectable for tests; production uses `execCapped`. */
   systemExec?: (file: string, args: string[], opts: { timeout: number }) => Promise<{ stdout: string; stderr: string }>;
@@ -12964,7 +12966,7 @@ export function registerRoutes(
             (view.session.status === 'awaiting_human' && cached !== undefined
               ? { interactionId: null, ord: cached.ord, kind: (cached as { gateKind?: string }).gateKind ?? null, prompt: cached.prompt.slice(0, 280), receivedAt: cached.receivedAt }
               : null);
-          const run = runLiveness({ view, now, evidence: await evidenceOf(view.session.id), gate: view.session.status === 'awaiting_human' ? gate : null, quietAfterMs, stallAfterMs });
+          const run = runLiveness({ view, now, evidence: await evidenceOf(view.session.id), gate: view.session.status === 'awaiting_human' ? gate : null, quietAfterMs, stallAfterMs, reconnecting: runtime.runReconnecting?.(view.session.id) ?? null });
           return { view, run };
         }),
       );
