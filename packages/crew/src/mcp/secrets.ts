@@ -115,18 +115,13 @@ export interface SecretStore {
 export class SecretStoreError extends Error {}
 
 /**
- * (crew#2011, DES-2011 §4.2) The value crew injects for a server's `auth`: the secret as stored, or with
- * `encode: 'basic-user'` base64 of `crew:<value>` (the Azure DevOps MCP server's `-a pat` reads that). The one place
- * an encoding is applied; every transport calls it.
+ * (crew#2011, DES-2011 §4.2) The value crew SENDS for a server's `auth`: the secret as stored, or with
+ * `encode: 'basic-user'` base64 of `crew:<value>` (the Azure DevOps MCP server's `-a pat` reads that). It is applied
+ * where a call's secret is resolved (`McpRegistry.callSecret`, the registry's probe, the PM gate), never in a
+ * transport: every caller then injects AND scrubs one value, the one that was sent, so no scrub list can miss it.
  */
 export function injectedSecret(auth: McpAuthConfig | null | undefined, secret: string): string {
   return auth?.encode === 'basic-user' ? Buffer.from(`crew:${secret}`, 'utf8').toString('base64') : secret;
-}
-
-/** The forms a server's answers are scrubbed of: the secret as stored and as injected. None for no secret. */
-export function injectedForms(auth: McpAuthConfig | null | undefined, secret: string | null): string[] {
-  if (secret === null || secret === '') return [];
-  return [...new Set([secret, injectedSecret(auth, secret)])];
 }
 
 /** Resolve a reference to its value, or `null` when it is unset. Never logs the value. */

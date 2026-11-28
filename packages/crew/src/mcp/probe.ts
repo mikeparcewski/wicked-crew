@@ -26,7 +26,7 @@ import { addressPolicyOf, type AddressPolicy, boundFetch, type DialOptions, Dial
 import { SourceQueryError } from '../sources/drivers/types.js';
 import { describeSource, type SourceDescription, type SqlSourceConfig } from '../sources/kinds.js';
 import { probeRestServer, type RestEgress } from './rest.js';
-import { injectedForms, injectedSecret, scrubSecrets } from './secrets.js';
+import { scrubSecrets } from './secrets.js';
 import { UpstreamCallError } from './upstream-error.js';
 
 export const MCP_RESPONSE_MAX_BYTES = 10 * 1024 * 1024;
@@ -159,7 +159,7 @@ export function transportFor(config: McpUpstreamConfig, secret: string | null, d
   if (config.kind === 'mcp-stdio') {
     const env: Record<string, string> = { ...getDefaultEnvironment() };
     Object.assign(env, config.env);
-    if (config.auth?.env !== undefined && secret !== null) env[config.auth.env] = injectedSecret(config.auth, secret);
+    if (config.auth?.env !== undefined && secret !== null) env[config.auth.env] = secret;
     const transport = new StdioClientTransport({ command: config.command ?? '', args: config.args, env, stderr: 'pipe', maxBufferSize: MCP_RESPONSE_MAX_BYTES });
     transport.onerror = (err) => {
       if (err.message.includes('ReadBuffer exceeded maximum size')) bound.trip();
@@ -171,7 +171,7 @@ export function transportFor(config: McpUpstreamConfig, secret: string | null, d
     return { transport, stderrTail: () => tail, bound };
   }
   const headers: Record<string, string> = {};
-  if (config.auth?.header !== undefined && secret !== null) headers[config.auth.header] = `${config.auth.prefix ?? ''}${injectedSecret(config.auth, secret)}`;
+  if (config.auth?.header !== undefined && secret !== null) headers[config.auth.header] = `${config.auth.prefix ?? ''}${secret}`;
   // (DES-APPS-001 §5.2) Every request the SDK makes goes through the ONE dialer under this server's
   // address policy: resolved once, every address checked, pinned, no redirect followed, TLS unless
   // the policy allows plaintext there.
@@ -271,9 +271,8 @@ export const probeMcpServer: Prober = async (config, secret) => probeMcpServerWi
 export async function probeMcpServerWithin(config: McpUpstreamConfig, secret: string | null, budget: ProbeBudget, dial: DialOptions = {}): Promise<ProbeResult> {
   if (config.kind === 'rest') return probeRestServer(config, secret);
   if (config.kind === 'sql' || config.kind === 'graphql') return probeSourceKind(config, secret, dial);
-  // The value as stored and as injected (crew#2011), each also JSON-escaped: a server can echo any of them in its
-  // errors, its stderr or its tool metadata.
-  const secrets = [...new Set(injectedForms(config.auth, secret).flatMap((s) => [s, JSON.stringify(s).slice(1, -1)]))];
+  // The value as sent and JSON-escaped: a server can echo either in its errors, its stderr or its tool metadata.
+  const secrets = secret === null ? [] : [...new Set([secret, JSON.stringify(secret).slice(1, -1)])];
   const end = budget.now() + budget.budgetMs;
   let lastTail = '';
   for (let attempt = 0; ; attempt++) {

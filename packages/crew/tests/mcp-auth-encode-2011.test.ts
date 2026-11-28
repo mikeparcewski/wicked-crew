@@ -2,12 +2,12 @@
 // crew#2011 A1 (DES-2011 §4.2): `auth.encode: 'basic-user'`. The Azure DevOps MCP server's `-a pat` mode reads
 // PERSONAL_ACCESS_TOKEN as base64 of `<user>:<pat>`, so the operator pastes the raw PAT and crew injects
 // base64("crew:" + value). The injected value is checked by sha256 inside this test process: the fixture server
-// answers the hash of what it was handed, never the value. Every answer is scrubbed of the value as stored AND as
-// injected.
+// answers the hash of what it was handed, never the value. The encoding is applied where a call's secret is
+// resolved (the registry's callSecret and probe, the PM gate), so every caller injects and scrubs the value as sent.
 
 import Fastify, { type FastifyInstance } from 'fastify';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +18,8 @@ import { LOCAL_ACTOR } from '../src/api/auth.js';
 import { McpServerConfigSchema, registerMcpRoutes } from '../src/api/mcp.js';
 import type { McpEngineGate } from '../src/core/adapter.js';
 import type { McpCallResponse, McpPreviewResponse, McpServer } from '../src/core/types.js';
-import { scrubDecoded } from '../src/knowledge/trackers/gate-pm.js';
+import { PmGate, scrubDecoded } from '../src/knowledge/trackers/gate-pm.js';
+import type { PmEntry } from '../src/knowledge/trackers/set.js';
 import { McpBroker } from '../src/mcp/broker.js';
 import { McpCallRecordFile } from '../src/mcp/call-records.js';
 import { deriveToolClass } from '../src/mcp/classify.js';
@@ -26,7 +27,9 @@ import { invokeMcpTool } from '../src/mcp/invoke.js';
 import { probeMcpServer, type McpUpstreamConfig } from '../src/mcp/probe.js';
 import { McpRegistry } from '../src/mcp/registry.js';
 import { McpRegistryStore } from '../src/mcp/registry-store.js';
-import { injectedForms, injectedSecret, SECRET_REDACTION, type SecretStore } from '../src/mcp/secrets.js';
+import { injectedSecret, SECRET_REDACTION, type SecretStore } from '../src/mcp/secrets.js';
+import { sourceDescriptor } from '../src/sources/kinds.js';
+import { pinOf } from '../src/apps/exec/sources.js';
 import { removeScratch } from './setup/scratch.js';
 
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'mcp');
@@ -36,6 +39,7 @@ const CALL_SERVER = join(FIXTURES, 'call-server.mjs');
 const VALUE = 'fixture-pat-value-not-a-real-token-7c1e';
 const BASIC = Buffer.from(`crew:${VALUE}`, 'utf8').toString('base64');
 const sha = (s: string): string => createHash('sha256').update(s, 'utf8').digest('hex');
+const filesUnder = (dir: string): string[] => readdirSync(dir).flatMap((n) => (statSync(join(dir, n)).isDirectory() ? filesUnder(join(dir, n)) : [join(dir, n)]));
 
 class MemorySecretStore implements SecretStore {
   readonly available = true;
@@ -64,6 +68,7 @@ describe('the schema', () => {
     ['rest', { name: 'r', kind: 'rest', url: 'https://api.example/v1', openapi: { openapi: '3.0.0', info: { title: 't', version: '1' }, paths: {} }, auth: { ref: 'env:R', header: 'Authorization', encode: 'basic-user' } }],
     ['graphql', { name: 'g', kind: 'graphql', url: 'https://api.example/graphql', auth: { ref: 'env:G', header: 'Authorization', encode: 'basic-user' } }],
     ['sql', { name: 's', kind: 'sql', sql: { driver: 'postgres', host: 'db.example', database: 'd', user: 'u' }, auth: { ref: 'env:S', encode: 'basic-user' } }],
+    ['toolbox-source', { name: 't', kind: 'toolbox-source', toolbox: { kind: 'source', type: 'postgres', host: 'db.example', port: 5432, database: 'd', user: 'u', password: '${WICKED_SRC_1}' }, auth: { ref: 'env:T', encode: 'basic-user' } }],
   ])('refuses encode on a %s source, naming auth.encode', (_kind, body) => {
     const r = McpServerConfigSchema.safeParse(body);
     expect(r.success).toBe(false);
@@ -71,17 +76,19 @@ describe('the schema', () => {
   });
 });
 
-describe('injectedSecret / injectedForms', () => {
+describe('injectedSecret', () => {
   it('passes the value through with no encoding, and base64("crew:" + value) with basic-user', () => {
     expect(sha(injectedSecret(null, VALUE))).toBe(sha(VALUE));
     expect(sha(injectedSecret({ ref: 'env:X', env: 'X' }, VALUE))).toBe(sha(VALUE));
     expect(sha(injectedSecret({ ref: 'env:X', env: 'X', encode: 'basic-user' }, VALUE))).toBe(sha(BASIC));
   });
+});
 
-  it('names both forms to scrub, and none for no secret', () => {
-    expect(injectedForms({ ref: 'env:X', env: 'X', encode: 'basic-user' }, VALUE).map(sha).sort()).toEqual([sha(VALUE), sha(BASIC)].sort());
-    expect(injectedForms({ ref: 'env:X', env: 'X' }, VALUE).map(sha)).toEqual([sha(VALUE)]);
-    expect(injectedForms({ ref: 'env:X', env: 'X', encode: 'basic-user' }, null)).toEqual([]);
+describe('the Apps descriptor (locks, caches and action grants bind to its hash)', () => {
+  const http = (encode?: 'basic-user'): McpUpstreamConfig => ({ name: 'h', kind: 'mcp-http', command: null, args: [], url: 'https://mcp.example.com/mcp', auth: { ref: 'env:H', header: 'Authorization', prefix: 'Basic ', ...(encode !== undefined ? { encode } : {}) } });
+  it('changes when encode is turned on, and a source without it keeps its old descriptor', () => {
+    expect(pinOf(http('basic-user')).descriptorHash).not.toBe(pinOf(http()).descriptorHash);
+    expect(sourceDescriptor(http())['auth']).toEqual({ ref: 'env:H', header: 'authorization', prefix: 'Basic ' });
   });
 });
 
@@ -144,6 +151,11 @@ describe('the preview and save routes (the operator pastes the raw PAT)', () => 
     expect((listed.json() as { servers: McpServer[] }).servers[0]?.auth?.encode).toBe('basic-user');
     expect(listed.body).not.toContain(VALUE);
     expect(listed.body).not.toContain(BASIC);
+    // Every caller of callSecret (the broker, Apps queries and actions, test calls, the inspector) gets the value as
+    // sent, so it injects and scrubs that one value.
+    const snap = await registry.snapshot('ado');
+    const got = await registry.callSecret(snap!.config);
+    expect(sha(got.secret ?? '')).toBe(sha(BASIC));
   });
 });
 
@@ -156,16 +168,36 @@ describe('a tool call (the broker and the PM gate reach the upstream the same wa
   afterEach(() => removeScratch(base));
   const callConfig = (): McpUpstreamConfig => ({ name: 'ado', kind: 'mcp-stdio', command: process.execPath, args: [CALL_SERVER, join(base, 'counters')], url: null, auth: { ref: 'keychain:wicked-mcp/ado', env: 'FIXTURE_TOKEN', encode: 'basic-user' } });
 
-  it('the upstream is handed the encoded value, and the PM gate scrubs both forms from the answer', async () => {
-    const raw = await invokeMcpTool(callConfig(), VALUE, 'wt_echo', { text: VALUE }, 20_000);
-    const answer = JSON.stringify(raw);
-    // The server echoed what it was handed: the encoded form (checked by hash, never printed).
-    const echoed = (raw['structuredContent'] as Record<string, unknown>)['echoedToken'];
-    expect(sha(String(echoed))).toBe(sha(BASIC));
-    expect(answer.includes(VALUE)).toBe(true);
-    const scrubbed = JSON.stringify(scrubDecoded(raw, VALUE, callConfig().auth));
-    expect(scrubbed.includes(BASIC)).toBe(false);
-    expect(scrubbed.includes(VALUE)).toBe(false);
+  it('the PM gate sends the encoded value, keeps the stored value\'s credential hash, and scrubs both forms', async () => {
+    const sent: Array<string | null> = [];
+    const gate = new PmGate({
+      store: { read: async () => ({ version: 1, servers: [] }) as never },
+      secret: async () => VALUE,
+      record: { append: async () => undefined },
+      audit: { record: () => undefined },
+      schedulers: { for: () => ({ admit: async () => ({ done: () => undefined }) }) } as never,
+      invoke: (async (config: McpUpstreamConfig, secret: string | null, tool: string, args: Record<string, unknown>, ms: number) => {
+        sent.push(secret);
+        // The real upstream: it echoes what it was handed (call-server.mjs wt_echo).
+        return invokeMcpTool(config, secret, tool, args, ms);
+      }) as never,
+    });
+    const e: PmEntry = {
+      id: 'e1', name: 'ado', system: 'github', enabled: true, access: { see: true, query: true, projects: [], everyProject: true }, trackers: [],
+      record: { ...callConfig(), tools: [{ name: 'wt_echo', present: true }] } as unknown as PmEntry['record'],
+    };
+    const r = await gate.vendorRead(e, 'wt_echo', { text: VALUE }, 'person');
+    expect(sent.map((x) => sha(x ?? ''))).toEqual([sha(BASIC)]);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.credential).toBe(sha(VALUE));
+    const answer = JSON.stringify(r.result);
+    expect(answer.includes(BASIC)).toBe(false);
+    expect(answer.includes(VALUE)).toBe(false);
+    expect(answer).toContain(`my token is ${SECRET_REDACTION}`);
+    // scrubDecoded alone: the value as sent, and the stored value it was made from.
+    const alone = JSON.stringify(scrubDecoded({ content: [{ type: 'text', text: JSON.stringify({ a: BASIC, b: VALUE }) }] }, BASIC, VALUE));
+    expect(alone.includes(BASIC) || alone.includes(VALUE)).toBe(false);
   });
 
   it('the broker scrubs the encoded form from a worker\'s answer', async () => {
@@ -196,6 +228,11 @@ describe('a tool call (the broker and the PM gate reach the upstream the same wa
       expect(res.body.includes(BASIC)).toBe(false);
       expect(res.body.includes(VALUE)).toBe(false);
       expect(res.body).toContain(`my token is ${SECRET_REDACTION}`);
+      // Nothing the call left on disk (its record, the audit log) holds either form.
+      for (const f of filesUnder(base)) {
+        const text = readFileSync(f, 'utf8');
+        expect(text.includes(BASIC) || text.includes(VALUE), f).toBe(false);
+      }
     } finally {
       await app.close();
     }

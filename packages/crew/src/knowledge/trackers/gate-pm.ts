@@ -24,18 +24,18 @@
 import { createHash } from 'node:crypto';
 
 
-import type { Actor, McpAuthConfig } from '../../core/types.js';
+import type { Actor } from '../../core/types.js';
 import { canonicalJson } from '../../mcp/classify.js';
 import { classifyUpstreamError, invokeMcpTool, type Invoker, MCP_CALL_TIMEOUT_MS } from '../../mcp/invoke.js';
 import { scrubResult } from '../../mcp/redact.js';
-import { injectedForms, scrubSecrets } from '../../mcp/secrets.js';
+import { scrubSecrets } from '../../mcp/secrets.js';
 import { UNIT_ROWS_BYTES } from '../gate/envelope.js';
 import { configOf, pmDescriptorHash } from '../../mcp/registry.js';
 import type { McpRegistryStore, McpToolRecord } from '../../mcp/registry-store.js';
 import { agentMay, neededFor } from '../gate/access.js';
 import type { GateListedTool, GateUnitResult, GateUnitScope } from '../gate/gate.js';
 import type { SourceAgentQueryEntry, SourceReadLog } from '../gate/record.js';
-import { ghCliErrorOf } from '../../mcp/secrets.js';
+import { ghCliErrorOf, injectedSecret } from '../../mcp/secrets.js';
 import { GateBusyError, type GateSchedulers, DEFAULT_LIMITS } from '../gate/scheduler.js';
 import { effectiveDisclosure } from '../registry/entry.js';
 import { atlassianSiteIdsOf, bindingInForce, type PmItem, type ProjectOpts, readPayload, vendorBindsTenant } from './bindings.js';
@@ -102,12 +102,12 @@ export function pmCite(system: string, ref: string, at: string): string {
 /**
  * A vendor answer with the injected credential taken out of it in every form it can take: as sent (the outer
  * result), JSON-escaped (inside a text part's JSON), and decoded (each text part's JSON parsed, scrubbed and written
- * back), so no projector or person read ever holds the value, whatever escapes it went through. Both the value as
- * stored and as injected (`auth.encode`, crew#2011) are taken out.
+ * back), so no projector or person read ever holds the value, whatever escapes it went through. `stored` is the value
+ * as stored when crew sent it encoded (`auth.encode`, crew#2011): both are taken out.
  */
-export function scrubDecoded(result: Record<string, unknown>, secret: string | null, auth: McpAuthConfig | null = null): Record<string, unknown> {
+export function scrubDecoded(result: Record<string, unknown>, secret: string | null, stored: string | null = secret): Record<string, unknown> {
   if (secret === null || secret === '') return scrubResult(result, []);
-  const forms = [...new Set(injectedForms(auth, secret).flatMap((s) => [s, JSON.stringify(s).slice(1, -1)]))];
+  const forms = [...new Set([secret, ...(stored === null || stored === '' ? [] : [stored])].flatMap((s) => [s, JSON.stringify(s).slice(1, -1)]))];
   const outer = scrubResult(result, forms);
   const content = outer['content'];
   if (!Array.isArray(content)) return outer;
@@ -434,9 +434,11 @@ export class PmGate {
       const beforeCall = beforeDispatch === undefined ? undefined : async (): Promise<void> => {
         if ((await beforeDispatch()) === null) throw new DispatchRevokedError();
       };
-      const result = await this.invoke(config, secret, tool, args, this.deps.deadlineMs ?? MCP_CALL_TIMEOUT_MS, null, undefined, beforeCall);
+      // (crew#2011) The value as it is sent (`auth.encode`); the credential's hash above stays the stored value's.
+      const sent = secret === null ? null : injectedSecret(config.auth, secret);
+      const result = await this.invoke(config, sent, tool, args, this.deps.deadlineMs ?? MCP_CALL_TIMEOUT_MS, null, undefined, beforeCall);
       lease.done({ outcome: 'ok' });
-      return { ok: true, result: scrubDecoded(result, secret, config.auth), credential };
+      return { ok: true, result: scrubDecoded(result, sent, secret), credential };
     } catch (err) {
       lease.done({ outcome: 'error' });
       if (err instanceof DispatchRevokedError || (err instanceof Error && err.message.includes(DispatchRevokedError.MARK))) {

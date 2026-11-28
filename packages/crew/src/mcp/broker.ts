@@ -63,7 +63,7 @@ import { scrubResult } from './redact.js';
 import { UpstreamCallError } from './upstream-error.js';
 import { McpRegistryError, type McpRegistry } from './registry.js';
 import { FENCE_REASON, FENCE_REMEDY, FENCE_RULE, pickAllows, PICK_RULE, runHasPick, type RunFence, type SourcePicks } from './run-fence.js';
-import { injectedForms, scrubSecrets } from './secrets.js';
+import { scrubSecrets } from './secrets.js';
 import {
   ESTATE_PROPOSAL_TOOL,
   ESTATE_VISIBLE_TOOLS,
@@ -338,7 +338,7 @@ export class McpBroker {
     while (this.used.size > BUDGET_UNITS_MAX) this.used.delete(this.used.keys().next().value as string);
 
     // ── 6-7. Invoke, retrying read tools on transient failures only ─────────────────────────
-    const secrets = injectedForms(target.config.auth, secret);
+    const secrets = secret === null ? [] : [secret];
     let result: UpstreamToolResult | null = null;
     // ONE load-scaled deadline for the whole call, retries and their backoff included: each attempt
     // gets what is left, so three slow attempts cannot outlast the shim's wait (xreview on #1217).

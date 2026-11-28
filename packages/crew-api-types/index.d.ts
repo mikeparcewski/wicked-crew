@@ -15280,7 +15280,8 @@ export interface McpAuthConfig {
    * stored value before it injects it. Absent = as stored. `basic-user` = base64 of `crew:<value>`, the
    * `<user>:<token>` pair a Basic-style reader expects: the Azure DevOps MCP server's `-a pat` mode reads
    * `PERSONAL_ACCESS_TOKEN` that way, so the operator pastes the raw PAT. An `mcp-http` header still gets `prefix`
-   * first (`Basic ` for a Basic header). Every answer is scrubbed of the value both as stored and as injected.
+   * first (`Basic ` for a Basic header). Answers are scrubbed of the value as sent; a change to `encode` changes the
+   * source's descriptor, so the Apps queries, caches and action grants bound to it are refused until reviewed again.
    */
   encode?: McpAuthEncoding;
 }

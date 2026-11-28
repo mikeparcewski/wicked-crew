@@ -30,7 +30,6 @@ import type { Actor, McpInspectLogResponse, McpInspectRpcResponse, McpInspectSta
 import type { McpUpstreamConfig } from '../mcp/probe.js';
 import { canonicalJson } from '../mcp/classify.js';
 import { isWriteGrant, type McpCallTarget } from '../mcp/registry.js';
-import { injectedForms, injectedSecret } from '../mcp/secrets.js';
 import { type AddressPolicy, boundFetch, exactRangesFor, NO_CONFIRMATION, validateAllowRanges } from '../sources/dialer.js';
 import { commandName, InspectError, InspectSession, InspectSessions, INSPECT_METHODS, type OpenedTransport, type TargetDescription } from './session.js';
 
@@ -153,11 +152,11 @@ async function resolve(target: z.infer<typeof Target>, registry: InspectRegistry
     if (config.kind === 'sql' || config.kind === 'graphql') throw new InspectError(400, 'not_mcp', `${target.server} is a ${config.kind} data source, not an MCP server`);
     const { secret, missing } = await registry.callSecret(config);
     if (missing) throw new InspectError(409, 'secret_missing', `${config.auth?.ref ?? 'the secret'} resolves to no secret; set it in MCP tools (the inspector never connects unauthenticated)`);
-    const secrets = injectedForms(config.auth, secret);
+    const secrets = secret === null ? [] : [secret];
     if (config.kind === 'mcp-stdio') {
       // The server's saved non-secret env (CX1) first, then its ONE secret variable.
       const env: Record<string, string> = { ...config.env };
-      if (config.auth?.env !== undefined && secret !== null) env[config.auth.env] = injectedSecret(config.auth, secret);
+      if (config.auth?.env !== undefined && secret !== null) env[config.auth.env] = secret;
       return {
         spec: { kind: 'stdio', command: config.command ?? '', args: config.args, env },
         describe: { kind: 'server', name: config.name, label: [config.command ?? '', ...config.args].join(' '), envNames: Object.keys(env), headerNames: [] },
@@ -166,7 +165,7 @@ async function resolve(target: z.infer<typeof Target>, registry: InspectRegistry
       };
     }
     const headers: Record<string, string> = {};
-    if (config.auth?.header !== undefined && secret !== null) headers[config.auth.header] = `${config.auth.prefix ?? ''}${injectedSecret(config.auth, secret)}`;
+    if (config.auth?.header !== undefined && secret !== null) headers[config.auth.header] = `${config.auth.prefix ?? ''}${secret}`;
     return {
       spec: { kind: 'streamable-http', url: config.url ?? '', headers, address: config.address ?? NO_CONFIRMATION },
       describe: { kind: 'server', name: config.name, label: config.url ?? '', envNames: [], headerNames: Object.keys(headers) },
