@@ -5297,39 +5297,42 @@ export function registerRoutes(
     },
     async (req, reply) => {
       const { id } = req.params as { id: string };
-      // (crew#2016) The script below runs outside the engine (no `unitDispatched`) and can rebase the run branch. While
-      // the terminal frame's delivery read for this run is in flight the index is still empty, so the idempotency check
-      // would let the script move the branch under that read. Wait for the read (the SAME shared promise, bounded) first:
-      // a delivery it records is replayed below and nothing is spawned; one that does not land in the bound is a 409.
-      if (deliveryResolver !== undefined && deliveryIndex.urlFor(id) === undefined && deliveryIndex.pushedFor(id) === undefined) {
-        const pre = await adapter.runView(id);
-        if (pre !== undefined && deliveryResolver.pending(pre)) {
-          const landed = await deliveryResolver.settle([pre], runtime.deliverySettleMs);
-          if (!landed || deliveryResolver.pending(pre)) {
-            return reply.code(409).send({
-              error: `run ${id}'s delivery is still being recorded — retry in a moment`,
-            });
-          }
-        }
-      }
       // Idempotency first: a recorded delivery answers the SAME URL — `gh pr create` is never
       // re-run on a delivered run, so a double-click (or a retry after a slow response) cannot
       // double-open. The index only ever holds real runs, so this needs no store round-trip.
-      const existing = deliveryIndex.urlFor(id);
-      if (existing !== undefined) {
-        const recorded = deliveryIndex.assuranceFor(id);
-        // crew#720: the run's final-codebase zip rides the replay too.
-        const zip = runtime.codebaseArchives?.get(id);
-        return { prUrl: existing, ...(recorded !== undefined ? { assurance: recorded } : {}), ...(zip !== undefined ? { codebase: zip } : {}) };
-      }
       // N1: a run whose branch is already on a non-GitHub origin has nothing left to lift, and no
       // pull request can be opened from here — say so instead of pushing the branch again.
-      const pushedAlready = deliveryIndex.pushedFor(id);
-      if (pushedAlready !== undefined) {
-        return reply.code(409).send({ error: pushedOnlyRefusal(id, pushedAlready) });
-      }
+      const replayRecorded = () => {
+        const existing = deliveryIndex.urlFor(id);
+        if (existing !== undefined) {
+          const recorded = deliveryIndex.assuranceFor(id);
+          // crew#720: the run's final-codebase zip rides the replay too.
+          const zip = runtime.codebaseArchives?.get(id);
+          return { prUrl: existing, ...(recorded !== undefined ? { assurance: recorded } : {}), ...(zip !== undefined ? { codebase: zip } : {}) };
+        }
+        const pushedAlready = deliveryIndex.pushedFor(id);
+        if (pushedAlready !== undefined) return reply.code(409).send({ error: pushedOnlyRefusal(id, pushedAlready) });
+        return undefined;
+      };
+      const early = replayRecorded();
+      if (early !== undefined) return early;
       const run = await adapter.runView(id);
       if (!run) return reply.code(404).send({ error: 'Run not found' });
+      // (crew#2016) The script below runs outside the engine (no `unitDispatched`) and can rebase the run branch. While
+      // the terminal frame's delivery read for this run is in flight the index is still empty, so the check above would
+      // let the script move the branch under that read. So, on THIS view (the one every check below decides on, so a
+      // run that turned terminal after an earlier read cannot slip past), wait for that read: the SAME shared promise,
+      // bounded. A delivery it records is replayed and nothing is spawned; a read that does not land is a 409.
+      if (deliveryResolver?.pending(run) === true) {
+        const landed = await deliveryResolver.settle([run], runtime.deliverySettleMs);
+        if (!landed || deliveryResolver.pending(run)) {
+          return reply.code(409).send({
+            error: `run ${id}'s delivery is still being recorded — retry in a moment`,
+          });
+        }
+        const recorded = replayRecorded();
+        if (recorded !== undefined) return recorded;
+      }
       // Freeze deliveries (idea 15): nothing pushes while the switch is on.
       if (deliveryFreeze.state().frozen) return reply.code(409).send(frozenRefusal(deliveryFreeze.state()));
       // crew#418/#432: a run stranded by a recoverable deliver lift failure reads `failed` from the
