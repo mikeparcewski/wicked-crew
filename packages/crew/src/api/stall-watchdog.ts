@@ -95,6 +95,64 @@ export function isHeartbeatFrame(event: { type?: unknown; state?: unknown; kind?
   );
 }
 
+/**
+ * A seat CLI's own "cannot reach my model" line, as RECORDED from each CLI with its model gateway
+ * scaled away mid-turn (crew#2007; `tests/fixtures/reconnect-frames-2026-11-28.json`). Only
+ * codex prints one: `Reconnecting... waiting for network (Connection failed: <why>)`, once a minute,
+ * cut across `unitOutputDelta` frames at any point (`…(Connection failed: ` | `error sending
+ * request)Reconnecting... ` | `waiting for network (…`). claude and pi stay silent (heartbeats only)
+ * and opencode exits; neither prints text this has to know. A new CLI's wording is a new recorded
+ * fixture first, then one entry here.
+ */
+const RECONNECT_OPENERS: readonly string[] = ['Reconnecting... waiting for network (Connection failed: '];
+/** Bound on the open (unclosed) reconnect text carried from one frame to the next. */
+const RECONNECT_OPEN_MAX = 400;
+/** The reason text an opener runs to: no newline, no bracket. */
+const RECONNECT_REASON = /^[^\n()]*/;
+
+/** What one `unitOutputDelta` is, read against the open reconnect text the run's previous delta left. */
+export interface ReconnectRead {
+  /** The text after the last complete line, still open at the frame's end (the next frame continues it); `undefined` when none. */
+  open: string | undefined;
+  /** The newest complete reconnect line in the text, or the open fragment when none completed. */
+  line: string;
+}
+
+/**
+ * crew#2007: is this delta's text NOTHING BUT a seat's reconnect message? `open` is the unclosed reconnect
+ * text the same run's previous delta ended with (`undefined` when it ended clean or was output). The text
+ * is read as `open + text`: whitespace, complete reconnect lines, and at most one unclosed line at the end.
+ * Anything else in it, even one character, makes it output (`null`), so a real frame is never swallowed and
+ * a mixed frame counts as work. An unclosed end only counts once its opener has reached `Reconnecting...`.
+ */
+export function readReconnectNoise(text: string, open: string | undefined): ReconnectRead | null {
+  let rest = (open ?? '') + text;
+  let line: string | undefined;
+  for (;;) {
+    const ws = /^\s+/.exec(rest);
+    if (ws !== null) rest = rest.slice(ws[0].length);
+    if (rest === '') break;
+    const opener = RECONNECT_OPENERS.find((o) => rest.startsWith(o));
+    if (opener !== undefined) {
+      const reason = RECONNECT_REASON.exec(rest.slice(opener.length))?.[0] ?? '';
+      const end = opener.length + reason.length;
+      if (rest[end] === ')') {
+        line = rest.slice(0, end + 1);
+        rest = rest.slice(end + 1);
+        continue;
+      }
+      if (end === rest.length && rest.length <= RECONNECT_OPEN_MAX) return { open: rest, line: line ?? rest };
+      return null;
+    }
+    // An opener cut at the frame's end (`Reconnecting... `): open, once it reaches `Reconnecting...`.
+    if (rest.startsWith('Reconnecting...') && RECONNECT_OPENERS.some((o) => o.startsWith(rest))) {
+      return { open: rest, line: line ?? rest };
+    }
+    return null;
+  }
+  return line !== undefined ? { open: undefined, line } : null;
+}
+
 /** Default sweep cadence — frequent enough that `quietForMs` is at most ~30s stale. */
 export const DEFAULT_SWEEP_INTERVAL_MS = 30_000;
 
@@ -284,6 +342,11 @@ export class WorkerStallWatchdog {
   /** run id → `unitOutputDelta` frames since the last dispatch: ≤ 1 is a startup banner, no work
    *  (crew#638), which is how an exhausted budget names a seat that produced nothing. */
   private readonly outputSinceDispatch = new Map<string, number>();
+  /** crew#2007: run id → the unclosed reconnect text its last delta ended with (the next delta continues it). */
+  private readonly reconnectOpen = new Map<string, string>();
+  /** crew#2007: run id → since when its seat has printed only reconnect lines, and the newest one. Cleared by
+   *  any other frame (heartbeats aside) and when the run leaves `executing`. */
+  private readonly reconnectingRuns = new Map<string, { since: number; line: string }>();
   private readonly now: () => number;
   private readonly monoNow: (() => number) | undefined;
   private previousSweepClocks: { wall: number; mono: number } | undefined;
@@ -304,6 +367,20 @@ export class WorkerStallWatchdog {
     if (session === undefined) return;
     // A heartbeat is not output: it never stamps the clock, never re-arms a quiet period.
     if (isHeartbeatFrame(event as { type?: unknown; state?: unknown; kind?: unknown })) return;
+    // crew#2007: nor is a seat's reconnect line ("cannot reach my model"): no stamp, no re-arm, no output count.
+    if (event.type === 'unitOutputDelta') {
+      const text = (event as { text?: unknown }).text;
+      const noise = typeof text === 'string' ? readReconnectNoise(text, this.reconnectOpen.get(session)) : null;
+      if (noise !== null) {
+        if (noise.open !== undefined) this.reconnectOpen.set(session, noise.open);
+        else this.reconnectOpen.delete(session);
+        const since = this.reconnectingRuns.get(session)?.since ?? this.now();
+        this.reconnectingRuns.set(session, { since, line: noise.line });
+        return;
+      }
+    }
+    this.reconnectOpen.delete(session);
+    this.reconnectingRuns.delete(session);
     this.lastEventAt.set(session, this.now());
     this.evidenceAt.set(session, { at: this.now(), source: 'relay' });
     if (typeof event.ord === 'number') this.lastOrd.set(session, event.ord);
@@ -354,6 +431,12 @@ export class WorkerStallWatchdog {
    *  `undefined` when it saw none — never the seeded clock of a first observation. */
   evidence(runId: string): { at: number; source: 'relay' | 'process' } | undefined {
     return this.evidenceAt.get(runId);
+  }
+
+  /** crew#2007: since when the run's seat has printed nothing but reconnect lines, and the newest line (CLI
+   *  text, unescaped); `undefined` when it is not reconnecting. */
+  reconnecting(runId: string): { since: number; line: string } | undefined {
+    return this.reconnectingRuns.get(runId);
   }
 
   /** When this process started the run's quiet clock without any output seen (first sweep after a
@@ -425,6 +508,13 @@ export class WorkerStallWatchdog {
           this.stalledSeats.delete(key);
           this.evaluating.delete(key);
           this.outputSinceDispatch.delete(key);
+        }
+      }
+      // A noise-only run (a restart mid-reconnect) has no clock entry yet: prune its reconnect state on its own keys.
+      for (const key of [...this.reconnectOpen.keys(), ...this.reconnectingRuns.keys()]) {
+        if (!ids.has(key)) {
+          this.reconnectOpen.delete(key);
+          this.reconnectingRuns.delete(key);
         }
       }
       const thresholdMs = await this.thresholdMs();
