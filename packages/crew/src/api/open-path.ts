@@ -11,6 +11,20 @@ import { realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { childEnvWithBootEstateDb } from '../core/governance-store.js';
 
+/** `p`'s real path; a missing leaf resolves through its deepest EXISTING ancestor; any other error is `null`. */
+function realThroughMissing(p: string): string | null {
+  const abs = resolve(p);
+  try {
+    return realpathSync(abs);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+    const parent = dirname(abs);
+    if (parent === abs) return abs;
+    const rp = realThroughMissing(parent);
+    return rp === null ? null : join(rp, basename(abs));
+  }
+}
+
 /**
  * Is `target` inside `root` (or `root` itself), after normalization? Traversal-safe: the check is
  * on the RESOLVED relative path's first segment, so `/root/../evil` never passes, and a sibling
@@ -24,18 +38,7 @@ export function isInsideRoot(root: string, target: string): boolean {
   // fallback on one side of the comparison would break containment for real children).
   // Only ENOENT falls to the ancestor walk; any OTHER filesystem error (EACCES, ELOOP, …)
   // fails CLOSED — an unresolvable-but-existing path must not be judged lexically (Copilot).
-  const real = (p: string): string | null => {
-    const abs = resolve(p);
-    try {
-      return realpathSync(abs);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null;
-      const parent = dirname(abs);
-      if (parent === abs) return abs;
-      const rp = real(parent);
-      return rp === null ? null : join(rp, basename(abs));
-    }
-  };
+  const real = realThroughMissing;
   const realRoot = real(root);
   const realTarget = real(target);
   if (realRoot === null || realTarget === null) return false;
@@ -43,6 +46,29 @@ export function isInsideRoot(root: string, target: string): boolean {
   if (rel === '') return true; // the root itself
   if (isAbsolute(rel)) return false; // different drive/tree entirely (win32)
   return rel.split(sep)[0] !== '..';
+}
+
+/**
+ * `target`'s path below `root` AS SPELLED (`''` for the root itself; `null` when no ancestor of `target` is `root`),
+ * for naming a file in a git tree (crew#2006). Only the ancestors are resolved: the shallowest ancestor of `target`
+ * whose real path is `root`'s real path is the root, so an alias spelling of the root (macOS `/var` → `/private/var`)
+ * maps to the same relative path. Nothing below the root is resolved: a symlink in the checkout names itself, never
+ * its target. Containment is still {@link isInsideRoot}'s job; this only names the path.
+ */
+export function relativeUnder(root: string, target: string): string | null {
+  const realOf = realThroughMissing;
+  const realRoot = realOf(root);
+  if (realRoot === null) return null;
+  const abs = resolve(target);
+  const chain: string[] = [];
+  for (let p = abs; ; p = dirname(p)) {
+    chain.unshift(p);
+    if (dirname(p) === p) break;
+  }
+  for (const ancestor of chain) {
+    if (realOf(ancestor) === realRoot) return relative(ancestor, abs);
+  }
+  return null;
 }
 
 /** `target` under `root` by the path text alone (both resolved, nothing read from disk). */
