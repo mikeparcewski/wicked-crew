@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { ADO_PAT_ENV, ADO_SP_ENV } from '../src/core/deliver-credentials.js';
-import { ADO_RAW_ENV, childEnvFor, execCapped, gitChildEnv, isGitProgram, withoutAdoCredential } from '../src/core/exec.js';
+import { ADO_RAW_ENV, childEnvFor, execCapped, execHeadBytes, gitChildEnv, isGitProgram, withoutAdoCredential } from '../src/core/exec.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SRC = join(HERE, '..', 'src');
@@ -108,6 +108,22 @@ describe('crew#1843 RUNTIME: a real git through execCapped', () => {
   }, 30_000);
 });
 
+describe('crew#2006: execHeadBytes runs git with the same env as execCapped', () => {
+  it('reads fsmonitor off and passes no raw Azure DevOps credential', async () => {
+    const saved = process.env[ADO_RAW_ENV[0]!];
+    process.env[ADO_RAW_ENV[0]!] = FAKE;
+    try {
+      const fsmonitor = await execHeadBytes('git', ['config', '--get', 'core.fsmonitor'], 100);
+      expect(fsmonitor.toString('utf8').trim()).toBe('false');
+      const seen = await execHeadBytes(process.execPath, ['-e', `process.stdout.write(String(process.env[${JSON.stringify(ADO_RAW_ENV[0])}] ?? 'absent'))`], 100);
+      expect(seen.toString('utf8')).toBe('absent');
+    } finally {
+      if (saved === undefined) delete process.env[ADO_RAW_ENV[0]!];
+      else process.env[ADO_RAW_ENV[0]!] = saved;
+    }
+  });
+});
+
 describe('crew#1843 STATIC: every git crew starts outside execCapped builds its env with gitChildEnv', () => {
   it('names every git call site and each one is covered', () => {
     const WINDOW = 900;
@@ -123,7 +139,8 @@ describe('crew#1843 STATIC: every git crew starts outside execCapped builds its 
         const m = /(?<![\w$.])([A-Za-z_$][\w$]*)\(\s*$/.exec(src.slice(Math.max(0, lit.index! - 80), lit.index));
         if (m === null) continue;
         const callee = m[1]!;
-        if (callee === 'execCapped') continue;
+        // core/exec.ts's own runners apply childEnvFor themselves (execHeadBytes: crew#2006, its runtime check below).
+        if (callee === 'execCapped' || callee === 'execHeadBytes') continue;
         const at = lit.index!;
         const site = `${rel}:${src.slice(0, at).split('\n').length} ${callee}`;
         sites.push(site);
