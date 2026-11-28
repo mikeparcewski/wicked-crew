@@ -609,6 +609,38 @@ describe('discovery: names only', () => {
     expect(engineWorkerHome('/w', '/h')).toBe('/w');
   });
 
+  it('crew#2009: reads the file opencode 2.0.25 `mcp add --global` writes, byte for byte', () => {
+    // The writer's own output, not a hand-made shape: opencode 2.0.25 `mcp add --global tiny-math -- node
+    // <path>` then `mcp add --global remote-one --url <url>`, run with XDG_CONFIG_HOME at a throwaway seat
+    // root's `config` (2026-11-28). It wrote `<seat root>/config/opencode/opencode.json` exactly as below.
+    const written = [
+      '{',
+      '  "mcp": {',
+      '    "servers": {',
+      '      "tiny-math": {',
+      '        "type": "local",',
+      '        "command": [',
+      '          "node",',
+      '          "/nonexistent/server.mjs"',
+      '        ]',
+      '      },',
+      '      "remote-one": {',
+      '        "type": "remote",',
+      '        "url": "https://example.invalid/mcp"',
+      '      }',
+      '    }',
+      '  }',
+      '}',
+    ].join('\n');
+    const worker = join(base, 'worker-2009-oc');
+    mkdirSync(join(worker, 'opencode', 'config', 'opencode'), { recursive: true });
+    writeFileSync(join(worker, 'opencode', 'config', 'opencode', 'opencode.json'), written);
+    expect(discoverMcpServers({ workerHome: worker }, new Set(['tiny-math'])).map((d) => [d.name, d.source, d.managed])).toEqual([
+      ['tiny-math', '<worker home>/opencode/config/opencode/opencode.json', true],
+      ['remote-one', '<worker home>/opencode/config/opencode/opencode.json', false],
+    ]);
+  });
+
   it('the registry listing carries discovery through, names only', async () => {
     const worker = join(base, 'worker-listing');
     const secret = 'wkd-config-token-654321';
