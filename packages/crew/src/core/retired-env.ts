@@ -20,29 +20,29 @@ interface Retired {
  * store loads, the file the variable named is COPIED to the state home, once (R-B: asking a person to
  * move it while the daemon runs could lose it to the next store write). Until now the variable's file
  * was the one the daemon read and wrote, so it wins: a different file already under the state home is
- * set aside as `<file>.replaced-<time>`, never overwritten in place (R-B round 2). A marker
- * (`<file>.copied-from`) records the copy, so a later boot with the variable still set never copies the
+ * set aside (`.replaced-<time>`), never overwritten in place (R-B round 2). A marker
+ * (`.copied-from`) records the copy, so a later boot with the variable still set never copies the
  * old file over newer state. The old file is left as it was and is never read again.
  *
- * Both sidecars live in one `daemon-retired-env/` directory (R-B delta): the state-home registry
- * refuses every launch over an unregistered top-level entry, and `learn-schedules.json` is registered by
- * exact name, so a sidecar beside it would block launches. The `daemon-` prefix is registered (crew's
- * `state-home-registry.ts` and the engine's fixture).
+ * Both sidecars are top-level FILES named `daemon-retired-env.<file>.*` (R-B deltas): the state-home
+ * preflight refuses every launch over an unregistered top-level entry, and `learn-schedules.json` is
+ * registered by exact name, so a sidecar beside it would block launches. The `daemon-` prefix is
+ * registered with kind `file` (tests/fixtures/state-home-subtrees.json, the engine's registry), and the
+ * engine's worker fence checks the kind, so these must be files, never a directory.
  */
-export const RETIRED_ENV_DIR = 'daemon-retired-env';
+export const RETIRED_ENV_PREFIX = 'daemon-retired-env.';
 
 const moved = (name: string, what: string, file: string): Retired => ({
   name,
   instead: (v, home) => {
     const dest = join(home, file);
-    const sidecars = join(home, RETIRED_ENV_DIR);
-    const marker = join(sidecars, `${file}.copied-from`);
+    const marker = join(home, `${RETIRED_ENV_PREFIX}${file}.copied-from`);
     if (existsSync(marker)) return `${v} was copied to ${dest} at an earlier boot, and ${dest} is the ${what} file; ${v} is not read`;
     if (!existsSync(v)) return `the ${what} file is ${dest}; ${v} does not exist, so there was nothing to copy`;
-    mkdirSync(sidecars, { recursive: true });
+    mkdirSync(home, { recursive: true });
     let kept = '';
     if (existsSync(dest) && !readFileSync(dest).equals(readFileSync(v))) {
-      const aside = join(sidecars, `${file}.replaced-${new Date().toISOString().replace(/[:.]/g, '-')}`);
+      const aside = join(home, `${RETIRED_ENV_PREFIX}${file}.replaced-${new Date().toISOString().replace(/[:.]/g, '-')}`);
       renameSync(dest, aside);
       kept = `; the ${what} file that was already there is kept as ${aside}`;
     }

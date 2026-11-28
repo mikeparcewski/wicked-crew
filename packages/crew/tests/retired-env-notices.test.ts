@@ -2,12 +2,13 @@
 // replaced it. The variable is not read (no fallback); the notice is how the operator finds out. A store
 // file a variable named is copied to the state home once, before any store loads (R-B on crew#2015); it
 // wins over a different state-home file, which is kept beside it (R-B round 2).
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { defaultInteractiveRoot } from '../src/interactive/bridge-root.js';
-import { RETIRED_ENV, RETIRED_ENV_DIR, retireEnv, scrubRetiredEngineEnv } from '../src/core/retired-env.js';
+import { RETIRED_ENV, RETIRED_ENV_PREFIX, retireEnv, scrubRetiredEngineEnv } from '../src/core/retired-env.js';
 import { surveyStateHome } from '../src/projects/state-home-preflight.js';
 import { ScheduleStore } from '../src/schedules/store.js';
 import { removeScratch } from './setup/scratch.js';
@@ -73,10 +74,8 @@ describe('retireEnv (crew#2013)', () => {
     s.update(s.list()[0]!.id, { enabled: false }, new Date('2026-11-01T00:00:00Z'));
     return readFileSync(path, 'utf8');
   };
-  const asides = (): string[] => {
-    const dir = join(HOME, RETIRED_ENV_DIR);
-    return existsSync(dir) ? readdirSync(dir).filter((f) => f.startsWith('daemon-schedules.json.replaced-')) : [];
-  };
+  const asides = (): string[] =>
+    readdirSync(HOME).filter((f) => f.startsWith(`${RETIRED_ENV_PREFIX}daemon-schedules.json.replaced-`));
 
   it('the file the variable named wins over a different one already under the state home, which is kept beside it', () => {
     const old = join(scratch, 'old', 'schedules.json');
@@ -89,7 +88,7 @@ describe('retireEnv (crew#2013)', () => {
     const [note] = retireEnv({ WICKED_CREW_SCHEDULES: old }, HOME);
     expect(readFileSync(dest, 'utf8')).toBe(live);
     expect(asides()).toHaveLength(1);
-    const aside = join(HOME, RETIRED_ENV_DIR, asides()[0]!);
+    const aside = join(HOME, asides()[0]!);
     expect(readFileSync(aside, 'utf8')).toBe(staleText); // nothing lost
     expect(note).toContain(`copied ${old} to ${dest}`);
     expect(note).toContain(`kept as ${aside}`);
@@ -142,7 +141,15 @@ describe('retireEnv (crew#2013)', () => {
     }
     expect(retireEnv(env, HOME)).toHaveLength(4);
     expect(surveyStateHome(HOME)).toEqual([]); // crew's own preflight survey: nothing it would refuse over
-    expect(readdirSync(join(HOME, RETIRED_ENV_DIR))).toHaveLength(8); // a marker and a set-aside file each
+    // The survey checks names only; the engine's worker fence also checks each entry's registered kind,
+    // and the daemon- prefix is kind "file" (state-home-subtrees.json), so every sidecar must be a file.
+    const sidecars = readdirSync(HOME).filter((f) => f.startsWith(RETIRED_ENV_PREFIX));
+    expect(sidecars).toHaveLength(8); // a marker and a set-aside file for each store
+    for (const f of readdirSync(HOME)) expect(lstatSync(join(HOME, f)).isFile(), f).toBe(true);
+    const fixture = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/state-home-subtrees.json', import.meta.url)), 'utf8')) as {
+      entries: Array<{ prefix?: string; kind?: string }>;
+    };
+    expect(fixture.entries.find((e) => e.prefix === 'daemon-')?.kind).toBe('file');
   });
 
   it('the interactive notice names the default docs root', () => {
