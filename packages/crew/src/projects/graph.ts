@@ -112,7 +112,9 @@ export const EXACT_NAME_NOTE =
  *  crew's own `WICKED_ESTATE_EXE`). Exported (DES-L8 PR-8D) so the repo-graph route's `stats` spawn
  *  rides the same override the project-graph refresh and its test stub already use. */
 export function estateExe(env: NodeJS.ProcessEnv = process.env): string {
-  return env['WICKED_ESTATE_BIN'] ?? 'wicked-estate';
+  // A blank value is unset, as the engine's `indexer_bin` treats it (round 1).
+  const bin = env['WICKED_ESTATE_BIN']?.trim();
+  return bin === undefined || bin === '' ? 'wicked-estate' : bin;
 }
 
 /**

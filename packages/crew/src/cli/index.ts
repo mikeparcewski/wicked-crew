@@ -42,7 +42,7 @@ import { versionLines } from '../core/versions.js';
 import { DAEMON_PORT_ENV, DEFAULT_DAEMON_PORT, daemonPortSource, resolveDaemonPort } from './port.js';
 import { INTERACTIVE_DEFAULT_RANGE, INTERACTIVE_SPEC_ENV, resolveInteractiveSpec } from '../interactive/bridge-pool.js';
 import { defaultInteractiveRoot, legacyHomeDocsNotice, recorderBrowsersPath } from '../interactive/bridge-root.js';
-import { retiredEnvNotices } from '../core/retired-env.js';
+import { retiredEnvNotices, scrubRetiredEngineEnv } from '../core/retired-env.js';
 import {
   INSTALL_SERVICE_FLAG,
   UNINSTALL_SERVICE_FLAG,
@@ -366,6 +366,7 @@ async function bootstrap(opts: BootstrapOpts, bootStartedAt: number = performanc
   if (legacyDocs !== null) console.warn(`[crew] interactive: ${legacyDocs}`);
   // crew#2013: a retired variable the host still sets is named once, with what replaced it (it is not read).
   for (const note of retiredEnvNotices()) console.warn(`[crew] ${note}`);
+  scrubRetiredEngineEnv();
   const crewVersion = crewPackageVersion();
   applyEmitOrigin(emitOrigin({ version: crewVersion, pid: process.pid, coreDbPath: opts.dbPath }));
   const legacyOutbox = await probeLegacyOutbox(legacyHomeOutboxPath(), governanceStore.coreDbPath);

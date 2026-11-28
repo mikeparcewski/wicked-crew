@@ -3,11 +3,22 @@
 // told once at boot, by name, with what replaced it. This is a notice, not a fallback: the value is
 // never used. The engine runs in this process, so its retired names are listed here too.
 
+import { join } from 'node:path';
+import { defaultInteractiveRoot } from '../interactive/bridge-root.js';
+import { crewStateHome } from '../projects/state-home.js';
+
 interface Retired {
   name: string;
-  /** What to do instead, in the operator's words. */
-  instead: (value: string) => string;
+  /** What to do instead, in the operator's words; `home` is this daemon's state home. */
+  instead: (value: string, home: string) => string;
 }
+
+/** A store file that followed a variable and now lives only under the state home (round 1: say what
+ *  starts empty until the file is moved, and where to move it). */
+const moved = (name: string, what: string, file: string, empty: string): Retired => ({
+  name,
+  instead: (v, home) => `the ${what} file is ${join(home, file)} now; move ${v} there before the next start (until then ${empty})`,
+});
 
 const RETIRED: Retired[] = [
   {
@@ -22,23 +33,36 @@ const RETIRED: Retired[] = [
   },
   {
     name: 'WICKED_INTERACTIVE_ROOT',
-    instead: (v) =>
-      `bind each project's interactiveRoot (project settings) to ${v} to keep serving the documents there; ` +
-      'unbound projects use the default docs root under the state home',
+    instead: (v, home) =>
+      `Unfiled documents are read from ${defaultInteractiveRoot(home)} now, so move the documents in ${v} there; ` +
+      `a project keeps a root of its own by binding its interactiveRoot (project settings)`,
   },
-  { name: 'WICKED_CREW_INSIGHTS', instead: () => 'the insights file lives under the state home (follows --db)' },
-  { name: 'WICKED_CREW_SCHEDULES', instead: () => 'the schedules file lives under the state home (follows --db)' },
-  { name: 'WICKED_CREW_LEARN_SCHEDULES', instead: () => 'the learn schedules file lives under the state home (follows --db)' },
-  { name: 'WICKED_CREW_SKILL_USAGE', instead: () => 'the skill usage file lives under the state home (follows --db)' },
+  moved('WICKED_CREW_INSIGHTS', 'insights', 'daemon-insights.json', 'the insights start empty'),
+  moved('WICKED_CREW_SCHEDULES', 'schedules', 'daemon-schedules.json',
+    'your schedules are not loaded, and the two default schedules are created again, enabled'),
+  moved('WICKED_CREW_LEARN_SCHEDULES', 'learn schedules', 'learn-schedules.json', 'no learn schedule is loaded'),
+  moved('WICKED_CREW_SKILL_USAGE', 'skill usage', 'daemon-skill-usage.json', 'skill usage counts start from zero'),
 ];
 
+/** The retired names, for tests and the boot scrub. */
+export const RETIRED_ENV: readonly string[] = RETIRED.map((r) => r.name);
+
 /** One line per retired variable that `env` sets (non-blank), naming it and its replacement. */
-export function retiredEnvNotices(env: Record<string, string | undefined> = process.env): string[] {
+export function retiredEnvNotices(env: Record<string, string | undefined> = process.env, home?: string): string[] {
   const out: string[] = [];
   for (const r of RETIRED) {
     const v = env[r.name];
     if (v === undefined || v.trim() === '') continue;
-    out.push(`${r.name} is set but no longer read (crew#2013): ${r.instead(v.trim())}.`);
+    out.push(`${r.name} is set but no longer read (crew#2013): ${r.instead(v.trim(), home ?? crewStateHome())}.`);
   }
   return out;
+}
+
+/**
+ * Removes the engine's retired hatch from this process before the engine is built (round 1): an
+ * engine release older than wicked-core#2050 still reads `WICKED_CODEX_WORKTREE_OK`, and the notice
+ * says it is not read, so crew makes that true for whichever engine is installed.
+ */
+export function scrubRetiredEngineEnv(env: NodeJS.ProcessEnv = process.env): void {
+  delete env['WICKED_CODEX_WORKTREE_OK'];
 }

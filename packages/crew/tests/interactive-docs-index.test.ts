@@ -203,6 +203,16 @@ describe('GET /interactive/docs — daemon-wide, non-spawning', () => {
     }
   });
 
+  it('two projects bound to one root list its docs once (agy round 1: the dedup needs a shared root)', async () => {
+    settings.set('p2', { interactiveRoot: p1Root });
+    try {
+      const listing = await listInteractiveDocs({ adapter: { projectList } as unknown as CoreAdapter, settings, docRuns });
+      expect(listing.docs.filter((d) => d.name === 'brief')).toHaveLength(1);
+    } finally {
+      settings.set('p2', { interactiveRoot: null });
+    }
+  });
+
   it('an engine without the project bindings lists the default root alone', async () => {
     const listing = await listInteractiveDocs({
       adapter: {} as unknown as CoreAdapter, // no projectList
