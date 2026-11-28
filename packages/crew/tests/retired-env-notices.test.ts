@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { defaultInteractiveRoot } from '../src/interactive/bridge-root.js';
-import { RETIRED_ENV, retireEnv, scrubRetiredEngineEnv } from '../src/core/retired-env.js';
+import { RETIRED_ENV, RETIRED_ENV_DIR, retireEnv, scrubRetiredEngineEnv } from '../src/core/retired-env.js';
+import { surveyStateHome } from '../src/projects/state-home-preflight.js';
 import { ScheduleStore } from '../src/schedules/store.js';
 import { removeScratch } from './setup/scratch.js';
 
@@ -72,7 +73,10 @@ describe('retireEnv (crew#2013)', () => {
     s.update(s.list()[0]!.id, { enabled: false }, new Date('2026-11-01T00:00:00Z'));
     return readFileSync(path, 'utf8');
   };
-  const asides = (): string[] => readdirSync(HOME).filter((f) => f.startsWith('daemon-schedules.json.replaced-'));
+  const asides = (): string[] => {
+    const dir = join(HOME, RETIRED_ENV_DIR);
+    return existsSync(dir) ? readdirSync(dir).filter((f) => f.startsWith('daemon-schedules.json.replaced-')) : [];
+  };
 
   it('the file the variable named wins over a different one already under the state home, which is kept beside it', () => {
     const old = join(scratch, 'old', 'schedules.json');
@@ -85,7 +89,7 @@ describe('retireEnv (crew#2013)', () => {
     const [note] = retireEnv({ WICKED_CREW_SCHEDULES: old }, HOME);
     expect(readFileSync(dest, 'utf8')).toBe(live);
     expect(asides()).toHaveLength(1);
-    const aside = join(HOME, asides()[0]!);
+    const aside = join(HOME, RETIRED_ENV_DIR, asides()[0]!);
     expect(readFileSync(aside, 'utf8')).toBe(staleText); // nothing lost
     expect(note).toContain(`copied ${old} to ${dest}`);
     expect(note).toContain(`kept as ${aside}`);
@@ -117,6 +121,28 @@ describe('retireEnv (crew#2013)', () => {
     retireEnv({ WICKED_CREW_SCHEDULES: old }, HOME);
     expect(readFileSync(join(HOME, 'daemon-schedules.json'), 'utf8')).toBe(live);
     expect(asides()).toHaveLength(0);
+  });
+
+  // R-B delta: the state-home preflight refuses every launch over an unregistered top-level entry, and
+  // learn-schedules.json is registered by exact name, so its sidecars must not sit beside it.
+  it('leaves only registered entries in the state home, so the launch preflight still passes', () => {
+    mkdirSync(HOME, { recursive: true });
+    const env: Record<string, string> = {};
+    for (const [name, file] of [
+      ['WICKED_CREW_INSIGHTS', 'daemon-insights.json'],
+      ['WICKED_CREW_SCHEDULES', 'daemon-schedules.json'],
+      ['WICKED_CREW_LEARN_SCHEDULES', 'learn-schedules.json'],
+      ['WICKED_CREW_SKILL_USAGE', 'daemon-skill-usage.json'],
+    ] as const) {
+      const old = join(scratch, 'old', file);
+      mkdirSync(join(scratch, 'old'), { recursive: true });
+      writeFileSync(old, '{"live":true}');
+      writeFileSync(join(HOME, file), '{"stale":true}'); // a different file, so one is set aside too
+      env[name] = old;
+    }
+    expect(retireEnv(env, HOME)).toHaveLength(4);
+    expect(surveyStateHome(HOME)).toEqual([]); // crew's own preflight survey: nothing it would refuse over
+    expect(readdirSync(join(HOME, RETIRED_ENV_DIR))).toHaveLength(8); // a marker and a set-aside file each
   });
 
   it('the interactive notice names the default docs root', () => {
