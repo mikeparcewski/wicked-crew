@@ -76,7 +76,16 @@ describe('readReconnectNoise: the recorded frames (crew#2007)', () => {
     for (const d of [...FX.claude, ...FX.opencode, ...FX.pi]) expect(readReconnectNoise(d.text, undefined)).toBeNull();
   });
 
-  it('a close bracket counts as a reconnect tail only after an open reconnect line', () => {
+  it('resynchronises with no open text (a restart mid-reconnect): a tail followed by the opener is noise', () => {
+    const OPENER = 'Reconnecting... waiting for network (Connection failed: ';
+    expect(readReconnectNoise(bySeq(J8, 4981).text, undefined)).toEqual({ open: OPENER, line: OPENER });
+    expect(readReconnectNoise(bySeq(FX.codexChat, 11402).text, undefined)).toEqual({ open: 'Reconnecting... ', line: 'Reconnecting... ' });
+    // The restore frame is still output: a tail, copies of the line, then the answer.
+    expect(readReconnectNoise(bySeq(J8, 5026).text, undefined)).toBeNull();
+    expect(readReconnectNoise('done) and Reconnecting... waiting for network (Connection failed: ', undefined)).toBeNull();
+  });
+
+  it('a close bracket alone, or text that only looks like a reconnect line, is output', () => {
     expect(readReconnectNoise('done)', undefined)).toBeNull();
     expect(readReconnectNoise('error sending request)', undefined)).toBeNull();
     expect(readReconnectNoise('', undefined)).toBeNull();
@@ -195,6 +204,21 @@ describe('the stall watchdog keeps reconnect lines off its clock (crew#2007)', (
     feed(back);
     expect(wd.evidence(RUN)).toEqual({ at: back.ts, source: 'relay' });
     expect(wd.reconnecting(RUN)).toBeUndefined();
+  });
+
+  it('a daemon restarted mid-reconnect never saw the opener, and still reads stalled at 15 min', async () => {
+    const { wd, frames, feed, at } = build();
+    const first = bySeq(J8, 4981);
+    at(first.ts - 30_000);
+    await wd.sweep(); // the first observation starts the clock
+    const clock = wd.clockStart(RUN);
+    for (let ts = first.ts; ts <= first.ts + 16 * MIN; ts += 63_000) feed({ ...first, ts });
+    at(first.ts + 16 * MIN);
+    await wd.sweep();
+    expect(wd.clockStart(RUN)).toBe(clock);
+    expect(wd.evidence(RUN)).toBeUndefined();
+    expect(wd.reconnecting(RUN)?.line).toBe(LINE);
+    expect(frames.filter((f) => f.type === 'workerStalled')).toHaveLength(1);
   });
 
   it('a run that leaves executing drops its reconnect state', async () => {

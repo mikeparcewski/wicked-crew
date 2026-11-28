@@ -100,9 +100,9 @@ export function isHeartbeatFrame(event: { type?: unknown; state?: unknown; kind?
  * scaled away mid-turn (crew#2007; `tests/fixtures/reconnect-frames-2026-11-28.json`). Only
  * codex prints one: `Reconnecting... waiting for network (Connection failed: <why>)`, once a minute,
  * cut across `unitOutputDelta` frames at any point (`…(Connection failed: ` | `error sending
- * request)Reconnecting... ` | `waiting for network (…`). claude and pi stay silent (heartbeats only)
- * and opencode exits; neither prints text this has to know. A new CLI's wording is a new recorded
- * fixture first, then one entry here.
+ * request)Reconnecting... ` | `waiting for network (…`). claude stays silent (heartbeats only); opencode
+ * (after ~100 s) and pi (after ~30 s) print one error and exit, which fails the step: none of them loops on
+ * text. A new CLI's wording is a new recorded fixture first, then one entry here.
  */
 const RECONNECT_OPENERS: readonly string[] = ['Reconnecting... waiting for network (Connection failed: '];
 /** Bound on the open (unclosed) reconnect text carried from one frame to the next. */
@@ -124,9 +124,22 @@ export interface ReconnectRead {
  * is read as `open + text`: whitespace, complete reconnect lines, and at most one unclosed line at the end.
  * Anything else in it, even one character, makes it output (`null`), so a real frame is never swallowed and
  * a mixed frame counts as work. An unclosed end only counts once its opener has reached `Reconnecting...`.
+ *
+ * With no open text (a restart mid-reconnect, or a lost frame), the frame may still start with the tail of a
+ * line it never saw (`error sending request)`), but only when a reconnect opener follows it: the steady-state
+ * frame resynchronises on its own, while a lone `done)` stays output.
  */
 export function readReconnectNoise(text: string, open: string | undefined): ReconnectRead | null {
-  let rest = (open ?? '') + text;
+  const read = readReconnectText((open ?? '') + text);
+  if (read !== null || open !== undefined) return read;
+  const tail = /^[^\n()]*\)/.exec(text);
+  if (tail === null) return null;
+  const after = text.slice(tail[0].length);
+  return after.trimStart().startsWith('Reconnecting...') ? readReconnectText(after) : null;
+}
+
+function readReconnectText(text: string): ReconnectRead | null {
+  let rest = text;
   let line: string | undefined;
   for (;;) {
     const ws = /^\s+/.exec(rest);
