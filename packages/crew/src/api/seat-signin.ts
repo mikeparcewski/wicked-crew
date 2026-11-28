@@ -98,6 +98,14 @@ function credentialFilePresent(path: string): boolean {
 }
 
 /**
+ * The worker home base the engine resolves: `WICKED_WORKER_HOME` (`root`), else `~/.wicked-worker`
+ * (wicked-apps-core `worker_home_base_from`). Each seat's root is `<base>/<seat>`.
+ */
+export function engineWorkerHome(root: string | undefined, home: string = homedir()): string {
+  return root !== undefined && root !== '' ? root : join(home, '.wicked-worker');
+}
+
+/**
  * Cheap signed-in presence for one seat. `workerConfigRoot` is the settings-applied
  * `WICKED_WORKER_HOME` value when set (the roster route passes the live env, which is exactly
  * what the engine will read at the next spawn); omitted = the engine default `~/.wicked-worker`.
@@ -117,9 +125,7 @@ export function signedInHeuristic(
   const inherit = env['WICKED_WORKER_INHERIT_OPERATOR_CONFIG'] !== undefined;
   // The worker home base the engine resolves (`WICKED_WORKER_HOME`, else `~/.wicked-worker`);
   // each seat's root is `<base>/<seat>`.
-  const root = workerConfigRoot !== undefined && workerConfigRoot !== ''
-    ? workerConfigRoot
-    : join(home, '.wicked-worker');
+  const root = engineWorkerHome(workerConfigRoot, home);
 
   switch (seatKey) {
     case 'claude': {
