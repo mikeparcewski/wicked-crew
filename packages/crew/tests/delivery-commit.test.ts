@@ -512,3 +512,61 @@ describe('crew#2008 — the engine run log vetoes "nothing ran after Deliver" wh
     expect(exec).not.toHaveBeenCalled();
   });
 });
+
+describe('crew#2016 — a run continued while the delivered commit is read records no commit', () => {
+  /** A `unitDispatched` frame as the engine's run log records it (see the crew#2008 tests above for the writer). */
+  const dispatched = (ord: number, attempt: number, seq: number, session = 'run-a'): RecordedEvent =>
+    ({ type: 'unitDispatched', session, ord, attempt, ts: 1_764_000_000_000 + seq, seq }) as unknown as RecordedEvent;
+  /** A failed run whose phase after Deliver (ord 6) has not run: the deliver unit done, ord 6 still pending. */
+  function failedBeforeLater(): SessionView {
+    return {
+      session: { ...view('run-a', 'done', 'failed').session },
+      units: [
+        { id: 'run-a:u4', ord: 4, status: 'done', tool_cmd: [] },
+        { id: 'run-a:deliver', ord: 5, status: 'done', tool_cmd: [] },
+        { id: 'run-a:u6', ord: 6, status: 'pending', tool_cmd: [] },
+      ],
+    } as unknown as SessionView;
+  }
+
+  it('a resume that dispatches the phase after Deliver while git reads the branch: no commit', async () => {
+    // The log as the terminal frame left it, then the resume's dispatch of ord 6, which commits before git answers.
+    const log: RecordedEvent[] = [dispatched(4, 0, 10), dispatched(5, 0, 20)];
+    const eventsOf = vi.fn(async () => [...log]);
+    const exec: DeliveredCommitExec = vi.fn(async () => {
+      // POST /runs/:id/resume (or a gate approval, the boot resume, a reassign) landed during the git read…
+      if (log.length === 2) log.push(dispatched(6, 1, 30));
+      return { stdout: `${OTHER_SHA}\n`, stderr: '', code: 0 }; // …and the branch now holds the later phase's commit
+    });
+    expect(await deliveredCommitFor(failedBeforeLater(), async () => '/repo', exec, eventsOf)).toBeNull();
+    expect(exec).toHaveBeenCalled();
+    expect(eventsOf).toHaveBeenCalledTimes(2); // the decision, then the re-check after the SHA was read
+  });
+
+  it('any new dispatch of this run between the reads counts, Deliver\'s own included; another run\'s does not', async () => {
+    for (const [extra, want] of [
+      [dispatched(5, 1, 30), null], // Deliver re-dispatched: its push may move the branch too
+      [dispatched(3, 1, 30), null], // an earlier phase re-run
+      [dispatched(6, 0, 30, 'run-b'), SHA], // another run's frame
+    ] as const) {
+      const log: RecordedEvent[] = [dispatched(4, 0, 10), dispatched(5, 0, 20)];
+      const exec: DeliveredCommitExec = async () => {
+        if (log.length === 2) log.push(extra);
+        return { stdout: `${SHA}\n`, stderr: '', code: 0 };
+      };
+      expect(await deliveredCommitFor(failedBeforeLater(), async () => '/repo', exec, async () => [...log]), JSON.stringify(extra)).toBe(want);
+    }
+  });
+
+  it('a re-check that fails or finds no log records no commit; an unchanged log records the SHA', async () => {
+    const okExec: DeliveredCommitExec = async () => ({ stdout: `${SHA}\n`, stderr: '', code: 0 });
+    const first = [dispatched(4, 0, 10), dispatched(5, 0, 20)];
+    const secondThen = (second: () => Promise<RecordedEvent[] | null>) => {
+      let calls = 0;
+      return async () => (++calls === 1 ? first : second());
+    };
+    expect(await deliveredCommitFor(failedBeforeLater(), async () => '/repo', okExec, secondThen(async () => { throw new Error('log unreadable'); }))).toBeNull();
+    expect(await deliveredCommitFor(failedBeforeLater(), async () => '/repo', okExec, secondThen(async () => null))).toBeNull();
+    expect(await deliveredCommitFor(failedBeforeLater(), async () => '/repo', okExec, secondThen(async () => [...first]))).toBe(SHA);
+  });
+});
