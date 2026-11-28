@@ -11,7 +11,7 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Writable } from 'node:stream';
@@ -27,7 +27,8 @@ import { LOCAL_ACTOR } from '../src/api/auth.js';
 import { registerMcpRoutes } from '../src/api/mcp.js';
 import type { Actor, McpPreviewResponse, McpServer, McpServersResponse, McpServerTestResponse, McpTool } from '../src/core/types.js';
 import { deriveToolClass, parseMcpSubject } from '../src/mcp/classify.js';
-import { codexServerNames, discoverMcpServers } from '../src/mcp/discovery.js';
+import { codexServerNames, discoverMcpServers, opencodeServerNames } from '../src/mcp/discovery.js';
+import { engineWorkerHome } from '../src/api/seat-signin.js';
 import { probeMcpServer } from '../src/mcp/probe.js';
 import { McpRegistry, PREVIEW_TTL_MS } from '../src/mcp/registry.js';
 import { McpRegistryStore } from '../src/mcp/registry-store.js';
@@ -512,48 +513,144 @@ describe('classification and subjects', () => {
 });
 
 describe('discovery: names only', () => {
-  it('lists servers from operator and worker CLI homes, and nothing of their config', () => {
-    const home = join(base, 'home');
+  it('lists servers from the seats\' CLI roots in the worker home, and nothing of their config', () => {
     const worker = join(base, 'worker');
     const secret = 'wkd-config-token-123456';
     const put = (root: string, rel: string, text: string): void => {
       mkdirSync(dirname(join(root, rel)), { recursive: true });
       writeFileSync(join(root, rel), text);
     };
-    put(home, '.claude.json', JSON.stringify({ oauthAccount: { emailAddress: 'x' }, mcpServers: { github: { command: 'gh-mcp', env: { TOKEN: secret } } } }));
-    put(home, '.codex/config.toml', `[mcp_servers.jira]\ncommand = "jira"\nenv = { TOKEN = "${secret}" }\n[mcp_servers.jira.tools.x]\napproval_mode = "prompt"\n[mcp_servers."quoted.one"]\nurl = "https://x"\n`);
-    put(home, '.config/opencode/opencode.json', JSON.stringify({ mcp: { sentry: { url: `https://x?token=${secret}` } } }));
+    put(worker, 'claude/.claude.json', JSON.stringify({ oauthAccount: { emailAddress: 'x' }, mcpServers: { github: { command: 'gh-mcp', env: { TOKEN: secret } } } }));
+    put(worker, 'codex/config.toml', `[mcp_servers.jira]\ncommand = "jira"\nenv = { TOKEN = "${secret}" }\n[mcp_servers.jira.tools.x]\napproval_mode = "prompt"\n[mcp_servers."quoted.one"]\nurl = "https://x"\n`);
+    put(worker, 'opencode/config/opencode/opencode.json', JSON.stringify({ mcp: { sentry: { url: `https://x?token=${secret}` } } }));
     put(worker, 'copilot/mcp-config.json', JSON.stringify({ mcpServers: { stray: { command: 'x' } } }));
-    put(worker, 'claude/.claude.json', '{broken');
+    put(worker, 'claude-3/.claude.json', '{broken');
     // An instance seat's root (core#591), and a directory that only looks like one.
     put(worker, 'claude-2/.claude.json', JSON.stringify({ mcpServers: { second: { command: 'x' } } }));
     put(worker, 'claude-2.bak/.claude.json', JSON.stringify({ mcpServers: { debris: { command: 'x' } } }));
 
-    const found = discoverMcpServers({ home, workerHome: worker }, new Set(['jira']));
+    const found = discoverMcpServers({ workerHome: worker }, new Set(['jira']));
     expect(found).toEqual([
-      { name: 'github', cli: 'claude', origin: 'operator', source: '~/.claude.json', managed: false },
+      { name: 'github', cli: 'claude', origin: 'worker', source: '<worker home>/claude/.claude.json', managed: false },
       { name: 'second', cli: 'claude', origin: 'worker', source: '<worker home>/claude-2/.claude.json', managed: false },
-      { name: 'jira', cli: 'codex', origin: 'operator', source: '~/.codex/config.toml', managed: true },
-      { name: 'quoted.one', cli: 'codex', origin: 'operator', source: '~/.codex/config.toml', managed: false },
+      { name: 'jira', cli: 'codex', origin: 'worker', source: '<worker home>/codex/config.toml', managed: true },
+      { name: 'quoted.one', cli: 'codex', origin: 'worker', source: '<worker home>/codex/config.toml', managed: false },
       { name: 'stray', cli: 'copilot', origin: 'worker', source: '<worker home>/copilot/mcp-config.json', managed: false },
-      { name: 'sentry', cli: 'opencode', origin: 'operator', source: '~/.config/opencode/opencode.json', managed: false },
+      { name: 'sentry', cli: 'opencode', origin: 'worker', source: '<worker home>/opencode/config/opencode/opencode.json', managed: false },
     ]);
+    expect(discoverMcpServers({ workerHome: null }, new Set())).toEqual([]);
     expect(JSON.stringify(found)).not.toContain(secret);
     expect(codexServerNames('')).toEqual([]);
     // A torn table header names nothing.
     expect(codexServerNames(`[mcp_servers.${secret}\ncommand = "x"\n`)).toEqual([]);
   });
 
+  it('crew#2009: lists only what seats load: nothing from the daemon user\'s home, and opencode 2.x names its servers', () => {
+    const home = join(base, 'home-2009');
+    const worker = join(base, 'worker-2009');
+    const put = (root: string, rel: string, value: unknown): void => {
+      mkdirSync(dirname(join(root, rel)), { recursive: true });
+      writeFileSync(join(root, rel), typeof value === 'string' ? value : JSON.stringify(value));
+    };
+    // The daemon user's own CLI configs: seats never load these (each seat has its own config root).
+    put(home, '.claude.json', { mcpServers: { 'ops-claude': { command: 'x' } } });
+    put(home, '.codex/config.toml', '[mcp_servers.ops-codex]\ncommand = "x"\n');
+    put(home, '.config/opencode/opencode.json', { mcp: { 'ops-opencode': { type: 'local', command: ['x'] } } });
+    // opencode 2.x, as wicked-installer writes it (src/install-opencode.ts: `mcp.servers.<name>`).
+    put(worker, 'opencode/config/opencode/opencode.json', { mcp: { servers: { 'wicked-estate': { type: 'local', command: ['x'] } } } });
+    // opencode 1.x flat form, including a server that is itself named `servers`.
+    put(worker, 'opencode-2/config/opencode/opencode.json', { mcp: { flat: { type: 'remote', url: 'https://x' }, servers: { type: 'local', command: ['x'] } } });
+    // A 2.x wrapper that is not an object names nothing.
+    put(worker, 'opencode-3/config/opencode/opencode.json', { mcp: { servers: 'x' } });
+
+    const roots = { workerHome: worker };
+    const savedHome = process.env['HOME'];
+    process.env['HOME'] = home;
+    let found;
+    try {
+      found = discoverMcpServers(roots, new Set());
+    } finally {
+      if (savedHome === undefined) delete process.env['HOME'];
+      else process.env['HOME'] = savedHome;
+    }
+    expect(found).toEqual([
+      { name: 'wicked-estate', cli: 'opencode', origin: 'worker', source: '<worker home>/opencode/config/opencode/opencode.json', managed: false },
+      { name: 'flat', cli: 'opencode', origin: 'worker', source: '<worker home>/opencode-2/config/opencode/opencode.json', managed: false },
+      { name: 'servers', cli: 'opencode', origin: 'worker', source: '<worker home>/opencode-2/config/opencode/opencode.json', managed: false },
+    ]);
+  });
+
+  it('crew#2009 round 1: seat roots follow core\'s naming, a symlinked root is skipped, the default worker home is the engine\'s', () => {
+    const worker = join(base, 'worker-2009-r1');
+    const outside = join(base, 'outside-2009-r1');
+    const put = (root: string, rel: string, value: unknown): void => {
+      mkdirSync(dirname(join(root, rel)), { recursive: true });
+      writeFileSync(join(root, rel), JSON.stringify(value));
+    };
+    // An alias seat's instance root (core instance_root_base: `my-claude#2` running claude -> `claude-my-claude-2`).
+    put(worker, 'claude-my-claude-2/.claude.json', { mcpServers: { aliased: { command: 'x' } } });
+    // core refuses an uppercase instance suffix, so no seat loads this root.
+    put(worker, 'claude-A/.claude.json', { mcpServers: { upper: { command: 'x' } } });
+    // A symlinked seat root: core refuses it (refuse_symlinked_home), so what it points at is never loaded.
+    put(outside, '.claude.json', { mcpServers: { linked: { command: 'x' } } });
+    symlinkSync(outside, join(worker, 'claude-9'));
+    expect(discoverMcpServers({ workerHome: worker }, new Set()).map((d) => `${d.name}@${d.source}`)).toEqual([
+      'aliased@<worker home>/claude-my-claude-2/.claude.json',
+    ]);
+
+    // opencode 2.x: a server named like a config key stays one name in the wrapper.
+    expect(opencodeServerNames(JSON.stringify({ mcp: { servers: { command: { type: 'local', command: ['x'] }, estate: { type: 'local', command: ['y'] } } } })))
+      .toEqual(['command', 'estate']);
+    expect(opencodeServerNames(JSON.stringify({ mcp: { servers: {} } }))).toEqual([]);
+
+    // The worker home the engine resolves when none is configured.
+    expect(engineWorkerHome(undefined, '/h')).toBe(join('/h', '.wicked-worker'));
+    expect(engineWorkerHome('', '/h')).toBe(join('/h', '.wicked-worker'));
+    expect(engineWorkerHome('/w', '/h')).toBe('/w');
+  });
+
+  it('crew#2009: reads the file opencode 2.0.25 `mcp add --global` writes, byte for byte', () => {
+    // The writer's own output, not a hand-made shape: opencode 2.0.25 `mcp add --global tiny-math -- node
+    // <path>` then `mcp add --global remote-one --url <url>`, run with XDG_CONFIG_HOME at a throwaway seat
+    // root's `config` (2026-11-28). It wrote `<seat root>/config/opencode/opencode.json` exactly as below.
+    const written = [
+      '{',
+      '  "mcp": {',
+      '    "servers": {',
+      '      "tiny-math": {',
+      '        "type": "local",',
+      '        "command": [',
+      '          "node",',
+      '          "/nonexistent/server.mjs"',
+      '        ]',
+      '      },',
+      '      "remote-one": {',
+      '        "type": "remote",',
+      '        "url": "https://example.invalid/mcp"',
+      '      }',
+      '    }',
+      '  }',
+      '}',
+    ].join('\n');
+    const worker = join(base, 'worker-2009-oc');
+    mkdirSync(join(worker, 'opencode', 'config', 'opencode'), { recursive: true });
+    writeFileSync(join(worker, 'opencode', 'config', 'opencode', 'opencode.json'), written);
+    expect(discoverMcpServers({ workerHome: worker }, new Set(['tiny-math'])).map((d) => [d.name, d.source, d.managed])).toEqual([
+      ['tiny-math', '<worker home>/opencode/config/opencode/opencode.json', true],
+      ['remote-one', '<worker home>/opencode/config/opencode/opencode.json', false],
+    ]);
+  });
+
   it('the registry listing carries discovery through, names only', async () => {
-    const home = join(base, 'home');
+    const worker = join(base, 'worker-listing');
     const secret = 'wkd-config-token-654321';
-    mkdirSync(home, { recursive: true });
-    writeFileSync(join(home, '.claude.json'), JSON.stringify({ mcpServers: { github: { command: 'gh-mcp', args: ['--token', secret] } } }));
+    mkdirSync(join(worker, 'claude'), { recursive: true });
+    writeFileSync(join(worker, 'claude', '.claude.json'), JSON.stringify({ mcpServers: { github: { command: 'gh-mcp', args: ['--token', secret] } } }));
     const listing = new McpRegistry({
       store: new McpRegistryStore(join(base, 'state', 'mcp')),
       secrets,
       probe: probeMcpServer,
-      discover: (managed) => discoverMcpServers({ home, workerHome: null }, managed),
+      discover: (managed) => discoverMcpServers({ workerHome: worker }, managed),
     });
     const listed = await listing.list();
     expect(listed.discovered.map((d) => d.name)).toEqual(['github']);
