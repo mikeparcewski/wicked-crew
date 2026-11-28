@@ -7727,7 +7727,7 @@ export interface StartOnLoginStatus {
 }
 
 /** Daemon-persisted system settings (~/.config/wicked-core/settings.json). */
-/** (crew#2011, api-types 0.237.0) One operator-declared forge host (`SystemSettings.forgeHosts`): a lowercase host
+/** (crew#2011, api-types next) One operator-declared forge host (`SystemSettings.forgeHosts`): a lowercase host
  *  name as the origin URL's host reads (no scheme, port, path or userinfo), and the provider it is. */
 export interface ForgeHost {
   host: string;
@@ -7890,7 +7890,7 @@ export interface SystemSettings {
    */
   deliverIdentityByRepo?: Record<string, string>;
   /**
-   * (crew#2011, api-types 0.237.0) FORGE HOSTS THE OPERATOR DECLARES: a self-hosted forge is never guessed from a
+   * (crew#2011, api-types next) FORGE HOSTS THE OPERATOR DECLARES: a self-hosted forge is never guessed from a
    * URL's shape. A repository whose origin is on a declared host delivers through that kind's adapter: for `github`
    * (a GitHub Enterprise Server), the deliver gate's credential preflight asks gh about that host, the card names the
    * repository there, the pull request opens on it with gh's sign-in for it, and gh failing to resolve it is a refusal,

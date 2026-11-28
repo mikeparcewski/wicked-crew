@@ -814,6 +814,51 @@ export const SCRIPT_GIT_ENV_LINES: readonly string[] = [
 export const REBASING_LINE =
     '_rebasing() { [ -d "$(git rev-parse --git-path rebase-merge 2>/dev/null)" ] || [ -d "$(git rev-parse --git-path rebase-apply 2>/dev/null)" ]; }';
 
+/**
+ * (crew#2011) The deliver script's preflight on a host the operator declared a GitHub host (`forgeHosts`): only gh's own
+ * sign-in for that host is the credential. An exported `GH_ENTERPRISE_TOKEN` / `GITHUB_ENTERPRISE_TOKEN` is unset first,
+ * so no git hook, filter or npm script the phase runs can read it and no gh call (the checks helper's included, which
+ * follows links a check reported) can send it to another host: gh's keyring login is scoped to the host it was made
+ * for. The refusal names the host on its machine line (`CREDENTIALS-MISSING github <host>`), so the run record says
+ * what to set for THAT host. Every gh call after it is pinned to the consented repository (`GH_REPO`, which gh reads as
+ * it reads `--repo`), and every `gh api` call to that host (`GH_HOST`), whatever either the daemon inherited. `[]` for every
+ * other delivery.
+ */
+export function declaredGithubPreflightLines(fHost: string): string[] {
+  if (fHost === '') return [];
+  return [
+    'unset GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN',
+    '[ -n "$FREPO" ] || { echo "deliver: origin on $FHOST (declared a GitHub host in forgeHosts) names no owner/repository there; nothing was staged, committed or pushed. Point origin at <owner>/<repo> on $FHOST, then approve to retry the deliver phase"; exit 1; }',
+    `command -v gh >/dev/null 2>&1 || _credmissing "github $FHOST" "GitHub credentials not configured: gh is not installed, so no pull request can be opened on $FHOST (declared a GitHub host in forgeHosts). Install gh and run gh auth login --hostname $FHOST on this machine."`,
+    `gh auth status --hostname "$FHOST" >/dev/null 2>&1 || _credmissing "github $FHOST" "GitHub credentials not configured: gh is not signed in to $FHOST (declared a GitHub host in forgeHosts). Run gh auth login --hostname $FHOST on this machine."`,
+    'export GH_REPO="$FHOST/$FREPO" GH_HOST="$FHOST"',
+  ];
+}
+
+/**
+ * (crew#2011) The origin drift check for a declared GitHub host, before anything is fetched, staged or pushed: EVERY push
+ * URL of origin must be on exactly that host (userinfo and port stripped, lowercased) and name exactly the consented
+ * repository, as the github.com check (crew#736) reads github.com ones. The URLs are never printed.
+ */
+export function declaredGithubDriftLines(fHost: string): string[] {
+  if (fHost === '') return [];
+  return [
+    "FL=$(printf '%s' \"$FREPO\" | tr 'A-Z' 'a-z'); FDRIFT=''; FANY=''",
+    'while IFS= read -r OU; do',
+    '  [ -n "$OU" ] || continue; FANY=1',
+    '  case "$OU" in',
+    '    *://*) OH=${OU#*://}; OH=${OH%%/*}; OH=${OH##*@}; OH=${OH%%:*}; OP=${OU#*://*/};;',
+    '    *) OH=${OU%%:*}; OH=${OH##*@}; OP=${OU#*:};;',
+    '  esac',
+    "  OH=$(printf '%s' \"$OH\" | tr 'A-Z' 'a-z'); OP=$(printf '%s' \"$OP\" | tr 'A-Z' 'a-z'); OP=${OP#/}; OP=${OP%/}; OP=${OP%.git}",
+    '  [ "$OH" = "$FHOST" ] && [ "$OP" = "$FL" ] || FDRIFT=1',
+    'done <<FHOST_URLS',
+    '$(git remote get-url --push --all origin 2>/dev/null || true)',
+    'FHOST_URLS',
+    'if [ -n "$FDRIFT" ] || [ -z "$FANY" ]; then echo "deliver: origin no longer points at $FREPO on $FHOST (or also pushes elsewhere), the repository this delivery was approved for — nothing was staged, committed or pushed. Point origin back at $FREPO on $FHOST alone, or reject and relaunch against the new remote"; exit 1; fi',
+  ];
+}
+
 /** The shared additive CHANGELOG-only rebase resolver loop (needs `_rebasing`, `$F`-style staged stages). */
 export const CHANGELOG_REBASE_LINES: readonly string[] = [
     '  while _rebasing; do',
@@ -1083,8 +1128,8 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     `ADOPROTO=${shellSingleQuote(ado === null ? '' : new URL(ado.gitUrl).protocol.replace(':', ''))}`,
     "ADOHDR=''",
     `ADOWI='${adoWorkItems}'`,
-    `FHOST='${fHost}'`,
-    `FREPO='${fRepo}'`,
+    // (crew#2011) Only a delivery to a declared host carries these lines; every other script is byte-for-byte as before.
+    ...(fHost === '' ? [] : [`FHOST='${fHost}'`, `FREPO='${fRepo}'`]),
     // (crew#940) THE PINNED GITHUB TOKEN lives in an UNEXPORTED shell variable and reaches each gh
     // and git network call one command at a time (`GH_TOKEN=… gh`, a one-command credential
     // helper for git) — never argv, disk or the log, and no child that does not talk to GitHub
@@ -1156,25 +1201,19 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // An origin the composer could not read (GHREPO empty) that IS a github.com remote cannot be
     // pinned: refuse rather than push under whatever credential git holds. The glob is loose on
     // purpose — a look-alike host only refuses, it never pins.
-    '  case "$(git remote get-url --push --all origin 2>/dev/null | tr \'A-Z\' \'a-z\' || true)" in *github.com[:/]*) echo "deliver: origin is a github.com remote, but this delivery was composed without reading it, so the push identity $GH_ACCOUNT cannot be pinned; nothing was staged, committed or pushed. Approve to retry once the origin can be read, or reject and relaunch"; exit 1;; esac',
+    // (crew#2011) Not on a declared host: its own drift check pins origin to that host (a `corp-github.com` host would
+    // match this loose glob and refuse a delivery the identity never applied to).
+    ...(fHost === '' ? ['  case "$(git remote get-url --push --all origin 2>/dev/null | tr \'A-Z\' \'a-z\' || true)" in *github.com[:/]*) echo "deliver: origin is a github.com remote, but this delivery was composed without reading it, so the push identity $GH_ACCOUNT cannot be pinned; nothing was staged, committed or pushed. Approve to retry once the origin can be read, or reject and relaunch"; exit 1;; esac'] : []),
     '  echo "deliver: the push identity $GH_ACCOUNT applies to github.com origins only; this origin is not one, so gh and git use their own credentials"',
     'fi',
-    // (crew#2011) A DECLARED GitHub host: its own credential preflight, the same refusal shape as github.com's.
-    'if [ -n "$FHOST" ]; then',
-    '  [ -n "$FREPO" ] || { echo "deliver: origin on $FHOST (declared a GitHub host in forgeHosts) names no owner/repository there; nothing was staged, committed or pushed. Point origin at <owner>/<repo> on $FHOST, then approve to retry the deliver phase"; exit 1; }',
-    `  command -v gh >/dev/null 2>&1 || _credmissing github "GitHub credentials not configured: gh is not installed, so no pull request can be opened on $FHOST (declared a GitHub host in forgeHosts). Install gh and run gh auth login --hostname $FHOST, or export GH_ENTERPRISE_TOKEN in the daemon's environment."`,
-    `  gh auth status --hostname "$FHOST" >/dev/null 2>&1 || _credmissing github "GitHub credentials not configured: gh is not signed in to $FHOST (declared a GitHub host in forgeHosts) and no GH_ENTERPRISE_TOKEN is exported. Run gh auth login --hostname $FHOST on this machine, or export GH_ENTERPRISE_TOKEN in the daemon's environment."`,
-    // Every gh call from here on (pr create, the revision's pr view and pr comment) acts on the consented repository
-    // on that host, whatever GH_REPO the daemon inherited: gh reads `[HOST/]OWNER/REPO` from GH_REPO as it would --repo.
-    '  export GH_REPO="$FHOST/$FREPO"',
-    'fi',
+    ...declaredGithubPreflightLines(fHost),
     // WHO PUSHES, said once. A keyring pin IS its account (the token was read for that login), so
     // there is nothing to compare. An exported GH_TOKEN is the one credential that can belong to
     // someone other than the configured identity: that mismatch is still refused.
     'if [ "$GHPIN" = keyring ]; then L="$GH_ACCOUNT"; echo "deliver: pushing as $GH_ACCOUNT with its own gh token, pinned for this phase (gh\'s active account is not used)"',
     'else',
     // (crew#2011) On a declared GitHub host, gh's login for THAT host is the one the pull request opens as.
-    '  L=$(if [ -n "$FHOST" ]; then gh api --hostname "$FHOST" user -q .login; else _gh api user -q .login; fi 2>/dev/null || true)',
+    fHost === '' ? '  L=$(_gh api user -q .login 2>/dev/null || true)' : '  L=$(gh api --hostname "$FHOST" user -q .login 2>/dev/null || true)',
     '  if [ "$GHPIN" = exported ] && [ -n "${GH_ACCOUNT:-}" ]; then',
     '    [ "$L" = "$GH_ACCOUNT" ] || { echo "deliver: identity mismatch — the push identity is $GH_ACCOUNT but the exported GH_TOKEN authenticates as ${L:-unreadable}; nothing was staged, committed or pushed. Export $GH_ACCOUNT\'s token as GH_TOKEN in the daemon environment (or unset GH_TOKEN so the phase reads $GH_ACCOUNT\'s own gh token), then approve to retry the deliver phase"; exit 1; }',
     '    echo "deliver: pushing as $L (pinned by GH_TOKEN)"',
@@ -1261,9 +1300,8 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // EVERY push URL is checked (`--all`): `git push origin` pushes to each `remote.origin.pushurl`,
     // so a second one would receive the branch unnamed (Copilot on crew#736). The host must be
     // github.com or ssh.github.com — the same two `githubRepoOf` names a repository for.
-    // (crew#2011) A declared GitHub host is checked the same way: the host must be exactly FHOST, the path FREPO.
-    'if [ -n "$GHREPO" ] || [ -n "$FHOST" ]; then',
-    "  GL=$(printf '%s' \"${GHREPO:-$FREPO}\" | tr 'A-Z' 'a-z'); ODRIFT=''; OANY=''; GWHERE=\"$GHREPO\"; [ -z \"$FHOST\" ] || GWHERE=\"$FREPO on $FHOST\"",
+    'if [ -n "$GHREPO" ]; then',
+    "  GL=$(printf '%s' \"$GHREPO\" | tr 'A-Z' 'a-z'); ODRIFT=''; OANY=''",
     '  while IFS= read -r OU; do',
     '    [ -n "$OU" ] || continue; OANY=1',
     '    case "$OU" in',
@@ -1274,12 +1312,13 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // for `--repo` (codex review, MEDIUM). An absolute scp path (`git@github.com:/o/r`) is the same
     // repository: the leading `/` goes.
     "    OH=$(printf '%s' \"$OH\" | tr 'A-Z' 'a-z'); OP=$(printf '%s' \"$OP\" | tr 'A-Z' 'a-z'); OP=${OP#/}; OP=${OP%/}; OP=${OP%.git}",
-    '    case "$OH" in github.com|ssh.github.com) [ -z "$FHOST" ] && [ "$OP" = "$GL" ] || ODRIFT=1;; *) if [ -n "$FHOST" ] && [ "$OH" = "$FHOST" ]; then [ "$OP" = "$GL" ] || ODRIFT=1; else ODRIFT=1; fi;; esac',
+    '    case "$OH" in github.com|ssh.github.com) [ "$OP" = "$GL" ] || ODRIFT=1;; *) ODRIFT=1;; esac',
     '  done <<GHREPO_URLS',
     '$(git remote get-url --push --all origin 2>/dev/null || true)',
     'GHREPO_URLS',
-    '  if [ -n "$ODRIFT" ] || [ -z "$OANY" ]; then echo "deliver: origin no longer points at $GWHERE (or also pushes elsewhere), the repository this delivery was approved for — nothing was staged, committed or pushed. Point origin back at $GWHERE alone, or reject and relaunch against the new remote"; exit 1; fi',
+    '  if [ -n "$ODRIFT" ] || [ -z "$OANY" ]; then echo "deliver: origin no longer points at $GHREPO (or also pushes elsewhere), the repository this delivery was approved for — nothing was staged, committed or pushed. Point origin back at $GHREPO alone, or reject and relaunch against the new remote"; exit 1; fi',
     'fi',
+    ...declaredGithubDriftLines(fHost),
     // (a) The run branch: wicked/<worktree-basename> (the engine names run worktrees by run id),
     // falling back to the currently checked-out branch when that ref does not exist.
     'R=$(basename "$PWD")',
@@ -1824,7 +1863,7 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     '    case "$OUT" in',
     '      *"git remotes configured for this repository"*"known GitHub host"*)',
     // (crew#2011) Never on a host the operator declared a GitHub host: that is a gh that cannot reach it, not push-only.
-    '        if [ -n "$FHOST" ]; then echo "deliver: gh does not resolve $FHOST, declared a GitHub host in forgeHosts, so no pull request was opened for $B (the branch is pushed). Sign gh in to it (gh auth login --hostname $FHOST), then approve to retry the deliver phase"; exit 1; fi',
+    ...(fHost === '' ? [] : ['        echo "deliver: gh does not resolve $FHOST, declared a GitHub host in forgeHosts, so no pull request was opened for $B (the branch is pushed). Sign gh in to it (gh auth login --hostname $FHOST), then approve to retry the deliver phase"; exit 1']),
     '        P=$(git rev-list --count "$D..origin/$B")',
     '        [ "$P" -ge 1 ] || { echo "deliver: $B is not ahead of $D on the remote after the push — refusing to report a delivery with no commits"; exit 1; }',
     // The PUSH url, with any `user[:password]@` userinfo stripped before it reaches the transcript

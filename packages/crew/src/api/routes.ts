@@ -292,7 +292,7 @@ import {
   unverifiedTreesFrom,
   type PullRequestResolution,
 } from '../core/deliver.js';
-import { credentialsMissingIn, deliverCredentialsProbe, missingCredentials } from '../core/deliver-credentials.js';
+import { deliverCredentialsProbe, missingCredentialsIn } from '../core/deliver-credentials.js';
 import { forgeHostsFrom, type ForgeHost } from '../core/providers.js';
 import { codebaseArchiveUrl, type CodebaseArchive, type CodebaseArchiveStore } from './codebase-archive.js';
 import { projectRepoCandidates, type DocGroundingStore } from '../interactive/doc-grounding.js';
@@ -2575,8 +2575,9 @@ export function registerRoutes(
     const archive = runtime.codebaseArchives?.get(view.session.id);
     if (archive !== undefined) view.session.codebase_archive = archive;
     const deliverUnit = deliverUnitOf(view);
-    const credMissing = deliverUnit !== null && deliverUnit.status !== 'done' ? credentialsMissingIn(deliverUnit.denial_reason ?? '') : null;
-    if (credMissing !== null) view.session.deliver_credentials = missingCredentials(credMissing);
+    // (crew#2011) A declared GitHub host's refusal names its host, and the reading says what to set for THAT host.
+    const credMissing = deliverUnit !== null && deliverUnit.status !== 'done' ? missingCredentialsIn(deliverUnit.denial_reason ?? '') : null;
+    if (credMissing !== null) view.session.deliver_credentials = credMissing;
     // crew#641/#642 (item 5): chat promotion provenance — ABSENT when not a chat-promoted run.
     const chatSeatCount = runTimingIndex.chatSeatCountFor(view.session.id);
     if (chatSeatCount !== undefined) view.session.chat_seat_count = chatSeatCount;

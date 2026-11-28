@@ -13,18 +13,18 @@ process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 import { execFile, execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { DELIVER_PUSHED_NO_PR_MARKER, deliverGateInstructions, deliverPrScript, deliverTargetView, resolvePullRequest, type DeliverScriptOptions, type GhExec } from '../src/core/deliver.js';
-import { credentialsMissingIn, deliverCredentialsProbe } from '../src/core/deliver-credentials.js';
+import { credentialsMissingIn, deliverCredentialsProbe, missingCredentialsIn } from '../src/core/deliver-credentials.js';
 import { codeHalfOf, declarableKinds, forgeHostsFrom, PROVIDERS, type ForgeHost } from '../src/core/providers.js';
 import { deliverAdapterFor } from '../src/core/deliver-adapters.js';
 import { trustedOutcomeIn } from '../src/core/deliver-triage.js';
 import { registerRoutes } from '../src/api/routes.js';
 import { GateCache } from '../src/api/gate-cache.js';
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
-import type { CoreAdapter } from '../src/core/adapter.js';
+import { CoreAdapter, settingsFilePath } from '../src/core/adapter.js';
 import type { SystemSettings } from '../src/core/types.js';
 
 const RUN_ID = '2011c1de-0000-4000-8000-00000000c0de';
@@ -100,10 +100,11 @@ describe('crew#2011 C1 a declared host routes to its adapter: preflight, card, r
     expect(cred!.message).toContain(GHES);
     expect(asked).toEqual([GHES]);
     const missing = await deliverCredentialsProbe(ORIGIN, {}, async () => [], null, DECLARED);
-    expect(missing).toMatchObject({ provider: 'github', status: 'missing', missing: [`gh auth login --hostname ${GHES}`, 'GH_ENTERPRISE_TOKEN'] });
-    // GH_TOKEN is github.com's; GH_ENTERPRISE_TOKEN is the declared host's.
+    expect(missing).toMatchObject({ provider: 'github', status: 'missing', missing: [`gh auth login --hostname ${GHES}`] });
+    // GH_TOKEN is github.com's, and an exported GH_ENTERPRISE_TOKEN is not used (the script unsets it): only gh's own
+    // sign-in for the host counts.
     expect((await deliverCredentialsProbe(ORIGIN, { GH_TOKEN: 'x' }, async () => [], null, DECLARED))!.status).toBe('missing');
-    expect((await deliverCredentialsProbe(ORIGIN, { GH_ENTERPRISE_TOKEN: 'x' }, async () => [], null, DECLARED))!.status).toBe('configured');
+    expect((await deliverCredentialsProbe(ORIGIN, { GH_ENTERPRISE_TOKEN: 'x' }, async () => [], null, DECLARED))!.status).toBe('missing');
     // Undeclared: no code half, no preflight (today's behaviour).
     expect(await deliverCredentialsProbe(ORIGIN, {}, probe, null)).toBeNull();
     expect(deliverAdapterFor(ORIGIN, DECLARED)?.adapter.id).toBe('github');
@@ -196,14 +197,15 @@ function stubGh(fx: Fx): void {
     join(fx.bin, 'gh'),
     [
       '#!/bin/sh',
-      'printf "%s\\n" "$*${GH_REPO:+ [GH_REPO=$GH_REPO]}" >> "$GH_STUB_RECORD"',
+      'printf "%s\\n" "$*${GH_REPO:+ [GH_REPO=$GH_REPO]}${GH_ENTERPRISE_TOKEN:+ [GH_ENTERPRISE_TOKEN]}${GITHUB_ENTERPRISE_TOKEN:+ [GITHUB_ENTERPRISE_TOKEN]}" >> "$GH_STUB_RECORD"',
       'case "$1 $2" in',
       '  "auth status") if [ -n "${GH_STUB_SIGNED_OUT:-}" ]; then echo "You are not logged into any GitHub hosts." >&2; exit 1; fi; echo "  Logged in to ghe.example.test account tester";;',
       '  "api user") echo tester;;',
       `  "api --hostname") [ "$3" = ${GHES} ] && [ "$4" = user ] && echo tester || exit 2;;`,
       `  "pr create") if [ -n "\${GH_STUB_UNKNOWN_HOST:-}" ]; then echo "none of the git remotes configured for this repository point to a known GitHub host. To tell gh about a new GitHub host, please use \\\`gh auth login\\\`" >&2; exit 1; fi; echo "https://${GHES}/o/r/pull/9";;`,
       '  "pr checks") echo "[]";;',
-      '  "pr view") echo main;;',
+      '  "pr view") case "$*" in *"--json state"*) echo OPEN;; *) echo main;; esac;;',
+      '  "pr comment") echo commented;;',
       '  "api repos/o/r/rules/branches/main") echo "[]";;',
       '  "api repos/o/r/branches/main") echo "{}";;',
       '  *) echo "gh: unexpected $*" >&2; exit 2;;',
@@ -244,6 +246,14 @@ async function runDeliver(fx: Fx, script: DeliverScriptOptions, env: Record<stri
 
 const remoteHasRunBranch = (fx: Fx): boolean => git(fx.bare, 'for-each-ref', '--format=%(refname:short)', 'refs/heads').split('\n').includes(`wicked/${RUN_ID}`);
 
+/** Nothing was staged or committed: the index matches HEAD, HEAD is still main's commit, and the work is untracked. */
+function expectNothingStaged(fx: Fx): void {
+  expect(git(fx.workdir, 'diff', '--cached', '--name-only')).toBe('');
+  expect(git(fx.workdir, 'rev-parse', 'HEAD')).toBe(git(fx.bare, 'rev-parse', 'main'));
+  expect(git(fx.workdir, 'status', '--porcelain', '--untracked-files=all')).toContain('?? src/feature.ts');
+  expect(remoteHasRunBranch(fx)).toBe(false);
+}
+
 describe('crew#2011 C1 the deliver script on a declared host, driven for real', () => {
   it('DELIVERED: preflights gh on the declared host, pushes, and opens the pull request pinned to the repository there', async () => {
     const fx = fixture();
@@ -258,15 +268,30 @@ describe('crew#2011 C1 the deliver script on a declared host, driven for real', 
     expect(r.output.trimEnd().split('\n').filter((l) => !l.startsWith('deliver: OUTCOME')).pop()).toBe(`https://${GHES}/o/r/pull/9`);
   });
 
-  it('gh signed out of the declared host: credentials-missing, refused before anything is staged', async () => {
+  it('an exported enterprise token reaches no gh call and no git hook: only gh\'s own sign-in for the host is used', async () => {
+    const fx = fixture();
+    stubGh(fx);
+    const hookLog = join(fx.root, 'hook.log');
+    const hooks = join(fx.root, 'clone', '.git', 'hooks');
+    writeFileSync(join(hooks, 'pre-push'), `#!/bin/sh\necho "pre-push:\${GH_ENTERPRISE_TOKEN:+GH}\${GITHUB_ENTERPRISE_TOKEN:+GITHUB}" >> '${hookLog}'\n`);
+    chmodSync(join(hooks, 'pre-push'), 0o755);
+    const r = await runDeliver(fx, { forgeHosts: DECLARED }, { GH_ENTERPRISE_TOKEN: 'ghe-env-value', GITHUB_ENTERPRISE_TOKEN: 'ghe-env-value' });
+    expect(r.outcome, r.output).toBe('pr');
+    expect(r.ghCalls.length).toBeGreaterThan(2);
+    for (const c of r.ghCalls) expect(c, c).not.toMatch(/ENTERPRISE_TOKEN/);
+    expect(readFileSync(hookLog, 'utf8').trim()).toBe('pre-push:');
+  });
+
+  it('gh signed out of the declared host: credentials-missing for THAT host, refused before anything is staged', async () => {
     const fx = fixture();
     stubGh(fx);
     const r = await runDeliver(fx, { forgeHosts: DECLARED }, { GH_STUB_SIGNED_OUT: '1' });
     expect(r.outcome, r.output).toBe('rejected');
     expect(credentialsMissingIn(r.output)).toBe('github');
-    expect(r.output).toContain(GHES);
-    expect(remoteHasRunBranch(fx)).toBe(false);
-    expect(git(fx.workdir, 'status', '--porcelain')).toContain('src/');
+    // The run record's reading says what to set for the declared host, not github.com's GH_TOKEN.
+    expect(missingCredentialsIn(r.output)).toMatchObject({ provider: 'github', status: 'missing', missing: [`gh auth login --hostname ${GHES}`] });
+    expect(missingCredentialsIn('deliver: CREDENTIALS-MISSING github; deliver: PUSH-REJECTED')!.missing).toEqual(['gh auth login', 'GH_TOKEN']);
+    expectNothingStaged(fx);
   });
 
   it('gh "not a known GitHub host" on a DECLARED host is a failure, never push-only (an undeclared host keeps push-only)', async () => {
@@ -284,20 +309,48 @@ describe('crew#2011 C1 the deliver script on a declared host, driven for real', 
     expect(u.output).toContain(DELIVER_PUSHED_NO_PR_MARKER);
   });
 
-  it('origin re-pointed to another host since approval: refused before anything is staged', async () => {
+  for (const [what, urls] of [
+    ['another host', ['git@other.example.test:o/r.git']],
+    ['another repository on the same host', [`git@${GHES}:o/other.git`]],
+    ['a second push URL besides the consented one', [ORIGIN, 'git@other.example.test:o/r.git']],
+  ] as const) {
+    it(`origin re-pointed to ${what} since approval: refused before anything is staged`, async () => {
+      const fx = fixture();
+      stubGh(fx);
+      for (const u of urls) git(fx.workdir, 'config', '--add', 'remote.origin.pushurl', u);
+      const r = await runDeliver(fx, { forgeHosts: DECLARED });
+      expect(r.outcome, r.output).toBe('failed');
+      expect(r.output).toContain(`no longer points at o/r on ${GHES}`);
+      expect(r.ghCalls.some((c) => c.startsWith('pr create'))).toBe(false);
+      expectNothingStaged(fx);
+    });
+  }
+
+  it('REVISION on the declared host: pushes onto the PR branch, and reads and comments on that PR in the consented repository', async () => {
     const fx = fixture();
     stubGh(fx);
-    git(fx.workdir, 'remote', 'set-url', 'origin', 'git@other.example.test:o/r.git');
-    const r = await runDeliver(fx, { forgeHosts: DECLARED });
-    expect(r.outcome, r.output).toBe('failed');
-    expect(r.output).toContain(`no longer points at o/r on ${GHES}`);
+    git(fx.bare, 'branch', 'feat/x', 'main');
+    const r = await runDeliver(fx, { forgeHosts: DECLARED, revisesPr: { number: 4, headRef: 'feat/x', url: `https://${GHES}/o/r/pull/4` } });
+    expect(r.outcome, r.output).toBe('pr');
+    expect(git(fx.bare, 'rev-parse', 'feat/x')).not.toBe(git(fx.bare, 'rev-parse', 'main'));
+    const view = r.ghCalls.find((c) => c.startsWith('pr view 4'));
+    const comment = r.ghCalls.find((c) => c.startsWith('pr comment 4'));
+    expect(view).toContain(`[GH_REPO=${GHES}/o/r]`);
+    expect(comment).toContain(`[GH_REPO=${GHES}/o/r]`);
     expect(r.ghCalls.some((c) => c.startsWith('pr create'))).toBe(false);
-    expect(remoteHasRunBranch(fx)).toBe(false);
-    expect(git(fx.workdir, 'status', '--porcelain')).toContain('src/');
+  });
+
+  it('an undeclared origin composes byte-for-byte the script it composed before the seam (no declared-host line)', () => {
+    for (const originUrl of ['https://github.com/o/r.git', ORIGIN, 'https://dev.azure.com/org/proj/_git/repo', '/srv/git/r.git']) {
+      const opts = { runId: RUN_ID, nonce: NONCE, originUrl };
+      const a = deliverPrScript('feat: x', opts);
+      expect(deliverPrScript('feat: x', { ...opts, forgeHosts: DECLARED.filter((d) => !originUrl.includes(d.host)) })).toBe(a);
+      expect(a).not.toMatch(/FHOST|FREPO|ENTERPRISE_TOKEN/);
+    }
   });
 });
 
-describe('crew#2011 C1 PUT/GET /settings forgeHosts', () => {
+describe('crew#2011 C1 forgeHosts setting: PUT/GET /settings and the settings.json loader', () => {
   let app: FastifyInstance | undefined;
   afterEach(async () => {
     await app?.close();
@@ -323,7 +376,37 @@ describe('crew#2011 C1 PUT/GET /settings forgeHosts', () => {
     const bad = await app.inject({ method: 'PUT', url: '/api/v1/settings', payload: { forgeHosts: [{ host: 'gitlab.com', kind: 'github' }] } });
     expect(bad.statusCode).toBe(400);
     expect(bad.json().error).toMatch(/built in \(gitlab\)/);
+    expect((await app.inject({ method: 'GET', url: '/api/v1/settings' })).json().settings.forgeHosts).toEqual(DECLARED);
     expect((await app.inject({ method: 'PUT', url: '/api/v1/settings', payload: { forgeHosts: [] } })).statusCode).toBe(200);
     expect((await app.inject({ method: 'GET', url: '/api/v1/settings' })).json().settings.forgeHosts).toEqual([]);
+  });
+
+  describe('a hand-edited settings.json', () => {
+    const saved = process.env['WICKED_CREW_SYSTEM_SETTINGS'];
+    let home: string;
+    beforeEach(() => {
+      home = mkdtempSync(join(tmpdir(), 'crew-2011-settings-'));
+      roots.push(home);
+      process.env['WICKED_CREW_SYSTEM_SETTINGS'] = join(home, 'settings.json');
+    });
+    afterEach(() => {
+      if (saved === undefined) delete process.env['WICKED_CREW_SYSTEM_SETTINGS'];
+      else process.env['WICKED_CREW_SYSTEM_SETTINGS'] = saved;
+    });
+    const read = async (forgeHosts: unknown): Promise<SystemSettings> => {
+      const file = settingsFilePath();
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ graphNodeLimit: 150, forgeHosts }));
+      return CoreAdapter.prototype.getSettings.call(Object.create(CoreAdapter.prototype) as CoreAdapter);
+    };
+
+    it('keeps a valid list, normalised; drops the whole value the API would refuse, never half of it', async () => {
+      expect((await read([{ host: 'GHE.Example.Test', kind: 'github' }])).forgeHosts).toEqual(DECLARED);
+      for (const bad of [[{ host: GHES, kind: 'github' }, { host: 'github.com', kind: 'github' }], [{ host: GHES, kind: 'gitlab' }], { host: GHES, kind: 'github' }, 'ghe.example.test']) {
+        const got = await read(bad);
+        expect(Object.hasOwn(got, 'forgeHosts'), JSON.stringify(bad)).toBe(false);
+        expect(got.graphNodeLimit).toBe(150);
+      }
+    });
   });
 });

@@ -44,14 +44,12 @@ function present(env: NodeJS.ProcessEnv, name: string): boolean {
 }
 
 /**
- * A GitHub Enterprise Server host the operator declared (`forgeHosts`): gh's own sign-in for that host, or an exported
- * `GH_ENTERPRISE_TOKEN` (gh reads it for any host but github.com). The github.com push identity and `GH_TOKEN` do not
- * apply there, so neither is read.
+ * A GitHub Enterprise Server host the operator declared (`forgeHosts`): gh's own sign-in for that host is the one
+ * credential. An exported `GH_ENTERPRISE_TOKEN` is not read: the deliver script unsets it before anything runs (a
+ * token in the environment reaches every hook and npm script the phase runs, and the checks helper's gh calls follow
+ * links to other hosts), and the github.com push identity and `GH_TOKEN` do not apply there.
  */
-export function githubEnterpriseCredentials(env: NodeJS.ProcessEnv, logins: readonly string[] | 'absent' | null, host: string): DeliverCredentials {
-  if (present(env, 'GH_ENTERPRISE_TOKEN')) {
-    return { provider: 'github', status: 'configured', source: 'gh_token', missing: [], message: `GitHub credentials: GH_ENTERPRISE_TOKEN in the daemon environment (for ${host}).` };
-  }
+export function githubEnterpriseCredentials(_env: NodeJS.ProcessEnv, logins: readonly string[] | 'absent' | null, host: string): DeliverCredentials {
   if (logins === null) {
     return { provider: 'github', status: 'unknown', source: null, missing: [], message: `GitHub credentials: gh did not answer in time for ${host}; the deliver phase checks again before it stages anything.` };
   }
@@ -62,10 +60,10 @@ export function githubEnterpriseCredentials(env: NodeJS.ProcessEnv, logins: read
     provider: 'github',
     status: 'missing',
     source: null,
-    missing: [`gh auth login --hostname ${host}`, 'GH_ENTERPRISE_TOKEN'],
+    missing: [`gh auth login --hostname ${host}`],
     message:
-      `GitHub credentials not configured: ${logins === 'absent' ? 'gh is not installed' : `gh is not signed in to ${host}`} and no GH_ENTERPRISE_TOKEN is exported. ` +
-      `Run \`gh auth login --hostname ${host}\` on this machine or export GH_ENTERPRISE_TOKEN in the daemon's environment. The deliver phase refuses before anything is staged and the run waits at the deliver gate with its work kept.`,
+      `GitHub credentials not configured: ${logins === 'absent' ? 'gh is not installed' : `gh is not signed in to ${host}`}. ` +
+      `Run \`gh auth login --hostname ${host}\` on this machine (an exported GH_ENTERPRISE_TOKEN is not used). The deliver phase refuses before anything is staged and the run waits at the deliver gate with its work kept.`,
   };
 }
 
@@ -74,10 +72,7 @@ const GITHUB: CodeAdapter = {
   provider: 'github',
   who: 'gh',
   async credentials(half, env, probe, account) {
-    if (half.declared) {
-      if (present(env, 'GH_ENTERPRISE_TOKEN')) return githubEnterpriseCredentials(env, null, half.host);
-      return githubEnterpriseCredentials(env, await probe(half.host).catch(() => null), half.host);
-    }
+    if (half.declared) return githubEnterpriseCredentials(env, await probe(half.host).catch(() => null), half.host);
     if (present(env, 'GH_TOKEN')) return githubCredentials(env, null, account);
     return githubCredentials(env, await probe('github.com').catch(() => null), account);
   },

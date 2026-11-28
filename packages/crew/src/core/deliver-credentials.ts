@@ -226,6 +226,20 @@ export function deliverCredentialsFor(
   return githubCredentials(env, ghLogins, account);
 }
 
+/** (crew#2011) `deliver: CREDENTIALS-MISSING github <host>` (a declared GitHub host's refusal) → the canonical `missing`
+ *  reading for THAT host; any other refusal line → {@link missingCredentials} for its provider; none → `null`. The LAST
+ *  such line decides, as in {@link credentialsMissingIn}. */
+export function missingCredentialsIn(text: string): DeliverCredentials | null {
+  const provider = credentialsMissingIn(text);
+  if (provider === null) return null;
+  let host: string | null = null;
+  for (const line of text.split('\n')) {
+    const m = /^deliver: CREDENTIALS-MISSING (github|azure_devops)(?: ([a-z0-9.-]+))?;/.exec(line.trim());
+    if (m !== null) host = m[1] === 'github' ? (m[2] ?? null) : null;
+  }
+  return host !== null ? githubEnterpriseCredentials({}, [], host) : missingCredentials(provider);
+}
+
 /** `deliver: CREDENTIALS-MISSING <provider>` in a deliver transcript → that provider, else `null`.
  *  The LAST such line decides; the script prints it before anything reaches the remote. */
 export function credentialsMissingIn(text: string): DeliverProvider | null {
@@ -275,6 +289,16 @@ export function ghChildEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return env;
 }
 
+/** (crew#2011) A declared GitHub Enterprise host is answered from gh's own sign-in alone, as the deliver script reads it
+ *  (it unsets the enterprise token variables before anything runs). */
+function ghStatusEnv(host: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (host !== 'github.com') {
+    delete env['GH_ENTERPRISE_TOKEN'];
+    delete env['GITHUB_ENTERPRISE_TOKEN'];
+  }
+  return env;
+}
+
 function ghStatusMemo(host = 'github.com'): Promise<GhStatus> {
   const now = Date.now();
   const hit = ghMemo.get(host);
@@ -291,7 +315,7 @@ export async function ghLoginsOrAbsent(host = 'github.com'): Promise<string[] | 
 
 function ghStatusUncached(host: string): Promise<GhStatus> {
   return new Promise((resolve) => {
-    execFile('gh', ['auth', 'status', '--hostname', host], { timeout: 4_000, encoding: 'utf8', env: ghChildEnv(childEnvWithBootEstateDb(process.env)) }, (err, stdout, stderr) => {
+    execFile('gh', ['auth', 'status', '--hostname', host], { timeout: 4_000, encoding: 'utf8', env: ghStatusEnv(host, ghChildEnv(childEnvWithBootEstateDb(process.env))) }, (err, stdout, stderr) => {
       const code = (err as { code?: unknown } | null)?.code;
       if (code === 'ENOENT') return resolve('absent');
       // A non-numeric code (a timeout kill, another spawn failure) is no answer at all.
