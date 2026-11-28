@@ -17,6 +17,8 @@ import { execFile } from 'node:child_process';
 import type { McpGhCliState } from './types.js';
 import { originRemoteHost, parseGhActiveLogin, parseGhAuthStatusLogins } from './deliver.js';
 import { childEnvWithBootEstateDb } from './governance-store.js';
+import { deliverAdapterFor, githubEnterpriseCredentials } from './deliver-adapters.js';
+import type { ForgeHost } from './providers.js';
 
 /** The forge a delivery goes to. `null` from {@link deliverProviderOf} = neither (a local path,
  *  GitLab, Gitea, …): the push-only path, which needs no provider credential of crew's. */
@@ -202,26 +204,26 @@ export function adoRepoOf(url: string | null | undefined): AdoRepo | null {
   };
 }
 
-/** The provider a delivery to `originUrl` uses, or `null` (push-only / local / unknown). */
-export function deliverProviderOf(originUrl: string | null | undefined): DeliverProvider | null {
-  const host = originRemoteHost((originUrl ?? '').trim());
-  if (host === null) return null;
-  if (host === 'github.com' || host === 'ssh.github.com') return 'github';
-  if (adoRepoOf(originUrl) !== null) return 'azure_devops';
-  return null;
+/** The provider a delivery to `originUrl` uses, or `null` (push-only / local / unknown). (crew#2011) Resolved through
+ *  the code half of the origin (providers.ts): the built-in host table, then the operator's `forgeHosts`. */
+export function deliverProviderOf(originUrl: string | null | undefined, forgeHosts: readonly ForgeHost[] = []): DeliverProvider | null {
+  return deliverAdapterFor(originUrl, forgeHosts)?.adapter.provider ?? null;
 }
 
-/** The credential preflight a deliver card shows for an origin; `null` when no provider applies. */
+/** The credential preflight a deliver card shows for an origin; `null` when no provider applies. `ghLogins` is gh's
+ *  answer for the origin's own host (github.com, or the declared GitHub Enterprise host). */
 export function deliverCredentialsFor(
   originUrl: string | null | undefined,
   env: NodeJS.ProcessEnv,
   ghLogins: readonly string[] | 'absent' | null,
   account: string | null = null,
+  forgeHosts: readonly ForgeHost[] = [],
 ): DeliverCredentials | null {
-  const provider = deliverProviderOf(originUrl);
-  if (provider === 'azure_devops') return adoCredentials(env);
-  if (provider === 'github') return githubCredentials(env, ghLogins, account);
-  return null;
+  const found = deliverAdapterFor(originUrl, forgeHosts);
+  if (found === null) return null;
+  if (found.adapter.provider === 'azure_devops') return adoCredentials(env);
+  if (found.half.declared) return githubEnterpriseCredentials(env, ghLogins, found.half.host);
+  return githubCredentials(env, ghLogins, account);
 }
 
 /** `deliver: CREDENTIALS-MISSING <provider>` in a deliver transcript → that provider, else `null`.
@@ -243,21 +245,22 @@ export function credentialsMissingIn(text: string): DeliverProvider | null {
 export async function deliverCredentialsProbe(
   originUrl: string | null | undefined,
   env: NodeJS.ProcessEnv,
-  probe: () => Promise<string[] | 'absent' | null> = ghLoginsOrAbsent,
+  /** gh's sign-ins for a host (github.com, or a declared GitHub Enterprise host). */
+  probe: (host?: string) => Promise<readonly string[] | 'absent' | null> = ghLoginsOrAbsent,
   /** (crew#940) The configured push identity (setting / repo pin / `GH_ACCOUNT`), `null` = none. */
   account: string | null = null,
+  /** (crew#2011) The operator-declared forge hosts (`forgeHosts` setting). */
+  forgeHosts: readonly ForgeHost[] = [],
 ): Promise<DeliverCredentials | null> {
-  const provider = deliverProviderOf(originUrl);
-  if (provider === null) return null;
-  if (provider === 'azure_devops' || present(env, 'GH_TOKEN')) return deliverCredentialsFor(originUrl, env, null, account);
-  const logins = await probe().catch(() => null);
-  return deliverCredentialsFor(originUrl, env, logins, account);
+  const found = deliverAdapterFor(originUrl, forgeHosts);
+  if (found === null) return null;
+  return found.adapter.credentials(found.half, env, (host) => probe(host), account);
 }
 
-/** `gh auth status --hostname github.com` → the logins, `'absent'` when gh is not installed (spawn
- *  ENOENT), `null` when it could not answer. Bounded to 4 s; one answer serves 30 s. */
+/** `gh auth status --hostname <host>` → the logins, `'absent'` when gh is not installed (spawn
+ *  ENOENT), `null` when it could not answer. Bounded to 4 s; one answer serves 30 s, per host. */
 type GhStatus = { logins: string[]; active: string | null } | 'absent' | null;
-let ghMemo: { at: number; value: Promise<GhStatus> } | null = null;
+const ghMemo = new Map<string, { at: number; value: Promise<GhStatus> }>();
 /** How long one gh answer serves the launch composer and the gate card (a sign-in is rare). */
 const GH_MEMO_MS = 30_000;
 
@@ -272,22 +275,23 @@ export function ghChildEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return env;
 }
 
-function ghStatusMemo(): Promise<GhStatus> {
+function ghStatusMemo(host = 'github.com'): Promise<GhStatus> {
   const now = Date.now();
-  if (ghMemo !== null && now - ghMemo.at < GH_MEMO_MS) return ghMemo.value;
-  const value = ghStatusUncached();
-  ghMemo = { at: now, value };
+  const hit = ghMemo.get(host);
+  if (hit !== undefined && now - hit.at < GH_MEMO_MS) return hit.value;
+  const value = ghStatusUncached(host);
+  ghMemo.set(host, { at: now, value });
   return value;
 }
 
-export async function ghLoginsOrAbsent(): Promise<string[] | 'absent' | null> {
-  const st = await ghStatusMemo();
+export async function ghLoginsOrAbsent(host = 'github.com'): Promise<string[] | 'absent' | null> {
+  const st = await ghStatusMemo(host);
   return st === null || st === 'absent' ? st : st.logins;
 }
 
-function ghStatusUncached(): Promise<GhStatus> {
+function ghStatusUncached(host: string): Promise<GhStatus> {
   return new Promise((resolve) => {
-    execFile('gh', ['auth', 'status', '--hostname', 'github.com'], { timeout: 4_000, encoding: 'utf8', env: ghChildEnv(childEnvWithBootEstateDb(process.env)) }, (err, stdout, stderr) => {
+    execFile('gh', ['auth', 'status', '--hostname', host], { timeout: 4_000, encoding: 'utf8', env: ghChildEnv(childEnvWithBootEstateDb(process.env)) }, (err, stdout, stderr) => {
       const code = (err as { code?: unknown } | null)?.code;
       if (code === 'ENOENT') return resolve('absent');
       // A non-numeric code (a timeout kill, another spawn failure) is no answer at all.
