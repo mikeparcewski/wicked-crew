@@ -374,6 +374,27 @@ describe('ChatDecisionRecorder', () => {
     expect(h.ledger.list().filter((d) => d.origin.turn_id === 't1')).toHaveLength(1);
   });
 
+  it('crew#2013 R-B: a budget saved lower during the launch, before the send is recorded, never shortens that turn', async () => {
+    // The route read 900 s for this message and gave it to the answer step; the save to 60 s landed while
+    // the engine launched, so the environment already says 60 when noteSend runs.
+    vi.stubEnv('WICKED_CHAT_TURN_SECS', '60');
+    try {
+      const h = harness();
+      h.recorder.noteSend('c1', 't1', HUMAN, 'always rebase before review', ['claude', 'opencode'], 900);
+      await h.recorder.onReply({ chat: 'c1', cliKey: 'claude', turnId: 't1', ok: true, block: '{"items":[]}' });
+      h.tick(240_000);
+      h.recorder.noteSend('c2', 't9', HUMAN, 'hello', ['claude'], 60); // its sweep must keep t1
+      await h.recorder.idle();
+      expect(h.ledger.list().filter((d) => d.origin.turn_id === 't1')).toHaveLength(0);
+      h.tick(2_700_000);
+      h.recorder.noteSend('c3', 't10', HUMAN, 'hello again', ['claude'], 60);
+      await h.recorder.idle();
+      expect(h.ledger.list().filter((d) => d.origin.turn_id === 't1')).toHaveLength(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('crew#2013 round 2: a chat budget saved lower while a turn runs never shortens that turn', async () => {
     vi.stubEnv('WICKED_CHAT_TURN_SECS', '900'); // the turn's window: 3 x 900 s
     try {

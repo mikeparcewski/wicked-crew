@@ -28,7 +28,7 @@
 import { z } from '../zod.js';
 
 import type { ChatTranscriptStore } from '../api/chat-transcripts.js';
-import { chatTurnStaleAfterMs } from '../api/chat-turns.js';
+import { CHAT_TURN_STALE_BUDGETS, chatTurnStaleAfterMs } from '../api/chat-turns.js';
 import type { Actor, CoreEvent, DecisionView, DiagnosticsDecisions, SteeringType } from '../core/types.js';
 import { ingestDecision } from './ingest.js';
 import type { DecisionService } from './land.js';
@@ -326,7 +326,9 @@ export class ChatDecisionRecorder {
   }
 
   /** The route recorded a send: who said it (the actor), to whom (the audience the engine reached). */
-  noteSend(chat: string, turnId: string, actor: Actor, text: string, seats: ReadonlyArray<string>): void {
+  /** `turnBudgetSecs`: the budget the route read once for this message and gave its answer step, so the
+   *  turn's stale window is that message's own even if the setting is saved during the launch (R-B). */
+  noteSend(chat: string, turnId: string, actor: Actor, text: string, seats: ReadonlyArray<string>, turnBudgetSecs?: number): void {
     // codex r1: a send sweeps too, so a chat whose seat went quiet does not keep its stale turns
     // until some reply happens to arrive. Tracked, never awaited on the route.
     this.track(this.sweep());
@@ -341,7 +343,7 @@ export class ChatDecisionRecorder {
       seats: [...new Set(seats)],
       replies: new Map(),
       ...(prev !== undefined ? { prevTurnId: prev } : {}),
-      staleAfterMs: this.staleAfterMs ?? chatTurnStaleAfterMs(),
+      staleAfterMs: this.staleAfterMs ?? (turnBudgetSecs !== undefined ? CHAT_TURN_STALE_BUDGETS * turnBudgetSecs * 1000 : chatTurnStaleAfterMs()),
     });
     this.lastTurn.set(chat, turnId);
     // A reply that beat the send record (codex on #810 r3, 3) is folded now.

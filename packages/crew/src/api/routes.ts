@@ -6462,6 +6462,9 @@ export function registerRoutes(
         ...(path.runId !== undefined ? { runId: path.runId } : {}),
       });
     }
+    // One budget for this message, read now (the saved chatTurnSecs, crew#2013): the answer step the engine runs,
+    // the turn index's lost-turn window and the decision recorder's stale window all use it.
+    const turnBudgetSecs = chatTurnBudgetSecs();
     // crew#826: the turn lives as long as its answer step may (`budget_secs`), not 3× the pool knob.
     let turn: ReturnType<ChatTurnIndex['begin']> = null;
     let turnId: string = randomUUID();
@@ -6499,6 +6502,7 @@ export function registerRoutes(
           // The turn index's voice; a turn already ended by an early reply names none, so the
           // path's PA stands in; the reserved audience last.
           settled !== undefined && settled.length > 0 ? settled : pa !== null ? [pa] : audience,
+          turnBudgetSecs,
         );
       } catch (err) {
         app.log.warn(`chat ${id}: turn ${turnId} was accepted by the engine but not fully recorded: ${message(err)}`);
@@ -6683,9 +6687,6 @@ export function registerRoutes(
       voice = path.pa !== null ? [path.pa] : [];
       // A random pick reserves every eligible seat until the relay names the PA.
       audience = voice.length > 0 ? voice : path.eligible;
-      // One budget for this message, read now (the saved chatTurnSecs, crew#2013): the answer step the engine runs
-      // and the turn index's lost-turn window both use it.
-      const turnBudgetSecs = chatTurnBudgetSecs();
       turn = chatTurns.begin(id, audience, text, turnBudgetSecs);
       turnId = turn?.turnId ?? turnId;
       chatProposals.noteTurnAccepts(id, turnId, turnAccepts);
