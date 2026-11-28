@@ -1,13 +1,14 @@
 /**
  * "Discovered, not managed" (DES-MCP-TOOLS-001 §7, §8 `GET /mcp/servers`): the MCP servers the
- * CLIs on this machine are configured with, by NAME only.
+ * seats' CLIs are configured with, by NAME only.
  *
  * - Read-only. Each CLI's own config file is parsed and only the server names leave this module:
  *   never a command, URL, header or env value, because those are where a pasted token lives.
- * - Two origins. `operator`: the CLI's default home under the operator's home dir. `worker`: each
- *   seat's own root under the worker home, `<worker home>/<cli>` and every instance root
- *   `<worker home>/<cli>-<n>` (the layout of wicked-apps-core `seat_config_for_seat`, core#591). A worker-home server is invariant I1's finding: no wicked-handed native MCP
- *   server may sit in a worker home, so studio lists these in red.
+ * - Only what seats load: each seat's own root under the worker home, `<worker home>/<cli>` and every
+ *   instance root `<worker home>/<cli>-<n>` (the layout of wicked-apps-core `seat_config_for_seat`,
+ *   core#591). The daemon user's own CLI homes are never read: seats never load them (crew#2009).
+ *   A worker-home server is invariant I1's finding: no wicked-handed native MCP server may sit in a
+ *   worker home, so studio lists these in red.
  * - A file that is absent or does not parse contributes nothing; discovery never fails a request.
  */
 
@@ -30,6 +31,28 @@ function jsonKeys(...path: string[]): Parser {
   };
 }
 
+/** Keys an opencode server entry has; a `servers` value with none of them is opencode 2.x's wrapper. */
+const OPENCODE_SERVER_KEYS = ['type', 'command', 'url', 'enabled', 'environment', 'headers', 'oauth', 'timeout'];
+
+/**
+ * opencode server names: each key of `mcp` (1.x), except a `servers` key whose value is the 2.x wrapper
+ * `mcp.servers.<name>` (as wicked-installer writes it), whose keys are the names (crew#2009).
+ */
+export function opencodeServerNames(text: string): string[] {
+  const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
+  const parsed: unknown = JSON.parse(text);
+  const mcp = isObject(parsed) ? parsed['mcp'] : undefined;
+  if (!isObject(mcp)) return [];
+  const names: string[] = [];
+  for (const [key, value] of Object.entries(mcp)) {
+    if (key !== 'servers') names.push(key);
+    else if (!isObject(value)) continue;
+    else if (OPENCODE_SERVER_KEYS.some((k) => k in value)) names.push(key);
+    else names.push(...Object.keys(value));
+  }
+  return [...new Set(names)];
+}
+
 /** `[mcp_servers.<id>]` table headers in a codex `config.toml` (bare or quoted ids; sub-tables folded). */
 export function codexServerNames(text: string): string[] {
   const names = new Set<string>();
@@ -42,19 +65,17 @@ export function codexServerNames(text: string): string[] {
 
 interface Source {
   cli: string;
-  /** Path relative to the operator's home dir. */
-  operator: string;
   /** Path relative to a seat's root in the worker home (`<worker home>/<cli>` or `<cli>-<n>`). */
   worker: string;
   parse: Parser;
 }
 
 const SOURCES: ReadonlyArray<Source> = [
-  { cli: 'claude', operator: '.claude.json', worker: '.claude.json', parse: jsonKeys('mcpServers') },
-  { cli: 'codex', operator: '.codex/config.toml', worker: 'config.toml', parse: codexServerNames },
-  { cli: 'copilot', operator: '.copilot/mcp-config.json', worker: 'mcp-config.json', parse: jsonKeys('mcpServers') },
-  { cli: 'opencode', operator: '.config/opencode/opencode.json', worker: 'config/opencode/opencode.json', parse: jsonKeys('mcp') },
-  { cli: 'agy', operator: '.gemini/config/mcp_config.json', worker: '.gemini/config/mcp_config.json', parse: jsonKeys('mcpServers') },
+  { cli: 'claude', worker: '.claude.json', parse: jsonKeys('mcpServers') },
+  { cli: 'codex', worker: 'config.toml', parse: codexServerNames },
+  { cli: 'copilot', worker: 'mcp-config.json', parse: jsonKeys('mcpServers') },
+  { cli: 'opencode', worker: 'config/opencode/opencode.json', parse: opencodeServerNames },
+  { cli: 'agy', worker: '.gemini/config/mcp_config.json', parse: jsonKeys('mcpServers') },
 ];
 
 /** A seat's root dirs in the worker home: `<cli>`, and each instance root `<cli>-<n>` (core#591). */
@@ -69,8 +90,6 @@ function seatRoots(workerHome: string, cli: string): string[] {
 }
 
 export interface DiscoveryRoots {
-  /** The operator's home dir. */
-  home: string;
   /** The worker home (`WICKED_WORKER_HOME`); `null` = none configured. */
   workerHome: string | null;
 }
@@ -83,13 +102,10 @@ function namesIn(file: string, parse: Parser): string[] {
   }
 }
 
-/** Every server name configured in a CLI home; `managed` is set by the caller against the registry. */
+/** Every server name configured in a seat's CLI root; `managed` is set by the caller against the registry. */
 export function discoverMcpServers(roots: DiscoveryRoots, managed: ReadonlySet<string>): McpDiscoveredServer[] {
   const out: McpDiscoveredServer[] = [];
   for (const src of SOURCES) {
-    for (const name of namesIn(join(roots.home, src.operator), src.parse)) {
-      out.push({ name, cli: src.cli, origin: 'operator', source: `~/${src.operator}`, managed: managed.has(name) });
-    }
     for (const seat of roots.workerHome === null ? [] : seatRoots(roots.workerHome, src.cli)) {
       for (const name of namesIn(join(roots.workerHome as string, seat, src.worker), src.parse)) {
         out.push({ name, cli: src.cli, origin: 'worker', source: `<worker home>/${seat}/${src.worker}`, managed: managed.has(name) });
