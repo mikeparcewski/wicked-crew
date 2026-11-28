@@ -351,6 +351,29 @@ describe('crew#2016 — a post-hoc deliver in the completion window waits for th
     expect(deliverExec).not.toHaveBeenCalled();
   });
 
+  it('a run that turns terminal between reads is judged on ONE view: no lift under the delivery read (codex r2)', async () => {
+    // The first read sees the run still executing (Deliver pushed, the terminal flip not yet seen); every later read sees
+    // it completed while the terminal read is in flight. The route must not wave the lift through on a later, unguarded
+    // view: it refuses the executing view, or waits and replays. The script never runs.
+    const worktree = mkdtempSync(join(tmpdir(), 'crew-2016-wt-'));
+    scratch.push(worktree);
+    const output = deferred<string | null>();
+    const deliverExec = vi.fn(async () => ({ status: 0, output: 'https://github.com/o/r/pull/2' }));
+    const h = harness([view('run-a', worktree)], () => output.promise, { deliverExec });
+    let reads = 0;
+    h.adapter.sessionsDetail.mockImplementation(async () => [view('run-a', worktree, ++reads === 1 ? 'executing' : 'completed')]);
+    await app!.ready();
+    const res = await app!.inject({ method: 'POST', url: '/api/v1/runs/run-a/deliver' });
+    expect(deliverExec).not.toHaveBeenCalled();
+    expect(res.statusCode).toBe(409);
+    output.resolve(DELIVER_TRANSCRIPT);
+    await h.resolver.resolve('run-a');
+    const again = await app!.inject({ method: 'POST', url: '/api/v1/runs/run-a/deliver' });
+    expect(again.statusCode).toBe(200);
+    expect((again.json() as { prUrl: string }).prUrl).toBe(PR_URL);
+    expect(deliverExec).not.toHaveBeenCalled();
+  });
+
   it('a read that lands with no delivery leaves the post-hoc lift to run as before', async () => {
     const worktree = mkdtempSync(join(tmpdir(), 'crew-2016-wt-'));
     scratch.push(worktree);
