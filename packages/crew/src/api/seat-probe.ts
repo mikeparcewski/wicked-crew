@@ -56,6 +56,7 @@ import { join } from 'node:path';
 
 import { childEnvWithBootEstateDb } from '../core/governance-store.js';
 import { isAuthRefusal } from './seat-health.js';
+import { engineWorkerHome } from './seat-signin.js';
 import { accountFromStatus, liveSummary, statusSummary, type SeatAccount } from './seat-scrub.js';
 
 /** A probe process's outcome, as the runner reports it. `error` is set when it never ran to exit
@@ -129,7 +130,7 @@ function seatEnv(seatKey: string, workerRoot: string | undefined, env: NodeJS.Pr
   if (name === null) return null;
   // The engine's one hatch: set, every seat runs on the operator's own CLI homes (no override).
   if (env['WICKED_WORKER_INHERIT_OPERATOR_CONFIG'] !== undefined) return { ...env };
-  const root = workerRoot !== undefined && workerRoot !== '' ? workerRoot : join(home, '.wicked-worker');
+  const root = engineWorkerHome(workerRoot, home);
   return { ...env, [name]: join(root, seatKey) };
 }
 
