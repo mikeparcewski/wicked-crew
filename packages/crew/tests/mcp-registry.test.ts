@@ -544,6 +544,41 @@ describe('discovery: names only', () => {
     expect(codexServerNames(`[mcp_servers.${secret}\ncommand = "x"\n`)).toEqual([]);
   });
 
+  it('crew#2009: lists only what seats load: nothing from the daemon user\'s home, and opencode 2.x names its servers', () => {
+    const home = join(base, 'home-2009');
+    const worker = join(base, 'worker-2009');
+    const put = (root: string, rel: string, value: unknown): void => {
+      mkdirSync(dirname(join(root, rel)), { recursive: true });
+      writeFileSync(join(root, rel), typeof value === 'string' ? value : JSON.stringify(value));
+    };
+    // The daemon user's own CLI configs: seats never load these (each seat has its own config root).
+    put(home, '.claude.json', { mcpServers: { 'ops-claude': { command: 'x' } } });
+    put(home, '.codex/config.toml', '[mcp_servers.ops-codex]\ncommand = "x"\n');
+    put(home, '.config/opencode/opencode.json', { mcp: { 'ops-opencode': { type: 'local', command: ['x'] } } });
+    // opencode 2.x, as wicked-installer writes it (src/install-opencode.ts: `mcp.servers.<name>`).
+    put(worker, 'opencode/config/opencode/opencode.json', { mcp: { servers: { 'wicked-estate': { type: 'local', command: ['x'] } } } });
+    // opencode 1.x flat form, including a server that is itself named `servers`.
+    put(worker, 'opencode-2/config/opencode/opencode.json', { mcp: { flat: { type: 'remote', url: 'https://x' }, servers: { type: 'local', command: ['x'] } } });
+    // A 2.x wrapper that is not an object names nothing.
+    put(worker, 'opencode-3/config/opencode/opencode.json', { mcp: { servers: 'x' } });
+
+    const roots = { home, workerHome: worker };
+    const savedHome = process.env['HOME'];
+    process.env['HOME'] = home;
+    let found;
+    try {
+      found = discoverMcpServers(roots, new Set());
+    } finally {
+      if (savedHome === undefined) delete process.env['HOME'];
+      else process.env['HOME'] = savedHome;
+    }
+    expect(found).toEqual([
+      { name: 'wicked-estate', cli: 'opencode', origin: 'worker', source: '<worker home>/opencode/config/opencode/opencode.json', managed: false },
+      { name: 'flat', cli: 'opencode', origin: 'worker', source: '<worker home>/opencode-2/config/opencode/opencode.json', managed: false },
+      { name: 'servers', cli: 'opencode', origin: 'worker', source: '<worker home>/opencode-2/config/opencode/opencode.json', managed: false },
+    ]);
+  });
+
   it('the registry listing carries discovery through, names only', async () => {
     const home = join(base, 'home');
     const secret = 'wkd-config-token-654321';
