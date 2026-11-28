@@ -15542,14 +15542,16 @@ export interface McpServer {
 }
 
 /**
- * A server configured in a CLI's own home, by name only (never its command, URL or env).
- * `origin: 'worker'` is a server in a seat's worker home, which no wicked-handed server may be.
+ * A server configured in a seat's own CLI root under the worker home, by name only (never its command,
+ * URL or env), which no wicked-handed server may be.
+ * (api-types 0.237.0, crew#2009) `origin` is `'worker'` only. The daemon user's own CLI homes
+ * (`origin: 'operator'`) are no longer reported: no seat loads them.
  */
 export interface McpDiscoveredServer {
   name: string;
   cli: string;
-  origin: 'operator' | 'worker';
-  /** The config file, relative to `~` or `<worker home>`. */
+  origin: 'worker';
+  /** The config file, relative to `<worker home>` (e.g. `<worker home>/codex/config.toml`). */
   source: string;
   /** Whether a registered server has the same name. */
   managed: boolean;
