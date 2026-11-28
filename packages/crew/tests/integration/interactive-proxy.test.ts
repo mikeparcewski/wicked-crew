@@ -162,8 +162,19 @@ beforeAll(async () => {
   const sharedRoot = join(dir, 'shared-docs');
   const boundRoot = join(dir, 'bound-docs');
 
-  // p-bound is explicitly bound; p-a and p-b are unbound and share the default root.
-  writeFileSync(settingsPath, JSON.stringify({ projects: { 'p-bound': { interactiveRoot: boundRoot } } }));
+  // p-a, p-b and p-twins are bound to ONE shared root (the operator's way to share a docs root
+  // since crew#2013 retired the env-wide binding); p-bound has its own.
+  writeFileSync(
+    settingsPath,
+    JSON.stringify({
+      projects: {
+        'p-a': { interactiveRoot: sharedRoot },
+        'p-b': { interactiveRoot: sharedRoot },
+        'p-twins': { interactiveRoot: sharedRoot },
+        'p-bound': { interactiveRoot: boundRoot },
+      },
+    }),
+  );
 
   pool = new InteractiveBridgePool({ spawn: spawnFake, startTimeoutMs: 15_000, healthTimeoutMs: 1_000 });
   app = Fastify({ logger: false });
@@ -172,8 +183,8 @@ beforeAll(async () => {
   registerInteractiveProxy(app, stubAdapter(new Set(['p-a', 'p-b', 'p-bound'])), {
     settings: new ProjectSettingsStore(settingsPath),
     pool,
-    // The env moves the SHARED DEFAULT into the temp dir, so nothing touches ~/wicked-interactive.
-    env: { WICKED_INTERACTIVE_ROOT: sharedRoot },
+    // The default docs root (unbound projects) stays inside the temp dir too.
+    stateHome: join(dir, 'state'),
   });
   await app.listen({ port: 0, host: '127.0.0.1' });
   const addr = app.server.address();
@@ -396,7 +407,7 @@ describe('interactive proxy — doc create interception (F-046)', () => {
     registerInteractiveProxy(createApp, adapter, {
       settings: new ProjectSettingsStore(settingsPath),
       pool,
-      env: { WICKED_INTERACTIVE_ROOT: join(dir, 'shared-docs') },
+      stateHome: join(dir, 'state'),
       grounding,
     });
     await createApp.listen({ port: 0, host: '127.0.0.1' });

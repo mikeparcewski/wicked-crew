@@ -28,7 +28,7 @@ const pages = ${JSON.stringify(pages)};
 process.stdout.write(JSON.stringify(pages[at >= 0 ? Number(argv[at + 1].slice(1)) : 0]));
 `);
   chmodSync(exe, 0o755);
-  return { ...process.env, WICKED_ESTATE_EXE: exe };
+  return { ...process.env, WICKED_ESTATE_BIN: exe };
 }
 
 const q = {

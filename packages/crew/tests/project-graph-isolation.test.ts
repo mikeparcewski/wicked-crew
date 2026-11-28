@@ -170,7 +170,7 @@ describe.skipIf(!POSIX)('POST /graph/refresh under an isolated state home (crew#
     const exe = join(work, 'stub-estate');
     writeFileSync(exe, STUB);
     chmodSync(exe, 0o755);
-    process.env['WICKED_ESTATE_EXE'] = exe;
+    process.env['WICKED_ESTATE_BIN'] = exe;
     // The point of the test: NO env override. The configured state home must carry alone.
     savedEnvRoot = process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'];
     delete process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'];
@@ -211,7 +211,7 @@ describe.skipIf(!POSIX)('POST /graph/refresh under an isolated state home (crew#
 
   afterEach(async () => {
     await app?.close();
-    delete process.env['WICKED_ESTATE_EXE'];
+    delete process.env['WICKED_ESTATE_BIN'];
     if (savedEnvRoot === undefined) delete process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'];
     else process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'] = savedEnvRoot;
     setCrewStateHome(armedStateHome);

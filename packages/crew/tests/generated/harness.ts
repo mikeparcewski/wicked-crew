@@ -119,12 +119,12 @@ function view(id: string, status: string): SessionView {
 
 /** The route set the generated tests inject against. Build one per test file. */
 export function buildGeneratedApiApp(): FastifyInstance {
-  // The interactive docs root and the fixture repo live in a scratch dir — never the operator's
-  // home (the proxy materializes `<root>/<doc>/crew-grounding.json` for a create naming a repo).
+  // The fixture repo lives in a scratch dir; the interactive docs root is the default one under the
+  // hermetic state home (tests/setup/hermetic-home.ts) — never the operator's home (the proxy
+  // materializes `<root>/<doc>/crew-grounding.json` for a create naming a repo).
   const scratch = mkdtempSync(join(tmpdir(), 'crew-generated-'));
   const repoRoot = join(scratch, 'fixture-repo');
   mkdirSync(repoRoot, { recursive: true });
-  process.env['WICKED_INTERACTIVE_ROOT'] = join(scratch, 'interactive-docs');
   const project: Project = {
     id: PROJECT_FIXTURE, name: 'Generated fixture', description: null, status: 'active',
     scope: `project:${PROJECT_FIXTURE}`, created_at: 0, updated_at: 0,

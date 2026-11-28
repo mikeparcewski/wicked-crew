@@ -33,7 +33,6 @@ describe('chat document launch roster (production server, crew#1611)', () => {
     mkdirSync(home);
     setCrewStateHome(home);
     vi.stubEnv('WICKED_CREW_SYSTEM_SETTINGS', join(scratch, 'settings.json'));
-    vi.stubEnv('WICKED_INTERACTIVE_ROOT', join(home, 'interactive', 'docs'));
     writeFileSync(process.env['WICKED_CREW_SYSTEM_SETTINGS']!, '{}');
 
     // Only interactive's document-storage service is a fixture: the production bridge pool adopts
