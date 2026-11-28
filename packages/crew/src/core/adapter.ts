@@ -86,7 +86,7 @@ const ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set(['planning', 'distribut
 import { resolveProjectGraphBinding, type ProjectGraphBinding } from '../projects/graph.js';
 import { applyGovernanceStoreEnv, isStoreSpec, type GovernanceStoreLocation } from './governance-store.js';
 import { isCouncilSize, isCouncilStaggerMs } from './council-settings.js';
-import { ADVANCED_ENV_KEYS, envSettingProblem } from './env-settings.js';
+import { ADVANCED_ENV_KEYS, applyEnvSettings, envSettingProblem } from './env-settings.js';
 import { QE_OFF_REASON, launchRequiresQe, qeAcceptanceMode, qeSettingSkipReason } from './qe-acceptance-setting.js';
 import { applyVaultBinEnv, BOOT_VAULT_BIN, resolveShippedVaultBin, type VaultBinInputs, type VaultBinPosture } from './vault-bin.js';
 import { withFolderFindings } from './repoPaths.js';
@@ -142,15 +142,20 @@ export function settingsFilePath(): string {
  * before a non-default state home is seeded from it — the shared file it will be seeded from.
  * Anything unreadable reads as `'required'` (fail closed).
  */
-function diskQeAcceptanceMode(): 'required' | 'off' {
+function diskSettingsJson(): Record<string, unknown> {
   const path = settingsFilePath();
   const override = process.env['WICKED_CREW_SYSTEM_SETTINGS'];
   const seeded = existsSync(path) || (override !== undefined && override !== '') || isDefaultStateHome();
   try {
-    return qeAcceptanceMode(JSON.parse(readFileSync(seeded ? path : sharedSettingsFilePath(), 'utf8')) as { qeAcceptance?: unknown });
+    const raw = JSON.parse(readFileSync(seeded ? path : sharedSettingsFilePath(), 'utf8')) as unknown;
+    return typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   } catch {
-    return 'required';
+    return {};
   }
+}
+
+function diskQeAcceptanceMode(): 'required' | 'off' {
+  return qeAcceptanceMode(diskSettingsJson() as { qeAcceptance?: unknown });
 }
 
 /** The historical machine-wide settings file — the default state home's, and the one-time seed of any other (crew#756). */
@@ -1625,6 +1630,11 @@ export class CoreAdapter {
     // default: hand the boot value over in the engine's own variable, read at spawn.
     if (diskQeAcceptanceMode() === 'off') process.env['WICKED_QE_ACCEPTANCE_OFF'] = QE_OFF_REASON;
     else delete process.env['WICKED_QE_ACCEPTANCE_OFF'];
+    // crew#2013: the saved Advanced settings reach the engine's environment before it arms its bus
+    // bridge too, so a bus launch in between never runs under a default the saved settings narrow
+    // (the seat network above all). Invalid values are skipped, as every read skips them;
+    // createServer applies the settings again from the full read.
+    applyEnvSettings(diskSettingsJson());
     try {
       // F35: every engine call that may write moves the views version (`viewsRead`).
       this.core = reportEngineWrites(

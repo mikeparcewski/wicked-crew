@@ -20,6 +20,7 @@ import { ElicitationCache } from '../src/api/elicitation-cache.js';
 import { GateCache } from '../src/api/gate-cache.js';
 import { registerRoutes } from '../src/api/routes.js';
 import { CoreAdapter } from '../src/core/adapter.js';
+import { applyEnvSettings, pinnedEnvSettings } from '../src/core/env-settings.js';
 import type { CrewSystemSettings } from '../src/core/types.js';
 import { MembershipIndex } from '../src/projects/membership-index.js';
 import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
@@ -242,6 +243,14 @@ describe('PUT /settings exports the Advanced settings (crew#2013)', () => {
     ['publicOrigin', 'https://studio.example.com/runs'],
     ['publicOrigin', 'https://studio.example.com/'],
     ['publicOrigin', 'http://127.0.0.1:7701'],
+    // Loopback spellings and hosts that are not names (cross-model review, round 1).
+    ['publicOrigin', 'http://localhost.:7701'],
+    ['publicOrigin', 'http://studio.localhost:7701'],
+    ['publicOrigin', 'http://0.0.0.0:7701'],
+    ['publicOrigin', 'http://[::1]:7701'],
+    ['publicOrigin', 'https://...'],
+    ['publicOrigin', 'https://-'],
+    ['publicOrigin', 'https://..example.com'],
     ['publicOrigin', 'ftp://studio.example.com'],
     ['runLearnings', 'on'],
   ])('400s %s = %j, names the key, and exports nothing', async (key, bad) => {
@@ -282,5 +291,110 @@ describe('settings.json read (crew#2013)', () => {
     expect(back.unitTimeoutSecs).toBeUndefined();
     expect(back.seatMemory).toBeUndefined();
     expect(back.publicOrigin).toBeUndefined();
+  });
+
+  it('a hand-edited loopback origin spelled with a trailing dot reads back without it', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'settings-advanced-'));
+    const file = join(dir, 'settings.json');
+    process.env['WICKED_CREW_SYSTEM_SETTINGS'] = file;
+    setCrewStateHome(join(dir, 'home'));
+    adapter = new CoreAdapter({ dbPath: join(dir, 'home', 'core.db'), stub: true });
+    await adapter.updateSettings({ publicOrigin: 'https://studio.example.com' });
+    const written = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    writeFileSync(file, JSON.stringify({ ...written, publicOrigin: 'http://localhost.:7701' }, null, 2));
+    expect((await adapter.getSettings()).publicOrigin).toBeUndefined();
+  });
+
+  it('a null in the PUT removes the key from the file the real adapter writes', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'settings-advanced-'));
+    const file = join(dir, 'settings.json');
+    process.env['WICKED_CREW_SYSTEM_SETTINGS'] = file;
+    setCrewStateHome(join(dir, 'home'));
+    adapter = new CoreAdapter({ dbPath: join(dir, 'home', 'core.db'), stub: true });
+    const a = Fastify({ logger: false });
+    a.decorateRequest('actor', null as unknown as never);
+    a.addHook('onRequest', async (req) => {
+      (req as unknown as { actor: unknown }).actor = { id: 'human-1', kind: 'human', trust: 'operator' };
+    });
+    registerRoutes(a, adapter, new GateCache(), new ElicitationCache(),
+      { bus: null, index: new MembershipIndex(), log: () => undefined }, { audit: AuditLog.noop(), authMode: 'required' }, {});
+    await a.ready();
+    app = a;
+    expect((await put(a, { unitTimeoutSecs: 900, seatMemory: '8g' })).statusCode).toBe(200);
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({ unitTimeoutSecs: 900, seatMemory: '8g' });
+    expect((await put(a, { unitTimeoutSecs: null })).statusCode).toBe(200);
+    const after = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    expect('unitTimeoutSecs' in after).toBe(false);
+    expect(after['seatMemory']).toBe('8g');
+    expect(process.env['WICKED_UNIT_TIMEOUT_SECS']).toBeUndefined();
+  });
+
+  it('the saved settings are exported when the adapter is built, before the engine spawns (a restart under seatNetwork none)', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'settings-advanced-'));
+    const file = join(dir, 'settings.json');
+    process.env['WICKED_CREW_SYSTEM_SETTINGS'] = file;
+    setCrewStateHome(join(dir, 'home'));
+    const writer = new CoreAdapter({ dbPath: join(dir, 'home', 'core.db'), stub: true });
+    await writer.updateSettings({ seatNetwork: 'none', unitTimeoutSecs: 900 });
+    writer.close();
+    // The restart: nothing exported yet, then the adapter (which spawns the engine) is built.
+    for (const v of VARS) delete process.env[v];
+    adapter = new CoreAdapter({ dbPath: join(dir, 'home', 'core.db'), stub: true });
+    expect(process.env['WICKED_SEAT_EGRESS_HOSTS']).toBe('none');
+    expect(process.env['WICKED_UNIT_TIMEOUT_SECS']).toBe('900');
+  });
+});
+
+describe('pins and ownership (cross-model review, round 1)', () => {
+  it('a host value that returns to one crew once wrote stays a pin: a later clear never deletes it', () => {
+    const env: NodeJS.ProcessEnv = {};
+    applyEnvSettings({ seatMemory: '8g' }, env);
+    expect(env['WICKED_SEAT_MEMORY']).toBe('8g');
+    expect(pinnedEnvSettings(env)['seatMemory']).toBeUndefined();
+    env['WICKED_SEAT_MEMORY'] = '5g'; // something else in the process takes it over
+    expect(pinnedEnvSettings(env)['seatMemory']).toEqual({ env: ['WICKED_SEAT_MEMORY'], value: '5g' });
+    env['WICKED_SEAT_MEMORY'] = '8g'; // ...and sets crew's old value
+    expect(pinnedEnvSettings(env)['seatMemory']).toEqual({ env: ['WICKED_SEAT_MEMORY'], value: '8g' });
+    applyEnvSettings({}, env); // the person clears seatMemory
+    expect(env['WICKED_SEAT_MEMORY']).toBe('8g');
+  });
+
+  it('a value deleted by someone else and set again to the same text is not crew\'s any more', () => {
+    const env: NodeJS.ProcessEnv = {};
+    applyEnvSettings({ unitTimeoutSecs: 900 }, env);
+    delete env['WICKED_UNIT_TIMEOUT_SECS'];
+    expect(pinnedEnvSettings(env)['unitTimeoutSecs']).toBeUndefined(); // gone: nothing to pin
+    env['WICKED_UNIT_TIMEOUT_SECS'] = '900';
+    expect(pinnedEnvSettings(env)['unitTimeoutSecs']).toEqual({ env: ['WICKED_UNIT_TIMEOUT_SECS'], value: '900' });
+  });
+
+  it("a host WICKED_SEAT_NETWORK that appears after crew exported an allowlist takes the row whole: crew's list steps aside", () => {
+    const env: NodeJS.ProcessEnv = {};
+    applyEnvSettings({ seatNetwork: 'allowlist', seatEgressHosts: ['index.crates.io'] }, env);
+    expect(env['WICKED_SEAT_EGRESS_HOSTS']).toBe('index.crates.io');
+    env['WICKED_SEAT_NETWORK'] = 'none';
+    applyEnvSettings({ seatNetwork: 'allowlist', seatEgressHosts: ['index.crates.io'] }, env);
+    expect(env['WICKED_SEAT_EGRESS_HOSTS']).toBeUndefined();
+    expect(env['WICKED_SEAT_NETWORK']).toBe('none');
+    expect(pinnedEnvSettings(env)['seatNetwork']).toEqual({ env: ['WICKED_SEAT_NETWORK'], value: 'none' });
+  });
+
+  it('a pin with both network variables shows at most 200 characters in all, control characters dropped', () => {
+    const env: NodeJS.ProcessEnv = {
+      WICKED_SEAT_EGRESS_HOSTS: Array.from({ length: 40 }, (_, i) => `host${i}.example.com`).join(','),
+      WICKED_SEAT_NETWORK: 'no\u0007ne',
+    };
+    const pin = pinnedEnvSettings(env)['seatNetwork']!;
+    expect(pin.env).toEqual(['WICKED_SEAT_EGRESS_HOSTS', 'WICKED_SEAT_NETWORK']);
+    expect(pin.value.length).toBeLessThanOrEqual(200);
+    expect(pin.value.startsWith('WICKED_SEAT_EGRESS_HOSTS=host0.example.com,')).toBe(true);
+    expect(pinnedEnvSettings({ WICKED_SEAT_MEMORY: '5\u0007g' })['seatMemory']?.value).toBe('5g');
+  });
+
+  it('the size message offers an example inside the range', async () => {
+    const a = await build();
+    const res = await put(a, { seatMemory: '512m' });
+    expect((res.json() as { error: string }).error).toContain('4096m');
+    expect((res.json() as { error: string }).error).not.toContain('512m');
   });
 });

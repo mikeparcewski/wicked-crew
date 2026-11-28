@@ -139,7 +139,7 @@ import { ROSTER_REFRESH_WAIT_MS, rosterWithStandingFactory, type RosterWithStand
 import {
   SeatContainerStatus, isContainerLoginCli, isContainerSeatFloor, isHostSeatFloor, registerSeatContainerLoginRoutes, seatLoginDepsFor, type ExecLike, type SeatLoginDeps,
 } from './seat-container-login.js';
-import { ChatTurnIndex } from './chat-turns.js';
+import { ChatTurnIndex, chatTurnBudgetSecs } from './chat-turns.js';
 import type { ChatRepoRoot, ChatTranscriptStore } from './chat-transcripts.js';
 import {
   CHAT_ID,
@@ -157,7 +157,7 @@ import {
   type ChatScopeRequest,
 } from './chat-scope.js';
 import { buildRequirementsMaps, publishRequirementsMaps, REQUIREMENTS_MAP_DIR } from './chat-requirements.js';
-import { ASK_TURN_BUDGET_SECS, AskPathIndex, isAskTurn } from './ask-paths.js';
+import { AskPathIndex, isAskTurn } from './ask-paths.js';
 import { chatTurnStep, resolveChatWorkflow, servedChatWorkflows, writeCapableStep, type ChatWorkflow } from './chat-workflow.js';
 import { reassignRefusedSeats } from '../core/reassign-refusal.js';
 import { allowedRootsFor, isInsideRoot, mayBeInsideRoot, openWithSystemDefault } from './open-path.js';
@@ -6683,7 +6683,10 @@ export function registerRoutes(
       voice = path.pa !== null ? [path.pa] : [];
       // A random pick reserves every eligible seat until the relay names the PA.
       audience = voice.length > 0 ? voice : path.eligible;
-      turn = chatTurns.begin(id, audience, text, ASK_TURN_BUDGET_SECS);
+      // One budget for this message, read now (the saved chatTurnSecs, crew#2013): the answer step the engine runs
+      // and the turn index's lost-turn window both use it.
+      const turnBudgetSecs = chatTurnBudgetSecs();
+      turn = chatTurns.begin(id, audience, text, turnBudgetSecs);
       turnId = turn?.turnId ?? turnId;
       chatProposals.noteTurnAccepts(id, turnId, turnAccepts);
       // A repo-bound path can deliver; project and multi-repo scopes remain read-only asks. A workflow
@@ -6710,7 +6713,7 @@ export function registerRoutes(
           clisJson: JSON.stringify(roster),
           // A workflow chat is one seat and asks for no reviewer (crew#1157).
           plan: {
-            steps: [chatTurnStep(stepId, instructions, path.workflow)],
+            steps: [chatTurnStep(stepId, instructions, path.workflow, turnBudgetSecs)],
             ...(path.workflow === undefined ? { monitors: { asked: 1 } } : {}),
           },
           ...(path.primary !== undefined ? { primary: path.primary } : {}),
@@ -6799,7 +6802,7 @@ export function registerRoutes(
         }
         const decided = await gateForDecision(view, undefined);
         if ('refusal' in decided) return decided.refusal;
-        await adapter.proposePlan(pathRunId, { steps: [chatTurnStep(stepId, instructions, path.workflow)] }, turnId);
+        await adapter.proposePlan(pathRunId, { steps: [chatTurnStep(stepId, instructions, path.workflow, turnBudgetSecs)] }, turnId);
         await adapter.confirmGate(pathRunId, true);
         return null;
       });

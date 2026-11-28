@@ -1577,7 +1577,8 @@ export async function createServer(
       }
     },
     learningsDir: defaultLearningsDir(),
-    mode: runLearningsMode(),
+    // Read per use, so a saved runLearnings setting applies without a restart (crew#2013).
+    mode: () => runLearningsMode(),
     log: (m) => app.log.info(m),
     newRunId: () => randomUUID(),
   });
@@ -3071,9 +3072,9 @@ export async function createServer(
       },
       reviewLaunchRefused: (runId: string, reason: string) => reviewService.launchRefused(runId, reason),
       runLearnings,
-      ...(runLearningsMode() !== 'off'
-        ? { recallLearnings: (problem: string, repo: string | null, project: string | null) => recallLearnings(callEstateTool, problem, repo, project) }
-        : {}),
+      // The mode is read per launch (crew#2013): off leaves the brief as written, as no recall at all did.
+      recallLearnings: (problem: string, repo: string | null, project: string | null) =>
+        runLearningsMode() === 'off' ? Promise.resolve({ problem, recalled: 0 }) : recallLearnings(callEstateTool, problem, repo, project),
       // Routes that say something to the thread (a refused chat seat, F-2R2-007) emit through the
       // SAME /ws fan-out the engine's frames take.
       broadcast: (frame) => broadcast(frame),

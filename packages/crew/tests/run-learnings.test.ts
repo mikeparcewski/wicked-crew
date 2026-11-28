@@ -225,7 +225,7 @@ describe('crew#1408: the person’s Goal, Approach and Constraints from the cont
   });
 });
 
-function harness(opts: { seats?: unknown[]; mode?: 'distill' | 'extract'; proposals?: ProposalRow[]; memories?: string[]; launchFails?: boolean; cancelFails?: number; view?: SessionView; personContext?: () => Promise<Array<{ id: string; text: string }>> } = {}) {
+function harness(opts: { seats?: unknown[]; mode?: 'distill' | 'extract' | (() => 'off' | 'extract' | 'distill'); proposals?: ProposalRow[]; memories?: string[]; launchFails?: boolean; cancelFails?: number; view?: SessionView; personContext?: () => Promise<Array<{ id: string; text: string }>> } = {}) {
   const dir = scratch();
   const view = opts.view ?? runView();
   const submitted: Array<{ runId: string; agent: string; args: SubmitArgs }> = [];
@@ -272,6 +272,25 @@ function harness(opts: { seats?: unknown[]; mode?: 'distill' | 'extract'; propos
   });
   return { svc, dir, submitted, queue, launches, views, cancels, reads };
 }
+
+describe('RunLearningsService: the mode is read when a frame arrives (crew#2013)', () => {
+  it('a saved runLearnings change applies to the next run end, with no restart', async () => {
+    let mode: 'off' | 'extract' | 'distill' = 'off';
+    const h = harness({ mode: () => mode });
+    h.svc.onEvent({ type: 'sessionCompleted', session: 'run-1' });
+    await settle();
+    expect(h.reads.runs).toBe(0); // off: the frame is ignored
+    mode = 'extract';
+    h.svc.onEvent({ type: 'sessionCompleted', session: 'run-1' });
+    await settle();
+    expect(h.reads.runs).toBeGreaterThanOrEqual(1);
+    const seen = h.reads.runs;
+    mode = 'off';
+    h.svc.onEvent({ type: 'sessionCompleted', session: 'run-1' });
+    await settle();
+    expect(h.reads.runs).toBe(seen);
+  });
+});
 
 describe('RunLearningsService: proposals, never writes', () => {
   it('crew#1775: a checkpoint or end sweep reads its one run, never a fold of the store', async () => {

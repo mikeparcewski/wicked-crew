@@ -287,7 +287,8 @@ export class ChatDecisionRecorder {
   private unclassified = 0;
   private recorded = 0;
   private readonly now: () => number;
-  private readonly staleAfterMs: number;
+  /** A fixed window (tests); unset, it follows the saved turn budget at each sweep (crew#2013). */
+  private readonly staleAfterMs: number | undefined;
   private readonly inFlight = new Set<Promise<unknown>>();
   /** Per chat: the recordings in flight (a sweep's or a reply's), so a close can drain them. */
   private readonly inFlightByChat = new Map<string, Set<Promise<unknown>>>();
@@ -301,7 +302,7 @@ export class ChatDecisionRecorder {
 
   constructor(private readonly deps: ChatRecorderDeps) {
     this.now = deps.now ?? Date.now;
-    this.staleAfterMs = deps.staleAfterMs ?? chatTurnStaleAfterMs();
+    this.staleAfterMs = deps.staleAfterMs;
     this.closeDrainMs = deps.closeDrainMs ?? 15_000;
   }
 
@@ -441,9 +442,10 @@ export class ChatDecisionRecorder {
 
   private async sweep(): Promise<void> {
     const now = this.now();
-    for (const [key, slot] of [...this.early]) if (now - slot.at >= this.staleAfterMs) this.early.delete(key);
+    const staleAfterMs = this.staleAfterMs ?? chatTurnStaleAfterMs();
+    for (const [key, slot] of [...this.early]) if (now - slot.at >= staleAfterMs) this.early.delete(key);
     for (const turn of [...this.turns.values()]) {
-      if (now - turn.at >= this.staleAfterMs) await this.finalize(turn);
+      if (now - turn.at >= staleAfterMs) await this.finalize(turn);
     }
   }
 

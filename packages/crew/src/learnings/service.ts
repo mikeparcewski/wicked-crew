@@ -146,7 +146,8 @@ export interface RunLearningsDeps {
   /** The launch bookkeeping a chained run gets (launch entry, project filing, `runChained` frame). */
   launched?(distillRunId: string, sourceRunId: string, projectId: string | null): void;
   learningsDir: string;
-  mode: RunLearningsMode;
+  /** The mode, or how to read it: the daemon passes a reader so a saved setting applies from the next frame (crew#2013). */
+  mode: RunLearningsMode | (() => RunLearningsMode);
   log: (msg: string) => void;
   newRunId: () => string;
 }
@@ -234,6 +235,12 @@ export class RunLearningsService {
 
   constructor(private readonly deps: RunLearningsDeps) {}
 
+  /** The mode now: a saved `runLearnings` applies from the next frame, never only after a restart. */
+  private mode(): RunLearningsMode {
+    const m = this.deps.mode;
+    return typeof m === 'function' ? m() : m;
+  }
+
   private dirOf(sourceRunId: string): string {
     return join(this.deps.learningsDir, sourceRunId);
   }
@@ -254,7 +261,7 @@ export class RunLearningsService {
 
   /** Fold one engine frame. Never throws. */
   onEvent(event: { type: string; session?: unknown }): void {
-    if (this.deps.mode === 'off') return;
+    if (this.mode() === 'off') return;
     const session = event.session;
     if (typeof session !== 'string' || session === '') return;
     if (END_EVENTS.has(event.type)) {
@@ -289,7 +296,7 @@ export class RunLearningsService {
    * daemon no longer knows is reconciled from its report (nothing is filed when it is missing). Never throws.
    */
   recover(): Promise<void> {
-    if (this.deps.mode === 'off') return Promise.resolve();
+    if (this.mode() === 'off') return Promise.resolve();
     return this.enqueue('recover', async () => {
       if (!existsSync(this.deps.learningsDir)) return;
       const views = new Map((await this.deps.adapter.sessionsDetail()).map((v) => [v.session.id, v] as const));
@@ -365,7 +372,7 @@ export class RunLearningsService {
     }
     // No distil seat (none signed in, launch refused, extract mode): nothing is filed from the raw evidence. A run
     // evidence log is not a learning; the run's record keeps it, and the next recovery tries the distil again.
-    if (this.deps.mode === 'distill') await this.launchDistill(view, material, known);
+    if (this.mode() === 'distill') await this.launchDistill(view, material, known);
     else if (failed === 0) this.markFiled(runId, { distilled: false, filed: 0 });
   }
 

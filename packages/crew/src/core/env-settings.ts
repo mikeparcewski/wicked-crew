@@ -58,7 +58,7 @@ const int = (key: string, min: number, max: number, note = ''): Check => (v) =>
 
 /** `<n>m` / `<n>g`, whole numbers, within [minMb, maxMb] megabytes. */
 const size = (key: string, minMb: number, maxMb: number): Check => (v) => {
-  const bad = `${key} must be a size like 4g or 512m, between ${minMb / 1024}g and ${maxMb / 1024}g`;
+  const bad = `${key} must be a size like 4g or 4096m, between ${minMb / 1024}g and ${maxMb / 1024}g`;
   if (typeof v !== 'string') return bad;
   const m = /^([1-9][0-9]{0,5})([mg])$/.exec(v);
   if (m === null) return bad;
@@ -107,10 +107,14 @@ const checks: Record<EnvSettingKey, Check> = {
   runLearnings: oneOf('runLearnings', ['off', 'extract', 'distill']),
 };
 
+/** A host name: dot-separated labels of `[a-z0-9-]`, no empty label, no leading or trailing hyphen or dot. */
+const HOST_NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
 /**
- * An http(s) ORIGIN a person outside this machine can open: scheme, a plain `[a-z0-9.-]` host and
- * an optional port, nothing else. `new URL` alone accepts `'` in a host, and the origin reaches a
- * PR body and the deliver script's single-quoted text (deliver-text.ts `runUrlFor`).
+ * An http(s) ORIGIN a person outside this machine can open: scheme, a host name (no IP literal in
+ * brackets, no trailing dot) and an optional port, nothing else. `new URL` alone accepts `'` in a
+ * host, and the origin reaches a PR body and the deliver script's single-quoted text (deliver-text.ts
+ * `runUrlFor`). Loopback spellings are refused by the same check `runUrlFor` uses.
  */
 function isPublicOrigin(v: string): boolean {
   let url: URL;
@@ -121,7 +125,7 @@ function isPublicOrigin(v: string): boolean {
   }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') return false;
   if (url.origin !== v) return false;
-  if (!/^[a-z0-9.-]+$/.test(url.hostname)) return false;
+  if (!HOST_NAME.test(url.hostname)) return false;
   return !isLoopbackHost(url.hostname);
 }
 
@@ -209,15 +213,11 @@ const ENTRIES: Entry[] = [
   str('runLearnings', 'WICKED_CREW_RUN_LEARNINGS'),
 ];
 
-/** The variable each key exports (for messages and the 409 body). */
-export function envVarsOf(key: EnvSettingKey): string[] {
-  return ENTRIES.find((e) => e.keys.includes(key))?.pins ?? [];
-}
-
 /**
  * What this module last wrote into each env object: variable → value. A variable present with any
  * other value was set by someone else (the host, or a test) and is a pin. Per env object, so a
- * test's own env never shares state with `process.env`.
+ * test's own env never shares state with `process.env`. Ownership is given up the moment the value
+ * is seen changed or gone, so a pin that later returns to a value this module once wrote stays a pin.
  */
 const written = new WeakMap<NodeJS.ProcessEnv, Map<string, string>>();
 function writtenIn(env: NodeJS.ProcessEnv): Map<string, string> {
@@ -230,7 +230,8 @@ function writtenIn(env: NodeJS.ProcessEnv): Map<string, string> {
 }
 
 function pinnedVars(e: Entry, env: NodeJS.ProcessEnv, mine: Map<string, string>): string[] {
-  return e.pins.filter((v) => env[v] !== undefined && mine.get(v) !== env[v]);
+  for (const v of e.pins) if (mine.has(v) && mine.get(v) !== env[v]) mine.delete(v);
+  return e.pins.filter((v) => env[v] !== undefined && !mine.has(v));
 }
 
 /**
@@ -241,7 +242,16 @@ function pinnedVars(e: Entry, env: NodeJS.ProcessEnv, mine: Map<string, string>)
 export function applyEnvSettings(settings: Settings, env: NodeJS.ProcessEnv = process.env): void {
   const mine = writtenIn(env);
   for (const e of ENTRIES) {
-    if (pinnedVars(e, env, mine).length > 0) continue;
+    const pinned = pinnedVars(e, env, mine);
+    if (pinned.length > 0) {
+      // A pin wins whole: a value this module wrote beside it steps aside (the allowlist it exported
+      // before the host's own WICKED_SEAT_NETWORK appeared).
+      if (mine.has(e.env)) {
+        delete env[e.env];
+        mine.delete(e.env);
+      }
+      continue;
+    }
     const value = e.encode(settings);
     if (value === undefined) {
       delete env[e.env];
@@ -253,9 +263,9 @@ export function applyEnvSettings(settings: Settings, env: NodeJS.ProcessEnv = pr
   }
 }
 
-/** A pinned value as shown to a person: control characters dropped, at most 200 characters. */
+/** A pinned value as shown to a person: control characters dropped, at most 200 characters in all. */
 function shown(v: string): string {
-  const clean = v.replace(/[\u0000-\u001f\u007f]/g, ' ');
+  const clean = v.replace(/[\u0000-\u001f\u007f]/g, '');
   return clean.length > 200 ? `${clean.slice(0, 199)}…` : clean;
 }
 
@@ -266,10 +276,9 @@ export function pinnedEnvSettings(env: NodeJS.ProcessEnv = process.env): Partial
   for (const e of ENTRIES) {
     const vars = pinnedVars(e, env, mine);
     if (vars.length === 0) continue;
-    const pin = { env: vars, value: vars.map((v) => `${v}=${shown(env[v] ?? '')}`).join(', ') };
     // The value names each variable when two are set (seat network); one variable shows its value alone.
-    if (vars.length === 1) pin.value = shown(env[vars[0]!] ?? '');
-    for (const k of e.keys) out[k] = { env: [...pin.env], value: pin.value };
+    const value = shown(vars.length === 1 ? (env[vars[0]!] ?? '') : vars.map((v) => `${v}=${env[v] ?? ''}`).join(', '));
+    for (const k of e.keys) out[k] = { env: [...vars], value };
   }
   return out;
 }
