@@ -290,6 +290,23 @@ describe('RunLearningsService: the mode is read when a frame arrives (crew#2013)
     await settle();
     expect(h.reads.runs).toBe(seen);
   });
+
+  it('switching off never strands a distil already launched: its parked frame still stops it (round 2)', async () => {
+    let mode: 'off' | 'extract' | 'distill' = 'distill';
+    const h = harness({ mode: () => mode });
+    h.svc.onEvent({ type: 'sessionCompleted', session: 'run-1' });
+    await settle();
+    expect(h.launches).toHaveLength(1); // distill-1 runs for run-1
+    mode = 'off';
+    h.svc.onEvent({ type: 'awaitingHuman', session: 'distill-1', gateKind: 'escalation', prompt: 'worker failed' } as never);
+    await settle();
+    expect(h.cancels).toEqual(['distill-1']);
+    expect((await h.svc.view('run-1')).distilling).toBe(false);
+    // New work stays off: another run's end launches nothing.
+    h.svc.onEvent({ type: 'sessionCompleted', session: 'run-2' });
+    await settle();
+    expect(h.launches).toHaveLength(1);
+  });
 });
 
 describe('RunLearningsService: proposals, never writes', () => {

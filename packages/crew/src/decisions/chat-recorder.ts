@@ -250,6 +250,8 @@ interface TurnState {
   /** cliKey → the seat's parsed block (`null`: no block, or a malformed one). */
   replies: Map<string, ParsedDecisionsBlock | null>;
   prevTurnId?: string;
+  /** The lost-turn window when the send was recorded: a later save of the chat budget never shortens a running turn (crew#2013). */
+  staleAfterMs: number;
 }
 
 export interface ChatRecorderDeps {
@@ -339,6 +341,7 @@ export class ChatDecisionRecorder {
       seats: [...new Set(seats)],
       replies: new Map(),
       ...(prev !== undefined ? { prevTurnId: prev } : {}),
+      staleAfterMs: this.staleAfterMs ?? chatTurnStaleAfterMs(),
     });
     this.lastTurn.set(chat, turnId);
     // A reply that beat the send record (codex on #810 r3, 3) is folded now.
@@ -445,7 +448,7 @@ export class ChatDecisionRecorder {
     const staleAfterMs = this.staleAfterMs ?? chatTurnStaleAfterMs();
     for (const [key, slot] of [...this.early]) if (now - slot.at >= staleAfterMs) this.early.delete(key);
     for (const turn of [...this.turns.values()]) {
-      if (now - turn.at >= staleAfterMs) await this.finalize(turn);
+      if (now - turn.at >= turn.staleAfterMs) await this.finalize(turn);
     }
   }
 

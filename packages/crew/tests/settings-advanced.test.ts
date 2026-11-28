@@ -93,6 +93,8 @@ const get = async (a: FastifyInstance) =>
 
 beforeEach(() => {
   for (const v of VARS) delete process.env[v];
+  // Seen gone, so nothing a previous test exported is still the daemon's (round 2, agy P3).
+  pinnedEnvSettings();
 });
 afterEach(async () => {
   await app?.close();

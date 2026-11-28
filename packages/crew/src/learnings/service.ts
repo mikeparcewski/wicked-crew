@@ -261,9 +261,15 @@ export class RunLearningsService {
 
   /** Fold one engine frame. Never throws. */
   onEvent(event: { type: string; session?: unknown }): void {
-    if (this.mode() === 'off') return;
     const session = event.session;
     if (typeof session !== 'string' || session === '') return;
+    if (this.mode() === 'off') {
+      // Off stops new work, never strands a distil this service already launched (crew#2013): its parked and end
+      // frames are still seen through, so it is stopped and reconciled, not left in the person's queue.
+      if (!END_EVENTS.has(event.type) && event.type !== PARKED_EVENT) return;
+      this.loadDistills();
+      if (!this.distills.has(session)) return;
+    }
     if (END_EVENTS.has(event.type)) {
       void this.enqueue(`end:${session}`, () => this.onEnd(session));
     } else if (event.type === PARKED_EVENT) {
