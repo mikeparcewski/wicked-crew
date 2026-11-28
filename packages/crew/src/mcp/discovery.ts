@@ -4,9 +4,11 @@
  *
  * - Read-only. Each CLI's own config file is parsed and only the server names leave this module:
  *   never a command, URL, header or env value, because those are where a pasted token lives.
- * - Only what seats load: each seat's own root under the worker home, `<worker home>/<cli>` and every
+ * - Seat roots only: each seat's own root under the worker home, `<worker home>/<cli>` and every
  *   instance root `<worker home>/<cli>-<n>` (the layout of wicked-apps-core `seat_config_for_seat`,
- *   core#591). The daemon user's own CLI homes are never read: seats never load them (crew#2009).
+ *   core#591). Discovery no longer reads the daemon user's own CLI config paths, which seats never
+ *   load (crew#2009). It is a directory scan, not core's resolver: a symlinked config directory inside
+ *   a seat root is still followed, where core would refuse it.
  *   A worker-home server is invariant I1's finding: no wicked-handed native MCP server may sit in a
  *   worker home, so studio lists these in red.
  * - A file that is absent or does not parse contributes nothing; discovery never fails a request.

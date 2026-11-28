@@ -15543,8 +15543,8 @@ export interface McpServer {
 
 /**
  * A server configured in a seat's own CLI root under the worker home, by name only (never its command, URL or env).
- * No wicked-handed server may be there. Only what seats load is listed: the daemon user's own CLI homes are never
- * read (crew#2009: the `'operator'` origin is gone; seats never load those configs).
+ * No wicked-handed server may be there. Discovery reads only the seats' roots under the worker home, not the daemon
+ * user's own CLI config paths (crew#2009: the `'operator'` origin is gone; seats never load those configs).
  */
 export interface McpDiscoveredServer {
   name: string;
