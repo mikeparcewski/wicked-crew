@@ -294,7 +294,8 @@ import {
   unverifiedTreesFrom,
   type PullRequestResolution,
 } from '../core/deliver.js';
-import { credentialsMissingIn, deliverCredentialsProbe, missingCredentials } from '../core/deliver-credentials.js';
+import { deliverCredentialsProbe, missingCredentialsIn } from '../core/deliver-credentials.js';
+import { forgeHostsFrom, type ForgeHost } from '../core/providers.js';
 import { codebaseArchiveUrl, type CodebaseArchive, type CodebaseArchiveStore } from './codebase-archive.js';
 import { projectRepoCandidates, type DocGroundingStore } from '../interactive/doc-grounding.js';
 import {
@@ -2405,10 +2406,19 @@ export function registerRoutes(
   });
   /** DES-L9: PR number → head branch, through `gh pr view` as the repository's push identity (crew#1792) unless the
    *  runtime injected an answerer. */
-  const resolvePullRequest = (repoRoot: string, number: number, repoRef: string): Promise<PullRequestResolution> =>
+  const resolvePullRequest = async (repoRoot: string, number: number, repoRef: string): Promise<PullRequestResolution> =>
     runtime.resolvePullRequest !== undefined
       ? runtime.resolvePullRequest(repoRoot, number)
-      : resolvePullRequestViaGh(repoRoot, number, pinnedGhExec(readIdentityOf(repoRef)));
+      : resolvePullRequestViaGh(repoRoot, number, pinnedGhExec(readIdentityOf(repoRef)), undefined, await declaredForgeHosts());
+  /** (crew#2011) The operator-declared forge hosts; a settings read that fails declares none (the built-in table and gh
+   *  still answer, as before the setting existed). */
+  const declaredForgeHosts = async (): Promise<ForgeHost[]> => {
+    try {
+      return (await adapter.getSettings()).forgeHosts ?? [];
+    } catch {
+      return [];
+    }
+  };
   /** crew#627: the intent's linked issues, read under the daemon's identity at launch. */
   /** (DES-PM-001 §3.2) A project's live `crew.repo` members, for a tracker set. */
   const repoMembersOf = async (projectId: string): Promise<string[]> => (await adapter.projectMembers(projectId)).filter((m) => m.member_kind === 'crew.repo').map((m) => m.member_ref);
@@ -2577,8 +2587,9 @@ export function registerRoutes(
     const archive = runtime.codebaseArchives?.get(view.session.id);
     if (archive !== undefined) view.session.codebase_archive = archive;
     const deliverUnit = deliverUnitOf(view);
-    const credMissing = deliverUnit !== null && deliverUnit.status !== 'done' ? credentialsMissingIn(deliverUnit.denial_reason ?? '') : null;
-    if (credMissing !== null) view.session.deliver_credentials = missingCredentials(credMissing);
+    // (crew#2011) A declared GitHub host's refusal names its host, and the reading says what to set for THAT host.
+    const credMissing = deliverUnit !== null && deliverUnit.status !== 'done' ? missingCredentialsIn(deliverUnit.denial_reason ?? '') : null;
+    if (credMissing !== null) view.session.deliver_credentials = credMissing;
     // crew#641/#642 (item 5): chat promotion provenance — ABSENT when not a chat-promoted run.
     const chatSeatCount = runTimingIndex.chatSeatCountFor(view.session.id);
     if (chatSeatCount !== undefined) view.session.chat_seat_count = chatSeatCount;
@@ -5525,6 +5536,8 @@ export function registerRoutes(
               // origin's GitHub repository too, read now from the worktree (it shares its repo's
               // remotes), so the PR opens where origin points rather than where gh's default does.
               originUrl: await readDeliverOriginUrl(workdir),
+              // crew#2011: the declared forge hosts, so the origin routes to the same adapter as at launch.
+              forgeHosts: await declaredForgeHosts(),
             });
             // crew#720: the final-codebase zip, taken while this checkout (perhaps a throwaway)
             // still exists — whatever the script's verdict.
@@ -10844,14 +10857,18 @@ export function registerRoutes(
       // crew#940: with a push identity configured, only that account's own gh login counts. Settings
       // that cannot be read leave it unconfigured (GH_ACCOUNT decides), as at launch.
       let configured = '';
+      // (crew#2011) The declared forge hosts decide the origin's adapter, as at launch.
+      let forgeHosts: ForgeHost[] = [];
       try {
-        configured = deliverIdentityFor(await adapter.getSettings(), id).login;
+        const settings = await adapter.getSettings();
+        configured = deliverIdentityFor(settings, id).login;
+        forgeHosts = settings.forgeHosts ?? [];
       } catch {
         configured = '';
       }
       const identity = pushIdentityOf(configured);
-      const credentials = await deliverCredentialsProbe(originUrl, process.env, undefined, identity);
-      return reply.send({ repo: repo.id, ...deliverTargetView(originUrl), credentials });
+      const credentials = await deliverCredentialsProbe(originUrl, process.env, undefined, identity, forgeHosts);
+      return reply.send({ repo: repo.id, ...deliverTargetView(originUrl, forgeHosts), credentials });
     },
   );
 
@@ -11209,6 +11226,13 @@ export function registerRoutes(
       }
       patch.deliverIdentityByRepo = kept;
     }
+    // forgeHosts (crew#2011): the hosts the operator declares a forge. A host that routes a delivery to the wrong adapter
+    // (or none) is a refused or misdirected pull request, so an invalid value is a 400 naming why, never a dropped key.
+    if (Object.hasOwn(patch, 'forgeHosts')) {
+      const hosts = forgeHostsFrom(patch.forgeHosts);
+      if (!hosts.ok) return reply.code(400).send({ error: hosts.error });
+      patch.forgeHosts = hosts.value;
+    }
     // deliverDefault (crew#393): the repo-scoped launch delivery default. Two values only —
     // this knob decides whether completed code runs open PRs, so a typo must be a 400, never
     // a silently-dropped key that leaves the operator believing they flipped it.
@@ -11361,6 +11385,7 @@ export function registerRoutes(
       'deliverIdentityLogin',
       'deliverAuthorNoreply',
       'deliverIdentityByRepo',
+      'forgeHosts',
       'baseSkillRef',
       'baseSkillPolicy',
       'councilSize',

@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Added
+
+- **delivery**: one deliver adapter seam for every forge (crew#2011, part C1). A repository's code half now resolves from its origin through one provider table (`core/providers.ts`): the built-in hosts first (github.com, Azure DevOps, gitlab.com, bitbucket.org), then the hosts the operator declares in the new `forgeHosts` setting (`[{host, kind}]`). gh and Azure DevOps sit behind one adapter contract (`core/deliver-adapters.ts`): the credential preflight, the revision's pull-request read and the deliver card go through it. A host declared `kind: 'github'` (a GitHub Enterprise Server) now gets the deliver gate's credential preflight for that host (gh's own sign-in for it; an exported `GH_ENTERPRISE_TOKEN` is unset by the deliver phase, so no hook or npm script it runs can read it), a card naming the repository there, gh pinned to that repository and host, a refusal before staging when origin has moved off it, and a failure, never a push-only delivery, when gh can't resolve it. Its credential-missing refusal names the host, so the run says what to set for that host. The script for every other origin is byte-for-byte what it was. Every other origin behaves as before: GitLab and Bitbucket stay push-only until their adapters land, and an undeclared host is still tried with gh. `PUT /settings` refuses a built-in host, a duplicate, a value that isn't a bare host name and a kind with no adapter (400); a hand-edited settings.json value it would refuse is dropped. api-types next adds `SystemSettings.forgeHosts` and `ForgeHost`.
+
 ## [0.22.0] — 2026-11-29
 
 Minor release on the train-20 cut 4697ab2a, carrying 14 PRs since 0.21.0: #1997, #2000, #2003, #2002, #2005, #2012, #2019, #2018, #2010, #2022, #2020, #2014, #2026 and #2030. The minor bump is for Jira publish (#1997), Advanced settings (#2014) and the PM profile seam (#2026). Entries were written from each PR's changelog entry (from the PR description where it had none).
