@@ -374,7 +374,7 @@ export class WorkerStallWatchdog {
   }
 
   /** Fold one relay frame: any event for a run is proof of life — stamp its clock and RE-ARM.
-   *  studio#1522: `relayAt` is the relay time the daemon stamped on the frame it sends to `/ws` (the frame's `ts`),
+   *  studio#1522: `relayAt` is the relay time the daemon stamped on the frame it sends to `/ws` (its `relayAt`),
    *  so this run's evidence and the browser's frame carry one server instant. Absent, the watchdog reads its own clock. */
   ingest(event: CoreEvent, relayAt?: number): void {
     const session =

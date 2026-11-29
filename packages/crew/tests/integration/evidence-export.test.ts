@@ -219,7 +219,9 @@ describe('GET /runs/:id/evidence', () => {
       expect(recorded?.type, `frame ${i} is a different event in the recorded trail`).toBe(
         frame.type,
       );
-      for (const [k, v] of Object.entries(frame)) expect(recorded?.[k]).toEqual(v);
+      // `relayAt` is the daemon's relay stamp on the live frame (studio#1522), not one of the frame's own fields:
+      // the recorded frame has the engine's capture time as `ts` instead.
+      for (const [k, v] of Object.entries(frame)) if (k !== 'relayAt') expect(recorded?.[k]).toEqual(v);
     });
   });
 

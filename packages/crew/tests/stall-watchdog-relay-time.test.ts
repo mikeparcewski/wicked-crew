@@ -1,4 +1,4 @@
-// studio#1522 (DES-2007b half 1): one relay time per live frame. The daemon stamps each frame it relays with `ts` and
+// studio#1522 (DES-2007b half 1): one relay time per live frame. The daemon stamps each frame it relays with `relayAt` and
 // hands the watchdog THE SAME time, so `/system`'s `lastEventAt` and the frame a browser receives carry one server
 // instant. Studio then compares server times only: a frame crew counted is never "newer than crew's evidence".
 //
@@ -40,7 +40,7 @@ describe('the watchdog takes the relay time it is handed (studio#1522)', () => {
     const real = bySeq(4938);
     const relayAt = real.ts;
     clock.now = relayAt + 7; // the watchdog's own clock reads a few ms later than the stamp
-    wd.ingest(ev({ ...real, ts: relayAt }), relayAt);
+    wd.ingest(ev({ ...real, relayAt }), relayAt);
     expect(wd.evidence(RUN)).toEqual({ at: relayAt, source: 'relay' });
   });
 
