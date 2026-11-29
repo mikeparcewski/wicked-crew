@@ -618,8 +618,18 @@ describe('crew#1999: the GET names each Jira target\'s and publication\'s site, 
     const g = (await getPub()).json() as { targets: Sited[]; publications: Paged[] };
     expect(g.targets.map((t) => t.site)).toEqual(['c1']);
     expect(g.publications.map((p) => p.site)).toEqual(['c1']);
-    // The pages crew recorded at create time stay in the answer; a client binds them to the site and links none here.
+    // coord 11:46Z: the pages agree with the site at the source; a site with no host has no page.
+    expect(g.publications[0]!.items.map((i) => i.url)).toEqual([null, null, null, null]);
     expect((await card()).card['site']).toBe('c1');
+  });
+
+  it('relinked inside the read-back window: every page is addressed on the site the publication names, none on the old host', async () => {
+    await publish();
+    world({ host: 'acme-new.atlassian.net' });
+    // No clock advance: each issue's last read-back (on acme.atlassian.net) is still fresh.
+    const g = (await getPub()).json() as { publications: Paged[] };
+    expect(g.publications.map((p) => p.site)).toEqual(['acme-new.atlassian.net']);
+    expect(g.publications[0]!.items.map((i) => i.url)).toEqual(['PROJA-100', 'PROJA-101', 'PROJA-102', 'PROJA-103'].map((k) => `https://acme-new.atlassian.net/browse/${k}`));
   });
 
   it('a publication crew can no longer read through its tracker names the site its card was confirmed on', async () => {
