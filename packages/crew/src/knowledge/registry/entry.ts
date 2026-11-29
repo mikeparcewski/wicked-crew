@@ -15,6 +15,7 @@ import { createHash } from 'node:crypto';
 
 import { SECRET_PLACEHOLDER, type ToolboxSourceDocument } from './policy.js';
 import { PROFILES } from '../trackers/profiles/index.js';
+import { TRACKER_LABEL_MAX, trackerLabel } from '../trackers/binding-kit.js';
 
 export type { ToolboxSourceDocument } from './policy.js';
 
@@ -185,8 +186,6 @@ export interface ToolBinding {
   schemaHash: string;
 }
 
-export const TRACKER_LABEL_MAX = 120;
-
 const hash16 = (...parts: string[]): string => createHash('sha256').update(parts.join('\0')).digest('hex').slice(0, 16);
 
 /** A tracker's id: derived from (source id, tenant, key), so two sites that both have `PROJ` are two trackers. */
@@ -199,12 +198,7 @@ export function trackerLinkIdOf(trackerId: string, target: TrackerLinkTarget): s
   return `tl_${hash16('wicked-tracker-link', trackerId, target.kind, target.id)}`;
 }
 
-/** A tracker label as stored and shown: one line, at most {@link TRACKER_LABEL_MAX} characters. */
-export function trackerLabel(raw: unknown, fallback: string): string {
-  const flat = (typeof raw === 'string' ? raw : '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
-  const t = flat === '' ? fallback : flat;
-  return t.length <= TRACKER_LABEL_MAX ? t : `${t.slice(0, TRACKER_LABEL_MAX - 1)}…`;
-}
+export { TRACKER_LABEL_MAX, trackerLabel };
 
 /**
  * Whether a stored record carries a PM marker AT ALL, readable or not. The plain path (raw tool lists, Apps, the

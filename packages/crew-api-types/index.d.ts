@@ -7727,6 +7727,14 @@ export interface StartOnLoginStatus {
 }
 
 /** Daemon-persisted system settings (~/.config/wicked-core/settings.json). */
+/** (crew#2011, api-types next) One operator-declared forge host (`SystemSettings.forgeHosts`): a lowercase host
+ *  name as the origin URL's host reads (no scheme, port, path or userinfo), and the provider it is. */
+export interface ForgeHost {
+  host: string;
+  /** The providers crew can deliver to on a host of the operator's own. */
+  kind: 'github';
+}
+
 export interface SystemSettings {
   /** Max nodes returned by wicked-estate graph-view (default 150). */
   graphNodeLimit: number;
@@ -7881,6 +7889,17 @@ export interface SystemSettings {
    * token. `PUT /settings` replaces the whole map; `{}` clears it.
    */
   deliverIdentityByRepo?: Record<string, string>;
+  /**
+   * (crew#2011, api-types next) FORGE HOSTS THE OPERATOR DECLARES: a self-hosted forge is never guessed from a
+   * URL's shape. A repository whose origin is on a declared host delivers through that kind's adapter: for `github`
+   * (a GitHub Enterprise Server), the deliver gate's credential preflight asks gh about that host, the card names the
+   * repository there, the pull request opens on it with gh's sign-in for it, and gh failing to resolve it is a refusal,
+   * never a push-only delivery. A host neither the built-in table (github.com, Azure DevOps, gitlab.com,
+   * bitbucket.org) nor this list names keeps the default: gh is tried, and a branch gh cannot open a pull request for
+   * is delivered push-only. `PUT /settings` refuses (400) a built-in host, a duplicate, a value that is not a bare host
+   * name, and a kind crew has no adapter for; it replaces the whole list, `[]` clears it.
+   */
+  forgeHosts?: ForgeHost[];
   /**
    * The stall watchdog's DETECTION threshold (crew#287; api-types 0.18.0 — previously a
    * daemon-local extension): minutes a run in `executing` may go without ANY engine event on the
@@ -18036,9 +18055,10 @@ export interface ProductPublishCard {
   /**
    * (api-types 0.237.0, wicked-crew#1901) `jira` for a Jira project: `repo` is then `KEY@<cloudId>`, `site` the site's host
    * (`acme.atlassian.net`, or its cloudId when it was linked without one) and `identity` the Atlassian account id it
-   * posts as. Absent for GitHub.
+   * posts as. Absent for GitHub. (api-types next, wicked-crew#2011) The system of any publish target whose profile names
+   * it (every one but GitHub); `site` is Jira's.
    */
-  system?: 'jira';
+  system?: Exclude<PmSystem, 'github'>;
   site?: string;
 }
 
@@ -18075,8 +18095,11 @@ export interface PublicationItemState {
 
 /** One run published to one repository. `published`: every item `created` and read back `ok`. */
 export interface PublicationState {
-  /** (api-types 0.237.0, wicked-crew#1901) `jira` for a Jira project (`repo` is `KEY@<cloudId>`); absent for GitHub. */
-  system?: 'jira';
+  /**
+   * (api-types 0.237.0, wicked-crew#1901) `jira` for a Jira project (`repo` is `KEY@<cloudId>`); absent for GitHub.
+   * (api-types next, wicked-crew#2011) The card's `system`, for any target whose profile names it.
+   */
+  system?: Exclude<PmSystem, 'github'>;
   repo: string;
   source: string;
   publishHash: string;
@@ -18100,9 +18123,10 @@ export interface ProductPublicationsResponse {
   /**
    * (api-types 0.237.0, wicked-crew#1901) A Jira project has `system: 'jira'`, a `label` to show (`PROJA on
    * acme.atlassian.net`) and its own `publishable`: the plan judged by Jira's text rules (a summary of at most 255
-   * characters, for one). The top-level `publishable` is GitHub's, as before.
+   * characters, for one). The top-level `publishable` is GitHub's, as before. (api-types next, wicked-crew#2011) Any
+   * target whose profile names its system lists as a Jira project does, after the GitHub repositories.
    */
-  targets: Array<{ repo: string; source: string; system?: 'jira'; label?: string; publishable?: { ok: true; items: number } | { ok: false; code: string; error: string } }>;
+  targets: Array<{ repo: string; source: string; system?: Exclude<PmSystem, 'github'>; label?: string; publishable?: { ok: true; items: number } | { ok: false; code: string; error: string } }>;
   publications: PublicationState[];
 }
 
