@@ -19,6 +19,7 @@ mentioned only where a daemon release depends on them.
 ### Fixed
 
 - **An MCP server save commits exactly the preview it names** (crew#2047). The `previewHash` now covers a keyed digest of the staged secret, so two previews with different secrets no longer share a hash; before, saving one could commit the other's secret. A save whose saved entry was saved again, edited, re-keyed, added or removed since its preview answers `409 server_changed` and lands no row, so a replayed config can no longer overwrite a newer save. An edit already made when the save starts is refused before any approval is withdrawn or any secret is written. An edit that lands while the save itself runs is still refused, but the approvals the save withdrew must be granted again, and a secret it staged is put back. Known limit: with a clock that does not advance, restoring a removed server's earlier generation can reproduce the revision a preview was taken against.
+- **system snapshot**: a run whose event-log read does not answer within its 10 s bound fails the 7-day fold, as a log the engine cannot vouch for already does (crew#2024). Before, the run was left out and the partial fold was cached for 30 s, so the governance cards could say "no repo-checks floor ran in the window" or "no QE acceptance unit was gated" about runs that did. The snapshot now says "the 7-day fold failed" and names the run, nothing is cached, and the next snapshot folds again; while that next fold is still running, the snapshot keeps naming the last failure (crew#2036).
 
 ## [0.22.0] — 2026-11-29
 
