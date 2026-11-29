@@ -3436,8 +3436,15 @@ export interface RecordedEvent extends CoreEvent {
  * (api-types next, crew#2024) The record wicked-core's event-log writer puts in a run's history in place of records
  * it failed to write (core src/event_log.rs `gap_record`, core#2051): written right before the next record that
  * lands, with the `seq` and `ts` of the LAST lost record (the clock can step back, so its `ts` bounds nothing; its
- * position in the history does). A gap is permanent: reading the history again never fills it. A loss not marked
- * yet is a rejected read, never a resolved history.
+ * position in the history does). A gap is permanent: reading the history again never fills it. While the engine
+ * that lost records is running, a loss not marked yet is a rejected read, never a resolved history.
+ *
+ * Limits core discloses (src/event_log.rs module docs, "A gap says so"):
+ * - losses still pending when the engine process exits go with it, so a crash between a lost record and the run's
+ *   next good write leaves that hole unmarked (the next life's first record still carries `daemonRestarted: true`);
+ * - `dropped` can over-count: a gap write that fails after its JSON landed is counted again by the next gap, and a
+ *   record whose write failed after all but its final newline landed is both in the history and counted (the two
+ *   share a `seq`).
  *
  * {@link RecordedEvent} stays loose (`type: string`), so `type === 'eventLogGap'` does not narrow on its own: check
  * the type, then cast (crew's `isEventLogGap` does both).
@@ -3448,7 +3455,7 @@ export interface EventLogGapEntry extends RecordedEvent {
   session: string;
   /** Why: the only cause core writes today. */
   reason: 'writeFailed';
-  /** How many records were lost here, this gap's records only. */
+  /** How many records this gap stands for, as core counted them: it can over-count (see the limits above). */
   dropped: number;
 }
 
@@ -13123,11 +13130,12 @@ export interface SystemCliStats {
   runsRead: number;
   truncated: boolean;
   /**
-   * (api-types next, crew#2050) Of `runsRead`, the runs whose event log lost records (`eventLogGap`, see
-   * {@link EventLogGapEntry}). Above 0, the stats are over what the logs hold: a count, token total or cost may miss
-   * what was lost, and `passPct` / `medianUnitMs` may be off either way. Fold-wide, like `truncated`: a lost record can
-   * be the hand-over that says which seat ran a unit, so every seat carries the fold's count, an idle one included.
-   * Always sent (0 on whole logs); absent only from a daemon before the field.
+   * (api-types next, crew#2050) Of `runsRead`, the runs whose event log marks lost records (`eventLogGap`, see
+   * {@link EventLogGapEntry}; a hole an engine crash left unmarked is not counted). Above 0, the stats are over what
+   * the logs hold: a count, token total or cost may miss what was lost, and `passPct` / `medianUnitMs` may be off
+   * either way. Fold-wide, like `truncated`: a lost record can be the hand-over that says which seat ran a unit, so
+   * every seat carries the fold's count, an idle one included. Always sent (0 on whole logs); absent only from a
+   * daemon before the field.
    */
   gapped?: number;
 }
