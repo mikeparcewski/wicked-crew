@@ -7930,7 +7930,7 @@ export interface SystemSettings {
    * 115fabdb: a codex review sat 30 min with no output and ~1 s of seat CPU; pi then did it in 2.
    */
   workerSilentTurnMinutes?: number;
-  // ── Advanced settings (crew#2013, api-types next) ─────────────────────────────────────────────
+  // ── Advanced settings (crew#2013, api-types 0.237.0) ─────────────────────────────────────────────
   // Each key below is saved here and exported by the daemon as the environment variable named in
   // its comment, at boot and after every save; the engine reads that variable where it uses it,
   // so a change applies from the next helper start, turn, check or delivery (work already running
@@ -8055,7 +8055,7 @@ export interface SettingsResponse {
   settings: SystemSettings;
   path?: string;
   /**
-   * (crew#2013, api-types next) The Advanced settings the daemon's host environment already sets:
+   * (crew#2013, api-types 0.237.0) The Advanced settings the daemon's host environment already sets:
    * key → the variables found and the value (cut to 200 characters, control characters dropped).
    * Such a key is read-only: the environment wins and a `PUT` naming it is refused 409. ABSENT on
    * a daemon before the field; `{}` when nothing is pinned.
@@ -8063,7 +8063,7 @@ export interface SettingsResponse {
   environment?: Partial<Record<EnvSettingKey, EnvSettingPin>>;
 }
 
-/** (crew#2013, api-types next) The {@link SystemSettings} keys exported as environment variables. */
+/** (crew#2013, api-types 0.237.0) The {@link SystemSettings} keys exported as environment variables. */
 export type EnvSettingKey =
   | 'inheritOperatorCliConfig'
   | 'councilSize'
@@ -8085,13 +8085,13 @@ export type EnvSettingKey =
   | 'publicOrigin'
   | 'runLearnings';
 
-/** (crew#2013, api-types next) A setting the host environment pins: the variables set, and the value. */
+/** (crew#2013, api-types 0.237.0) A setting the host environment pins: the variables set, and the value. */
 export interface EnvSettingPin {
   env: string[];
   value: string;
 }
 
-/** (crew#2013, api-types next) `PUT /settings` → 409 when the patch names a key the host environment pins. */
+/** (crew#2013, api-types 0.237.0) `PUT /settings` → 409 when the patch names a key the host environment pins. */
 export interface SettingsEnvPinnedError {
   error: string;
   code: 'env_pinned';
@@ -13126,7 +13126,7 @@ export interface SystemRun {
   gate?: { interactionId: string | null; ord: number | null; kind: string | null; prompt: string | null; receivedAt?: string | null };
   /** ISO-8601 the run was launched, when known. */
   createdAt: string | null;
-  /** (api-types next, wicked-crew#2007) `true` while the run's seat prints nothing but its CLI's reconnect line
+  /** (api-types 0.237.0, wicked-crew#2007) `true` while the run's seat prints nothing but its CLI's reconnect line
    *  (it cannot reach its model): those lines are not output, so `lastEventAt` and the verdict ignore them and
    *  `reason` quotes the line. ABSENT otherwise, and on a held or waiting run. */
   reconnecting?: true;
@@ -17997,7 +17997,7 @@ export interface ProductComposeResponse {
  * 503 `registry_unavailable` · `source_unavailable` · `journal_unavailable`. Audited `product.publish` and
  * `product.publish.resolve`.
  *
- * (api-types next, wicked-crew#1901) A Jira project linked to the project itself is a target too: `repo` names it as
+ * (api-types 0.237.0, wicked-crew#1901) A Jira project linked to the project itself is a target too: `repo` names it as
  * `KEY@<cloudId>` (or `<source>:KEY@<cloudId>`), the `repo` of its entry in `targets`. Each item becomes one Jira issue:
  * an epic the project's Epic type, a feature a standard type under it (Story, else Task), a story the project's subtask
  * type under its feature, each linked by Jira's `parent` field. `resolve.issue` is then the issue key (`PROJA-12`).
@@ -18023,7 +18023,7 @@ export interface PublishItem {
   title: string;
   body: string;
   parentKey: string | null;
-  /** (api-types next, wicked-crew#1901) Jira only: the issue type it is created as (the project's own name for it). */
+  /** (api-types 0.237.0, wicked-crew#1901) Jira only: the issue type it is created as (the project's own name for it). */
   issueType?: string;
 }
 
@@ -18046,7 +18046,7 @@ export interface ProductPublishCard {
    */
   edited?: { planRev: number };
   /**
-   * (api-types next, wicked-crew#1901) `jira` for a Jira project: `repo` is then `KEY@<cloudId>`, `site` the site's host
+   * (api-types 0.237.0, wicked-crew#1901) `jira` for a Jira project: `repo` is then `KEY@<cloudId>`, `site` the site's host
    * (`acme.atlassian.net`, or its cloudId when it was linked without one) and `identity` the Atlassian account id it
    * posts as. Absent for GitHub.
    */
@@ -18076,7 +18076,7 @@ export interface PublicationItemState {
   /** Why it is `not_sent` or `unsure`. */
   why?: string;
   /**
-   * (api-types next, wicked-crew#1901) Jira only: the issue key it was created as (`number` is then `null`). Its
+   * (api-types 0.237.0, wicked-crew#1901) Jira only: the issue key it was created as (`number` is then `null`). Its
    * `readBack` is `ok` when Jira shows the approved summary and a description with the same words (letters and digits,
    * links aside: markup and escapes are the server's conversion to and from ADF), and, when Jira answers its full view
    * (one that names the issue type), the approved issue type and parent. The Atlassian v2 server's compact view leaves
@@ -18087,7 +18087,7 @@ export interface PublicationItemState {
 
 /** One run published to one repository. `published`: every item `created` and read back `ok`. */
 export interface PublicationState {
-  /** (api-types next, wicked-crew#1901) `jira` for a Jira project (`repo` is `KEY@<cloudId>`); absent for GitHub. */
+  /** (api-types 0.237.0, wicked-crew#1901) `jira` for a Jira project (`repo` is `KEY@<cloudId>`); absent for GitHub. */
   system?: 'jira';
   repo: string;
   source: string;
@@ -18110,7 +18110,7 @@ export interface ProductPublicationsResponse {
   runId: string;
   publishable: { ok: true; items: number } | { ok: false; code: string; error: string };
   /**
-   * (api-types next, wicked-crew#1901) A Jira project has `system: 'jira'`, a `label` to show (`PROJA on
+   * (api-types 0.237.0, wicked-crew#1901) A Jira project has `system: 'jira'`, a `label` to show (`PROJA on
    * acme.atlassian.net`) and its own `publishable`: the plan judged by Jira's text rules (a summary of at most 255
    * characters, for one). The top-level `publishable` is GitHub's, as before.
    */
