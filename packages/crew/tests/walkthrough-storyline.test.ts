@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WalkthroughStepState } from 'wicked-crew-api-types';
 import { registerRoutes } from '../src/api/routes.js';
 import { registerWalkthroughRoutes } from '../src/api/recording.js';
+import { RunHistoryUnreadable } from '../src/core/run-history.js';
 import { GateCache } from '../src/api/gate-cache.js';
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
 import { MembershipIndex } from '../src/projects/membership-index.js';
@@ -328,6 +329,41 @@ describe('PUT /runs/:id/walkthrough/storyline — the post-write gate re-read (c
       removeScratch(roots);
     }
   });
+});
+
+describe('PUT /runs/:id/walkthrough/storyline — a gate read the engine cannot vouch for (crew#2024)', () => {
+  // wicked-core src/event_log.rs `read_run_after`, through the NAPI `runEvents` rejection; routes.ts's readOpenGate
+  // turns it into RunHistoryUnreadable.
+  const unreadable = (): RunHistoryUnreadable =>
+    new RunHistoryUnreadable('r1', new Error("the event log writer did not drain in time; the run's history may be incomplete"));
+  for (const when of ['before', 'after'] as const) {
+    it(`answers 503 gate_history_unreadable when the ${when}-write read fails${when === 'before' ? ', writing nothing' : ', not "answered meanwhile"'}`, async () => {
+      const roots = mkdtempSync(join(tmpdir(), `wt-storyline-unreadable-${when}-`));
+      const evidence = join(roots, 'r1');
+      mkdirSync(join(evidence, 'author'), { recursive: true });
+      const view = runView('r1', evidence, 'awaiting_human', { reviewDenial: 'walkthrough FAIL: chapter 01-pay-once' });
+      const app = Fastify({ logger: false });
+      app.decorateRequest('actor', null as unknown as never);
+      app.addHook('onRequest', async (req) => {
+        (req as unknown as { actor: unknown }).actor = { id: 'human-1', kind: 'human', trust: 'operator' };
+      });
+      const resolveOpenGate = vi.fn<(runId: string) => Promise<{ ord: number } | null | 'no-log' | 'unstable'>>();
+      if (when === 'before') resolveOpenGate.mockRejectedValueOnce(unreadable());
+      else resolveOpenGate.mockResolvedValueOnce({ ord: 3 }).mockRejectedValueOnce(unreadable());
+      registerWalkthroughRoutes(app, withRunViews({ sessionsDetail: vi.fn(async () => [view]) }) as unknown as CoreAdapter, { resolveOpenGate, audit: AuditLog.noop() });
+      await app.ready();
+      try {
+        const res = await app.inject({ method: 'PUT', url: '/api/v1/runs/r1/walkthrough/storyline', payload: { storyline: STORY } });
+        expect(res.statusCode).toBe(503);
+        expect(res.json()).toMatchObject({ code: 'gate_history_unreadable' });
+        expect(res.json().error).toContain('did not drain in time');
+        expect(existsSync(join(evidence, 'author', 'walkthrough_plan', 'storyline.mjs'))).toBe(when === 'after');
+      } finally {
+        await app.close();
+        removeScratch(roots);
+      }
+    });
+  }
 });
 
 describe('acceptanceSummary — the deliver card acceptance line (WT-W3)', () => {
