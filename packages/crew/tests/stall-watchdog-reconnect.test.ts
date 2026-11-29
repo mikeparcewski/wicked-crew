@@ -331,4 +331,36 @@ describe('a cliOutputDelta copy is not evidence (crew#2057)', () => {
     const row = runLiveness({ view: VIEW, now: now(), evidence: wd.evidence(RUN) ?? null, gate: null, quietAfterMs: 5 * MIN, stallAfterMs: 15 * MIN, reconnecting: null });
     expect(row.liveness).toBe('working');
   });
+
+  it('the seat is back 100 ms after its last reconnect line, its output held by the throttle: the copy re-arms the clock (R-B repro)', async () => {
+    // The independent check's repro on c91ba8f7: codex reconnects for 8 min from the dispatch, then prints real output
+    // 100 ms after the last reconnect line was released. Core holds that chunk (under 500 ms since the release; no
+    // timer, src/output_throttle.rs:90-99), so only its copy arrives, and the seat thinks on without printing. Its
+    // processes read idle. Read from the delta alone, the clock still counts from the dispatch and the 8 min
+    // silent-turn rung reassigns a seat that has just come back.
+    const { wd, frames, reassigns, feed, at } = build({ busy: false });
+    const last = bySeq(J8, 5012);
+    const dispatchedAt = last.ts - 479_000; // the last reconnect line at 7 min 59 s
+    at(dispatchedAt);
+    wd.ingest(ev({ type: 'unitDispatched', session: RUN, ord: 2, attempt: 0 }));
+    wd.ingest(ev({ type: 'skillsSnapshotHanded', session: RUN, ord: 2, attempt: 0, cli: 'codex' }));
+    for (const s of NOISE_SEQS) {
+      // Each released at once (63 s apart): copy, then delta.
+      const d = bySeq(J8, s);
+      feed({ ...twin(d), ts: d.ts } as unknown as Delta);
+      wd.ingest(ev(d as unknown as Record<string, unknown>));
+      await wd.sweep();
+    }
+    expect(wd.reconnecting(RUN)?.line).toBe(LINE);
+    expect(wd.evidence(RUN)?.at, 'a reconnect copy stamped the clock').toBe(dispatchedAt);
+    const backAt = last.ts + 100;
+    at(backAt);
+    wd.ingest(ev(twin({ ...bySeq(J8, 5028), ts: backAt })));
+    expect(wd.evidence(RUN), 'held real output left the clock at the dispatch').toEqual({ at: backAt, source: 'relay' });
+    expect(wd.reconnecting(RUN)).toBeUndefined();
+    at(dispatchedAt + 8 * MIN + 1);
+    await wd.sweep();
+    expect(reassigns, 'a seat that is back was reassigned').toEqual([]);
+    expect(frames).toEqual([]);
+  });
 });
