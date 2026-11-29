@@ -47,6 +47,7 @@ describe('crew#2011 P1: stored bindings written by main stay in force', () => {
     }
     // crew#2011 G1: gitlab is new, so it has no stored binding from main to keep in force; its own are version 1.
     expect(boundToolNames('gitlab')).toEqual(['get_work_item', 'list_work_items']);
-    expect(boundToolNames('ado')).toEqual([]);
+    // crew#2011 A2: ado is new too.
+    expect(boundToolNames('ado')).toEqual(['wit_work_item', 'search_workitem']);
   });
 });

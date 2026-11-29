@@ -146,7 +146,7 @@ describe('crew#2011 G1: get_work_item is bound to one linked project', () => {
     const sent: Array<[string, Record<string, unknown>]> = [
       ['get_work_item', prep(get, gl.issue.readArgs(1, t)).args],
       ['list_work_items', prep(list, gl.issue.searchArgs('sample', t)).args],
-      ['get_user', { ...gl.tools.account.fixed }],
+      ['get_user', { ...gl.tools.account!.fixed }],
       ['save_note', gl.actions.commentArgs(1, t, 'a comment')],
       ['save_work_item', gl.actions.transitionArgs(1, t, 'closed')],
       ['save_work_item', gl.actions.transitionArgs(1, t, 'opened')],

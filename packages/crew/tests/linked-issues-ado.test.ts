@@ -1,199 +1,301 @@
-// crew#1838 — a launch on an Azure DevOps repository whose intent names AB#<id> reads that work item into the run's
-// linked-issues block, with the daemon's Azure DevOps credential; a GitHub repository never hands AB#<id> to gh, and a
-// pull request named as one ("Revise PR #1") is not read as an issue (crew#1840's W2).
+// crew#1838, re-pointed by crew#2011 A2 (DES-2011 §4.4): a launch whose intent names AB#<id> reads that work item into
+// the run's linked-issues block through the registered Azure DevOps PM source (Microsoft's @azure-devops/mcp, an
+// mcp-stdio source), like every tracker reference: the launch's tracker set, the source's bound read and its projector,
+// then the comments for that admitted item. No source registered: the block says "not read: connect Azure DevOps in
+// Data sources" (the Q-PM5 wording), and nothing reads it another way. A GitHub repository whose project links Azure
+// Boards reads AB# too. A bare #N on an Azure DevOps repository is still never handed to gh, and a pull request named
+// as one ("Revise PR #1") is not read as an issue (crew#1840's W2).
 //
-// The work item is served by a loopback mock of the Azure DevOps REST API that refuses any request without the PAT's
-// Basic header. Its body is the REST answer the live proof captured (`GET …/_apis/wit/workitems/1?$expand=all`, HTTP
-// 200, ado-proof lane 2026-11-23) with the identity fields scrubbed to fixture values: tests/fixtures/ado/wi-1-get.json.
-// The real deliver helper runs (`node ado.mjs workitem …`), so the header is minted where production mints it.
+// The server is tests/fixtures/pm/fake-ado.mjs: the package 2.11.1's own tools/list, and answers as the package writes
+// them (the live REST capture of work item 1, tests/fixtures/ado/wi-1-get.json, inside its Spotlighting frame; the
+// other answers' provenance is in tests/pm-ado-profile.test.ts). It is started as the real one is
+// (`… @azure-devops/mcp@2.11.1 example-org -a pat -d core work-items search`), so crew reads the organization from the
+// entry's own arguments. Every call goes through the real DataGate, broker and tracker action routes.
 
-import { readFileSync } from 'node:fs';
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-import { defaultAdoHelperExec, type AdoHelperExec, type GhExec } from '../src/core/deliver.js';
-import { htmlText, normalizeIssueRef, resolveLinkedIssues } from '../src/core/linked-issues.js';
+import Fastify from 'fastify';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
-const PAT = 'pat-SECRET-0123456789abcdef'; // ggignore: a made-up test value, never a real token
-const BASIC = `Basic ${Buffer.from(`:${PAT}`).toString('base64')}`;
-const WI_1 = JSON.parse(readFileSync(join(__dirname, 'fixtures', 'ado', 'wi-1-get.json'), 'utf8')) as { fields: Record<string, unknown> };
+import { AuditLog } from '../src/api/audit.js';
+import type { GhExec } from '../src/core/deliver.js';
+import { normalizeIssueRef, resolveLinkedIssues, type PmLinkedIssueReader } from '../src/core/linked-issues.js';
+import type { McpCallResponse } from '../src/core/types.js';
+import { DataGate } from '../src/knowledge/gate/gate.js';
+import { SourceReadLog } from '../src/knowledge/gate/record.js';
+import { trackerIdOf, trackerLinkIdOf, type StoredTracker } from '../src/knowledge/registry/entry.js';
+import { registerTrackerActionRoutes } from '../src/knowledge/trackers/actions.js';
+import { bindingFor, bindingPolicy } from '../src/knowledge/trackers/bindings.js';
+import { pmRegistered, readPmIssues } from '../src/knowledge/trackers/issues.js';
+import { McpBroker } from '../src/mcp/broker.js';
+import { McpCallRecordFile } from '../src/mcp/call-records.js';
+import { McpRegistry } from '../src/mcp/registry.js';
+import { McpRegistryStore } from '../src/mcp/registry-store.js';
+import type { SecretStore } from '../src/mcp/secrets.js';
+import { SourceCatalogStore } from '../src/sources/store.js';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const FAKE_ADO = join(HERE, 'fixtures', 'pm', 'fake-ado.mjs');
+const TOOLS = (JSON.parse(readFileSync(join(HERE, 'fixtures', 'pm', 'ado', 'tools-list-subset.json'), 'utf8')) as { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> }).tools;
+const TOKEN = 'ado-fake-0123456789abcdef'; // ggignore: a made-up test value, never a real token
+const ADO_ID = '11111111-0000-4000-8000-00000000a001';
+const ADO2_ID = '11111111-0000-4000-8000-00000000a002';
+const P = 'proj_p';
+const ORG = 'example-org';
 const TITLE = 'Bug: sum() drops the first element, so sum([1,2,3]) returns 5 and mean() is wrong';
 const ADO_ORIGIN = 'https://dev.azure.com/org/proj/_git/repo';
-/** The intent the live proof launched (leg 2). */
+/** The intent the crew#1838 live proof launched (leg 2). */
 const LEG2_INTENT = 'In the wicked repo, fix AB#1: sum() in src/math.js returns the wrong total. The work item has the repro and the acceptance criteria.';
-/** The revision launch body's problem the live proof sent (leg 3, notes/leg3-api-body.json). */
+/** The revision launch body's problem the live proof sent (leg 3). */
 const LEG3_PROBLEM = 'Revise PR #1: add a test in test/math.test.js that sum([0, 2, 3]) is 5 and sum([-1, 1]) is 0 (refs AB#1). Keep src/math.js as it is.';
+const stamp = new Date().toISOString();
 
-const servers: Server[] = [];
-const ENV = ['AZURE_DEVOPS_EXT_PAT', 'CREW_ADO_TENANT_ID', 'CREW_ADO_CLIENT_ID', 'CREW_ADO_CLIENT_SECRET'];
-let saved: Record<string, string | undefined> = {};
-beforeEach(() => {
-  // Every ADO credential the helper could read is pinned (a configured machine's service principal must never reach
-  // the loopback), then the PAT is set.
-  saved = Object.fromEntries(ENV.map((n) => [n, process.env[n]]));
-  for (const n of ENV) delete process.env[n];
-  process.env['AZURE_DEVOPS_EXT_PAT'] = PAT;
-});
-afterEach(async () => {
-  for (const n of ENV) {
-    if (saved[n] === undefined) delete process.env[n];
-    else process.env[n] = saved[n];
+class NoSecrets implements SecretStore {
+  readonly available = true;
+  async get(): Promise<string | null> {
+    return null;
   }
-  for (const s of servers.splice(0)) await new Promise<void>((r) => s.close(() => r()));
-});
-
-interface Mock {
-  url: string;
-  seen: Array<{ path: string; auth: string }>;
+  async has(): Promise<boolean> {
+    return false;
+  }
+  async set(): Promise<void> {}
+  async delete(): Promise<void> {}
 }
 
-/** A loopback Azure DevOps: work items by id under /org/proj, comments when asked. */
-async function mockAdo(items: Record<string, unknown>, comments?: unknown): Promise<Mock> {
-  const seen: Mock['seen'] = [];
-  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const u = new URL(req.url ?? '/', 'http://x');
-    const auth = String(req.headers['authorization'] ?? '');
-    seen.push({ path: `${u.pathname}${u.search}`, auth });
-    if (auth !== BASIC) {
-      // Azure DevOps answers a bad PAT with 203 and its sign-in page.
-      res.writeHead(203, { 'content-type': 'text/html' });
-      res.end('<html>sign in</html>');
-      return;
-    }
-    const c = /^\/org\/proj\/_apis\/wit\/workItems\/(\d+)\/comments$/.exec(u.pathname);
-    if (c !== null && comments !== undefined) {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(comments));
-      return;
-    }
-    const m = /^\/org\/proj\/_apis\/wit\/workitems\/(\d+)$/.exec(u.pathname);
-    const item = m === null ? undefined : items[m[1]!];
-    if (item === undefined) {
-      res.writeHead(404, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ message: 'TF401232: Work item 9 does not exist, or you do not have permissions to read it.' }));
-      return;
-    }
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify(item));
+/** The tools as a person saved them on the source's sheet: the bound reads reviewed `rows`. */
+const tools = () =>
+  TOOLS.map((t) => {
+    const b = bindingFor('ado', t.name);
+    return {
+      name: t.name,
+      description: null,
+      inputSchema: t.inputSchema,
+      outputSchema: null,
+      annotations: { readOnlyHint: true },
+      classOverride: null,
+      enabled: true,
+      schemaHash: `h-${t.name}`,
+      observedSchemaHash: `h-${t.name}`,
+      present: true,
+      disclosure: b !== null ? { class: 'rows', schemaHash: `h-${t.name}` } : null,
+      binding: b === null ? null : { policy: bindingPolicy(b), schemaHash: `h-${t.name}` },
+    };
   });
-  servers.push(server);
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-  return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, seen };
+
+function tracker(sourceId: string, tenant: string, key: string, targets: Array<{ kind: 'project' | 'repo'; id: string }>): StoredTracker {
+  const id = trackerIdOf(sourceId, tenant, key);
+  return { id, tenant, tenantLabel: null, siteHost: null, key, label: key, links: targets.map((t) => ({ id: trackerLinkIdOf(id, t), target: t, linkedAt: stamp, linkedBy: 'local' })) };
 }
 
-/** The real helper, its project base re-pointed at the loopback (the production one is https://dev.azure.com/org/proj). */
-function helperAt(mock: Mock, calls: string[][] = []): AdoHelperExec {
-  return (args, opts) => {
-    calls.push(args);
-    expect(args.slice(0, 3)).toEqual(['workitem', 'https://login.microsoftonline.com', 'https://dev.azure.com/org/proj']);
-    return defaultAdoHelperExec(['workitem', mock.url, `${mock.url}/org/proj`, ...args.slice(3)], opts);
-  };
+let base: string;
+let mcpDir: string;
+let log: string;
+let store: McpRegistryStore;
+let gate: DataGate;
+let broker: McpBroker;
+
+/** The registry: the Azure DevOps source started for `org`, its trackers; a second source when asked. */
+function write(trackers: StoredTracker[], opts: { org?: string; second?: StoredTracker[] } = {}): void {
+  const common = { url: null, enabled: true, health: { state: 'ok', consecutiveFailures: 0, checkedAt: stamp, lastError: null }, registeredAt: stamp, updatedAt: stamp, auth: { ref: 'env:PM_FAKE', env: 'PERSONAL_ACCESS_TOKEN', encode: 'basic-user' }, pm: { system: 'ado' }, agents: { see: true, query: true, projects: [P], everyProject: false } };
+  const args = (org: string) => [FAKE_ADO, '@azure-devops/mcp@2.11.1', org, '-a', 'pat', '-d', 'core', 'work-items', 'search', '--log', log];
+  const servers = [{ ...common, id: ADO_ID, name: 'ado', kind: 'mcp-stdio', command: process.execPath, args: args(opts.org ?? ORG), tools: tools(), trackers }];
+  if (opts.second !== undefined) servers.push({ ...common, id: ADO2_ID, name: 'ado2', kind: 'mcp-stdio', command: process.execPath, args: args('contoso'), tools: tools(), trackers: opts.second });
+  writeFileSync(join(mcpDir, 'registry.json'), JSON.stringify({ version: 1, servers }));
+  for (const f of ['calls.ndjson', 'urlorg', 'commentsfail']) rmSync(join(log, f), { force: true });
+}
+const calls = (): Array<{ tool: string; args: Record<string, unknown> }> => (existsSync(join(log, 'calls.ndjson')) ? readFileSync(join(log, 'calls.ndjson'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as { tool: string; args: Record<string, unknown> }) : []);
+
+const WICKED = (targets: Array<{ kind: 'project' | 'repo'; id: string }> = [{ kind: 'project', id: P }]) => tracker(ADO_ID, ORG, 'wicked', targets);
+
+/** The launch's reader, as the daemon builds it (api/routes.ts `pmIssueReader`). */
+async function reader(repoId: string | null = 'r'): Promise<PmLinkedIssueReader> {
+  const entries = await gate.pm.entries();
+  const { systems, jiraKeys } = pmRegistered(entries);
+  return { systems, jiraKeys, read: (refs) => readPmIssues(gate.pm, entries, { projectId: P, repoId }, async () => ['r'], refs, () => gate.pm.entries()) };
 }
 
-/** A gh that must not be asked for anything but the listed refs. */
-function gh(answers: Record<string, string> = {}): { exec: GhExec; calls: string[][] } {
-  const calls: string[][] = [];
-  const exec: GhExec = async (args) => {
-    calls.push(args);
-    const key = args.slice(2, args.indexOf('--json')).join(' ');
-    const out = answers[key];
-    return out === undefined ? { stdout: '', stderr: 'none of the git remotes configured for this repository point to a known GitHub host.', code: 1 } : { stdout: out, stderr: '', code: 0 };
-  };
-  return { exec, calls };
+/** A gh that must never be asked. */
+function gh(): { exec: GhExec; calls: string[][] } {
+  const seen: string[][] = [];
+  return { exec: async (a) => (seen.push(a), { stdout: '', stderr: 'gh must not run', code: 1 }), calls: seen };
 }
 
-describe('crew#1838 AB#<id> on an Azure DevOps repository', () => {
-  it('the live proof\'s intent reads work item 1 into the block: title, type and state, the description as text; gh is never asked', async () => {
-    const mock = await mockAdo({ '1': WI_1 });
+beforeAll(() => {
+  base = mkdtempSync(join(tmpdir(), 'pm-ado-'));
+  mcpDir = join(base, 'mcp');
+  log = join(base, 'ado');
+  mkdirSync(mcpDir, { recursive: true });
+  mkdirSync(log, { recursive: true });
+  store = new McpRegistryStore(mcpDir);
+  const SCOPES: Record<string, { projectId: string | null; repoId: string | null }> = { 'wmt-p': { projectId: P, repoId: null } };
+  const UNIT = { runId: 'run-pm', ord: 1, attempt: 1, phase: 'build', seat: 'claude' };
+  gate = new DataGate({
+    store,
+    catalogs: new SourceCatalogStore(join(mcpDir, 'catalogs')),
+    secret: async (ref) => (ref === 'env:PM_FAKE' ? TOKEN : null),
+    record: new SourceReadLog(mcpDir, async () => undefined),
+    audit: new AuditLog(join(base, 'audit.log'), () => undefined),
+    resolver: () => async (json: string) => {
+      const s = SCOPES[(JSON.parse(json) as { token: string }).token];
+      if (s === undefined) throw new Error('invalid_token: unknown');
+      return JSON.stringify({ unit: UNIT, projectId: s.projectId, repoId: s.repoId, codeGraphDb: null });
+    },
+    lister: () => async (json: string) => {
+      const { calls: cs } = JSON.parse(json) as { calls: Array<{ server: string; tool: string }> };
+      return JSON.stringify({ unit: UNIT, tools: cs.map((c) => ({ subject: `mcp:${c.server}/${c.tool}`, class: 'read', decision: 'allow', ruleIds: [] })) });
+    },
+    members: async () => ['r'],
+    log: () => undefined,
+    deadlineMs: 20_000,
+  });
+  const registry = new McpRegistry({ store, secrets: new NoSecrets(), probe: async () => ({ ok: false, error: 'no probe' }) as never, discover: () => [] });
+  broker = new McpBroker({ registry, engine: () => null, records: new McpCallRecordFile(mcpDir), gate });
+});
+afterAll(() => rmSync(base, { recursive: true, force: true }));
+
+describe('crew#2011 A2: AB#<id> reads through the registered Azure DevOps source', () => {
+  beforeEach(() => write([WICKED()]));
+
+  it("the live proof's intent reads work item 1 into the block: title, state, the description as text, its comments; gh is never asked", async () => {
     const g = gh();
-    const calls: string[][] = [];
-    const r = await resolveLinkedIssues(LEG2_INTENT, '/srv/wicked', 'wicked', g.exec, [], undefined, { origin: async () => ADO_ORIGIN, exec: helperAt(mock, calls) });
+    const r = await resolveLinkedIssues(LEG2_INTENT, '/srv/wicked', 'wicked', g.exec, [], await reader(), { origin: async () => ADO_ORIGIN });
     expect(g.calls).toEqual([]);
-    expect(calls).toHaveLength(1);
-    expect(r.issues).toEqual([{ ref: 'AB#1', resolved: true, title: TITLE, chars: expect.any(Number) }]);
-    expect(r.block).toContain(`### AB#1: ${TITLE} (Issue, To Do)`);
-    expect(r.block).toContain('https://dev.azure.com/example-org/00000000-0000-0000-0000-0000000000aa/_workitems/edit/1');
+    expect(r.issues).toEqual([{ ref: 'AB#1', resolved: true, title: TITLE, chars: expect.any(Number), trackerId: trackerIdOf(ADO_ID, ORG, 'wicked'), source: 'ado', system: 'ado' }]);
+    expect(r.block).toContain(`### AB#1: ${TITLE} (To Do)`);
     expect(r.block).toContain('Repro: in src/math.js, sum([1,2,3]) returns 5 instead of 6.');
     expect(r.block).toContain('Acceptance: sum adds every element; an empty array still sums to 0;');
     expect(r.block).not.toMatch(/<p>|<code>|<b>/);
-    // The item has no comments (System.CommentCount 0): none are asked for.
-    expect(mock.seen.map((s) => s.path)).toEqual(['/org/proj/_apis/wit/workitems/1?$expand=all&api-version=7.1']);
-    // The credential rode the request, never the block.
-    expect(mock.seen[0]!.auth).toBe(BASIC);
-    expect(r.block).not.toContain(PAT);
-    expect(r.block).not.toContain(Buffer.from(`:${PAT}`).toString('base64'));
-    expect(r.block).not.toContain('test.person@example.com');
-  }, 30_000);
-
-  it('a work item with comments carries them, as text, under their authors', async () => {
-    const withComments = { ...WI_1, fields: { ...WI_1.fields, 'System.CommentCount': 1 } };
-    // The comments API's shape (wit/workItems/{id}/comments, api-version 7.1-preview.4): `comments[].text` is HTML.
-    const mock = await mockAdo({ '1': withComments }, { totalCount: 1, count: 1, comments: [{ workItemId: 1, commentId: 7, version: 1, text: '<div>Also <b>mean([])</b> should be 0.</div>', createdBy: { displayName: 'Test Reviewer' } }] });
-    const r = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], undefined, { origin: async () => ADO_ORIGIN, exec: helperAt(mock) });
-    expect(r.issues[0]).toMatchObject({ ref: 'AB#1', resolved: true });
+    // Its comments, read for THIS item after it was admitted: the deleted one is not among them.
     expect(r.block).toContain('Comments (1):');
     expect(r.block).toContain('- Test Reviewer: Also mean([]) should be 0.');
+    expect(r.block).not.toContain('withdrawn');
+    expect(r.addresses).toEqual([expect.objectContaining({ trackerId: trackerIdOf(ADO_ID, ORG, 'wicked'), source: 'ado', system: 'ado', ref: 'AB#1', asked: 'AB#1' })]);
+    expect(calls()).toEqual([
+      { tool: 'wit_work_item', args: { action: 'get', id: 1, project: 'wicked' } },
+      { tool: 'wit_work_item', args: { action: 'list_comments', project: 'wicked', workItemId: 1, top: 20 } },
+    ]);
+    // The credential never reaches the block, and neither does an e-mail of the item's identities.
+    expect(r.block).not.toContain(TOKEN);
+    expect(r.block).not.toContain(Buffer.from(`crew:${TOKEN}`).toString('base64'));
+    expect(r.block).not.toContain('example.com');
   }, 30_000);
 
-  it('cannot read it: says why in Azure DevOps terms (no credential, no such item, a refused credential)', async () => {
-    const mock = await mockAdo({ '1': WI_1 });
-    delete process.env['AZURE_DEVOPS_EXT_PAT'];
-    const none = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], undefined, { origin: async () => ADO_ORIGIN, exec: helperAt(mock) });
-    expect(none.issues).toEqual([{ ref: 'AB#1', resolved: false, error: expect.stringContaining('this daemon holds no Azure DevOps credential: set AZURE_DEVOPS_EXT_PAT') }]);
-    expect(mock.seen).toEqual([]);
-    process.env['AZURE_DEVOPS_EXT_PAT'] = PAT;
-    const missing = await resolveLinkedIssues('fix AB#9', '/srv/wicked', 'wicked', gh().exec, [], undefined, { origin: async () => ADO_ORIGIN, exec: helperAt(mock) });
-    expect(missing.issues).toEqual([{ ref: 'AB#9', resolved: false, error: expect.stringContaining('Azure DevOps has no work item 9') }]);
-    expect(missing.block).toContain('### AB#9: could not be read (Azure DevOps has no work item 9');
-    process.env['AZURE_DEVOPS_EXT_PAT'] = 'pat-wrong-0123456789'; // ggignore: a made-up test value
-    const refused = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], undefined, { origin: async () => ADO_ORIGIN, exec: helperAt(mock) });
-    expect(refused.issues[0]).toMatchObject({ ref: 'AB#1', resolved: false, error: expect.stringContaining("Azure DevOps refused the daemon's credential for work item 1") });
-    expect(JSON.stringify(refused)).not.toContain('pat-wrong-0123456789');
+  it('comments that cannot be read are said, never dropped silently; the item is still read', async () => {
+    writeFileSync(join(log, 'commentsfail'), '');
+    const r = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], await reader(), { origin: async () => ADO_ORIGIN });
+    expect(r.issues[0]).toMatchObject({ ref: 'AB#1', resolved: true });
+    expect(r.block).toContain('_(its comments could not be read)_');
   }, 30_000);
 
-  it('a bare #N on an Azure DevOps repository is not handed to gh; it says how to name a work item', async () => {
+  it('a GitHub repository whose project links Azure Boards reads AB# too (mixed providers)', async () => {
     const g = gh();
-    const r = await resolveLinkedIssues('fix #2', '/srv/wicked', 'wicked', g.exec, [], undefined, { origin: async () => ADO_ORIGIN, exec: async () => ({ stdout: '', stderr: '', code: 1 }) });
+    const r = await resolveLinkedIssues('fix AB#1', '/srv/repo', 'repo', g.exec, [], await reader(), { origin: async () => 'https://github.com/o/repo.git' });
     expect(g.calls).toEqual([]);
-    expect(r.issues).toEqual([{ ref: '#2', resolved: false, error: 'this repository is on Azure DevOps: name a work item as AB#<id>' }]);
-  });
+    expect(r.issues[0]).toMatchObject({ ref: 'AB#1', resolved: true, system: 'ado' });
+  }, 30_000);
 
-  it('the live proof\'s revision launch: "Revise PR #1 … (refs AB#1)" reads AB#1 and never reads PR #1 as an issue', async () => {
-    const mock = await mockAdo({ '1': WI_1 });
+  it('IDENTITY REUSE: an id of another project of the organization is not read (System.TeamProject)', async () => {
+    const r = await resolveLinkedIssues('see AB#2', '/srv/wicked', 'wicked', gh().exec, [], await reader(), { origin: async () => ADO_ORIGIN });
+    expect(r.issues[0]).toMatchObject({ ref: 'AB#2', resolved: false, code: 'unavailable', error: expect.stringContaining('outside the projects linked') });
+    expect(r.block).not.toContain('Secret item');
+    // No comments were read for it.
+    expect(calls().map((c) => c.args['action'])).toEqual(['get']);
+  }, 30_000);
+
+  it('IDENTITY REUSE: a source whose answers name another organization than it was started for is not read', async () => {
+    writeFileSync(join(log, 'urlorg'), 'contoso');
+    const r = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], await reader(), { origin: async () => ADO_ORIGIN });
+    expect(r.issues[0]).toMatchObject({ ref: 'AB#1', resolved: false, code: 'unavailable' });
+    expect(r.block).not.toContain(TITLE);
+  }, 30_000);
+
+  it('IDENTITY REUSE: a source started for another organization than the linked project\'s is not read', async () => {
+    write([WICKED()], { org: 'contoso' });
+    const r = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], await reader(), { origin: async () => ADO_ORIGIN });
+    expect(r.issues[0]).toMatchObject({ ref: 'AB#1', resolved: false, code: 'unavailable' });
+  }, 30_000);
+
+  it('no Azure DevOps project linked to the run: not_linked, nothing read', async () => {
+    write([tracker(ADO_ID, ORG, 'wicked', [{ kind: 'project', id: 'proj_other' }])]);
+    const r = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], await reader(), { origin: async () => ADO_ORIGIN });
+    expect(r.issues[0]).toMatchObject({ ref: 'AB#1', resolved: false, code: 'not_linked', error: expect.stringContaining('no Azure DevOps project is linked') });
+    expect(calls()).toEqual([]);
+  }, 30_000);
+
+  it('two Azure DevOps projects in the run\'s set: ambiguous, nothing read', async () => {
+    write([WICKED()], { second: [tracker(ADO2_ID, 'contoso', 'wicked', [{ kind: 'repo', id: 'r' }])] });
+    const r = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], await reader(), { origin: async () => ADO_ORIGIN });
+    expect(r.issues[0]).toMatchObject({ ref: 'AB#1', resolved: false, code: 'ambiguous' });
+    expect(calls()).toEqual([]);
+  }, 30_000);
+
+  it("the live proof's revision launch: \"Revise PR #1 … (refs AB#1)\" reads AB#1 and never reads PR #1 as an issue", async () => {
     const g = gh();
-    const r = await resolveLinkedIssues(LEG3_PROBLEM, '/srv/wicked', 'wicked', g.exec, [], undefined, { origin: async () => ADO_ORIGIN, exec: helperAt(mock) });
+    const r = await resolveLinkedIssues(LEG3_PROBLEM, '/srv/wicked', 'wicked', g.exec, [], await reader(), { origin: async () => ADO_ORIGIN });
     expect(g.calls).toEqual([]);
     expect(r.issues.map((i) => i.ref)).toEqual(['AB#1']);
     expect(r.issues[0]!.resolved).toBe(true);
   }, 30_000);
 
-  it('an exclusion spelled ab#1 leaves AB#1 out', async () => {
+  it('an exclusion spelled ab#1 leaves AB#1 out, and nothing is read', async () => {
     expect(normalizeIssueRef('ab#01')).toBe('AB#1');
-    const calls: string[][] = [];
-    const r = await resolveLinkedIssues('fix ab#1', '/srv/wicked', 'wicked', gh().exec, ['ab#1'], undefined, { origin: async () => ADO_ORIGIN, exec: async (a) => (calls.push(a), { stdout: '', stderr: '', code: 1 }) });
-    expect(calls).toEqual([]);
+    const r = await resolveLinkedIssues('fix ab#1', '/srv/wicked', 'wicked', gh().exec, ['ab#1'], await reader(), { origin: async () => ADO_ORIGIN });
     expect(r.issues).toEqual([{ ref: 'AB#1', resolved: false, excluded: true, error: 'left out by the launch (excludeLinkedIssues)' }]);
+    expect(calls()).toEqual([]);
+  });
+});
+
+describe('crew#2011 A2: with no Azure DevOps source, AB# is said, never read another way', () => {
+  it('no PM source at all, on an Azure DevOps or a GitHub repository: "not read: connect Azure DevOps in Data sources"', async () => {
+    for (const origin of [ADO_ORIGIN, 'https://github.com/o/repo.git']) {
+      const g = gh();
+      const r = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', g.exec, [], undefined, { origin: async () => origin });
+      expect(g.calls).toEqual([]);
+      expect(r.issues).toEqual([{ ref: 'AB#1', resolved: false, code: 'not_linked', error: 'not read: connect Azure DevOps in Data sources' }]);
+      expect(r.block).toContain('### AB#1: not read: connect Azure DevOps in Data sources');
+    }
+  });
+
+  it('a GitHub source registered but no Azure DevOps one: the same', async () => {
+    const r = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], { systems: new Set(['github']), jiraKeys: new Set(), read: async () => [] }, { origin: async () => ADO_ORIGIN });
+    expect(r.issues).toEqual([{ ref: 'AB#1', resolved: false, code: 'not_linked', error: 'not read: connect Azure DevOps in Data sources' }]);
+  });
+
+  it('a bare #N on an Azure DevOps repository is not handed to gh; it says how to name a work item', async () => {
+    const g = gh();
+    const r = await resolveLinkedIssues('fix #2', '/srv/wicked', 'wicked', g.exec, [], undefined, { origin: async () => ADO_ORIGIN });
+    expect(g.calls).toEqual([]);
+    expect(r.issues).toEqual([{ ref: '#2', resolved: false, error: 'this repository is on Azure DevOps: name a work item as AB#<id>' }]);
   });
 });
 
 describe('crew#1838 AB#<id> and PR #N on a GitHub repository', () => {
   const GH_ISSUE = JSON.stringify({ title: 'Crash on empty input', state: 'OPEN', body: 'b', comments: [] });
+  const ghWith = (answers: Record<string, string>): { exec: GhExec; calls: string[][] } => {
+    const seen: string[][] = [];
+    const exec: GhExec = async (args) => {
+      seen.push(args);
+      const out = answers[args.slice(2, args.indexOf('--json')).join(' ')];
+      return out === undefined ? { stdout: '', stderr: 'not found', code: 1 } : { stdout: out, stderr: '', code: 0 };
+    };
+    return { exec, calls: seen };
+  };
 
-  it('AB#<id> is never read through gh: it is named as not read; a GitHub #N beside it is read as before', async () => {
-    const g = gh({ '541': GH_ISSUE });
-    const helper: string[][] = [];
-    const r = await resolveLinkedIssues('fix #541 (also tracked as AB#1)', '/srv/repo', 'repo', g.exec, [], undefined, { origin: async () => 'https://github.com/o/repo.git', exec: async (a) => (helper.push(a), { stdout: '', stderr: '', code: 1 }) });
+  it('a GitHub #N beside an unread AB# is read as before', async () => {
+    const g = ghWith({ '541': GH_ISSUE });
+    const r = await resolveLinkedIssues('fix #541 (also tracked as AB#1)', '/srv/repo', 'repo', g.exec, [], undefined, { origin: async () => 'https://github.com/o/repo.git' });
     expect(g.calls.map((c) => c.slice(0, 3))).toEqual([['issue', 'view', '541']]);
-    expect(helper).toEqual([]);
     expect(r.issues).toEqual([
       { ref: '#541', resolved: true, title: 'Crash on empty input', chars: expect.any(Number) },
-      { ref: 'AB#1', resolved: false, error: "an Azure Boards work item, and this run's repository is not on Azure DevOps" },
+      { ref: 'AB#1', resolved: false, code: 'not_linked', error: 'not read: connect Azure DevOps in Data sources' },
     ]);
   });
 
   it('"Revise PR #1" names a pull request, not issue #1; "PR#1" too; a #1 also named on its own is still read', async () => {
-    const g = gh({ '1': GH_ISSUE });
+    const g = ghWith({ '1': GH_ISSUE });
     const origin = { origin: async () => 'https://github.com/o/repo.git' };
     expect((await resolveLinkedIssues('Revise PR #1: add a test', '/srv/repo', 'repo', g.exec, [], undefined, origin)).issues).toEqual([]);
     expect((await resolveLinkedIssues('Update pull request #1 and PR#1', '/srv/repo', 'repo', g.exec, [], undefined, origin)).issues).toEqual([]);
@@ -203,10 +305,57 @@ describe('crew#1838 AB#<id> and PR #N on a GitHub repository', () => {
   });
 });
 
-describe('htmlText', () => {
-  it('turns an Azure Boards description into lines of text, entities decoded', () => {
-    expect(htmlText('<p><b>Repro:</b> a &lt; b &amp;&amp; c</p><ul><li>one</li><li>two</li></ul><div>x<br>y&nbsp;z &#39;q&#39;</div>')).toBe(
-      "Repro: a < b && c\n\n- one\n- two\nx\ny z 'q'",
-    );
+describe('crew#2011 A2: an agent reads Azure Boards through the gate, inside its linked projects', () => {
+  beforeEach(() => write([WICKED()]));
+
+  const call = async (subject: string, args: Record<string, unknown>): Promise<{ body: McpCallResponse; answer: Record<string, unknown> | null }> => {
+    const a = await broker.call({ token: 'wmt-p', subject, args } as never);
+    const body = a.body as McpCallResponse;
+    const text = (body.result?.['content'] as Array<{ text?: string }> | undefined)?.[0]?.text;
+    return { body, answer: text === undefined ? null : (JSON.parse(text) as Record<string, unknown>) };
+  };
+  const refs = (a: Record<string, unknown> | null): string[] => ((a?.['items'] as Array<{ ref: string }> | undefined) ?? []).map((i) => i.ref);
+
+  it('search_workitem is sent for the linked projects only, and a foreign project\'s result is dropped', async () => {
+    const r = await call('mcp:ado/search_workitem', { searchText: 'sum' });
+    expect(r.body.outcome, JSON.stringify(r.body)).toBe('ok');
+    expect(refs(r.answer)).toEqual(['AB#1']);
+    expect(calls().at(-1)).toEqual({ tool: 'search_workitem', args: { searchText: 'sum', project: ['wicked'], top: 20 } });
+    expect(JSON.stringify(r.body)).not.toContain('Secret item');
+  }, 30_000);
+
+  it('wit_work_item: another action is refused before it is sent; an id of another project is withheld', async () => {
+    const my = await call('mcp:ado/wit_work_item', { action: 'my', project: 'wicked' });
+    expect(my.answer?.['refused']).toBe('bad_request');
+    expect(calls()).toEqual([]);
+    const foreign = await call('mcp:ado/wit_work_item', { action: 'get', id: 2, project: 'wicked' });
+    expect(foreign.answer?.['refused']).toBe('outside_linked_set');
+    expect(calls()).toEqual([{ tool: 'wit_work_item', args: { action: 'get', id: 2, project: 'wicked' } }]);
+    expect(JSON.stringify(foreign.body)).not.toContain('Secret item');
+    const one = await call('mcp:ado/wit_work_item', { action: 'get', id: 1, project: 'wicked' });
+    expect(refs(one.answer)).toEqual(['AB#1']);
+  }, 30_000);
+});
+
+describe('crew#2011 A2: no governed write on Azure DevOps (its server names no signed-in account)', () => {
+  it('a card for AB#1 is refused 409 pm_writes_unavailable, before anything is read or sent', async () => {
+    write([WICKED([{ kind: 'project', id: P }, { kind: 'repo', id: 'r' }])]);
+    const app = Fastify({ logger: false });
+    registerTrackerActionRoutes(app, {
+      store,
+      pm: gate.pm,
+      addresses: { of: async () => [] },
+      runScope: async (id) => (id === 'run-pm' ? { projectId: P, repoId: 'r' } : null),
+      members: async () => ['r'],
+      audit: { record: () => undefined },
+      actorOf: () => ({ id: 'local', kind: 'human', trust: 'admin' }),
+      recordDir: join(base, 'actions'),
+    });
+    await app.ready();
+    const r = await app.inject({ method: 'POST', url: '/api/v1/runs/run-pm/tracker-actions', payload: { issue: 'AB#1', comment: 'done' } });
+    expect(r.statusCode).toBe(409);
+    expect(r.json()).toMatchObject({ code: 'pm_writes_unavailable', error: expect.stringContaining('names no signed-in account') });
+    expect(calls()).toEqual([]);
+    await app.close();
   });
 });
