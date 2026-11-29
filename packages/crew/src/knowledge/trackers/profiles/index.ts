@@ -35,19 +35,35 @@ export function checkProfiles(list: readonly PmProfile[]): void {
       if (tools.has(b.tool)) throw new Error(`PM profiles: ${p.system} binds ${b.tool} twice`);
       tools.add(b.tool);
     }
+    // Crew's own reads go through a binding (the agent's rules): a read or search verb names a bound tool.
+    for (const verb of ['read', 'search'] as const) {
+      const use = p.tools?.[verb];
+      if (use !== undefined && !tools.has(use.tool)) throw new Error(`PM profiles: ${p.system}'s ${verb} tool ${use.tool} has no binding`);
+    }
+    // A write is a person's governed act, never an agent's: no write verb names a bound tool.
+    for (const verb of ['comment', 'transition'] as const) {
+      const use = p.tools?.[verb];
+      if (use !== undefined && tools.has(use.tool)) throw new Error(`PM profiles: ${p.system}'s ${verb} tool ${use.tool} is bound for agents`);
+    }
+    if (p.tools?.transitions !== undefined && p.actions?.transitionsArgs === undefined) throw new Error(`PM profiles: ${p.system} lists transitions with no arguments for them`);
+    // The picker reads: named tools, each once, none of them a write verb's.
+    const picks = p.picker?.tools;
+    if (!Array.isArray(picks) || picks.length === 0 || picks.some((t) => typeof t !== 'string' || t === '') || new Set(picks).size !== picks.length) throw new Error(`PM profiles: ${p.system}'s picker tools are not a list of distinct tool names`);
+    for (const verb of ['comment', 'transition'] as const) {
+      const use = p.tools?.[verb];
+      if (use !== undefined && picks.includes(use.tool)) throw new Error(`PM profiles: ${p.system}'s picker may call its ${verb} tool ${use.tool}`);
+    }
   }
 }
 
-/** A profile frozen all the way down: the profile, its tenant and origins, its bindings list and each binding. */
-function frozen(p: PmProfile): PmProfile {
-  if (p.tenant.proof === 'arg') Object.freeze(p.tenant.vendorOrigins);
-  Object.freeze(p.tenant);
-  for (const b of p.bindings) Object.freeze(b);
-  Object.freeze(p.bindings);
-  return Object.freeze(p);
+/** A value frozen all the way down (a profile is plain data and functions; a RegExp is left as it is). */
+function deepFrozen<T>(v: T): T {
+  if (typeof v !== 'object' || v === null || v instanceof RegExp || Object.isFrozen(v)) return v;
+  for (const x of Object.values(v as Record<string, unknown>)) deepFrozen(x);
+  return Object.freeze(v);
 }
 
 const LIST: readonly PmProfile[] = [githubProfile, jiraProfile];
 checkProfiles(LIST);
 
-export const PROFILES: readonly PmProfile[] = Object.freeze(LIST.map(frozen));
+export const PROFILES: readonly PmProfile[] = Object.freeze(LIST.map(deepFrozen));

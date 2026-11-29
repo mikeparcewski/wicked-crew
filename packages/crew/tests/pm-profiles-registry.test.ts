@@ -47,7 +47,7 @@ describe('crew#2011 P1: the profile registry', () => {
 
   it('a malformed list throws when it loads', () => {
     const b = (system: string, tool: string) => ({ system, tool, disclosure: 'rows', bindArgs: () => ({ ok: false, code: 'x', reason: 'x' }), project: () => ({ ok: false, code: 'x', reason: 'x' }) });
-    const p = (over: Record<string, unknown> = {}) => ({ system: 'gitlab', version: 1, tenant: { proof: 'origin' }, bindings: [b('gitlab', 't')], ...over }) as unknown as PmProfile;
+    const p = (over: Record<string, unknown> = {}) => ({ system: 'gitlab', version: 1, tenant: { proof: 'origin' }, bindings: [b('gitlab', 't')], picker: { tools: ['list_projects'] }, ...over }) as unknown as PmProfile;
     expect(() => checkProfiles([p()])).not.toThrow();
     expect(() => checkProfiles(PROFILES)).not.toThrow();
     expect(() => checkProfiles([])).toThrow(/empty/);
@@ -58,5 +58,8 @@ describe('crew#2011 P1: the profile registry', () => {
     expect(() => checkProfiles([p({ bindings: [b('gitlab', 't'), b('gitlab', 't')] })])).toThrow(/twice/);
     expect(() => checkProfiles([p({ tenant: { proof: 'arg', arg: 'org', vendorOrigins: ['http://vendor.example'] } })])).toThrow(/vendor origins/);
     expect(() => checkProfiles([p({ tenant: { proof: 'arg', arg: '', vendorOrigins: ['https://vendor.example'] } })])).toThrow(/tenant argument/);
+    // crew#2011 P2: the picker names its reads, each once, none of them a write verb's.
+    for (const tools of [undefined, [], [''], ['a', 'a'], [3]]) expect(() => checkProfiles([p({ picker: { tools } })])).toThrow(/picker tools/);
+    expect(() => checkProfiles([p({ tools: { comment: { tool: 'create_note' } }, picker: { tools: ['list_projects', 'create_note'] } })])).toThrow(/picker may call its comment tool/);
   });
 });
