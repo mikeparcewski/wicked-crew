@@ -20,7 +20,8 @@ import { GateCache } from '../src/api/gate-cache.js';
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
 import { CoreAdapter } from '../src/core/adapter.js';
 import type { AuditLog } from '../src/api/audit.js';
-import type { RecordedEvent, SessionView } from '../src/core/types.js';
+import type { EventLogGapEntry, RecordedEvent, SessionView } from '../src/core/types.js';
+import { isEventLogGap, lostFrom } from '../src/core/run-history.js';
 import { noUnitDispatchedAfterDeliver } from '../src/api/delivery-index.js';
 import { runCostFromEvents } from '../src/api/chat-proposals.js';
 import { runUsageCost } from '../src/insights/run-facts.js';
@@ -369,5 +370,31 @@ describe('D14: boot resume rests on the tail only (already right)', () => {
     );
     expect(resumeRun).toHaveBeenCalledWith('r');
     expect(result.resumed).toHaveLength(1);
+  });
+});
+
+describe('crew#2024 item 3: the gap entry is a type of its own, so a timeline can name it', () => {
+  // The exact line wicked-core's writer puts in the file (core src/event_log.rs `gap_record` and its own read test's
+  // fixture line), parsed the way the adapter parses `runEvents` (adapter.ts: JSON.parse ... as RecordedEvent[]).
+  const coreLine = '{"type":"eventLogGap","session":"c","reason":"writeFailed","dropped":1,"seq":4,"ts":900}';
+  const read = (JSON.parse(`[${coreLine},{"type":"unitDispatched","session":"c","ord":0,"seq":5,"ts":901}]`) as RecordedEvent[]);
+
+  it('isEventLogGap accepts core\'s own gap record and nothing else; lostFrom reads the same one', () => {
+    expect(read.map((e) => isEventLogGap(e))).toEqual([true, false]);
+    expect(isEventLogGap({ type: 'eventLogGapx', ts: 1, seq: 1 } as RecordedEvent)).toBe(false);
+    expect(lostFrom(read)).toEqual([{ ts: 900, seq: 4, dropped: 1 }]);
+  });
+
+  it('narrowing gives the entry\'s own fields their types', () => {
+    const e = read[0]!;
+    // @ts-expect-error on a plain recorded frame `dropped` is only `unknown` (CoreEvent's index signature)
+    const loose: number = e.dropped;
+    void loose;
+    if (!isEventLogGap(e)) throw new Error('core\'s gap record did not narrow');
+    const lost: EventLogGapEntry = e;
+    const dropped: number = lost.dropped;
+    const reason: 'writeFailed' = lost.reason;
+    const session: string = lost.session;
+    expect({ dropped, reason, session, seq: lost.seq, ts: lost.ts }).toEqual({ dropped: 1, reason: 'writeFailed', session: 'c', seq: 4, ts: 900 });
   });
 });
