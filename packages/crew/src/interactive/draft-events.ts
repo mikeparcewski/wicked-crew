@@ -758,8 +758,7 @@ export interface InteractiveDraftOptions {
    *  back to the brief / sole-member rules. */
   groundingStore?: DocGroundingStore;
   /** The docs root a doc's workspace lives under — where the grounding sidecar is READ (F-046).
-   *  Default: the shared-default resolution (`WICKED_INTERACTIVE_ROOT` › `~/wicked-interactive/docs`);
-   *  the server wires the per-project `interactiveRoot` setting through here, like the sibling seams.
+   *  Default: the shared default docs root under the state home; the server wires the per-project `interactiveRoot` setting through here, like the sibling seams.
    *  Only consulted when a `groundingStore` is wired. */
   resolveDocsRoot?: (projectId: string | undefined) => string;
   /** Injectable IO for the draft floor crew re-derives at finalize (crew#621/#504) — tests

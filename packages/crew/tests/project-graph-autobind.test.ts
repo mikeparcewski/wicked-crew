@@ -30,6 +30,10 @@ import { projectGraphDb, projectGraphManifest, repoLabel } from '../src/projects
 import type { LaunchOptions } from 'wicked-core-ts';
 import type { ProjectMember, RepoEntry } from '../src/core/types.js';
 import { removeScratch } from './setup/scratch.js';
+import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
+
+/** The harness-armed state home, restored after each test that moves it (never left unset, crew#986). */
+const armedStateHome = crewStateHome();
 
 let dir: string;
 let adapter: CoreAdapter;
@@ -94,7 +98,7 @@ const BASE = { problem: 'p', clisJson: '[]' } as const;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'pg-autobind-'));
-  process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'] = join(dir, 'project-graphs');
+  setCrewStateHome(dir); // the graphs follow the state home (crew#2013)
   adapter = new CoreAdapter({ dbPath: join(dir, 'core.db'), stub: true });
   launched = [];
   stubCore(adapter, 'launchRun', (opts: LaunchOptions) => {
@@ -105,7 +109,7 @@ beforeEach(() => {
 
 afterEach(() => {
   adapter.close();
-  delete process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'];
+  setCrewStateHome(armedStateHome);
   removeScratch(dir);
 });
 

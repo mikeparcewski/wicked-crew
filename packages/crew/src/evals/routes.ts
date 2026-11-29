@@ -29,6 +29,7 @@ import { steeringCasesFrom } from './steering.js';
 import type { DefaultEvalStore } from './store.js';
 import { syntheticSuites } from './synthetic.js';
 import { SUITE_IDS, type DefaultEvalReport, type EvalCase, type SuiteId } from './types.js';
+import { lostFrom, readRunHistory, RunHistoryUnreadable } from '../core/run-history.js';
 
 const V = API_PREFIX;
 
@@ -56,13 +57,24 @@ const RunBody = z.strictObject({
 
 /** The cases this daemon's own store yields right now (and the baseline, when asked for). */
 export async function gatherCases(deps: DefaultEvalDeps, opts: { baseline: boolean }): Promise<EvalCase[]> {
-  const runs = await deps.runs();
+  const all = await deps.runs();
+  const runs: RunLike[] = [];
   const events = new Map<string, EventLike[]>();
   const qeVerdicts: QeVerdictLike[] = [];
-  for (const run of runs) {
+  for (const run of all) {
     const id = typeof run.session['id'] === 'string' ? run.session['id'] : null;
-    if (id === null) continue;
-    events.set(id, (await deps.events(id)) ?? []);
+    if (id === null) {
+      runs.push(run);
+      continue;
+    }
+    // crew#2024: a log the engine cannot vouch for stops the gather (no report is scored or kept from a part of it).
+    const read = (await readRunHistory(id, deps.events)) ?? [];
+    // crew#2044: a run whose log lost records takes no part in the capture (no case from it, its QE verdicts unpaired):
+    // a case from a part could be mislabeled, and an empty log would read as "nothing happened". It never fails the eval
+    // (the loss is permanent, unlike a rejection).
+    if (lostFrom(read).length > 0) continue;
+    runs.push(run);
+    events.set(id, read);
     const root = runQeLedgerRoot(run.session, null);
     if (root === null) continue;
     try {
@@ -128,19 +140,23 @@ export function registerDefaultEvalRoutes(app: FastifyInstance, deps: DefaultEva
 
   app.post(
     `${V}/testing/default-evals/run`,
-    { config: { manifest: { requestType: 'RunDefaultEvalsBody', responseType: 'DefaultEvalReport', statusCodes: [200, 400] } } },
+    { config: { manifest: { requestType: 'RunDefaultEvalsBody', responseType: 'DefaultEvalReport', statusCodes: [200, 400, 503] } } },
     async (req, reply) => {
       const parsed = RunBody.safeParse(req.body ?? {});
       if (!parsed.success) return reply.code(400).send({ error: 'invalid default-evals run body', details: parsed.error.issues });
       const project = parsed.data.project === undefined || parsed.data.project === 'all' ? null : parsed.data.project;
-      const report = await runAndRecord(deps, {
-        project,
-        baseline: parsed.data.baseline === true,
-        ...(parsed.data.suites !== undefined ? { suites: parsed.data.suites } : {}),
-        id: newId(),
-        now: now(),
-      });
-      return report;
+      try {
+        return await runAndRecord(deps, {
+          project,
+          baseline: parsed.data.baseline === true,
+          ...(parsed.data.suites !== undefined ? { suites: parsed.data.suites } : {}),
+          id: newId(),
+          now: now(),
+        });
+      } catch (err) {
+        if (err instanceof RunHistoryUnreadable) return reply.code(503).send({ code: err.code, error: `the default evals did not run: ${err.message}` });
+        throw err;
+      }
     },
   );
 

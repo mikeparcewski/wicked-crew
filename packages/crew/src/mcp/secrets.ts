@@ -17,6 +17,7 @@ import { execFile, spawn } from 'node:child_process';
 import { isGitHubLogin, parseGhAuthStatusLogins } from '../core/deliver.js';
 import { ghChildEnv } from '../core/deliver-credentials.js';
 import { childEnvWithBootEstateDb } from '../core/governance-store.js';
+import { storedFormOf } from './inject.js';
 
 export const KEYCHAIN_SERVICE = 'wicked-mcp';
 const KEYCHAIN_PREFIX = `keychain:${KEYCHAIN_SERVICE}/`;
@@ -151,15 +152,80 @@ export async function secretIsSet(ref: string, store: SecretStore, env: NodeJS.P
   return store.available ? store.has(parsed.account) : false;
 }
 
+// A JSON string may spell any UTF-16 unit as \uXXXX (each hex digit in either case), and a quote, a backslash, a slash
+// and five controls as a two-letter escape. Encoders differ in which they use: Python's default json.dumps escapes
+// everything outside space..tilde; Go's encoding/json `<`, `>`, `&`, U+2028 and U+2029; others `/` as `\/`.
+const SHORT_UNESCAPE: Readonly<Record<string, string>> = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
+const HEX4 = /^[0-9a-fA-F]{4}$/;
+
 /**
- * Replace every exact occurrence of each secret in every string of `value` (object keys included).
- * Pure: `value` is not mutated. Empty secrets are ignored; longer secrets are replaced first, so a
- * secret that contains another is never left half-exposed.
+ * Take `secret` out of `text` where it is spelled with JSON escapes. One forward pass decodes the text unit by unit (a
+ * backslash always opens an escape, so `\\u00e9` is a backslash then "u00e9", never "é"), the secret is found in the
+ * decoded units, and the source span it came from is replaced. A match never starts or ends inside an escape, and never
+ * takes an unescaped `"` (in JSON that is a string's delimiter; a secret's own quote is escaped there), so it never
+ * splits an escape or a string delimiter. It is not a JSON parser: a secret that is also a bare value outside a string
+ * (a number) is replaced there too, as main's plain pass does. Linear in the text; no regex, so no backtracking.
+ */
+function scrubEscaped(text: string, secret: string): string {
+  if (!text.includes('\\')) return text;
+  const units: string[] = [];
+  const at: number[] = [];
+  for (let i = 0; i < text.length; ) {
+    at.push(i);
+    if (text[i] === '\\' && i + 1 < text.length) {
+      const next = text[i + 1] as string;
+      const hex = text.slice(i + 2, i + 6);
+      if (next === 'u' && HEX4.test(hex)) {
+        units.push(String.fromCharCode(parseInt(hex, 16)));
+        i += 6;
+        continue;
+      }
+      const short = SHORT_UNESCAPE[next];
+      if (short !== undefined) {
+        units.push(short);
+        i += 2;
+        continue;
+      }
+    }
+    units.push(text[i] as string);
+    i += 1;
+  }
+  at.push(text.length);
+  const decoded = units.join(''); // one UTF-16 unit per entry, so decoded index k is unit k
+  // quotesBefore[k]: how many units before unit k are an unescaped `"` (a JSON string's own delimiter, never content).
+  const quotesBefore = new Uint32Array(units.length + 1);
+  for (let k = 0; k < units.length; k++) quotesBefore[k + 1] = (quotesBefore[k] as number) + (text[at[k] as number] === '"' ? 1 : 0);
+  let out = '';
+  let from = 0;
+  for (let k = decoded.indexOf(secret); k !== -1; ) {
+    const end = k + secret.length;
+    if (quotesBefore[end] !== quotesBefore[k]) {
+      k = decoded.indexOf(secret, k + 1);
+      continue;
+    }
+    out += text.slice(from, at[k]) + SECRET_REDACTION;
+    from = at[end] as number;
+    k = decoded.indexOf(secret, end);
+  }
+  return out === '' ? text : out + text.slice(from);
+}
+
+/**
+ * Replace every occurrence of each secret in every string of `value` (object keys included), spelled with JSON escapes
+ * (`scrubEscaped`) or as written. Pure: `value` is not mutated. Empty secrets are ignored; longer secrets are replaced
+ * first, so a secret that contains another is never left half-exposed.
  */
 export function scrubSecrets<T>(value: T, secrets: ReadonlyArray<string>): T {
-  const live = [...new Set(secrets.filter((s) => s.length > 0))].sort((a, b) => b.length - a.length);
+  // (crew#2011) A value sent as `encode: 'basic-user'` also takes out the stored value inside it: an upstream that
+  // decodes the pair can echo it. (crew#2033) Every secret's escaped spellings go first, so a secret that ends in a
+  // backslash takes its whole `\\` with it and no secret's plain pass cuts into another's escaped one. The plain pass
+  // (main's own) then catches each as written in text that isn't JSON. It is not limited to escape boundaries: text
+  // that isn't JSON can hold a backslash before a secret (a Windows path), and a leak outranks a broken escape.
+  const inner = secrets.map(storedFormOf).filter((s): s is string => s !== null);
+  const live = [...new Set([...secrets, ...inner].filter((s) => s.length > 0))].sort((a, b) => b.length - a.length);
   if (live.length === 0) return value;
-  const scrubText = (text: string): string => live.reduce((acc, s) => acc.split(s).join(SECRET_REDACTION), text);
+  const scrubText = (text: string): string =>
+    live.reduce((acc, s) => acc.split(s).join(SECRET_REDACTION), live.reduce((acc, s) => scrubEscaped(acc, s), text));
   const walk = (v: unknown): unknown => {
     if (typeof v === 'string') return scrubText(v);
     if (Array.isArray(v)) return v.map(walk);

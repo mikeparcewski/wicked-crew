@@ -42,6 +42,7 @@ import { PushRing } from './ring.js';
 import { Router } from './router.js';
 import { replayBusRows, startBusPull, startWatchWsRelay, type BusPull, type WatchRelay } from './sources.js';
 import type { CheckCtx, DiscoverySnapshot, KeyPointInput, LoadedEntry, RunWatchState, WatchCheck, WatchRuleBrief } from './types.js';
+import { lostFrom } from '../core/run-history.js';
 
 /** Run states kept for coverage after a run ends (oldest dropped first). */
 const RUN_STATE_CAP = 500;
@@ -119,6 +120,9 @@ export const DISCOVERY_READ_DEADLINE_MS = 600;
 /** Projects whose discovery view is kept at once (oldest dropped first). */
 const DISCOVERY_PROJECTS_MAX = 64;
 
+/** crew#2044: the coverage reason for a run whose core log lost records. */
+export const LOST_RECORDS_REASON = 'its event log lost records (eventLogGap): what the run did there cannot be told';
+
 export class WatchRegistry {
   private armedFlag = false;
   private reasonText: string | null = 'not armed yet';
@@ -144,6 +148,9 @@ export class WatchRegistry {
   private readonly runStates = new Map<string, Map<string, RunWatchState>>();
   /** Live runs whose persisted events could not be read at boot (their coverage says so). */
   private readonly gapRuns = new Set<string>();
+  /** crew#2044: runs whose core log lost records (`eventLogGap`): a permanent hole, so no check of the run derives
+   *  anything (no replay, bus rows included; no live input) and its coverage says why. */
+  private readonly lostRuns = new Set<string>();
   /** The live runs could not even be listed at boot: every unseen run's coverage says so. */
   private listGap = false;
   /** While the boot replay runs, live bus rows wait here (the pull is armed BEFORE the replay). */
@@ -295,7 +302,11 @@ export class WatchRegistry {
     }
     const inputs: KeyPointInput[] = [];
     for (const runId of runs) {
-      const events = this.opts.runEvents === undefined ? null : await this.opts.runEvents(runId).catch(() => null);
+      const read = this.opts.runEvents === undefined ? null : await this.opts.runEvents(runId).catch(() => null);
+      // crew#2044: a log that lost records would let a check conclude an absence (or join stale state) across the hole:
+      // it is replayed as an unknown history, never in part.
+      if (read !== null && lostFrom(read).length > 0) this.lostRuns.add(runId);
+      const events = this.lostRuns.has(runId) ? null : read;
       if (events === null) {
         this.gapRuns.add(runId);
         continue;
@@ -306,7 +317,7 @@ export class WatchRegistry {
       }
     }
     try {
-      inputs.push(...(await replayBusRows(dbPath, this.router.busTypes(), new Set(runs))));
+      inputs.push(...(await replayBusRows(dbPath, this.router.busTypes(), new Set(runs.filter((r) => !this.lostRuns.has(r))))));
     } catch (err) {
       log(`[watch] bus replay failed: ${message(err)}`);
     }
@@ -467,6 +478,8 @@ export class WatchRegistry {
   private async process(input: KeyPointInput): Promise<void> {
     const emitter = this.emitter;
     if (emitter === null) return;
+    // crew#2044: a run whose log lost records has no complete history to join a live input to.
+    if (input.runId !== null && this.lostRuns.has(input.runId)) return;
     for (const entry of this.router.route(input)) {
       const check = this.checks.get(entry.check);
       if (check === undefined) continue;
@@ -642,6 +655,10 @@ export class WatchRegistry {
       if (noEvidence) {
         // One honest reason for the whole block, never eight "not yet"s on a finished run.
         out.push({ entry_id: e.id, state: 'not_checked', reason: NO_EVIDENCE_REASON });
+        continue;
+      }
+      if (this.lostRuns.has(runId)) {
+        out.push({ entry_id: e.id, state: 'not_checked', reason: LOST_RECORDS_REASON });
         continue;
       }
       const state = this.runStates.get(runId)?.get(e.id);

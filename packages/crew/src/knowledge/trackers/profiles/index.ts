@@ -10,7 +10,8 @@
  * malformed list throws at startup rather than binding something crew did not intend. The order is the order
  * registration names the systems in.
  *
- * The import graph is a DAG: ../binding-kit.ts (a leaf) <- ./<system>.ts <- this file <- ../bindings.ts.
+ * The import graph is a DAG: ../binding-kit.ts (a leaf) <- ../publish-kit.ts (a leaf over it) <- ./<system>.ts <- this
+ * file <- ../bindings.ts.
  */
 
 import { githubProfile } from './github.js';
@@ -23,6 +24,8 @@ const SYSTEMS: ReadonlySet<string> = new Set(['github', 'jira', 'gitlab', 'ado']
 /** The registry's invariants; throws on the first one a list breaks. */
 export function checkProfiles(list: readonly PmProfile[]): void {
   if (list.length === 0) throw new Error('PM profiles: the list is empty');
+  // (crew#2011 P3) A publish card that names no system is the ONE publisher's whose cards never name it.
+  if (list.filter((p) => p.publish !== undefined && !p.publish.named).length > 1) throw new Error('PM profiles: two profiles publish without naming their system');
   const systems = new Set<string>();
   for (const p of list) {
     if (!SYSTEMS.has(p.system)) throw new Error(`PM profiles: ${String(p.system)} is not a PM system`);
@@ -51,11 +54,23 @@ export function checkProfiles(list: readonly PmProfile[]): void {
       if (!tools.has(p.tools[verb].tool)) throw new Error(`PM profiles: ${p.system}'s ${verb} tool ${p.tools[verb].tool} has no binding`);
     }
     // A write is a person's governed act, never an agent's, and never a read's: no binding, read verb or transitions
-    // list names a write verb's tool.
-    const writes = new Set([p.tools.comment.tool, p.tools.transition.tool]);
+    // list names a write verb's tool, nor publish's create (crew#2011 P3).
+    if (p.publish !== undefined && (typeof p.publish.write?.tool !== 'string' || p.publish.write.tool === '')) throw new Error(`PM profiles: ${p.system} publishes with no create tool`);
+    const writes = new Set([p.tools.comment.tool, p.tools.transition.tool, ...(p.publish !== undefined ? [p.publish.write.tool] : [])]);
     for (const w of writes) if (tools.has(w)) throw new Error(`PM profiles: ${p.system}'s write tool ${w} is bound for agents`);
     for (const [verb, use] of [['read', p.tools.read], ['search', p.tools.search], ['account', p.tools.account], ['transitions', list]] as const) {
       if (use !== undefined && writes.has(use.tool)) throw new Error(`PM profiles: ${p.system}'s ${verb} tool ${use.tool} is a write tool`);
+    }
+    // Publish's issue types are read while a card is only shown: a read, never a write. A create proven by reading it
+    // back needs the read checked before the card is offered.
+    const types = p.publish?.types;
+    if (types !== undefined && (typeof types.tool !== 'string' || types.tool === '')) throw new Error(`PM profiles: ${p.system} reads publish types with no tool`);
+    if (types !== undefined && writes.has(types.tool)) throw new Error(`PM profiles: ${p.system}'s publish types tool ${types.tool} is a write tool`);
+    if (p.publish !== undefined && p.publish.write.prove && !p.publish.write.needsRead) throw new Error(`PM profiles: ${p.system} proves a create by a read it does not check`);
+    // (crew#2011 P4) How a PR names its issues: a known family, a ref test, and a title flag, a track line and a bare flag.
+    const link = p.link;
+    if (link !== undefined && (!['key', 'path'].includes(link.family) || typeof link.isRef !== 'function' || typeof link.titleKey !== 'boolean' || typeof link.bareAs !== 'boolean' || (link.trackLine !== null && typeof link.trackLine !== 'function'))) {
+      throw new Error(`PM profiles: ${p.system}'s link is not a valid one`);
     }
     // The picker reads: named tools, each once, none of them a write verb's.
     const picks = p.picker?.tools;

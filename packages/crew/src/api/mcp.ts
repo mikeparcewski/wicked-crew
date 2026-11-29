@@ -8,6 +8,8 @@
  *                                       (`kind: "rest"`, slice S5a: the tools of an OpenAPI 3 document,
  *                                       each pinned to the base `url`; see `mcp/rest.ts`)
  *   POST   /mcp/servers                 save: `{previewHash, enabledWrites?, allowOrigin?}`; missing, unknown or expired → 409.
+ *                                       (crew#2047) The hash binds the staged secret and the saved entry the preview
+ *                                       was taken against: saved, added or removed since → 409 `server_changed`.
  *                                       (G1) a write/destructive tool that is new or whose schema changed
  *                                       is registered DISABLED; `enabledWrites` names the ones the operator
  *                                       grants (human operator only → else 403), each audited
@@ -126,6 +128,8 @@ const AuthSchema = z.strictObject({
   env: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/).optional(),
   header: z.string().regex(/^[A-Za-z0-9-]{1,64}$/).optional(),
   prefix: z.string().max(32).optional(),
+  /** (crew#2011) `mcp-stdio` / `mcp-http` only: inject base64(`crew:` + value), as the Azure DevOps MCP server reads it. */
+  encode: z.enum(['basic-user']).optional(),
 });
 
 /** (DES-APPS-001 §5.2) A source's address confirmation: CIDRs inside loopback/private ranges only. */
@@ -214,6 +218,7 @@ export const McpServerConfigSchema = z.strictObject({
         return false;
       }
     };
+    if (c.auth?.encode !== undefined && c.kind !== 'mcp-stdio' && c.kind !== 'mcp-http') issue('auth', 'auth.encode is for an mcp-stdio or mcp-http server');
     if (c.auth != null && c.auth.ref.startsWith('gh-cli:') && c.pm?.system !== 'github') issue('auth', 'a gh-cli credential is for a GitHub project-management source only (pm.system github)');
     if (c.kind !== 'rest' && (c.openapiUrl !== undefined || c.openapi !== undefined || c.operations !== undefined)) {
       issue('openapi', 'openapiUrl, openapi and operations are for a rest server');
@@ -498,6 +503,7 @@ function toConfig(body: z.infer<typeof McpServerConfigSchema>): McpUpstreamConfi
             ...(body.auth.env !== undefined ? { env: body.auth.env } : {}),
             ...(body.auth.header !== undefined ? { header: body.auth.header } : {}),
             ...(body.auth.prefix !== undefined ? { prefix: body.auth.prefix } : {}),
+            ...(body.auth.encode !== undefined ? { encode: body.auth.encode } : {}),
           },
   };
 }
@@ -684,6 +690,9 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
             const over = await r.get(held.name).catch(() => null);
             if (envFingerprint(held.env) !== envFingerprint(over?.env)) return null;
           }
+          // (crew#2047) A preview taken against another revision of the saved entry is refused here, before any
+          // approval is withdrawn for a save that would not land.
+          if (held !== null && parsed.data.previewHash !== undefined) await r.checkBase(parsed.data.previewHash);
           if (held !== null && deps.policies !== undefined) {
             const tokens = await deps.policies.withdrawnBySave(held);
             if (tokens.length > 0) {

@@ -131,7 +131,7 @@ describe('chat proposals (server, A2)', () => {
     await authed.ready();
     prod = await createServer(withRunViews(makeAdapter(prodListeners)), { ...opts, chatArtifactsStub: false, auth: { mode: 'off' }, auditPath: join(scratch, 'audit-prod.log') });
     await prod.ready();
-    const mikes = ensureProjectInteractiveRoot('mikes', undefined, process.env, home);
+    const mikes = ensureProjectInteractiveRoot('mikes', undefined, home);
     mkdirSync(join(mikes, 'coverage-deck'), { recursive: true });
     writeFileSync(join(mikes, 'coverage-deck', '_v1.html'), DECK);
     writeFileSync(join(mikes, 'coverage-deck', 'versions.json'), JSON.stringify({ head: 1, versions: [{ version: 1 }] }));
@@ -520,7 +520,7 @@ describe('chat proposals (server, A2)', () => {
   it('a refine whose document moved re-resolves instead of starting', async () => {
     await turn(stub, stubListeners, 'moved-1', 'Retitle slide 1', { refine: 'mikes/coverage-deck', ask: 'retitle' }, { projectId: 'mikes', open: true });
     const p = await proposalOf(stub, 'moved-1');
-    const mikes = ensureProjectInteractiveRoot('mikes', undefined, process.env, home);
+    const mikes = ensureProjectInteractiveRoot('mikes', undefined, home);
     writeFileSync(join(mikes, 'coverage-deck', '_v2.html'), DECK);
     writeFileSync(join(mikes, 'coverage-deck', 'versions.json'), JSON.stringify({ head: 2, versions: [{ version: 1 }, { version: 2 }] }));
     const before = stubRows().length;

@@ -82,12 +82,35 @@ describe('crew#2011 P1: the profile registry', () => {
     expect(() => checkProfiles([p(verbs({ transitions: { tool: 'moves', via: 'op' } }))])).toThrow(/transitions with no arguments/);
     expect(() => checkProfiles([p({ actions: { transitionsArgs: () => ({}) } })])).toThrow(/arguments with no list/);
     expect(() => checkProfiles([p({ ...verbs({ transitions: { tool: 'moves', via: 'op' } }), actions: { transitionsArgs: () => ({}) } })])).not.toThrow();
+    // crew#2011 P3: publish's create is a write tool (never bound, read or picked), and one publisher at most names no system.
+    const publish = (tool: string, named = true) => ({ publish: { named, write: { tool } } });
+    expect(() => checkProfiles([p(publish('create'))])).not.toThrow();
+    expect(() => checkProfiles([p(publish(''))])).toThrow(/publishes with no create tool/);
+    expect(() => checkProfiles([p(publish('t'))])).toThrow(/write tool t is bound for agents/);
+    expect(() => checkProfiles([p(publish('me'))])).toThrow(/account tool me is a write tool/);
+    expect(() => checkProfiles([p({ ...publish('list_projects'), picker: { tools: ['list_projects'] } })])).toThrow(/picker may call its write tool list_projects/);
+    const ado = (named: boolean) => p({ system: 'ado', bindings: [b('ado', 't'), b('ado', 'find')], ...publish('create', named) });
+    expect(() => checkProfiles([p(publish('create', false)), ado(false)])).toThrow(/two profiles publish without naming their system/);
+    expect(() => checkProfiles([p(publish('create', false)), ado(true)])).not.toThrow();
+    // Its issue types are a read, and a create it proves by reading it back needs that read checked first.
+    const typed = (tool: string) => p({ publish: { named: true, write: { tool: 'create' }, types: { tool } } });
+    expect(() => checkProfiles([typed('types')])).not.toThrow();
+    expect(() => checkProfiles([typed('')])).toThrow(/publish types with no tool/);
+    expect(() => checkProfiles([typed('create')])).toThrow(/publish types tool create is a write tool/);
+    expect(() => checkProfiles([typed('note')])).toThrow(/publish types tool note is a write tool/);
+    expect(() => checkProfiles([p({ publish: { named: true, write: { tool: 'create', prove: true, needsRead: false } } })])).toThrow(/proves a create by a read it does not check/);
+    expect(() => checkProfiles([p({ publish: { named: true, write: { tool: 'create', prove: true, needsRead: true } } })])).not.toThrow();
+    // crew#2011 P4: a link names a known family and its parts are what the deliver text calls.
+    const link = (over: Record<string, unknown>) => p({ link: { family: 'key', isRef: () => true, titleKey: true, trackLine: null, bareAs: false, ...over } });
+    expect(() => checkProfiles([link({})])).not.toThrow();
+    expect(() => checkProfiles([link({ trackLine: () => 'x' })])).not.toThrow();
+    for (const over of [{ family: 'id' }, { isRef: /x/ }, { titleKey: 'yes' }, { bareAs: undefined }, { trackLine: 'Tracks' }]) expect(() => checkProfiles([link(over)])).toThrow(/link is not a valid one/);
   });
 
   it("each real profile's picker and reads name no write tool, and every verb names a tool", () => {
     expect(PROFILES.map((x) => x.system).sort()).toEqual(['github', 'gitlab', 'jira']);
     for (const x of PROFILES) {
-      const writes = [x.tools.comment.tool, x.tools.transition.tool];
+      const writes = [x.tools.comment.tool, x.tools.transition.tool, ...(x.publish !== undefined ? [x.publish.write.tool] : [])];
       for (const w of writes) expect(typeof w === 'string' && w !== '').toBe(true);
       for (const tool of [...x.picker.tools, x.tools.read.tool, x.tools.search.tool, x.tools.account.tool]) expect(writes).not.toContain(tool);
     }

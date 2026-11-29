@@ -40,6 +40,7 @@ import {
 import { STATUS_POSTED, INTERACTIVE_PRODUCER } from '../src/interactive/draft-events.js';
 import { InteractiveHandoffLedger } from '../src/interactive/ledger.js';
 import { projectGraphDb, projectGraphManifest, repoLabel } from '../src/projects/graph-paths.js';
+import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import type { CoreEvent, LaunchRunInput, WorkflowDef } from '../src/core/types.js';
 import { removeScratch } from './setup/scratch.js';
@@ -799,11 +800,13 @@ describe('startInteractiveEditSubscriber (real bus, fake engine)', () => {
   // resolve the project graph (repoRef undefined) and attach it; no prompt/repo/snapshot change,
   // so no CREW-UX-8 revise-turn wedge. Binding is resolved from the on-disk manifest, never indexed.
   describe('project-graph binding (grounding follow-on #1)', () => {
+    // The graphs follow the state home (crew#2013): point it at this test's scratch dir.
+    const armedStateHome = crewStateHome();
     beforeEach(() => {
-      process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'] = join(dir, 'project-graphs');
+      setCrewStateHome(dir);
     });
     afterEach(() => {
-      delete process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'];
+      setCrewStateHome(armedStateHome);
     });
 
     /** A built project graph holding `repos` — the db AND the manifest, because `projectGraphStatus`

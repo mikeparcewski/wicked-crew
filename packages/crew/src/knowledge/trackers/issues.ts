@@ -38,12 +38,15 @@ export interface PmIssueRead {
 
 /**
  * The Jira references an intent names: `PROJ-12` whose key a registered Jira tracker has; `<source>:PROJ-12` (one
- * source of several); `<source>@<cloudId>:PROJ-12` (one site of a source that reaches several).
+ * source of several); `<source>@<cloudId>:PROJ-12` (one site of a source that reaches several). A tenant may be a
+ * host name (`gl@gl.example:KAN-7`, crew#2011 P4), so it is read whole; a reference never starts after a `.`, so a
+ * qualifier that does not parse (a tenant over 64 characters) is no reference, never one of a source named after its
+ * last label.
  */
 export function jiraRefs(intent: string, knownKeys: ReadonlySet<string>): PmRef[] {
   const out: PmRef[] = [];
   const seen = new Set<string>();
-  for (const m of intent.matchAll(/(?<![\w@:-])(?:([a-z0-9][a-z0-9_-]{0,62})(?:@([A-Za-z0-9-]{1,64}))?:)?([A-Z][A-Z0-9_]{0,19})-([1-9][0-9]{0,9})(?![\w-])/g)) {
+  for (const m of intent.matchAll(/(?<![\w@:.-])(?:([a-z0-9][a-z0-9_-]{0,62})(?:@([A-Za-z0-9.-]{1,64}))?:)?([A-Z][A-Z0-9_]{0,19})-([1-9][0-9]{0,9})(?![\w-])/g)) {
     const key = m[3]!;
     if (!knownKeys.has(key)) continue;
     const source = m[1] ?? null;
@@ -63,13 +66,20 @@ export function githubRef(ref: string): PmRef | null {
   return { system: 'github', ref, repo: m[1] === undefined ? null : m[1].toLowerCase(), number: Number(m[2]), source: null };
 }
 
-/** Every registered system, and every key a registered Jira tracker has (any link), from one registry read. */
+/**
+ * Whether a system's issues are named by a project key (`KEY-N`), as its profile's `link` says (crew#2011 P4). Every
+ * key-family system reads the same `KEY-N`, so a key reference is read across all of them: the names `jiraRefs`,
+ * `jiraKeys` and the `jira` tag of a key `PmRef` stay from when Jira was the only one.
+ */
+export const keyFamily = (system: PmSystem): boolean => profileFor(system)?.link?.family === 'key';
+
+/** Every registered system, and every key a registered key-family tracker (Jira's) has (any link), from one registry read. */
 export function pmRegistered(entries: readonly PmEntry[]): { systems: Set<PmSystem>; jiraKeys: Set<string> } {
   const systems = new Set<PmSystem>();
   const jiraKeys = new Set<string>();
   for (const e of entries) {
     systems.add(e.system);
-    if (e.system === 'jira') for (const t of e.trackers) jiraKeys.add(t.key);
+    if (keyFamily(e.system)) for (const t of e.trackers) jiraKeys.add(t.key);
   }
   return { systems, jiraKeys };
 }
@@ -79,9 +89,26 @@ const fail = (ref: string, code: NonNullable<LinkedIssue['code']>, error: string
   text: `### ${ref}: not read (${error})`,
 });
 
+/**
+ * The reference a launch or a governed action takes for issue `ref` of tracker `t`: qualified as
+ * `<source>@<tenant>:<ref>` when another key-family tracker of the set has the same key, so it names `t` alone
+ * ({@link candidatesFor}).
+ */
+export function takenRef(t: TrackerSetEntry, set: readonly TrackerSetEntry[], ref: string): string {
+  const shared = keyFamily(t.system) && set.filter((y) => keyFamily(y.system) && y.key === t.key).length > 1;
+  return shared ? `${t.source}@${t.tenant}:${ref}` : ref;
+}
+
+/**
+ * Whether an issue a launch read is one the run delivers (its address is `closing`) without a closing word: a profile
+ * whose PR title leads with the issue's key (`link.titleKey`, Jira's) names it as the PR's own.
+ */
+export const titleKeyed = (system: PmSystem): boolean => profileFor(system)?.link?.titleKey === true;
+
 /** The trackers of a set that a reference names. */
 export function candidatesFor(r: PmRef, set: readonly TrackerSetEntry[], repoRef: string | null): TrackerSetEntry[] {
-  if (r.system === 'jira') return set.filter((t) => t.system === 'jira' && t.key === r.key && (r.source === null || t.source === r.source) && (r.tenant == null || t.tenant === r.tenant));
+  // A key reference: every key-family tracker with that key, so two families sharing one is `ambiguous`, never a guess.
+  if (r.system === 'jira') return set.filter((t) => keyFamily(t.system) && t.key === r.key && (r.source === null || t.source === r.source) && (r.tenant == null || t.tenant === r.tenant));
   if (r.repo !== null) return set.filter((t) => t.system === 'github' && t.tenant === GITHUB_TENANT && t.key.toLowerCase() === r.repo);
   // `#N`: the GitHub tracker(s) linked to the run's own repo.
   if (repoRef === null) return [];

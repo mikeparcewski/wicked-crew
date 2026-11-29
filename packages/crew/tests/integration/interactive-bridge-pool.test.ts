@@ -392,7 +392,7 @@ describe('the spawn env + the sidecar (F-042 / F-043)', () => {
     expect(spawns.length).toBe(spawnsBefore);
     expect(logged.some((m) => m.includes('NOT recycling'))).toBe(true);
     const hint = await intruder.ensure(root).catch((e: BridgeUnavailableError) => e.hint);
-    expect(String(hint)).toContain('WICKED_INTERACTIVE_ROOT');
+    expect(String(hint)).toContain('interactiveRoot');
     expect(readCrewSidecar(root)?.pid).toBe(theirs.pid); // untouched
     helper.kill('SIGKILL');
   }, 60_000);

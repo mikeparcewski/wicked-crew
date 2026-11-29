@@ -867,7 +867,7 @@ export class InteractiveBridgePool {
           `the interactive bridge for ${root} (pid ${live.pid}) was started with an incompatible version, bus or crew API ` +
             `(${ownerOrigin}) by a daemon this one cannot identify`,
           `stop it yourself (kill ${live.pid}) if no other crew daemon is using it, or give this daemon its own ` +
-            `interactive root (WICKED_INTERACTIVE_ROOT, or the project's interactiveRoot setting); the next request starts a bridge for this one`,
+            `interactive root (the project's interactiveRoot setting); the next request starts a bridge for this one`,
         );
       }
       if (owner !== process.pid && ownerAlive(sidecar)) {
@@ -879,7 +879,7 @@ export class InteractiveBridgePool {
         throw new BridgeUnavailableError(
           `the interactive bridge for ${root} is owned by another running crew daemon (pid ${owner}, ${ownerOrigin}) ` +
             `with an incompatible version, bus or crew API — two daemons cannot share one interactive docs root`,
-          `give this daemon its own interactive root (WICKED_INTERACTIVE_ROOT, or the project's interactiveRoot ` +
+          `give this daemon its own interactive root (the project's interactiveRoot ` +
             `setting) or stop the other daemon (pid ${owner}); the next request starts a bridge for this one`,
         );
       }
@@ -934,7 +934,7 @@ export class InteractiveBridgePool {
       throw new BridgeUnavailableError(
         `could not stop the ${who}: ${why}; a replacement is not started beside a bridge that may still be running`,
         `stop it yourself (kill ${pid}) if no other crew daemon is using it, or give this daemon its own interactive ` +
-          `root (WICKED_INTERACTIVE_ROOT, or the project's interactiveRoot setting); the next request starts a bridge for this one`,
+          `root (the project's interactiveRoot setting); the next request starts a bridge for this one`,
       );
     };
     const signal = (sig: NodeJS.Signals): void => {
@@ -1078,7 +1078,7 @@ export class InteractiveBridgePool {
           throw new BridgeUnavailableError(
             `the recycled interactive bridge pid ${replacing} for ${root} is still answering; it was not stopped, so no replacement is started beside it`,
             `stop it yourself (kill ${replacing}) if no other crew daemon is using it, or give this daemon its own interactive ` +
-              `root (WICKED_INTERACTIVE_ROOT, or the project's interactiveRoot setting); the next request starts a bridge for this one`,
+              `root (the project's interactiveRoot setting); the next request starts a bridge for this one`,
           );
         }
         // crew#509: the bridge's own echo of the token decides first; the ps walk is the fallback

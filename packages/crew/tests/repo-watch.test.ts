@@ -927,7 +927,7 @@ describe('outsideDirs', () => {
     mkdirSync(real);
     const link = join(dir, 'link');
     symlinkSync(real, link);
-    const out = outsideDirs(null, { WICKED_CREW_PROJECT_GRAPH_ROOT: join(link, 'later', 'graphs') });
+    const out = outsideDirs(null, { WICKED_ESTATE_REPO_GRAPH_ROOT: join(link, 'later', 'graphs') });
     expect(out).toContain(join(realpathSync(real), 'later', 'graphs'));
   });
 });

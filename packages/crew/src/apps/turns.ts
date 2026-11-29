@@ -29,6 +29,7 @@ import { type KnowledgeSummaryDeps, projectKnowledge } from '../knowledge/summar
 import type { AppFiles } from './check.js';
 import { APPS_SELF_CHECK_MAX, type AppsCheckUnit } from './self-check.js';
 import type { AppStore, AppTurnLauncher, AppTurnSettlement } from './store.js';
+import { lostFrom, wholeFrom } from '../core/run-history.js';
 
 export { packageJson, type KnowledgePackage };
 
@@ -778,7 +779,12 @@ export class AppTurnService implements AppTurnLauncher {
   private async eventsIfParked(v: SessionView): Promise<Array<Record<string, unknown>> | null> {
     if ((v.session.status !== 'awaiting_human' && v.session.status !== 'cancelled') || this.deps.engine.runEvents === undefined) return null;
     const got = await this.deps.engine.runEvents(v.session.id);
-    return got === null ? null : got.filter((e): e is Record<string, unknown> => typeof e === 'object' && e !== null);
+    if (got === null) return null;
+    // crew#2044: a log that lost records may have lost the hold or the answer a refusal is read from. A parked run: not
+    // known (throws; the turn is kept, and Stop ends it). A cancelled run is over and the loss is permanent: it is read
+    // as an engine with no log (the unit record alone), so the turn settles instead of staying held forever.
+    if (v.session.status === 'cancelled' && lostFrom(got).length > 0) return null;
+    return wholeFrom(v.session.id, got).filter((e): e is Record<string, unknown> => typeof e === 'object' && e !== null);
   }
 
   async isActive(runId: string): Promise<boolean> {

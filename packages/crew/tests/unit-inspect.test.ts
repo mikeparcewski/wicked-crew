@@ -20,6 +20,7 @@ import { registerInspectRoutes } from '../src/inspect/routes.js';
 import {
   INSPECT_WORKFLOW,
   INSPECT_WORKFLOW_FILE,
+  InspectError,
   InspectService,
   loadInspectWorkflow,
   parseInspectReply,
@@ -142,7 +143,7 @@ describe("crew's own reading of a working step", () => {
 });
 
 /** An adapter double: one executing run (step 2 working on claude), a roster, launches and cancels recorded. */
-function rig(opts: { roster?: unknown[]; events?: Ev[]; launchFails?: boolean; unitStatus?: string; timeoutMs?: number; onLaunch?: (id: string) => void; reply?: () => Promise<string | null> } = {}) {
+function rig(opts: { roster?: unknown[]; events?: Ev[]; eventsFail?: string; launchFails?: boolean; unitStatus?: string; timeoutMs?: number; onLaunch?: (id: string) => void; reply?: () => Promise<string | null> } = {}) {
   const dir = scratch();
   const launches: LaunchRunInput[] = [];
   const cancels: string[] = [];
@@ -160,7 +161,10 @@ function rig(opts: { roster?: unknown[]; events?: Ev[]; launchFails?: boolean; u
     // crew#1779: the check reads its one run, never a fold of the store.
     sessionsDetail: async () => { throw new Error('a one-run check folded the store'); },
     runView: async (id: string) => views().find((v) => (v as { session: { id: string } }).session.id === id),
-    runEvents: async () => opts.events ?? loopFixture(),
+    runEvents: async () => {
+      if (opts.eventsFail !== undefined) throw new Error(opts.eventsFail);
+      return opts.events ?? loopFixture();
+    },
     seatsForWorkflow: async () => opts.roster ?? [
       { key: 'claude', cli: 'claude', health: { status: 'active' } },
       { key: 'pi', cli: 'pi', health: { status: 'active' }, council_eligible: false },
@@ -402,6 +406,29 @@ describe('xreview on #1233', () => {
     release('{"verdict":"stuck","action":"stop","evidence":["x"]}');
     await new Promise((res) => setTimeout(res, 20));
     expect(r.service.list(RUN)[0]).toMatchObject({ state: 'done', source: 'seat', verdict: 'stuck', action: 'stop' });
+  });
+
+  it('crew#2024: a run log the engine cannot vouch for refuses the check (503), launches nothing and keeps no record', async () => {
+    // wicked-core src/event_log.rs `read_run_after`, through the NAPI `runEvents` rejection.
+    const r = rig({ eventsFail: "the event log writer did not drain in time; the run's history may be incomplete" });
+    const err = await r.service.start(RUN, 2, 'human-1').then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(InspectError);
+    expect(err).toMatchObject({ status: 503, code: 'history_unreadable' });
+    expect(r.launches).toHaveLength(0);
+    expect(r.service.list(RUN)).toEqual([]);
+  });
+
+  it('crew#2044: records lost after the step\'s first dispatch refuse the check (503): no reading from a part', async () => {
+    // wicked-core's record for lost records (src/event_log.rs): written right before the next record that lands.
+    const fx = loopFixture();
+    const gapRec = { type: 'eventLogGap', session: RUN, reason: 'writeFailed', dropped: 3, seq: 9_000, ts: T0 + 20_000 } as unknown as Ev;
+    const r = rig({ events: [...fx.slice(0, 3), gapRec, ...fx.slice(3)] });
+    const err = await r.service.start(RUN, 2, 'human-1').then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(InspectError);
+    expect(err).toMatchObject({ status: 503, code: 'history_unreadable' });
+    expect(String((err as Error).message)).toContain('lost 3 records (eventLogGap)');
+    expect(r.launches).toHaveLength(0);
+    expect(r.service.list(RUN)).toEqual([]);
   });
 
   it('at boot, a check a restart interrupted is cancelled and answered with crew\'s reading', async () => {

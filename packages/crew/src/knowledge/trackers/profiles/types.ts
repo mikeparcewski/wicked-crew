@@ -4,7 +4,8 @@
  * one exception is the picker's gate-mediated io (`picker`), a person's own reads of the profile's named tools.
  *
  * The gate enforces; a profile only names. Adding a system is adding a profile to `PROFILES` (./index.ts), with no
- * gate edit. Later parts of crew#2011 add publish (P3), and references and PR links (P4) to this shape.
+ * gate edit, and a system that publishes adds `publish` (crew#2011 P3), with no product-publish edit; one whose issues a
+ * PR names adds `link` (P4), with no deliver-text edit.
  */
 
 import type { PmSystem, TrackerStructure } from '../../registry/entry.js';
@@ -89,6 +90,171 @@ export type PmTenantProof =
       vendorOrigins: readonly string[];
     };
 
+/**
+ * How a PR names this system's issues (crew#2011 P4, DES-2011 §3.3, §6 IDENTITY REUSE): read by the deliver text, which
+ * writes the run's addressed issues (its `addresses` record) into the PR title and body. The closing verbs are the
+ * forge's, never a profile's. Absent: the system's refs are written nowhere beyond the intent's own words.
+ */
+export interface PmLink {
+  /**
+   * How an intent names an issue: by a project key (`KEY-N`: Jira) or by a path (`owner/repo#N`: GitHub). Every key-family
+   * system reads the same `KEY-N`, so two of them never link one key to one project (409 `tracker_key_ambiguous`), and
+   * a launch reads a key across all of them (two = `ambiguous`).
+   */
+  family: 'key' | 'path';
+  /** Whether a recorded ref is this system's issue as the deliver text may write it (`PROJA-12`, `owner/repo#12`). */
+  isRef(ref: string): boolean;
+  /** Lead the PR title (and so the commit subject) with the ref: Jira links a pull request whose title names its key. */
+  titleKey: boolean;
+  /** The body line naming the refs the PR tracks (Jira's `Tracks: PROJA-1 (Jira)`), or `null` for none. */
+  trackLine: ((refs: readonly string[]) => string) | null;
+  /** A bare `#N` the launch resolved through the run repo's tracker is written as that recorded ref (GitHub). */
+  bareAs: boolean;
+}
+
+/** A publish target as a person names it: one tracker key on one tenant, through the source named (`null`: any). */
+export interface PublishSel {
+  source: string | null;
+  key: string;
+  tenant: string;
+}
+
+/** The tracker a publication goes to, as the gate's tracker set holds it. */
+export interface PublishTracker extends PmTrackerRef {
+  /** The host link time confirmed (Jira's site), or `null`. */
+  siteHost: string | null;
+}
+
+/** One plan item as publish sends it (the wire's `PublishItem`). */
+export interface PublishDraft {
+  key: string;
+  kind: 'epic' | 'feature' | 'story';
+  title: string;
+  /** The body as approved; a profile may hold a placeholder for the parent in it (GitHub's `{{parent}}`). */
+  body: string;
+  parentKey: string | null;
+  issueType?: string;
+}
+
+/** A created issue as the profile's bound read shows it (vendor text: compared, never shown). */
+export interface PublishRead {
+  title: string;
+  body: string;
+  url: string | null;
+  type: string | null;
+  parent: string | null;
+}
+
+/** An issue's name in a publication: a number (GitHub `#12`) or a key (Jira `PROJA-12`), per `PmPublish.ref`. */
+export type PublishRef = number | string;
+
+/**
+ * How a profile publishes a composed plan (crew#372, crew#1901; DES-2011 §10 P3): everything about the vendor that
+ * product publish needs. Publish keeps the card, the hash a person confirms, the journal, the slot, the admission
+ * re-read before each create and the read-back's freshness; the profile names the target, its text rules, the create
+ * and how an answer and a read are taken. Pure: no I/O (the calls are publish's, through the gate).
+ */
+export interface PmPublish {
+  /** How an issue is named, and so which field the journal keeps it in (`number` or `ref`). */
+  ref: 'number' | 'key';
+  /** Whether a card, a publication and a listed target name the system. GitHub's (the first publish target) do not. */
+  named: boolean;
+  words: {
+    /** `GitHub`, `Jira`. */
+    vendor: string;
+    /** `GitHub repository`, `Jira project`. */
+    noun: string;
+    /** How a person names a target, for a request that names none crew reads. */
+    hint: string;
+    /** How a person names an issue of `sel` when resolving one: `its number`, `its key (PROJA-12)`. */
+    refHint(sel: PublishSel): string;
+    /** The parts of an issue a resolve compares: `title or body`. */
+    fields: string;
+  };
+  target: {
+    /**
+     * `owner/repo` or `<source>:owner/repo`; `KEY@<cloudId>` or `<source>:KEY@<cloudId>`; `null` when it is not one.
+     * Publish asks the profiles in the registry's order and takes the first that reads `raw`, so no two publishers'
+     * target forms may overlap.
+     */
+    parse(raw: string): PublishSel | null;
+    /** The one string the target is named by: on the wire, in a card and in a publication's id. */
+    name(key: string, tenant: string): string;
+    /** Whether a tracker of this system can be a publish target at all (GitHub: one on github.com). */
+    reaches(t: PmTrackerRef): boolean;
+    /** Whether a tracker is the target a person named. */
+    matches(t: PmTrackerRef, sel: PublishSel): boolean;
+    /** What a listed target carries beside its name and source. */
+    listed(t: PublishTracker): Record<string, unknown>;
+  };
+  text: {
+    /** A checklist line's prefix. */
+    box: string;
+    /** The end of "… has an invisible character (U+…) that …". */
+    invisible: string;
+    /** Why a title would not read back as written, or `null`, beyond an invisible character (publish checks that first). */
+    title(t: string): string | null;
+    /** Why a line of text would not, beyond an invisible character, or `null`: the words after the item's key. */
+    line(t: string): string | null;
+    /** An item's body: its lines, its parent (by item key) and its footer; `null` when it is too long to publish. */
+    body(lines: readonly string[], runId: string, key: string, parentKey: string | null): string | null;
+  };
+  write: {
+    /** The create tool, a person's governed write (never bound for agents). */
+    tool: string;
+    /**
+     * The argument names the saved create takes, from its stored input schema (a server drops a name it does not
+     * know), or what it lacks. `w: null`: the profile's names are fixed. A non-null `w` is part of the hash a person
+     * confirms, and its `schemaHash` must still be the saved tool's when each item is sent.
+     */
+    shape(tool: { inputSchema: Record<string, unknown> | null; schemaHash: string | null }, needParent: boolean): { ok: true; w: (Readonly<Record<string, unknown>> & { schemaHash: string | null }) | null } | { ok: false; missing: string[] };
+    /** Whether the bound read must be saved and on before a card is offered (the create is proven by reading it). */
+    needsRead: boolean;
+    /** The create's arguments for one item, under its parent's issue. */
+    args(t: PublishTracker, it: PublishDraft, parent: PublishRef | null, w: Readonly<Record<string, unknown>> | null): Record<string, unknown>;
+    /** The new issue an answer names, or why crew cannot take it as this tracker's (crew's own words). */
+    created(result: Record<string, unknown>, who: string, t: PublishTracker): { ok: true; ref: PublishRef; url: string | null } | { ok: false; why: string };
+    /** Read the answered issue back, and see it is THIS item, before it is journaled as created (needs `needsRead`). */
+    prove: boolean;
+  };
+  /** The issue type each level of the plan is created as, read from the tracker now (Jira). Absent: no types. */
+  types?: {
+    /** An operation on the tracker's tenant (the gate's person read). */
+    tool: string;
+    args(t: PublishTracker): Record<string, unknown>;
+    /** The types an answer lists, or `null` for a shape crew does not know. */
+    of(payload: unknown): unknown[] | null;
+    pick(types: unknown[], kind: PublishDraft['kind']): string | null;
+    /** Why a level has no type. */
+    missing(kind: PublishDraft['kind'], key: string): string;
+  };
+  /** Who the account answer says posts: shown on the card, and the principal the hash pins. */
+  identity(payload: unknown): { identity: string; principal: string } | null;
+  /**
+   * What a card carries beside the common fields: the site it names (Jira's). Publish sets the card's `system` itself,
+   * for a `named` profile, and takes nothing else from here.
+   */
+  card(t: PublishTracker): { site?: string };
+  read: {
+    /** The issue number `tools.read` takes for `ref`, or `null` when `ref` is not an issue of `t`. */
+    number(ref: PublishRef, t: PmTrackerRef): number | null;
+    /** A projected issue's value as publish compares it, or `null` when it is not the issue `ref`. */
+    view(v: Record<string, unknown>, ref: PublishRef): PublishRead | null;
+    /** `#12`, `PROJA-12`. */
+    show(ref: PublishRef): string;
+  };
+  readBack: {
+    /** What a read-back of `it` (under `parent`) is judged against: a memo key, never sent. */
+    expect(it: PublishDraft, parent: PublishRef | null): string;
+    /** Whether an issue reads back as approved. */
+    judge(read: PublishRead, it: PublishDraft, parent: PublishRef | null): boolean;
+    /** Whether an issue is THIS item (a create's proof; a person's resolve). */
+    isItem(read: PublishRead, runId: string, it: PublishDraft, parent: PublishRef | null): boolean;
+    /** The issue's address, as crew shows it. */
+    url(t: PublishTracker | null, ref: PublishRef, read: PublishRead | null): string | null;
+  };
+}
+
 export interface PmProfile {
   system: PmSystem;
   /**
@@ -143,6 +309,10 @@ export interface PmProfile {
     /** The tracker's value-free structure, best-effort: a part the source cannot answer is left empty. */
     structure(io: PickerIo, tenant: string, key: string): Promise<TrackerStructure>;
   };
+  /** How crew publishes a composed plan here; absent: the system is no publish target. */
+  publish?: PmPublish;
+  /** How a PR names this system's issues (crew#2011 P4); absent: none is written. */
+  link?: PmLink;
   /** The vendor-specific advice an error answer may carry (the generic words are the gate's). */
   errors: PmErrorWords;
 }

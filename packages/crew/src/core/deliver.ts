@@ -99,6 +99,8 @@ import type { PhaseDef, WorkflowDef } from './types.js';
 import { ADO_HELPER_JS } from './ado-deliver-helper.js';
 import { prChecksJs } from './pr-checks-helper.js';
 import { ADO_PAT_ENV, ADO_SP_ENV, DELIVER_CREDENTIALS_MISSING_MARKER, adoRepoOf, type AdoRepo, type DeliverCredentials } from './deliver-credentials.js';
+import { DELIVER_ADAPTERS, deliverAdapterFor } from './deliver-adapters.js';
+import { codeHalfOf, unknownForgeHostOf, type ForgeHost } from './providers.js';
 import { DELIVER_NOT_SHIPPED_HEADING, DELIVER_STRANDED_SENTINEL, ENV_TEMPLATE_SAFE_LINE_ERE, HOME_SLUG_SEGMENT_ERE, SCRATCH_DIRS, SEAT_TEMP_DIR_ERE, TOOL_ARTIFACT_DIRS } from './deliver-exclusions.js';
 import {
   adoWorkItemIds,
@@ -295,6 +297,10 @@ export interface DeliverScriptOptions {
    *  with exactly them and the card names the author. `null` = none could be resolved (the card
    *  says so; git decides at commit time); absent = not read (no sentence, e.g. a post-hoc delivery). */
   commitIdents?: { author: GitIdent; committer: GitIdent } | null;
+  /** (crew#2011) The operator-declared forge hosts (`forgeHosts` setting), read at compose time: an origin on one of
+   *  them routes to that host's adapter (DES-2011 §3.2). Absent ⇒ none declared. (crew#2032) `null` ⇒ UNKNOWN (the
+   *  settings could not be read): a delivery to a host the built-in table does not name refuses before staging. */
+  forgeHosts?: readonly ForgeHost[] | null;
 }
 
 /**
@@ -610,18 +616,27 @@ export async function resolvePullRequest(
   number: number,
   exec: GhExec = defaultGhExec,
   adoExec: AdoHelperExec = defaultAdoHelperExec,
+  /** (crew#2011) The operator-declared forge hosts (`forgeHosts` setting); (crew#2032) `null` = unknown. */
+  forgeHosts: readonly ForgeHost[] | null = [],
 ): Promise<PullRequestResolution> {
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: `revisesPr must be a positive pull request number (got ${number})` };
-  // (crew#933) An Azure DevOps origin is asked through its REST API with the daemon's own
-  // credential (the deliver helper's `view`); the answer has gh's shape, so one parse serves both.
-  const ado = adoRepoOf(await readDeliverOriginUrl(repoRoot).catch(() => null));
-  const who = ado === null ? 'gh' : 'Azure DevOps';
+  // (crew#2011) The origin's deliver adapter answers (`view`), in gh's shape, so one parse serves every adapter: gh, or
+  // (crew#933) Azure DevOps through its REST API with the daemon's own credential (the deliver helper's `view`). An
+  // origin with no adapter is asked through gh, as before the seam.
+  const originUrl = await readDeliverOriginUrl(repoRoot).catch(() => null);
+  // (crew#2032) Hosts unknown and the origin on a host the built-in table does not name: which adapter answers cannot be
+  // told, so nothing is asked.
+  const unknownHost = unknownForgeHostOf(originUrl, forgeHosts);
+  if (unknownHost !== null) return { ok: false, error: `revisesPr #${number}: ${unknownForgeHostsReason(unknownHost)}. Fix settings.json, then relaunch` };
+  const found = deliverAdapterFor(originUrl, forgeHosts ?? []);
+  const adapter = found?.adapter ?? DELIVER_ADAPTERS.github;
+  const who = adapter.who;
   let out: { stdout: string; stderr: string; code: number | null };
   try {
     out =
-      ado === null
+      found === null
         ? await exec(['pr', 'view', String(number), '--json', 'headRefName,state,isCrossRepository,url'], { cwd: repoRoot, timeoutMs: 5000 })
-        : await adoExec(['view', ado.loginBase, ado.apiBase, ado.webUrl, String(number)], { timeoutMs: 30_000 });
+        : await adapter.view(found.half, originUrl ?? '', repoRoot, number, { gh: exec, ado: adoExec });
   } catch (err) {
     return { ok: false, error: `${who} could not read PR #${number}: ${err instanceof Error ? err.message : String(err)}` };
   }
@@ -803,6 +818,51 @@ export const SCRIPT_GIT_ENV_LINES: readonly string[] = [
 /** The `_rebasing` shell helper the shared resolver loop below calls. */
 export const REBASING_LINE =
     '_rebasing() { [ -d "$(git rev-parse --git-path rebase-merge 2>/dev/null)" ] || [ -d "$(git rev-parse --git-path rebase-apply 2>/dev/null)" ]; }';
+
+/**
+ * (crew#2011) The deliver script's preflight on a host the operator declared a GitHub host (`forgeHosts`): only gh's own
+ * sign-in for that host is the credential. An exported `GH_ENTERPRISE_TOKEN` / `GITHUB_ENTERPRISE_TOKEN` is unset first,
+ * so no git hook, filter or npm script the phase runs can read it and no gh call (the checks helper's included, which
+ * follows links a check reported) can send it to another host: gh's keyring login is scoped to the host it was made
+ * for. The refusal names the host on its machine line (`CREDENTIALS-MISSING github <host>`), so the run record says
+ * what to set for THAT host. Every gh call after it is pinned to the consented repository (`GH_REPO`, which gh reads as
+ * it reads `--repo`), and every `gh api` call to that host (`GH_HOST`), whatever either the daemon inherited. `[]` for every
+ * other delivery.
+ */
+export function declaredGithubPreflightLines(fHost: string): string[] {
+  if (fHost === '') return [];
+  return [
+    'unset GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN',
+    '[ -n "$FREPO" ] || { echo "deliver: origin on $FHOST (declared a GitHub host in forgeHosts) names no owner/repository there; nothing was staged, committed or pushed. The repository is fixed when the delivery is composed, so a retry refuses the same way: reject, point origin at <owner>/<repo> on $FHOST, and relaunch"; exit 1; }',
+    `command -v gh >/dev/null 2>&1 || _credmissing "github $FHOST" "GitHub credentials not configured: gh is not installed, so no pull request can be opened on $FHOST (declared a GitHub host in forgeHosts). Install gh and run gh auth login --hostname $FHOST on this machine."`,
+    `gh auth status --hostname "$FHOST" >/dev/null 2>&1 || _credmissing "github $FHOST" "GitHub credentials not configured: gh is not signed in to $FHOST (declared a GitHub host in forgeHosts). Run gh auth login --hostname $FHOST on this machine."`,
+    'export GH_REPO="$FHOST/$FREPO" GH_HOST="$FHOST"',
+  ];
+}
+
+/**
+ * (crew#2011) The origin drift check for a declared GitHub host, before anything is fetched, staged or pushed: EVERY push
+ * URL of origin must be on exactly that host (userinfo and port stripped, lowercased) and name exactly the consented
+ * repository, as the github.com check (crew#736) reads github.com ones. The URLs are never printed.
+ */
+export function declaredGithubDriftLines(fHost: string): string[] {
+  if (fHost === '') return [];
+  return [
+    "FL=$(printf '%s' \"$FREPO\" | tr 'A-Z' 'a-z'); FDRIFT=''; FANY=''",
+    'while IFS= read -r OU; do',
+    '  [ -n "$OU" ] || continue; FANY=1',
+    '  case "$OU" in',
+    '    *://*) OH=${OU#*://}; OH=${OH%%/*}; OH=${OH##*@}; OH=${OH%%:*}; OP=${OU#*://*/};;',
+    '    *) OH=${OU%%:*}; OH=${OH##*@}; OP=${OU#*:};;',
+    '  esac',
+    "  OH=$(printf '%s' \"$OH\" | tr 'A-Z' 'a-z'); OP=$(printf '%s' \"$OP\" | tr 'A-Z' 'a-z'); OP=${OP#/}; OP=${OP%/}; OP=${OP%.git}",
+    '  [ "$OH" = "$FHOST" ] && [ "$OP" = "$FL" ] || FDRIFT=1',
+    'done <<FHOST_URLS',
+    '$(git remote get-url --push --all origin 2>/dev/null || true)',
+    'FHOST_URLS',
+    'if [ -n "$FDRIFT" ] || [ -z "$FANY" ]; then echo "deliver: origin no longer points at $FREPO on $FHOST (or also pushes elsewhere), the repository this delivery was approved for — nothing was staged, committed or pushed. Point origin back at $FREPO on $FHOST alone, or reject and relaunch against the new remote"; exit 1; fi',
+  ];
+}
 
 /** The shared additive CHANGELOG-only rebase resolver loop (needs `_rebasing`, `$F`-style staged stages). */
 export const CHANGELOG_REBASE_LINES: readonly string[] = [
@@ -992,6 +1052,17 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
   // `githubRepoOf` admits only `[A-Za-z0-9._-]+/[A-Za-z0-9._-]+`, safe in a single-quoted literal;
   // a non-github.com origin bakes '' and gh keeps resolving it (the push-only path keys on that).
   const ghRepo = githubRepoOf(opts.originUrl) ?? '';
+  // (crew#2011) An origin on a host the operator declared a GitHub host (`forgeHosts`, a GitHub Enterprise Server):
+  // gh's sign-in for THAT host is preflighted, the pull request opens on the repository the origin names there
+  // (`--repo <host>/<owner>/<repo>`), the origin's host is re-checked before staging, and gh's "not a known GitHub
+  // host" is a failure, never push-only. The github.com identity pin does not apply there (GHREPO stays '').
+  const half = codeHalfOf(opts.originUrl, opts.forgeHosts ?? []);
+  const fHost = half !== null && half.declared && half.adapter === 'github' ? half.host : '';
+  // (crew#2032) The declared hosts are unknown (`null`) and the origin is on a host the built-in table does not name:
+  // the script refuses before anything else runs. Absent means none declared, never unknown.
+  const unknownHost = unknownForgeHostOf(opts.originUrl, opts.forgeHosts === undefined ? [] : opts.forgeHosts);
+  if (fHost !== '' && !/^[a-z0-9.-]+$/.test(fHost)) throw new Error(`forgeHosts: not a host name: ${JSON.stringify(fHost)}`);
+  const fRepo = fHost === '' ? '' : (githubRepoOn(opts.originUrl, fHost) ?? '');
   const prNum = revises === null ? '' : String(revises.number);
   const target = revises === null ? '' : revises.headRef;
   const prUrl = revises === null ? '' : revises.url;
@@ -1035,6 +1106,10 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     `_outcome() { local rc=$?; [ -z "$TD" ] || rm -rf "$TD" || true; echo "${DELIVER_OUTCOME_MARKER} $${DELIVER_NONCE_VAR} $VERDICT"; exit "$rc"; }`,
     'trap _outcome EXIT',
     ...SCRIPT_GIT_ENV_LINES,
+    // (crew#2032) Only a delivery composed with unknown hosts to a host that is not built in carries this line.
+    ...(unknownHost === null
+      ? []
+      : [`echo ${shellSingleQuote(`deliver: ${unknownForgeHostsReason(unknownHost)}; nothing was staged, committed or pushed. The hosts are fixed when the delivery is composed, so a retry refuses the same way: fix settings.json, then reject and relaunch`)}; exit 1`]),
     // IDENTITY (DES-L9 D-18, crew#549 / F-RC1-010) — read ONCE, up front, before anything is
     // fetched, staged or pushed, so the refusal is the phase's WHOLE output (the engine's head-150
     // carries it). With GH_ACCOUNT set, a differing or unreadable active login REFUSES: the
@@ -1065,6 +1140,8 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     `ADOPROTO=${shellSingleQuote(ado === null ? '' : new URL(ado.gitUrl).protocol.replace(':', ''))}`,
     "ADOHDR=''",
     `ADOWI='${adoWorkItems}'`,
+    // (crew#2011) Only a delivery to a declared host carries these lines; every other script is byte-for-byte as before.
+    ...(fHost === '' ? [] : [`FHOST='${fHost}'`, `FREPO='${fRepo}'`]),
     // (crew#940) THE PINNED GITHUB TOKEN lives in an UNEXPORTED shell variable and reaches each gh
     // and git network call one command at a time (`GH_TOKEN=… gh`, a one-command credential
     // helper for git) — never argv, disk or the log, and no child that does not talk to GitHub
@@ -1136,15 +1213,19 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // An origin the composer could not read (GHREPO empty) that IS a github.com remote cannot be
     // pinned: refuse rather than push under whatever credential git holds. The glob is loose on
     // purpose — a look-alike host only refuses, it never pins.
-    '  case "$(git remote get-url --push --all origin 2>/dev/null | tr \'A-Z\' \'a-z\' || true)" in *github.com[:/]*) echo "deliver: origin is a github.com remote, but this delivery was composed without reading it, so the push identity $GH_ACCOUNT cannot be pinned; nothing was staged, committed or pushed. Approve to retry once the origin can be read, or reject and relaunch"; exit 1;; esac',
+    // (crew#2011) Not on a declared host: its own drift check pins origin to that host (a `corp-github.com` host would
+    // match this loose glob and refuse a delivery the identity never applied to).
+    ...(fHost === '' ? ['  case "$(git remote get-url --push --all origin 2>/dev/null | tr \'A-Z\' \'a-z\' || true)" in *github.com[:/]*) echo "deliver: origin is a github.com remote, but this delivery was composed without reading it, so the push identity $GH_ACCOUNT cannot be pinned; nothing was staged, committed or pushed. Approve to retry once the origin can be read, or reject and relaunch"; exit 1;; esac'] : []),
     '  echo "deliver: the push identity $GH_ACCOUNT applies to github.com origins only; this origin is not one, so gh and git use their own credentials"',
     'fi',
+    ...declaredGithubPreflightLines(fHost),
     // WHO PUSHES, said once. A keyring pin IS its account (the token was read for that login), so
     // there is nothing to compare. An exported GH_TOKEN is the one credential that can belong to
     // someone other than the configured identity: that mismatch is still refused.
     'if [ "$GHPIN" = keyring ]; then L="$GH_ACCOUNT"; echo "deliver: pushing as $GH_ACCOUNT with its own gh token, pinned for this phase (gh\'s active account is not used)"',
     'else',
-    '  L=$(_gh api user -q .login 2>/dev/null || true)',
+    // (crew#2011) On a declared GitHub host, gh's login for THAT host is the one the pull request opens as.
+    fHost === '' ? '  L=$(_gh api user -q .login 2>/dev/null || true)' : '  L=$(gh api --hostname "$FHOST" user -q .login 2>/dev/null || true)',
     '  if [ "$GHPIN" = exported ] && [ -n "${GH_ACCOUNT:-}" ]; then',
     '    [ "$L" = "$GH_ACCOUNT" ] || { echo "deliver: identity mismatch — the push identity is $GH_ACCOUNT but the exported GH_TOKEN authenticates as ${L:-unreadable}; nothing was staged, committed or pushed. Export $GH_ACCOUNT\'s token as GH_TOKEN in the daemon environment (or unset GH_TOKEN so the phase reads $GH_ACCOUNT\'s own gh token), then approve to retry the deliver phase"; exit 1; }',
     '    echo "deliver: pushing as $L (pinned by GH_TOKEN)"',
@@ -1249,6 +1330,7 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     'GHREPO_URLS',
     '  if [ -n "$ODRIFT" ] || [ -z "$OANY" ]; then echo "deliver: origin no longer points at $GHREPO (or also pushes elsewhere), the repository this delivery was approved for — nothing was staged, committed or pushed. Point origin back at $GHREPO alone, or reject and relaunch against the new remote"; exit 1; fi',
     'fi',
+    ...declaredGithubDriftLines(fHost),
     // (a) The run branch: wicked/<worktree-basename> (the engine names run worktrees by run id),
     // falling back to the currently checked-out branch when that ref does not exist.
     'R=$(basename "$PWD")',
@@ -1792,6 +1874,8 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     '    echo "$OUT"',
     '    case "$OUT" in',
     '      *"git remotes configured for this repository"*"known GitHub host"*)',
+    // (crew#2011) Never on a host the operator declared a GitHub host: that is a gh that cannot reach it, not push-only.
+    ...(fHost === '' ? [] : ['        echo "deliver: gh does not resolve $FHOST, declared a GitHub host in forgeHosts, so no pull request was opened for $B (the branch is pushed). Sign gh in to it (gh auth login --hostname $FHOST), then approve to retry the deliver phase"; exit 1']),
     '        P=$(git rev-list --count "$D..origin/$B")',
     '        [ "$P" -ge 1 ] || { echo "deliver: $B is not ahead of $D on the remote after the push — refusing to report a delivery with no commits"; exit 1; }',
     // The PUSH url, with any `user[:password]@` userinfo stripped before it reaches the transcript
@@ -2010,12 +2094,31 @@ const GITHUB_PUSH_HOSTS = new Set(['github.com', 'ssh.github.com']);
  */
 export function githubRepoOf(url: string | null | undefined): string | null {
   if (classifyDeliverOrigin(url) !== 'github') return null;
-  const trimmed = (url ?? '').trim();
   // Only the two hosts a repository is pushed to (`ssh.github.com` is GitHub's ssh-over-443
   // endpoint). Another `*.github.com` (gist, api) names no repository `--repo` could open on —
   // the card keeps its generic sentence and gh resolves the remote itself. The script's drift
   // check accepts exactly these two hosts too (Copilot on crew#736).
-  if (!GITHUB_PUSH_HOSTS.has(originRemoteHost(trimmed) ?? '')) return null;
+  if (!GITHUB_PUSH_HOSTS.has(originRemoteHost((url ?? '').trim()) ?? '')) return null;
+  return ownerRepoPath(url);
+}
+
+/** (crew#2032) Why a delivery to `host` refuses while the declared forge hosts are unknown: one wording for the
+ *  script, the card and the revision read. */
+export function unknownForgeHostsReason(host: string): string {
+  return `settings unreadable, declared hosts unknown: origin is on ${host}, which is not a built-in forge host, and the daemon could not establish its declared forge hosts (settings.json could not be read or parsed, or its forgeHosts value is invalid), so whether ${host} is a declared forge cannot be told`;
+}
+
+/** (crew#2011) `owner/repo` of an origin on the declared GitHub Enterprise host `host` (a `forgeHosts` entry), read
+ *  exactly as {@link githubRepoOf} reads a github.com one; `null` when the origin is on another host or its path is not
+ *  exactly an owner and a name. */
+export function githubRepoOn(url: string | null | undefined, host: string): string | null {
+  if (originRemoteHost((url ?? '').trim()) !== host.toLowerCase()) return null;
+  return ownerRepoPath(url);
+}
+
+/** The `owner/name` path of a schemed or scp-like remote URL (credentials never survive: only the path is read). */
+function ownerRepoPath(url: string | null | undefined): string | null {
+  const trimmed = (url ?? '').trim();
   const schemed = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/(?:[^@/]*@)?[^/]+\/(.*)$/.exec(trimmed);
   const scp = schemed === null ? /^(?:[^@/\\]+@)?[A-Za-z0-9._-]+:(.*)$/.exec(trimmed) : null;
   const path = (schemed ?? scp)?.[1] ?? null;
@@ -2058,10 +2161,23 @@ export function deliverRunBranch(runId: string | null | undefined): string | nul
  * one — the LAUNCH composer, before the run exists — it says "the run branch". The same sentence
  * is what `GET /repos/:id/deliver-target` answers, so launch and gate cannot disagree (R3).
  */
-export function newPrTargetSentence(originUrl: string | null | undefined, runId?: string | null): string {
+export function newPrTargetSentence(originUrl: string | null | undefined, runId?: string | null, forgeHostsOrUnknown: readonly ForgeHost[] | null = []): string {
   const kind = classifyDeliverOrigin(originUrl);
   const runBranch = deliverRunBranch(runId);
   const branch = runBranch !== null ? `branch ${runBranch}` : 'the run branch';
+  // (crew#2032) The declared hosts are unknown and the origin's host is not built in: the deliver phase refuses.
+  const unknownHost = unknownForgeHostOf(originUrl, forgeHostsOrUnknown);
+  if (unknownHost !== null) return `Pushes nothing: ${unknownForgeHostsReason(unknownHost)}. The deliver phase refuses before staging anything; fix settings.json and relaunch.`;
+  const forgeHosts = forgeHostsOrUnknown ?? [];
+  // (crew#2011) A host the operator declared a GitHub host (`forgeHosts`): gh opens the pull request there, on the
+  // repository the origin names, and nothing about it is conditional on gh guessing the host.
+  const half = codeHalfOf(originUrl, forgeHosts);
+  if (half !== null && half.declared && half.adapter === 'github') {
+    const repo = githubRepoOn(originUrl, half.host);
+    return repo !== null
+      ? `Pushes ${branch} to ${repo} on ${half.host} (declared a GitHub host in forgeHosts) and opens a pull request there with gh's sign-in for ${half.host}; merge stays human.`
+      : `Pushes ${branch} to origin on ${half.host} (declared a GitHub host in forgeHosts), but its URL names no owner/repository there, so the deliver phase refuses before staging anything. Point origin at <owner>/<repo> on ${half.host} and relaunch: a retry of this delivery refuses the same way.`;
+  }
   if (kind === 'github') {
     // R1: name the GitHub repository the pull request opens on, read off the origin URL (never
     // crew's registry label, never a credential).
@@ -2121,12 +2237,12 @@ export interface DeliverTargetView {
 }
 
 /** The launch-time reading of the same origin preflight the deliver gate uses (R3, crew#730). */
-export function deliverTargetView(originUrl: string | null | undefined): DeliverTargetView {
+export function deliverTargetView(originUrl: string | null | undefined, forgeHosts: readonly ForgeHost[] | null = []): DeliverTargetView {
   const unread = originUrl === null || originUrl === undefined;
   return {
     origin: unread ? 'unknown' : classifyDeliverOrigin(originUrl),
     githubRepo: githubRepoOf(originUrl),
-    sentence: newPrTargetSentence(originUrl),
+    sentence: newPrTargetSentence(originUrl, undefined, forgeHosts),
     adoRepo: ((a) => (a === null ? null : `${a.org}/${a.project}/${a.repo}`))(adoRepoOf(originUrl)),
   };
 }
@@ -2167,10 +2283,11 @@ export function deliverGateInstructions(opts: DeliverScriptOptions): string {
     ? ` ${NO_DELIVER_AUTHOR}`
     : ` Commits carry: ${opts.commitIdents.author.name} <${opts.commitIdents.author.email}> (the git author this repository resolves; the deliver commit is made with exactly it). Committed by: ${opts.commitIdents.committer.name} <${opts.commitIdents.committer.email}> (the git committer this repository resolves).`;
   const pr = opts.revisesPr ?? null;
+  // (crew#2032) A revision to a host whose forge status is unknown refuses like a new PR there, and the card says so.
   const target =
-    pr !== null
+    pr !== null && unknownForgeHostOf(opts.originUrl, opts.forgeHosts === undefined ? [] : opts.forgeHosts) === null
       ? `Pushes ${deliverRunBranch(opts.runId) ?? 'the run branch'} onto pull request #${pr.number} (branch ${pr.headRef}); no new PR.`
-      : newPrTargetSentence(opts.originUrl, opts.runId);
+      : newPrTargetSentence(opts.originUrl, opts.runId, opts.forgeHosts);
   // (crew#549) The SETTING wins over the env var, and the card names which one it read, because
   // "pin it now if it must differ" is not an instruction an operator can follow without knowing
   // where the pin lives.
@@ -2267,6 +2384,8 @@ export interface DeliverLaunchContext {
   commitIdents?: { author: GitIdent; committer: GitIdent } | null;
   /** (crew#1352) The issues the launch resolved through the tracker set, for the embedded fallback's link-back. */
   trackerRefs?: DeliverTextFacts['trackerRefs'];
+  /** (crew#2011) The operator-declared forge hosts (`forgeHosts` setting) the launch read; (crew#2032) `null` = unknown. */
+  forgeHosts?: readonly ForgeHost[] | null;
 }
 
 /**
@@ -2312,6 +2431,7 @@ export function deliverPresetStep(
     ...(launch.deliverIdentitySource !== undefined ? { deliverIdentitySource: launch.deliverIdentitySource } : {}),
     credentials: launch.credentials ?? null,
     ...(launch.commitIdents !== undefined ? { commitIdents: launch.commitIdents } : {}),
+    ...(launch.forgeHosts !== undefined ? { forgeHosts: launch.forgeHosts } : {}),
   });
   return {
     catalog: 'deliver',
@@ -2368,6 +2488,7 @@ export function composeDeliverWorkflow(
     ...(launch.deliverIdentitySource !== undefined ? { deliverIdentitySource: launch.deliverIdentitySource } : {}),
     credentials: launch.credentials ?? null,
     ...(launch.commitIdents !== undefined ? { commitIdents: launch.commitIdents } : {}),
+    ...(launch.forgeHosts !== undefined ? { forgeHosts: launch.forgeHosts } : {}),
   });
   return {
     // No `is_system` on purpose: core's overlay/register schema rejects unknown fields, and the
