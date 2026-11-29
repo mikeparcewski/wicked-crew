@@ -212,7 +212,7 @@ export async function readPmIssues(
       out.push(fail(r.ref, projected.ok ? 'not_found' : projected.code === 'vendor_error' ? 'not_found' : 'unavailable', projected.ok ? 'the tracker answered no such issue' : projected.reason));
       continue;
     }
-    const item = projected.items[0]!;
+    const item = read.scrub?.(projected.items[0]!) ?? projected.items[0]!;
     // (crew#2011 A2) A read that carries no comments (Azure DevOps): they are read now, for THIS admitted item only, with
     // the same tracker's arguments; a failed read says so in the block, never drops them silently.
     const comments = profile.tools.comments;
@@ -224,8 +224,9 @@ export async function readPmIssues(
       const cr = cbound && cargs.ok ? await pm.vendorRead(e, comments.tool, cargs.args, 'person') : null;
       const cp = cr !== null && cr.ok && cr.credential === read.credential ? readPayload(cr.result, e.name, e.system) : null;
       const list = cp !== null && cp.ok ? profile.issue.commentsOf(cp.payload, r.number, t) : null;
-      if (list === null) item.value['commentsRead'] = false;
-      else item.value['comments'] = list;
+      const scrubbed = list === null || cr === null || !cr.ok ? list : (cr.scrub?.(list) ?? list);
+      if (scrubbed === null) item.value['commentsRead'] = false;
+      else item.value['comments'] = scrubbed;
     }
     const shown = render(item.ref, e.system, item);
     if (shown.title === '') {

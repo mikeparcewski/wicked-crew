@@ -203,13 +203,15 @@ describe('crew#2011 A2: AB#<id> reads through the registered Azure DevOps source
     expect(r.block).not.toContain('mean([]) should be 0');
   }, 30_000);
 
-  it('xreview r1 (codex P2+P3): an answer in its Spotlighting frame that echoes the credential is scrubbed inside the frame and still read', async () => {
+  it('xreview r1 (codex P2+P3) + r2 (codex P1): an answer that echoes the credential, also tag-split and entity-coded, is scrubbed after the HTML is read and still read', async () => {
     writeFileSync(join(log, 'echo'), '');
     const r = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], await reader(), { origin: async () => ADO_ORIGIN });
     // The fake answers only a credential sent as base64 of user:token (as the real server's -a pat reads it), and its
     // answer carries both forms: the item is still read whole, and neither form reaches the block.
     expect(r.issues[0]).toMatchObject({ ref: 'AB#1', resolved: true });
     expect(r.block).toContain('Config: "password=');
+    expect(r.block).toContain('split ');
+    expect(r.block).toContain('coded ');
     expect(r.block).not.toContain('abcd1234');
     expect(r.block).not.toContain(TOKEN);
     expect(r.block).not.toContain(Buffer.from(`crew:${TOKEN}`).toString('base64'));

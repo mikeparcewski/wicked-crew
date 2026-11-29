@@ -146,6 +146,18 @@ describe('crew#2011 A2: wit_work_item is bound for one work item of a linked pro
     expect(JSON.stringify(item)).not.toContain('test.person@example.com');
   });
 
+  it('xreview r2 (codex P2): a Markdown description and repro steps keep their code and comparisons; HTML ones become text', () => {
+    const md = 'Use `Map<string, number>` when x < 2 && y > 0';
+    const item = (formats: Record<string, string> | undefined) => framed({ ...ITEM, ...(formats !== undefined ? { multilineFieldsFormat: formats } : {}), fields: { ...(ITEM['fields'] as object), 'System.Description': md, 'Microsoft.VSTS.TCM.ReproSteps': md } });
+    const body = (formats: Record<string, string> | undefined): string => {
+      const p = get.project(item(formats), prep(get, { action: 'get', id: 1, project: 'wicked' }), PROVEN);
+      return p.ok ? String(p.items[0]!.value['body']) : '';
+    };
+    expect(body({ 'System.Description': 'Markdown', 'Microsoft.VSTS.TCM.ReproSteps': 'markdown' })).toBe(`${md}\n\nRepro steps:\n\n${md}`);
+    expect(body({ 'System.Description': 'markdown' })).toBe(`${md}\n\nRepro steps:\n\nUse \`Map\` when x  0`);
+    expect(body(undefined)).toBe('Use `Map` when x  0\n\nRepro steps:\n\nUse `Map` when x  0');
+  });
+
   it('xreview r1 (agy P3): tags are bounded text like every other field', () => {
     const tagged = framed({ ...ITEM, fields: { ...(ITEM['fields'] as object), 'System.Tags': `ok; ${'x'.repeat(200)}; bad\u0007bell` } });
     const p = get.project(tagged, prep(get, { action: 'get', id: 1, project: 'wicked' }), PROVEN);
@@ -205,7 +217,10 @@ describe('crew#2011 A2: search_workitem stays inside the linked projects', () =>
     expect(prep(search, { searchText: 'sum', project: ['Wicked'], top: 500 }).args).toEqual({ searchText: 'sum', project: ['wicked'], top: 50 });
     expect(search.bindArgs({ searchText: 'sum', project: ['secret'] }, [WICKED])).toMatchObject({ ok: false, code: 'outside_linked_set' });
     expect(search.bindArgs({ searchText: 'sum', areaPath: ['secret'] }, [WICKED])).toMatchObject({ ok: false, code: 'bad_request' });
-    expect(search.bindArgs({ searchText: '' }, [WICKED])).toMatchObject({ ok: false, code: 'bad_request' });
+    // xreview r2 (codex P2): an empty search (the issue picker before anything is typed) says so by its own code.
+    expect(search.bindArgs({ searchText: '' }, [WICKED])).toMatchObject({ ok: false, code: 'search_text_needed' });
+    expect(search.bindArgs({ searchText: '   ' }, [WICKED])).toMatchObject({ ok: false, code: 'search_text_needed' });
+    expect(search.bindArgs({}, [WICKED])).toMatchObject({ ok: false, code: 'bad_request' });
   });
 
   it('xreview r1 (agy P3): no linked project, or more than 20 with none named, is said as such; an undefined argument is no argument', () => {
@@ -315,6 +330,9 @@ describe('crew#2011 A2: the tracker picker lists the organization\'s projects (a
     expect(first.ok && first.rows.length === 50 && first.next === pickerCursor({ s: 50 })).toBe(true);
     expect(await picker.lookup(many(130), ORG, 'P120')).toEqual({ ok: true, key: 'p120', label: 'p120', tenantLabel: null });
     expect(await picker.lookup(many(130), ORG, 'p131')).toMatchObject({ ok: false, code: 'tracker_unknown' });
+    // xreview r2 (codex P2): past the 1,000 projects one lookup reads (Azure DevOps' limit), it says it could not finish.
+    expect(await picker.lookup(many(1_001), ORG, 'p1001')).toMatchObject({ ok: false, status: 503, code: 'source_unavailable' });
+    expect(await picker.lookup(many(1_000), ORG, 'p1000')).toMatchObject({ ok: true, key: 'p1000' });
   });
 
   it('xreview r1 (agy P2): an entry whose start names no organization lists and links nothing; a vendor answer never names the organization', async () => {

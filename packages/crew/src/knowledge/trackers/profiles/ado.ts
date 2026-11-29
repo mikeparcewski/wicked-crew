@@ -114,7 +114,11 @@ const person = (v: unknown): string | null => (isObj(v) ? str(v['displayName']) 
 // "System.WorkItemType", "System.Description" (HTML), "System.CreatedBy" (an identity), …}, _links, url}, as the live REST
 // capture tests/fixtures/ado/wi-1-get.json shows.
 function adoItemValue(w: Record<string, unknown>, f: Record<string, unknown>, id: number): Record<string, unknown> {
-  const text = (k: string): string => (typeof f[k] === 'string' ? htmlText(f[k] as string) : '');
+  // (xreview r2) A long-text field is HTML unless the item says it is Markdown (REST `multilineFieldsFormat`): Markdown
+  // is kept as written, so its code and comparisons survive.
+  const formats = isObj(w['multilineFieldsFormat']) ? w['multilineFieldsFormat'] : {};
+  const markdown = (k: string): boolean => typeof formats[k] === 'string' && (formats[k] as string).toLowerCase() === 'markdown';
+  const text = (k: string): string => (typeof f[k] === 'string' ? (markdown(k) ? (f[k] as string).trim() : htmlText(f[k] as string)) : '');
   const description = text('System.Description');
   const repro = text('Microsoft.VSTS.TCM.ReproSteps');
   const body = [description, ...(repro !== '' ? ['Repro steps:', repro] : [])].filter((x) => x !== '').join('\n\n');
@@ -191,7 +195,10 @@ const adoSearch: PmToolBinding = {
       if (v !== undefined && !['searchText', 'project', 'workItemType', 'state', 'top', 'skip'].includes(k)) return refuse('bad_request', `search_workitem takes searchText, project, workItemType, state, top and skip only (${k.slice(0, 40)} is not bound)`);
     }
     const text = args['searchText'];
-    if (typeof text !== 'string' || text.trim() === '' || text.length > 400) return refuse('bad_request', 'searchText is text of 1 to 400 characters');
+    // (xreview r2) Azure DevOps' work item search needs words: an empty search (the issue picker before anything is
+    // typed) says so by its own code rather than as a malformed call.
+    if (typeof text === 'string' && text.trim() === '') return refuse('search_text_needed', 'type words to search Azure DevOps work items');
+    if (typeof text !== 'string' || text.length > 400) return refuse('bad_request', 'searchText is text of 1 to 400 characters');
     // The linked projects, or the ones named (each linked); never the whole organization.
     const named = args['project'];
     let trackers: LinkedTracker[];
@@ -304,7 +311,11 @@ function pickerOrg(io: PickerIo): { ok: true; org: string } | { ok: false; code:
     : { ok: false, code: 'tracker_unknown', reason: `${io.source}'s start arguments name no organization crew can read (npx -y @azure-devops/mcp <organization> …, or mcp-server-azuredevops <organization> …), so crew lists and links none of its projects` };
 }
 
-/** How many unfiltered pages of {@link PICKER_PAGE} projects one picker call reads at most (a name search, a lookup). */
+/**
+ * How many unfiltered pages of {@link PICKER_PAGE} projects one picker call reads at most (a name search, a lookup):
+ * 1,000 projects, Azure DevOps' own limit per organization. A lookup that reads them all without an end says it could
+ * not finish, never that the project does not exist.
+ */
 const PICKER_SCAN_PAGES = 20;
 
 /**
@@ -352,9 +363,9 @@ async function adoLookup(io: PickerIo, tenant: string, key: string): Promise<Pic
     if (!page.ok) return { ...page, status: 503, code: 'source_unavailable', cause: page.code } as PickerFound;
     const row = page.rows.find((x) => x.org === o.org && same(x.key, k));
     if (row !== undefined) return { ok: true, key: row.key, label: row.label, tenantLabel: null };
-    if (page.listed < PICKER_PAGE) break;
+    if (page.listed < PICKER_PAGE) return { ok: false, status: 422, code: 'tracker_unknown', reason: `${io.source} finds no project ${k} in ${o.org}` };
   }
-  return { ok: false, status: 422, code: 'tracker_unknown', reason: `${io.source} finds no project ${k} in ${o.org}` };
+  return { ok: false, status: 503, code: 'source_unavailable', reason: `${io.source} lists more than ${PICKER_SCAN_PAGES * PICKER_PAGE} projects in ${o.org}, and ${k} is not among them: crew did not read further` };
 }
 
 const projectOf = (t: PmTrackerRef): { project: string } => ({ project: t.key });

@@ -52,7 +52,10 @@ const stored = signedIn ? pair.slice(pair.indexOf(':') + 1) : '';
 
 const ONE = inner('wit_work_item-get.json');
 const item = (id) => {
-  if (id === 1 && on('echo')) return reOrg({ ...ONE, fields: { ...ONE.fields, 'System.Description': `<div>Config: "password=abcd1234" and the key ${stored} sent as ${sent}.</div>` } });
+  // Each also split by a tag and with an HTML character reference, which only the projector's HTML-to-text puts back together.
+  const split = (v) => `${v.slice(0, 3)}<b></b>${v.slice(3)}`;
+  const entity = (v) => `&#${v.charCodeAt(0)};${v.slice(1)}`;
+  if (id === 1 && on('echo')) return reOrg({ ...ONE, fields: { ...ONE.fields, 'System.Description': `<div>Config: "password=abcd1234" and the key ${stored} sent as ${sent}; split ${split(stored)} / ${split(sent)}; coded ${entity(stored)} / ${entity(sent)}.</div>` } });
   if (id === 1) return reOrg(ONE);
   if (id === 2) return reOrg({ ...ONE, id: 2, fields: { ...ONE.fields, 'System.Id': 2, 'System.TeamProject': 'secret', 'System.AreaPath': 'secret', 'System.Title': 'Secret item' }, url: ONE.url.replace(/\/1$/, '/2') });
   return null;

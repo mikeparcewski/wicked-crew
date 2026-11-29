@@ -144,7 +144,8 @@ async function plan(deps: TrackerActionDeps, runId: string, body: z.infer<typeof
     if (prepared.ok) {
       const r = await pm.vendorRead(e, readTool, prepared.args, 'person');
       const p = r.ok ? binding.project(r.result, prepared, await projectOptsVia(pm, e, r.credential)) : null;
-      const v = p !== null && p.ok && p.items.length === 1 ? p.items[0]!.value : null;
+      const one = p !== null && p.ok && p.items.length === 1 ? p.items[0]!.value : null;
+      const v = one !== null && r.ok ? (r.scrub?.(one) ?? one) : one;
       if (v !== null) {
         const shown = profile.issue.view(v);
         title = String(shown.title ?? '') || null;
