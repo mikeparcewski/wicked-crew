@@ -2411,13 +2411,13 @@ export function registerRoutes(
     runtime.resolvePullRequest !== undefined
       ? runtime.resolvePullRequest(repoRoot, number)
       : resolvePullRequestViaGh(repoRoot, number, pinnedGhExec(readIdentityOf(repoRef)), undefined, await declaredForgeHosts());
-  /** (crew#2011) The operator-declared forge hosts; a settings read that fails declares none (the built-in table and gh
-   *  still answer, as before the setting existed). */
-  const declaredForgeHosts = async (): Promise<ForgeHost[]> => {
+  /** (crew#2011) The operator-declared forge hosts. (crew#2032) `null` = unknown: a settings read that cannot establish
+   *  them, or fails outright, never reads as "none declared" (a delivery to a host that is not built in refuses). */
+  const declaredForgeHosts = async (): Promise<ForgeHost[] | null> => {
     try {
-      return (await adapter.getSettings()).forgeHosts ?? [];
+      return await adapter.declaredForgeHosts();
     } catch {
-      return [];
+      return null;
     }
   };
   /** crew#627: the intent's linked issues, read under the daemon's identity at launch. */
@@ -10858,15 +10858,13 @@ export function registerRoutes(
       // crew#940: with a push identity configured, only that account's own gh login counts. Settings
       // that cannot be read leave it unconfigured (GH_ACCOUNT decides), as at launch.
       let configured = '';
-      // (crew#2011) The declared forge hosts decide the origin's adapter, as at launch.
-      let forgeHosts: ForgeHost[] = [];
       try {
-        const settings = await adapter.getSettings();
-        configured = deliverIdentityFor(settings, id).login;
-        forgeHosts = settings.forgeHosts ?? [];
+        configured = deliverIdentityFor(await adapter.getSettings(), id).login;
       } catch {
         configured = '';
       }
+      // (crew#2011) The declared forge hosts decide the origin's adapter, as at launch; (crew#2032) `null` = unknown.
+      const forgeHosts = await declaredForgeHosts();
       const identity = pushIdentityOf(configured);
       const credentials = await deliverCredentialsProbe(originUrl, process.env, undefined, identity, forgeHosts);
       return reply.send({ repo: repo.id, ...deliverTargetView(originUrl, forgeHosts), credentials });

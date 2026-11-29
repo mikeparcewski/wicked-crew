@@ -100,7 +100,7 @@ import { ADO_HELPER_JS } from './ado-deliver-helper.js';
 import { prChecksJs } from './pr-checks-helper.js';
 import { ADO_PAT_ENV, ADO_SP_ENV, DELIVER_CREDENTIALS_MISSING_MARKER, adoRepoOf, type AdoRepo, type DeliverCredentials } from './deliver-credentials.js';
 import { DELIVER_ADAPTERS, deliverAdapterFor } from './deliver-adapters.js';
-import { codeHalfOf, type ForgeHost } from './providers.js';
+import { codeHalfOf, unknownForgeHostOf, type ForgeHost } from './providers.js';
 import { DELIVER_NOT_SHIPPED_HEADING, DELIVER_STRANDED_SENTINEL, ENV_TEMPLATE_SAFE_LINE_ERE, HOME_SLUG_SEGMENT_ERE, SCRATCH_DIRS, SEAT_TEMP_DIR_ERE, TOOL_ARTIFACT_DIRS } from './deliver-exclusions.js';
 import {
   adoWorkItemIds,
@@ -298,8 +298,9 @@ export interface DeliverScriptOptions {
    *  says so; git decides at commit time); absent = not read (no sentence, e.g. a post-hoc delivery). */
   commitIdents?: { author: GitIdent; committer: GitIdent } | null;
   /** (crew#2011) The operator-declared forge hosts (`forgeHosts` setting), read at compose time: an origin on one of
-   *  them routes to that host's adapter (DES-2011 §3.2). Absent ⇒ none declared. */
-  forgeHosts?: readonly ForgeHost[];
+   *  them routes to that host's adapter (DES-2011 §3.2). Absent ⇒ none declared. (crew#2032) `null` ⇒ UNKNOWN (the
+   *  settings could not be read): a delivery to a host the built-in table does not name refuses before staging. */
+  forgeHosts?: readonly ForgeHost[] | null;
 }
 
 /**
@@ -615,15 +616,19 @@ export async function resolvePullRequest(
   number: number,
   exec: GhExec = defaultGhExec,
   adoExec: AdoHelperExec = defaultAdoHelperExec,
-  /** (crew#2011) The operator-declared forge hosts (`forgeHosts` setting). */
-  forgeHosts: readonly ForgeHost[] = [],
+  /** (crew#2011) The operator-declared forge hosts (`forgeHosts` setting); (crew#2032) `null` = unknown. */
+  forgeHosts: readonly ForgeHost[] | null = [],
 ): Promise<PullRequestResolution> {
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: `revisesPr must be a positive pull request number (got ${number})` };
   // (crew#2011) The origin's deliver adapter answers (`view`), in gh's shape, so one parse serves every adapter: gh, or
   // (crew#933) Azure DevOps through its REST API with the daemon's own credential (the deliver helper's `view`). An
   // origin with no adapter is asked through gh, as before the seam.
   const originUrl = await readDeliverOriginUrl(repoRoot).catch(() => null);
-  const found = deliverAdapterFor(originUrl, forgeHosts);
+  // (crew#2032) Hosts unknown and the origin on a host the built-in table does not name: which adapter answers cannot be
+  // told, so nothing is asked.
+  const unknownHost = unknownForgeHostOf(originUrl, forgeHosts);
+  if (unknownHost !== null) return { ok: false, error: `revisesPr #${number}: ${unknownForgeHostsReason(unknownHost)}. Fix settings.json, then relaunch` };
+  const found = deliverAdapterFor(originUrl, forgeHosts ?? []);
   const adapter = found?.adapter ?? DELIVER_ADAPTERS.github;
   const who = adapter.who;
   let out: { stdout: string; stderr: string; code: number | null };
@@ -1053,6 +1058,9 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
   // host" is a failure, never push-only. The github.com identity pin does not apply there (GHREPO stays '').
   const half = codeHalfOf(opts.originUrl, opts.forgeHosts ?? []);
   const fHost = half !== null && half.declared && half.adapter === 'github' ? half.host : '';
+  // (crew#2032) The declared hosts are unknown (`null`) and the origin is on a host the built-in table does not name:
+  // the script refuses before anything else runs. Absent means none declared, never unknown.
+  const unknownHost = unknownForgeHostOf(opts.originUrl, opts.forgeHosts === undefined ? [] : opts.forgeHosts);
   if (fHost !== '' && !/^[a-z0-9.-]+$/.test(fHost)) throw new Error(`forgeHosts: not a host name: ${JSON.stringify(fHost)}`);
   const fRepo = fHost === '' ? '' : (githubRepoOn(opts.originUrl, fHost) ?? '');
   const prNum = revises === null ? '' : String(revises.number);
@@ -1098,6 +1106,10 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     `_outcome() { local rc=$?; [ -z "$TD" ] || rm -rf "$TD" || true; echo "${DELIVER_OUTCOME_MARKER} $${DELIVER_NONCE_VAR} $VERDICT"; exit "$rc"; }`,
     'trap _outcome EXIT',
     ...SCRIPT_GIT_ENV_LINES,
+    // (crew#2032) Only a delivery composed with unknown hosts to a host that is not built in carries this line.
+    ...(unknownHost === null
+      ? []
+      : [`echo ${shellSingleQuote(`deliver: ${unknownForgeHostsReason(unknownHost)}; nothing was staged, committed or pushed. The hosts are fixed when the delivery is composed, so a retry refuses the same way: fix settings.json, then reject and relaunch`)}; exit 1`]),
     // IDENTITY (DES-L9 D-18, crew#549 / F-RC1-010) — read ONCE, up front, before anything is
     // fetched, staged or pushed, so the refusal is the phase's WHOLE output (the engine's head-150
     // carries it). With GH_ACCOUNT set, a differing or unreadable active login REFUSES: the
@@ -2090,6 +2102,12 @@ export function githubRepoOf(url: string | null | undefined): string | null {
   return ownerRepoPath(url);
 }
 
+/** (crew#2032) Why a delivery to `host` refuses while the declared forge hosts are unknown: one wording for the
+ *  script, the card and the revision read. */
+export function unknownForgeHostsReason(host: string): string {
+  return `settings unreadable, declared hosts unknown: origin is on ${host}, which is not a built-in forge host, and the daemon could not establish its declared forge hosts (settings.json could not be read or parsed, or its forgeHosts value is invalid), so whether ${host} is a declared forge cannot be told`;
+}
+
 /** (crew#2011) `owner/repo` of an origin on the declared GitHub Enterprise host `host` (a `forgeHosts` entry), read
  *  exactly as {@link githubRepoOf} reads a github.com one; `null` when the origin is on another host or its path is not
  *  exactly an owner and a name. */
@@ -2143,10 +2161,14 @@ export function deliverRunBranch(runId: string | null | undefined): string | nul
  * one — the LAUNCH composer, before the run exists — it says "the run branch". The same sentence
  * is what `GET /repos/:id/deliver-target` answers, so launch and gate cannot disagree (R3).
  */
-export function newPrTargetSentence(originUrl: string | null | undefined, runId?: string | null, forgeHosts: readonly ForgeHost[] = []): string {
+export function newPrTargetSentence(originUrl: string | null | undefined, runId?: string | null, forgeHostsOrUnknown: readonly ForgeHost[] | null = []): string {
   const kind = classifyDeliverOrigin(originUrl);
   const runBranch = deliverRunBranch(runId);
   const branch = runBranch !== null ? `branch ${runBranch}` : 'the run branch';
+  // (crew#2032) The declared hosts are unknown and the origin's host is not built in: the deliver phase refuses.
+  const unknownHost = unknownForgeHostOf(originUrl, forgeHostsOrUnknown);
+  if (unknownHost !== null) return `Pushes nothing: ${unknownForgeHostsReason(unknownHost)}. The deliver phase refuses before staging anything; fix settings.json and relaunch.`;
+  const forgeHosts = forgeHostsOrUnknown ?? [];
   // (crew#2011) A host the operator declared a GitHub host (`forgeHosts`): gh opens the pull request there, on the
   // repository the origin names, and nothing about it is conditional on gh guessing the host.
   const half = codeHalfOf(originUrl, forgeHosts);
@@ -2215,7 +2237,7 @@ export interface DeliverTargetView {
 }
 
 /** The launch-time reading of the same origin preflight the deliver gate uses (R3, crew#730). */
-export function deliverTargetView(originUrl: string | null | undefined, forgeHosts: readonly ForgeHost[] = []): DeliverTargetView {
+export function deliverTargetView(originUrl: string | null | undefined, forgeHosts: readonly ForgeHost[] | null = []): DeliverTargetView {
   const unread = originUrl === null || originUrl === undefined;
   return {
     origin: unread ? 'unknown' : classifyDeliverOrigin(originUrl),
@@ -2261,8 +2283,9 @@ export function deliverGateInstructions(opts: DeliverScriptOptions): string {
     ? ` ${NO_DELIVER_AUTHOR}`
     : ` Commits carry: ${opts.commitIdents.author.name} <${opts.commitIdents.author.email}> (the git author this repository resolves; the deliver commit is made with exactly it). Committed by: ${opts.commitIdents.committer.name} <${opts.commitIdents.committer.email}> (the git committer this repository resolves).`;
   const pr = opts.revisesPr ?? null;
+  // (crew#2032) A revision to a host whose forge status is unknown refuses like a new PR there, and the card says so.
   const target =
-    pr !== null
+    pr !== null && unknownForgeHostOf(opts.originUrl, opts.forgeHosts === undefined ? [] : opts.forgeHosts) === null
       ? `Pushes ${deliverRunBranch(opts.runId) ?? 'the run branch'} onto pull request #${pr.number} (branch ${pr.headRef}); no new PR.`
       : newPrTargetSentence(opts.originUrl, opts.runId, opts.forgeHosts);
   // (crew#549) The SETTING wins over the env var, and the card names which one it read, because
@@ -2361,8 +2384,8 @@ export interface DeliverLaunchContext {
   commitIdents?: { author: GitIdent; committer: GitIdent } | null;
   /** (crew#1352) The issues the launch resolved through the tracker set, for the embedded fallback's link-back. */
   trackerRefs?: DeliverTextFacts['trackerRefs'];
-  /** (crew#2011) The operator-declared forge hosts (`forgeHosts` setting) the launch read. */
-  forgeHosts?: readonly ForgeHost[];
+  /** (crew#2011) The operator-declared forge hosts (`forgeHosts` setting) the launch read; (crew#2032) `null` = unknown. */
+  forgeHosts?: readonly ForgeHost[] | null;
 }
 
 /**

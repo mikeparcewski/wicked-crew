@@ -263,10 +263,11 @@ export async function deliverCredentialsProbe(
   probe: (host?: string) => Promise<readonly string[] | 'absent' | null> = ghLoginsOrAbsent,
   /** (crew#940) The configured push identity (setting / repo pin / `GH_ACCOUNT`), `null` = none. */
   account: string | null = null,
-  /** (crew#2011) The operator-declared forge hosts (`forgeHosts` setting). */
-  forgeHosts: readonly ForgeHost[] = [],
+  /** (crew#2011) The operator-declared forge hosts (`forgeHosts` setting). (crew#2032) `null` = unknown: a host that is
+   *  not built in then has no adapter to ask, and the card and the script say why the delivery refuses. */
+  forgeHosts: readonly ForgeHost[] | null = [],
 ): Promise<DeliverCredentials | null> {
-  const found = deliverAdapterFor(originUrl, forgeHosts);
+  const found = deliverAdapterFor(originUrl, forgeHosts ?? []);
   if (found === null) return null;
   return found.adapter.credentials(found.half, env, (host) => probe(host), account);
 }
