@@ -39,7 +39,7 @@ PR merge protocol: branch, wait for bot reviewers + CI, address comments, then m
 
 - `README.md` — product overview, install, quickstart.
 - `.product/` (repo root) — requirements + design artifacts (REQ-*, DES-*, ADRs, build plans).
-  **Gitignored and in no commit** — a fresh clone has none of it, and a `.product/…` path
+  **Gitignored and not tracked in the current tree** (removed in #640; older commits still hold it) — a fresh clone has none of it, and a `.product/…` path
   cited in a source comment may simply not exist on the machine you are reading from.
 - `docs/` — operator docs and articles; `site/` — the product website (Astro).
 - `e2e/` — end-to-end probe scripts; root `tests/` — workspace-level scenario scripts.
