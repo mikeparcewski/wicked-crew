@@ -259,3 +259,76 @@ describe('runLiveness says reconnecting only on a live verdict (crew#2007)', () 
     expect(quoted.endsWith('…')).toBe(true);
   });
 });
+
+// crew#2057 — the raw copy of a seat's output is not evidence (t20 J8 clause 2).
+//
+// wicked-core emits each chunk of a seat's output twice: `cliOutputDelta { session, ord, chunk }` as it comes in
+// (core src/event.rs:329, emitted at src/actor.rs:3212), and `unitOutputDelta { session, ord, attempt, text }`
+// after the per-unit throttle (src/event.rs:343, src/actor.rs:3222; src/output_throttle.rs: a unit's first chunk at
+// once, then at most every 500 ms or past 2 KiB, and the held tail when the result folds, src/actor.rs:2775). The
+// relay sends both on /ws, the copy first. Release's /ws tap of the t20 J8 run (crew#2057, 16:30:11):
+//   cliOutputDelta  {"chunk":"error sending request)Reconnecting... waiting for network (Connection failed: ","ord":3,…}
+//   unitOutputDelta {"attempt":0,"ord":3,…,"text":"error sending request)Reconnecting... waiting for network (Connection failed: ",…}
+// The watchdog reads a seat's output once, from `unitOutputDelta`; the copy neither stamps the clock nor clears the
+// reconnect reading.
+
+/** The raw copy core's writer sends just before a delta whose text it released at once (same session, ord, text). */
+const twin = (d: Delta): Record<string, unknown> => ({ type: 'cliOutputDelta', session: d.session, ord: d.ord, chunk: d.text });
+
+describe('a cliOutputDelta copy is not evidence (crew#2057)', () => {
+  it('reconnect frames sent twice, as the relay sends them, read quiet at 7 min with the line named; real output clears it', async () => {
+    const { wd, feed, dispatch, at, now } = build();
+    at(bySeq(J8, 4977).ts - 75_000);
+    dispatch();
+    const real = { ...bySeq(J8, 4938), ord: 2, ts: now() + 5_000 };
+    // The copy at the frame's time (after the heartbeats a quiet seat sends), then the delta.
+    const both = (d: Delta): void => {
+      feed({ ...twin(d), ts: d.ts } as unknown as Delta);
+      wd.ingest(ev(d as unknown as Record<string, unknown>));
+    };
+    both(real);
+    // The J8 frames at their real ~63 s gaps from 1 min after the real output, then the tap's steady-state frame once
+    // a minute: each one twice, copy first.
+    const first = bySeq(J8, 4977);
+    const shift = real.ts + 60_000 - first.ts;
+    for (const s of NOISE_SEQS.slice(0, 4)) both({ ...bySeq(J8, s), ts: bySeq(J8, s).ts + shift });
+    const steady = bySeq(J8, 5012);
+    for (let ts = bySeq(J8, 4992).ts + shift + 63_000; ts <= real.ts + 7 * MIN; ts += 63_000) both({ ...steady, ts });
+    at(real.ts + 7 * MIN);
+    await wd.sweep();
+    expect(wd.evidence(RUN)?.at, 'a copy stamped the clock').toBe(real.ts);
+    expect(wd.reconnecting(RUN)).toEqual({ since: real.ts + 60_000, line: LINE });
+    const row = runLiveness({ view: VIEW, now: now(), evidence: wd.evidence(RUN) ?? null, gate: null, quietAfterMs: 5 * MIN, stallAfterMs: 15 * MIN, reconnecting: wd.reconnecting(RUN) ?? null });
+    expect(row).toMatchObject({ liveness: 'quiet', reconnecting: true, quietForMs: 7 * MIN });
+    expect(row.reason).toBe(`quiet for 7 min: the seat is reconnecting to its model ("${LINE}")`);
+    // The seat is back: its real output, copy first, re-arms the clock and ends the reading.
+    const back = { ...bySeq(J8, 5028), ts: now() + 2_000 };
+    both(back);
+    expect(wd.evidence(RUN)).toEqual({ at: back.ts, source: 'relay' });
+    expect(wd.reconnecting(RUN)).toBeUndefined();
+  });
+
+  it('real output still counts through its unitOutputDelta, a final burst the throttle held included', async () => {
+    const { wd, feed, dispatch, at, now } = build();
+    dispatch();
+    const out = { ...bySeq(J8, 5028), ts: now() + 10_000 };
+    // The first chunk is released at once: copy, then delta.
+    feed({ ...twin(out), ts: out.ts } as unknown as Delta);
+    wd.ingest(ev(out as unknown as Record<string, unknown>));
+    expect(wd.evidence(RUN)).toEqual({ at: out.ts, source: 'relay' });
+    // Two more chunks inside the 500 ms window: the throttle holds them, so only their copies arrive.
+    at(out.ts + 150);
+    wd.ingest(ev({ type: 'cliOutputDelta', session: RUN, ord: 2, chunk: 'Fixed `mean([])`: it returns 0. ' }));
+    at(out.ts + 300);
+    wd.ingest(ev({ type: 'cliOutputDelta', session: RUN, ord: 2, chunk: 'Tests pass.' }));
+    // The worker returns: core flushes the held tail as a delta before the result folds (actor.rs:2775).
+    const foldAt = out.ts + 400;
+    at(foldAt);
+    wd.ingest(ev({ type: 'unitOutputDelta', session: RUN, ord: 2, attempt: 0, text: 'Fixed `mean([])`: it returns 0. Tests pass.' }));
+    expect(wd.evidence(RUN), 'the final burst read as quiet').toEqual({ at: foldAt, source: 'relay' });
+    expect(wd.reconnecting(RUN)).toBeUndefined();
+    at(foldAt + 4 * MIN);
+    const row = runLiveness({ view: VIEW, now: now(), evidence: wd.evidence(RUN) ?? null, gate: null, quietAfterMs: 5 * MIN, stallAfterMs: 15 * MIN, reconnecting: null });
+    expect(row.liveness).toBe('working');
+  });
+});
