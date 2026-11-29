@@ -165,15 +165,17 @@ const gitlabListWorkItems: PmToolBinding = {
   project(result, prepared, opts) {
     const p = payloadOf(result, GITLAB_ERRORS);
     if (!p.ok) return p;
-    // REPLACE-WITH-CAPTURE: the list may be the payload, `nodes`, `items` or `workItems`, with `pageInfo.endCursor`.
-    const list = listOf(p.payload, 'nodes', 'items', 'workItems');
-    if (!Array.isArray(p.payload) && list.length === 0 && !(isObj(p.payload) && ['nodes', 'items', 'workItems'].some((k) => Array.isArray((p.payload as Record<string, unknown>)[k])))) return unknownShape('the tracker', 'its work items', p.payload);
+    // The captured answer (tests/fixtures/pm/gitlab/list_work_items.json): `{work_items: [...], pageInfo}`, each item
+    // the get_work_item fields without description or widgets.
+    const w = p.payload;
+    if (!isObj(w) || !Array.isArray(w['work_items'])) return unknownShape('the tracker', 'its work items', w);
+    const list = w['work_items'] as unknown[];
     const items: PmItem[] = [];
     for (const i of list) {
       const item = gitlabAdmit(i, prepared.trackers, opts, { key: prepared.trackers[0]!.key.toLowerCase() });
       if (item !== null) items.push(item);
     }
-    const page = isObj(p.payload) && isObj(p.payload['pageInfo']) ? p.payload['pageInfo'] : null;
+    const page = isObj(w['pageInfo']) ? w['pageInfo'] : null;
     const next = page !== null && page['hasNextPage'] === true ? str(page['endCursor']) : null;
     return { ok: true, items: items.slice(0, PM_PAGE_MAX), next };
   },
@@ -240,7 +242,8 @@ export const gitlabProfile: PmProfile = {
   tools: {
     read: { tool: 'get_work_item' },
     search: { tool: 'list_work_items' },
-    account: { tool: 'get_user' },
+    // get_user's captured schema: `me: true` reads the authenticated user (no args reads no one).
+    account: { tool: 'get_user', fixed: { me: true } },
     comment: { tool: 'save_note' },
     transition: { tool: 'save_work_item' },
   },
