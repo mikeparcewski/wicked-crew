@@ -293,7 +293,7 @@ export interface PmProfile {
     /** With `tools.comments` (and only with it): the arguments that read issue `n`'s comments (then bound). */
     commentsArgs?(n: number, t: PmTrackerRef): Record<string, unknown>;
     /** With `tools.comments`: issue `n`'s comments as an answer lists them (vendor text), or `null` for a shape crew does not know. */
-    commentsOf?(payload: unknown, n: number): Array<{ author: string | null; created: string | null; body: string | null }> | null;
+    commentsOf?(payload: unknown, n: number, t: PmTrackerRef): Array<{ author: string | null; created: string | null; body: string | null }> | null;
     /** The arguments `tools.search` takes for a person's search text (cleaned by the caller), at most 20 issues. */
     searchArgs(text: string, t: PmTrackerRef): Record<string, unknown>;
     view(value: Record<string, unknown>): PmIssueView;

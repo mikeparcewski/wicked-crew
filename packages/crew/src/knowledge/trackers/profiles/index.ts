@@ -64,6 +64,8 @@ export function checkProfiles(list: readonly PmProfile[]): void {
     for (const verb of ['read', 'search'] as const) {
       if (!tools.has(p.tools[verb].tool)) throw new Error(`PM profiles: ${p.system}'s ${verb} tool ${p.tools[verb].tool} has no binding`);
     }
+    // (crew#2011 A2) The comments read, too: crew calls it only while that tool's binding is in force.
+    if (p.tools.comments !== undefined && !tools.has(p.tools.comments.tool)) throw new Error(`PM profiles: ${p.system}'s comments tool ${p.tools.comments.tool} has no binding`);
     // A write is a person's governed act, never an agent's, and never a read's: no binding, read verb or transitions
     // list names a write verb's tool, nor publish's create (crew#2011 P3).
     if (p.publish !== undefined && (typeof p.publish.write?.tool !== 'string' || p.publish.write.tool === '')) throw new Error(`PM profiles: ${p.system} publishes with no create tool`);

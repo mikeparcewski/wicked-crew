@@ -12,7 +12,7 @@
 // (`… @azure-devops/mcp@2.11.1 example-org -a pat -d core work-items search`), so crew reads the organization from the
 // entry's own arguments. Every call goes through the real DataGate, broker and tracker action routes.
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -100,11 +100,16 @@ let broker: McpBroker;
 /** The registry: the Azure DevOps source started for `org`, its trackers; a second source when asked. */
 function write(trackers: StoredTracker[], opts: { org?: string; second?: StoredTracker[] } = {}): void {
   const common = { url: null, enabled: true, health: { state: 'ok', consecutiveFailures: 0, checkedAt: stamp, lastError: null }, registeredAt: stamp, updatedAt: stamp, auth: { ref: 'env:PM_FAKE', env: 'PERSONAL_ACCESS_TOKEN', encode: 'basic-user' }, pm: { system: 'ado' }, agents: { see: true, query: true, projects: [P], everyProject: false } };
-  const args = (org: string) => [FAKE_ADO, '@azure-devops/mcp@2.11.1', org, '-a', 'pat', '-d', 'core', 'work-items', 'search', '--log', log];
-  const servers = [{ ...common, id: ADO_ID, name: 'ado', kind: 'mcp-stdio', command: process.execPath, args: args(opts.org ?? ORG), tools: tools(), trackers }];
-  if (opts.second !== undefined) servers.push({ ...common, id: ADO2_ID, name: 'ado2', kind: 'mcp-stdio', command: process.execPath, args: args('contoso'), tools: tools(), trackers: opts.second });
+  // Started the way crew reads an organization from (profiles/ado.ts adoLaunchOrg): the package's own bin with the
+  // organization first. The bin here is a shim that runs the fake with this node.
+  const bin = join(log, 'mcp-server-azuredevops');
+  writeFileSync(bin, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE_ADO)} "$@"\n`);
+  chmodSync(bin, 0o755);
+  const args = (org: string) => [org, '-a', 'pat', '-d', 'core', 'work-items', 'search', '--log', log];
+  const servers = [{ ...common, id: ADO_ID, name: 'ado', kind: 'mcp-stdio', command: bin, args: args(opts.org ?? ORG), tools: tools(), trackers }];
+  if (opts.second !== undefined) servers.push({ ...common, id: ADO2_ID, name: 'ado2', kind: 'mcp-stdio', command: bin, args: args('contoso'), tools: tools(), trackers: opts.second });
   writeFileSync(join(mcpDir, 'registry.json'), JSON.stringify({ version: 1, servers }));
-  for (const f of ['calls.ndjson', 'urlorg', 'commentsfail']) rmSync(join(log, f), { force: true });
+  for (const f of ['calls.ndjson', 'urlorg', 'commentsfail', 'commentsorg', 'echo']) rmSync(join(log, f), { force: true });
 }
 const calls = (): Array<{ tool: string; args: Record<string, unknown> }> => (existsSync(join(log, 'calls.ndjson')) ? readFileSync(join(log, 'calls.ndjson'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as { tool: string; args: Record<string, unknown> }) : []);
 
@@ -188,6 +193,27 @@ describe('crew#2011 A2: AB#<id> reads through the registered Azure DevOps source
     const r = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], await reader(), { origin: async () => ADO_ORIGIN });
     expect(r.issues[0]).toMatchObject({ ref: 'AB#1', resolved: true });
     expect(r.block).toContain('_(its comments could not be read)_');
+  }, 30_000);
+
+  it('xreview r1 (codex P1, agy P2): comments whose own addresses name another organization are not shown under the admitted item', async () => {
+    writeFileSync(join(log, 'commentsorg'), 'contoso');
+    const r = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], await reader(), { origin: async () => ADO_ORIGIN });
+    expect(r.issues[0]).toMatchObject({ ref: 'AB#1', resolved: true });
+    expect(r.block).toContain('_(its comments could not be read)_');
+    expect(r.block).not.toContain('mean([]) should be 0');
+  }, 30_000);
+
+  it('xreview r1 (codex P2+P3): an answer in its Spotlighting frame that echoes the credential is scrubbed inside the frame and still read', async () => {
+    writeFileSync(join(log, 'echo'), '');
+    const r = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], await reader(), { origin: async () => ADO_ORIGIN });
+    // The fake answers only a credential sent as base64 of user:token (as the real server's -a pat reads it), and its
+    // answer carries both forms: the item is still read whole, and neither form reaches the block.
+    expect(r.issues[0]).toMatchObject({ ref: 'AB#1', resolved: true });
+    expect(r.block).toContain('Config: "password=');
+    expect(r.block).not.toContain('abcd1234');
+    expect(r.block).not.toContain(TOKEN);
+    expect(r.block).not.toContain(Buffer.from(`crew:${TOKEN}`).toString('base64'));
+    expect(r.block).toContain('Comments (1):');
   }, 30_000);
 
   it('a GitHub repository whose project links Azure Boards reads AB# too (mixed providers)', async () => {

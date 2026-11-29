@@ -498,6 +498,7 @@ export function pickerIo(pm: Pick<PmGate, 'personCall' | 'personOp'>, e: PmEntry
   const only = (r: PersonRead): PersonRead => (r.ok ? { ok: true, result: r.result } : { ok: false, code: r.code, reason: r.reason });
   return Object.freeze({
     source: e.name,
+    ...(profile.tenant.proof === 'launch' ? { launchTenant: launchTenantOf(configOf(e.record), e.system) } : {}),
     call: async (tool: string, args: Record<string, unknown>): Promise<PersonRead> => (allowed.has(tool) ? only(await pm.personCall(e, tool, args)) : refused(tool)),
     op: async (tool: string, tenant: string, inputs: Record<string, unknown>): Promise<PersonRead> => (allowed.has(tool) ? only(await pm.personOp(e, tool, tenant, inputs)) : refused(tool)),
   });

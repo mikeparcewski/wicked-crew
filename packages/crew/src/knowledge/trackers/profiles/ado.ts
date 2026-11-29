@@ -4,11 +4,14 @@
  * its PAT injected as `PERSONAL_ACCESS_TOKEN` with `auth.encode: 'basic-user'` (A1).
  *
  * - The tenant is the organization, fixed when the server starts (`tenant.proof: 'launch'`): the gate reads it from the
- *   entry's own start arguments (`ProjectOpts.launchTenant`), so a source started for organization A never answers for
- *   a tracker of organization B.
+ *   entry's own start arguments (`ProjectOpts.launchTenant`; `npx [-y] @azure-devops/mcp[@v] <org>` or the package's
+ *   bin `mcp-server-azuredevops <org>`, nothing else), so a source started for organization A never answers for a
+ *   tracker of organization B, and its picker lists and links only A's projects.
  * - The tracker key is the project's name. Work item ids are organization-wide, so an item is admitted only when its
  *   own `System.TeamProject` is a linked project and its own `url` names the organization the source was started for
- *   (DES-2011 §4.3: without it, `AB#5` in a project linked to Fabrikam would read Contoso's item 5).
+ *   (DES-2011 §4.3: without it, `AB#5` in a project linked to Fabrikam would read Contoso's item 5); a search result
+ *   only by its project and its own `url`; a comment only by its own `workItemId` and its own `url` (that organization,
+ *   that item).
  * - A reference is `AB#<id>`, the Azure Boards spelling.
  *
  * Tool arguments follow the server's own tools/list schemas, read through crew's probe from the published package
@@ -45,19 +48,22 @@ export function adoProjectKey(v: unknown): string | null {
 /** The package or bin a start argument names: `@azure-devops/mcp`, `@azure-devops/mcp@2.11.1`, `mcp-server-azuredevops`. */
 const PACKAGE = /^@azure-devops\/mcp(?:@[0-9A-Za-z.+-]{1,40})?$/;
 const BIN = /(?:^|[/\\])mcp-server-azuredevops(?:\.cmd)?$/;
+const NPX = /(?:^|[/\\])npx(?:\.cmd)?$/;
 
 /**
- * The organization an `mcp-stdio` entry starts `@azure-devops/mcp` for: the argument right after the package (`npx -y
- * @azure-devops/mcp[@v] <org> …`) or, run by its bin, the first argument (`mcp-server-azuredevops <org> …`). Anything
- * else (an option first, another launcher, an http entry) names none crew can read, so it proves none.
+ * The organization an `mcp-stdio` entry starts `@azure-devops/mcp` for, read from one of the two layouts that start the
+ * package itself: `npx [-y|--yes] @azure-devops/mcp[@v] <org> …` (the package is the first thing npx runs) or the
+ * package's own bin, `mcp-server-azuredevops <org> …`. Anything else (another launcher with the package somewhere in
+ * its arguments, an option before the organization, an http entry) names none crew can read, so it proves none.
  */
 export function adoLaunchOrg(config: { kind: string; command?: string | null; args?: readonly string[] | null }): string | null {
-  if (config.kind !== 'mcp-stdio') return null;
+  if (config.kind !== 'mcp-stdio' || typeof config.command !== 'string') return null;
   const args = Array.isArray(config.args) ? config.args : [];
-  if (typeof config.command === 'string' && BIN.test(config.command)) return adoOrg(args[0]);
-  const at = args.findIndex((a) => PACKAGE.test(a));
-  if (at === -1 || args.findIndex((a, i) => i > at && PACKAGE.test(a)) !== -1) return null;
-  return adoOrg(args[at + 1]);
+  if (BIN.test(config.command)) return adoOrg(args[0]);
+  if (!NPX.test(config.command)) return null;
+  const at = args.findIndex((a) => a !== '-y' && a !== '--yes');
+  // The package named twice says two things: it proves neither.
+  return at !== -1 && PACKAGE.test(args[at]!) && !args.some((a, i) => i > at && PACKAGE.test(a)) ? adoOrg(args[at + 1]) : null;
 }
 
 /**
@@ -112,7 +118,7 @@ function adoItemValue(w: Record<string, unknown>, f: Record<string, unknown>, id
   const description = text('System.Description');
   const repro = text('Microsoft.VSTS.TCM.ReproSteps');
   const body = [description, ...(repro !== '' ? ['Repro steps:', repro] : [])].filter((x) => x !== '').join('\n\n');
-  const tags = typeof f['System.Tags'] === 'string' ? (f['System.Tags'] as string).split(';').map((x) => x.trim()).filter((x) => x !== '').slice(0, 20) : [];
+  const tags = typeof f['System.Tags'] === 'string' ? (f['System.Tags'] as string).split(';').map((x) => vendorText(x.trim(), 80)).filter((x): x is string => x !== null && x !== '').slice(0, 20) : [];
   const assigned = person(f['System.AssignedTo']);
   return {
     id,
@@ -155,7 +161,7 @@ const adoWorkItem: PmToolBinding = {
     // `get` only: `my`, `get_batch`, `list_for_iteration` and `list_revisions` reach past one admitted item, and a
     // comments list carries no project crew could check (crew reads them itself, after the item: `tools.comments`).
     if (args['action'] !== 'get') return refuse('bad_request', 'wit_work_item is bound for action get only (one work item of a linked project)');
-    for (const k of Object.keys(args)) if (!['action', 'id', 'project'].includes(k)) return refuse('bad_request', `wit_work_item is bound for action, id and project (not ${k.slice(0, 40)})`);
+    for (const [k, v] of Object.entries(args)) if (v !== undefined && !['action', 'id', 'project'].includes(k)) return refuse('bad_request', `wit_work_item is bound for action, id and project (not ${k.slice(0, 40)})`);
     const r = adoProjectArg(args['project'], linked);
     if (!r.ok) return r;
     const id = args['id'];
@@ -199,6 +205,8 @@ const adoSearch: PmToolBinding = {
         if (!trackers.includes(r.tracker)) trackers.push(r.tracker);
       }
     }
+    if (trackers.length === 0) return refuse('outside_linked_set', 'no Azure DevOps project is linked to this step');
+    if (trackers.length > 20) return refuse('bad_request', 'more than 20 Azure DevOps projects are linked to this step: name 1 to 20 of them in project');
     const orgs = new Set(trackers.map((t) => t.tenant.toLowerCase()));
     if (orgs.size !== 1) return refuse('tracker_key_ambiguous', 'the linked projects are in more than one Azure DevOps organization: name projects of one');
     const out: Record<string, unknown> = { searchText: text, project: trackers.map((t) => t.key) };
@@ -231,8 +239,8 @@ const adoSearch: PmToolBinding = {
       const project = isObj(r['project']) ? adoProjectKey(r['project']['name']) : null;
       const raw = sfield(r, 'system.id');
       const id = typeof raw === 'string' && /^[1-9][0-9]{0,9}$/.test(raw) ? Number(raw) : typeof raw === 'number' ? raw : null;
-      // An address, when the answer carries one, must name the same organization.
-      if (project === null || id === null || !Number.isInteger(id) || id < 1 || (r['url'] !== undefined && adoUrlOrg(r['url']) !== org)) continue;
+      // Its own address must name the organization (the search API's WorkItemResult carries `url`): no address, no proof.
+      if (project === null || id === null || !Number.isInteger(id) || id < 1 || adoUrlOrg(r['url']) !== org) continue;
       const t = adoTracker(org, project, prepared.trackers);
       if (t === null) continue;
       items.push({
@@ -249,18 +257,36 @@ const ADO_ERRORS = {
   refused401: ': Azure DevOps refused this call for the credential (the source takes a personal access token with Work Items (Read), sent as user:token)',
 };
 
+/** A comment's own address names this organization and this work item: `https://dev.azure.com/<org>/<project id>/_apis/wit/workItems/<id>/comments/<comment id>`. */
+function commentOf(url: unknown, org: string, id: number): boolean {
+  if (adoUrlOrg(url) !== org.toLowerCase()) return false;
+  return new RegExp(`/_apis/wit/workItems/${id}/comments/[0-9]+$`, 'i').test(new URL(url as string).pathname);
+}
+
+/** A comment's text as its author wrote it: HTML (REST `format` 1 or "html", and any comment that names none) as text; Markdown (0 or "markdown") as is. */
+function commentText(c: Record<string, unknown>): string | null {
+  if (typeof c['text'] !== 'string') return null;
+  const markdown = c['format'] === 0 || (typeof c['format'] === 'string' && c['format'].toLowerCase() === 'markdown');
+  return vendorText(markdown ? c['text'] : htmlText(c['text']), 1_500);
+}
+
 /**
  * The comments of an admitted work item, from wit_work_item {action: 'list_comments'} (dist/tools/work-items.js:203-204:
- * JSON.stringify of the REST comments list `{totalCount, count, comments: [{workItemId, id, text (HTML), createdBy,
- * createdDate, isDeleted, url}]}`): only comments on `id`, never a deleted one, at most {@link PM_COMMENTS_MAX}.
+ * JSON.stringify of the REST comments list `{totalCount, count, url, comments: [{workItemId, id, text, format,
+ * createdBy, createdDate, isDeleted, url}]}`): only comments whose own `workItemId` is `id` AND whose own address names
+ * the tracker's organization and that work item (one PAT can reach more than one organization, so an id alone proves
+ * nothing; one comment that does not prove both makes the answer unreadable, `null`), never a deleted one, at most
+ * {@link PM_COMMENTS_MAX}.
  */
-export function adoComments(payload: unknown, id: number): Array<{ author: string | null; created: string | null; body: string | null }> | null {
+export function adoComments(payload: unknown, id: number, t: PmTrackerRef): Array<{ author: string | null; created: string | null; body: string | null }> | null {
   if (!isObj(payload) || !Array.isArray(payload['comments'])) return null;
-  return (payload['comments'] as unknown[])
-    .filter(isObj)
-    .filter((c) => c['workItemId'] === id && c['isDeleted'] !== true)
+  const all = (payload['comments'] as unknown[]).filter(isObj);
+  // One comment that does not prove it is on THIS item makes the whole answer unreadable (said so), never partly shown.
+  if (all.some((c) => c['workItemId'] !== id || !commentOf(c['url'], t.tenant, id))) return null;
+  return all
+    .filter((c) => c['isDeleted'] !== true)
     .slice(0, PM_COMMENTS_MAX)
-    .map((c) => ({ author: person(c['createdBy']), created: str(c['createdDate']), body: typeof c['text'] === 'string' ? vendorText(htmlText(c['text']), 1_500) : null }));
+    .map((c) => ({ author: person(c['createdBy']), created: str(c['createdDate']), body: commentText(c) }));
 }
 
 /** A project of core_list_projects' answer (dist/tools/core.js: JSON.stringify of the REST project list, an array of
@@ -272,34 +298,63 @@ function projectRow(x: Record<string, unknown>): { org: string; key: string; lab
   return { org, key, label: trackerLabel(x['name'], key) };
 }
 
-async function adoList(io: PickerIo, q: string, cursor: Readonly<Record<string, unknown>>, onlyTenant: string | null): Promise<PickerPage> {
-  const skip = typeof cursor['s'] === 'number' ? cursor['s'] : 0;
-  const args: Record<string, unknown> = { top: PICKER_PAGE, skip };
-  const text = q.trim().replace(/[^\w .-]/g, ' ').slice(0, 64).trim();
-  if (text !== '') args['projectNameFilter'] = text;
-  const r = await io.call('core_list_projects', args);
+/** The organization the entry is started for, which its picker lists and links (never one a vendor answer names). */
+function pickerOrg(io: PickerIo): { ok: true; org: string } | { ok: false; code: string; reason: string } {
+  return typeof io.launchTenant === 'string' ? { ok: true, org: io.launchTenant }
+    : { ok: false, code: 'tracker_unknown', reason: `${io.source}'s start arguments name no organization crew can read (npx -y @azure-devops/mcp <organization> …, or mcp-server-azuredevops <organization> …), so crew lists and links none of its projects` };
+}
+
+/** How many unfiltered pages of {@link PICKER_PAGE} projects one picker call reads at most (a name search, a lookup). */
+const PICKER_SCAN_PAGES = 20;
+
+/**
+ * One unfiltered page of the organization's projects (`top`/`skip`). The server's own `projectNameFilter` is never
+ * used: it filters a page after reading it (dist/tools/core.js:58-62), so a filtered page says nothing about the next.
+ */
+async function projectPage(io: PickerIo, skip: number): Promise<{ ok: true; listed: number; rows: Array<{ org: string; key: string; label: string }> } | { ok: false; code: string; reason: string }> {
+  const r = await io.call('core_list_projects', { top: PICKER_PAGE, skip });
   if (!r.ok) return r;
   const pr = readPayloadWith(r.result, `${io.source} (core_list_projects)`, ADO_ERRORS);
   if (!pr.ok) return pr;
   const listed = listOf(pr.payload, 'value', 'projects');
-  const rows = listed.map(projectRow).filter((x): x is NonNullable<typeof x> => x !== null && (onlyTenant === null || x.org === onlyTenant));
-  // The server pages by top/skip over the organization's projects (its name filter is applied after): a full page has more.
-  return { ok: true, rows: rows.map((x) => ({ tenant: x.org, key: x.key, label: x.label })), next: listed.length >= PICKER_PAGE ? pickerCursor({ s: skip + PICKER_PAGE }) : null };
+  return { ok: true, listed: listed.length, rows: listed.map(projectRow).filter((x): x is NonNullable<typeof x> => x !== null) };
+}
+
+async function adoList(io: PickerIo, q: string, cursor: Readonly<Record<string, unknown>>, onlyTenant: string | null): Promise<PickerPage> {
+  const o = pickerOrg(io);
+  if (!o.ok) return o;
+  if (onlyTenant !== null && onlyTenant !== o.org) return { ok: true, rows: [], next: null };
+  const text = q.trim().toLowerCase();
+  let skip = typeof cursor['s'] === 'number' ? cursor['s'] : 0;
+  const rows: Array<{ tenant: string; key: string; label: string }> = [];
+  // Without a name, one page. With one, whole pages until a page's worth matched or the projects end: the cursor is
+  // always the next unfiltered page, so no project is skipped between pages.
+  for (let n = 0; n < (text === '' ? 1 : PICKER_SCAN_PAGES); n++) {
+    const page = await projectPage(io, skip);
+    if (!page.ok) return page;
+    skip += PICKER_PAGE;
+    for (const x of page.rows) if (x.org === o.org && (text === '' || x.label.toLowerCase().includes(text) || x.key.toLowerCase().includes(text))) rows.push({ tenant: x.org, key: x.key, label: x.label });
+    if (page.listed < PICKER_PAGE) return { ok: true, rows, next: null };
+    if (rows.length >= PICKER_PAGE) break;
+  }
+  return { ok: true, rows, next: pickerCursor({ s: skip }) };
 }
 
 async function adoLookup(io: PickerIo, tenant: string, key: string): Promise<PickerFound> {
   const k = adoProjectKey(key);
   if (k === null) return { ok: false, status: 422, code: 'tracker_unknown', reason: 'an Azure DevOps tracker is one project name' };
-  // The link route stores the tenant as given, so only the canonical lower-case organization is linked.
-  if (adoOrg(tenant) !== tenant) return { ok: false, status: 422, code: 'tracker_unknown', reason: `an Azure DevOps tenant is its organization name in lower case, not ${tenant}` };
-  const r = await io.call('core_list_projects', { projectNameFilter: k, top: 100 });
-  if (!r.ok) return { ...r, status: 503, code: 'source_unavailable', cause: r.code };
-  const pr = readPayloadWith(r.result, `${io.source} (core_list_projects)`, ADO_ERRORS);
-  if (!pr.ok) return { ...pr, status: 503, code: 'source_unavailable', cause: pr.code } as PickerFound;
-  const row = listOf(pr.payload, 'value', 'projects').map(projectRow).find((x) => x !== null && same(x.key, k)) ?? null;
-  if (row === null) return { ok: false, status: 422, code: 'tracker_unknown', reason: `${io.source} finds no project ${k}` };
-  if (row.org !== tenant) return { ok: false, status: 422, code: 'tracker_unknown', reason: `${io.source} is started for ${row.org}, not ${tenant}` };
-  return { ok: true, key: row.key, label: row.label, tenantLabel: null };
+  const o = pickerOrg(io);
+  if (!o.ok) return { ...o, status: 422 };
+  // The link route stores the tenant as given, so only the canonical lower-case organization the entry is started for is linked.
+  if (tenant !== o.org) return { ok: false, status: 422, code: 'tracker_unknown', reason: `${io.source} is started for ${o.org}, not ${tenant}` };
+  for (let n = 0, skip = 0; n < PICKER_SCAN_PAGES; n++, skip += PICKER_PAGE) {
+    const page = await projectPage(io, skip);
+    if (!page.ok) return { ...page, status: 503, code: 'source_unavailable', cause: page.code } as PickerFound;
+    const row = page.rows.find((x) => x.org === o.org && same(x.key, k));
+    if (row !== undefined) return { ok: true, key: row.key, label: row.label, tenantLabel: null };
+    if (page.listed < PICKER_PAGE) break;
+  }
+  return { ok: false, status: 422, code: 'tracker_unknown', reason: `${io.source} finds no project ${k} in ${o.org}` };
 }
 
 const projectOf = (t: PmTrackerRef): { project: string } => ({ project: t.key });

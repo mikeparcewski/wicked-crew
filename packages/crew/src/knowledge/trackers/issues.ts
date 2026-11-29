@@ -217,11 +217,13 @@ export async function readPmIssues(
     // the same tracker's arguments; a failed read says so in the block, never drops them silently.
     const comments = profile.tools.comments;
     if (comments !== undefined && profile.issue.commentsArgs !== undefined && profile.issue.commentsOf !== undefined) {
+      // The same tool rules as the read: saved as seen, switched on, a reviewed class, crew's binding in force.
       const ctool = e.record.tools.find((x) => x.name === comments.tool && x.present);
+      const cbound = ctool !== undefined && liveTool(ctool) && effectiveDisclosure(ctool) !== null && bindingInForce(e.system, ctool) !== null;
       const cargs = toolArgs(comments, profile.issue.commentsArgs(r.number, t));
-      const cr = ctool !== undefined && liveTool(ctool) && cargs.ok ? await pm.vendorRead(e, comments.tool, cargs.args, 'person') : null;
+      const cr = cbound && cargs.ok ? await pm.vendorRead(e, comments.tool, cargs.args, 'person') : null;
       const cp = cr !== null && cr.ok && cr.credential === read.credential ? readPayload(cr.result, e.name, e.system) : null;
-      const list = cp !== null && cp.ok ? profile.issue.commentsOf(cp.payload, r.number) : null;
+      const list = cp !== null && cp.ok ? profile.issue.commentsOf(cp.payload, r.number, t) : null;
       if (list === null) item.value['commentsRead'] = false;
       else item.value['comments'] = list;
     }
