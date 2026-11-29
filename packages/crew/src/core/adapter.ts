@@ -4613,12 +4613,15 @@ export class CoreAdapter {
           parsed.deliverIdentityByRepo = kept;
         }
       }
-      // forgeHosts (crew#2011): the same validator PUT /settings answers with; a hand-edited value it refuses is dropped
-      // (no host declared), never half-kept.
+      // forgeHosts (crew#2011): the same validator PUT /settings answers with; a hand-edited value it refuses is left out
+      // of the settings served, never half-kept. (crew#2032) The declared hosts are then UNKNOWN, and the raw value is
+      // KEPT for the next write, as newWorkSeats is: an unrelated save that erased it would turn "unknown" into "none".
+      let refusedForgeHosts: unknown;
       if ('forgeHosts' in parsed) {
         const hosts = forgeHostsFrom(parsed.forgeHosts);
         if (hosts.ok) parsed.forgeHosts = hosts.value;
         else {
+          refusedForgeHosts = parsed.forgeHosts;
           delete parsed.forgeHosts;
           forgeHostsRefused = true;
         }
@@ -4709,9 +4712,9 @@ export class CoreAdapter {
       // newWorkSeats (F1/F2): a list of seat keys, or null. An invalid value is left out of the settings served (they
       // keep the API's type) but KEPT for the next write (`kept`): new work reads it strictly (`readNewWorkSeats`) and
       // refuses it, and an unrelated write that erased it would quietly widen the pool to every seat.
-      let kept: Partial<CrewSystemSettings> | undefined;
+      let kept: Partial<CrewSystemSettings> | undefined = forgeHostsRefused ? ({ forgeHosts: refusedForgeHosts } as Partial<CrewSystemSettings>) : undefined;
       if ('newWorkSeats' in parsed && parsed.newWorkSeats !== null && !isSeatKeyList(parsed.newWorkSeats)) {
-        kept = { newWorkSeats: parsed.newWorkSeats };
+        kept = { ...kept, newWorkSeats: parsed.newWorkSeats };
         delete parsed.newWorkSeats;
       }
       // onboardingAutoCapture (crew#552): a boolean only; anything else reads as the shipped default.
@@ -4767,7 +4770,9 @@ export class CoreAdapter {
       }
       return { settings: { ...DEFAULT_SETTINGS, ...parsed }, ok: true, ...(kept !== undefined ? { kept } : {}), ...(forgeHostsRefused ? { forgeHostsRefused: true as const } : {}) };
     } catch (err) {
-      return { settings: { ...DEFAULT_SETTINGS }, ok: false, ...((err as NodeJS.ErrnoException | null)?.code === 'ENOENT' ? { absent: true as const } : {}) };
+      // (crew#2032) Absent only when no entry is there at all: a settings link whose target is gone can't be read.
+      const absent = (err as NodeJS.ErrnoException | null)?.code === 'ENOENT' && !(await lstat(settingsFilePath()).then(() => true, () => false));
+      return { settings: { ...DEFAULT_SETTINGS }, ok: false, ...(absent ? { absent: true as const } : {}) };
     }
   }
 
@@ -4811,7 +4816,7 @@ export class CoreAdapter {
     const derived = derive ? derive(current) : {};
     const next = { ...current, ...patch, ...derived };
     try {
-      // An invalid value the read left out is written back unless this write replaces it (`kept`, newWorkSeats).
+      // An invalid value the read left out is written back unless this write replaces it (`kept`: newWorkSeats, forgeHosts).
       await publishSettingsFile(path, JSON.stringify({ ...current, ...kept, ...patch, ...derived }, null, 2), true);
     } finally {
       // The file as it now stands (this write; writes are queued, so no later one has landed).

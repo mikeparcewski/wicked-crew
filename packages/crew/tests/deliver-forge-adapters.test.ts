@@ -11,7 +11,7 @@
 process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 
 import { execFile, execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -488,25 +488,30 @@ describe('crew#2032 declared forge hosts unknown: a delivery to a host that is n
     expect(calls).toEqual([]);
   });
 
-  it('GET /repos/:id/deliver-target: a settings read that fails leaves the hosts unknown, never "none declared"', async () => {
-    const fx = fixture();
-    const adapter = {
-      listRepos: async () => [{ id: 'r', name: 'r', root_path: fx.workdir }],
-      getSettings: async () => {
-        throw new Error('settings.json: Unexpected token');
-      },
-      declaredForgeHosts: async () => null,
-    } as unknown as CoreAdapter;
-    const app = Fastify({ logger: false });
-    try {
-      registerRoutes(app, adapter, new GateCache(), new ElicitationCache());
-      const res = await app.inject({ method: 'GET', url: '/api/v1/repos/r/deliver-target' });
-      expect(res.statusCode, res.body).toBe(200);
-      expect(res.json().sentence).toMatch(UNREADABLE);
-    } finally {
-      await app.close();
-    }
-  });
+  for (const [what, declaredForgeHosts] of [
+    ['answers unknown', async () => null],
+    ['throws', async () => Promise.reject(new Error('settings.json: EACCES'))],
+  ] as const) {
+    it(`GET /repos/:id/deliver-target: a forge-host read that ${what} leaves the hosts unknown, never "none declared"`, async () => {
+      const fx = fixture();
+      const adapter = {
+        listRepos: async () => [{ id: 'r', name: 'r', root_path: fx.workdir }],
+        getSettings: async () => {
+          throw new Error('settings.json: Unexpected token');
+        },
+        declaredForgeHosts,
+      } as unknown as CoreAdapter;
+      const app = Fastify({ logger: false });
+      try {
+        registerRoutes(app, adapter, new GateCache(), new ElicitationCache());
+        const res = await app.inject({ method: 'GET', url: '/api/v1/repos/r/deliver-target' });
+        expect(res.statusCode, res.body).toBe(200);
+        expect(res.json().sentence).toMatch(UNREADABLE);
+      } finally {
+        await app.close();
+      }
+    });
+  }
 
   describe('CoreAdapter.declaredForgeHosts', () => {
     const saved = process.env['WICKED_CREW_SYSTEM_SETTINGS'];
@@ -537,6 +542,23 @@ describe('crew#2032 declared forge hosts unknown: a delivery to a host that is n
     it('a file that does not parse, or a forgeHosts value the validator refuses: unknown (null), never []', async () => {
       expect(await declared('{"forgeHosts": [')).toBeNull();
       expect(await declared(JSON.stringify({ forgeHosts: [{ host: 'github.com', kind: 'github' }] }))).toBeNull();
+    });
+
+    it('a settings link whose target is gone is unreadable (null), not "no settings file"', async () => {
+      symlinkSync(join(home, 'gone.json'), settingsFilePath());
+      expect(await declared(null)).toBeNull();
+    });
+
+    it('an unrelated settings save keeps a refused forgeHosts value: the hosts stay unknown until it is fixed', async () => {
+      const refused = [{ host: 'github.com', kind: 'github' }];
+      writeFileSync(settingsFilePath(), JSON.stringify({ graphNodeLimit: 150, forgeHosts: refused }));
+      const adapter = Object.create(CoreAdapter.prototype) as CoreAdapter;
+      await adapter.updateSettings({ graphNodeLimit: 200 });
+      expect(JSON.parse(readFileSync(settingsFilePath(), 'utf8'))).toMatchObject({ graphNodeLimit: 200, forgeHosts: refused });
+      expect(await adapter.declaredForgeHosts()).toBeNull();
+      // Replacing it is the fix: the write wins over the kept value.
+      await adapter.updateSettings({ forgeHosts: DECLARED });
+      expect(await adapter.declaredForgeHosts()).toEqual(DECLARED);
     });
   });
 });
