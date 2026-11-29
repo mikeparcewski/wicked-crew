@@ -423,6 +423,20 @@ describe('crew#627 — a workflow launch reads the issues its intent links', () 
     expect(health.json().capabilities.linkedIssuesExclude).toBe(true);
   });
 
+  it('crew#2011 G1b: a GitLab reference a preview answers can be sent back as an exclusion', async () => {
+    const seen: Array<readonly string[] | undefined> = [];
+    const { app } = routes(async (_p, _root, _ref, exclude) => {
+      seen.push(exclude);
+      return { issues: [], block: null };
+    });
+    const refs = ['acme-group/sub/tracker#1', 'https://gitlab.com/acme-group/sub/tracker/-/issues/1#note_2', 'https://gitlab.example.org/g/p/-/work_items/7'];
+    const res = await app.inject({ method: 'POST', url: '/api/v1/linked-issues/preview', payload: { problem: 'fix it', excludeLinkedIssues: refs } });
+    expect(res.statusCode).toBe(200);
+    expect(seen).toEqual([refs]);
+    const bad = await app.inject({ method: 'POST', url: '/api/v1/linked-issues/preview', payload: { problem: 'fix it', excludeLinkedIssues: ['https://gitlab.com/g/p/-/merge_requests/1'] } });
+    expect(bad.statusCode).toBe(400);
+  });
+
   it('crew#662: a schema 400 names the field and what it expected, not only "Invalid request body"', async () => {
     const { app } = routes(undefined);
     const res = await app.inject({ method: 'POST', url: '/api/v1/runs', payload: { problem: 'x', repoRef: 'wicked-studio', workflow: 'bug', revisesPr: true } });

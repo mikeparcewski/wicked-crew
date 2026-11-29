@@ -25,7 +25,8 @@ import { linkedSetOf, type PmEntry, type TrackerScope, type TrackerSetEntry, tra
 
 /** One issue reference of a PM system, as parsed from an intent. */
 export type PmRef =
-  | { system: 'github'; ref: string; repo: string | null; number: number; source: null }
+  /** `githubOnly`: (crew#2011 G1b) named by a github.com URL, so never a GitLab project of the same path. */
+  | { system: 'github'; ref: string; repo: string | null; number: number; source: null; githubOnly?: true }
   | { system: 'jira'; ref: string; key: string; number: number; source: string | null; tenant?: string | null }
   /** (crew#2011 G1b) A GitLab issue: `key` is the project's full path, lower-cased; `host` is set when a URL named it. */
   | { system: 'gitlab'; ref: string; key: string; number: number; host: string | null; source: null };
@@ -67,7 +68,10 @@ export function jiraRefs(intent: string, knownKeys: ReadonlySet<string>): PmRef[
  * paths lower-cased), so a path in prose is no reference while no GitLab tracker has it:
  * - `group/sub/project#N` (three or more segments; a two-segment `group/project#N` is {@link githubRef}'s, and
  *   {@link candidatesFor} finds it in either system);
- * - a work item URL, `https://<host>/<path>/-/issues/N` or `/-/work_items/N`, which also names the host.
+ * - a work item URL, `https://<host>/<path>/-/issues/N` or `/-/work_items/N` (a `#note_…`, query or trailing `/` kept),
+ *   which also names the host. The reference is the whole URL as written, less trailing prose punctuation; a URL that
+ *   goes on to another page (`/-/issues/1/designs`) is none. A path inside any URL is never read as a bare reference,
+ *   so another host's URL never names a linked project.
  */
 export function gitlabRefs(intent: string, knownKeys: ReadonlySet<string>): PmRef[] {
   const out: PmRef[] = [];
@@ -77,18 +81,21 @@ export function gitlabRefs(intent: string, knownKeys: ReadonlySet<string>): PmRe
     seen.add(ref);
     out.push({ system: 'gitlab', ref, key, number, host, source: null });
   };
+  const urls = [...intent.matchAll(/[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]+/gi)];
+  const inUrl = (at: number): boolean => urls.some((u) => at >= u.index && at < u.index + u[0].length);
   for (const m of intent.matchAll(/(?<![\w/#.:@-])((?:[A-Za-z0-9_][\w.-]{0,254}\/){2,20}[A-Za-z0-9_][\w.-]{0,254})#([1-9][0-9]{0,9})(?![\w-])/g)) {
-    add(m[0], m[1]!.toLowerCase(), Number(m[2]), null);
+    if (!inUrl(m.index)) add(m[0], m[1]!.toLowerCase(), Number(m[2]), null);
   }
-  for (const m of intent.matchAll(/https:\/\/[^\s<>()"'`]+?\/-\/(?:issues|work_items)\/[1-9][0-9]{0,9}(?![\w-])/g)) {
-    const id = gitlabUrlIdentity(m[0]);
-    if (id !== null) add(m[0], id.key, id.iid, id.host);
+  for (const u of urls) {
+    const url = u[0].replace(/[.,;:!?)\]}]+$/, '');
+    const id = gitlabUrlIdentity(url);
+    if (id !== null) add(url, id.key, id.iid, id.host);
   }
   return out;
 }
 
 /** A GitHub reference as `issueRefs` normalized it (`#41`, `owner/repo#41`), or `null` for one PM cannot read (`repo#41`). */
-export function githubRef(ref: string): PmRef | null {
+export function githubRef(ref: string): Extract<PmRef, { system: 'github' }> | null {
   const m = /^(?:([\w.-]+\/[\w.-]+))?#([1-9][0-9]{0,9})$/.exec(ref);
   if (m === null) return null;
   return { system: 'github', ref, repo: m[1] === undefined ? null : m[1].toLowerCase(), number: Number(m[2]), source: null };
@@ -135,7 +142,16 @@ const fail = (ref: string, code: NonNullable<LinkedIssue['code']>, error: string
  */
 export function takenRef(t: TrackerSetEntry, set: readonly TrackerSetEntry[], ref: string): string {
   const shared = keyFamily(t.system) && set.filter((y) => keyFamily(y.system) && y.key === t.key).length > 1;
-  return shared ? `${t.source}@${t.tenant}:${ref}` : ref;
+  if (shared) return `${t.source}@${t.tenant}:${ref}`;
+  // (crew#2011 G1b) A GitLab issue whose path another tracker of the set shares (the project on a second GitLab host,
+  // or a GitHub repository of the same two-segment name) is taken by its own work item URL, which names its host.
+  if (t.system === 'gitlab') {
+    const m = /#([1-9][0-9]{0,9})$/.exec(ref);
+    const key = t.key.toLowerCase();
+    const sharing = set.filter((y) => y.key.toLowerCase() === key && (y.system === 'gitlab' || (y.system === 'github' && !key.slice(key.indexOf('/') + 1).includes('/'))));
+    if (m !== null && sharing.length > 1) return `https://${t.tenant.toLowerCase()}/${key}/-/issues/${m[1]}`;
+  }
+  return ref;
 }
 
 /**
@@ -152,7 +168,7 @@ export function candidatesFor(r: PmRef, set: readonly TrackerSetEntry[], repoRef
   if (r.system === 'gitlab') return set.filter((t) => t.system === 'gitlab' && t.key.toLowerCase() === r.key && (r.host === null || t.tenant.toLowerCase() === r.host));
   // `owner/repo#N`: a GitHub tracker of that repository, or a GitLab tracker of that two-segment project; one of each
   // is two candidates (`ambiguous`), never a guess.
-  if (r.repo !== null) return set.filter((t) => (t.system === 'github' && t.tenant === GITHUB_TENANT && t.key.toLowerCase() === r.repo) || (t.system === 'gitlab' && t.key.toLowerCase() === r.repo));
+  if (r.repo !== null) return set.filter((t) => (t.system === 'github' && t.tenant === GITHUB_TENANT && t.key.toLowerCase() === r.repo) || (r.githubOnly !== true && t.system === 'gitlab' && t.key.toLowerCase() === r.repo));
   // `#N`: the GitHub or GitLab tracker(s) linked to the run's own repo.
   if (repoRef === null) return [];
   return set.filter((t) => (t.system === 'github' || t.system === 'gitlab') && t.via.some((v) => v.kind === 'repo' && v.id === repoRef));
