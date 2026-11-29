@@ -2429,8 +2429,7 @@ export function registerRoutes(
     if (gate === undefined) return undefined;
     const entries = await gate.pm.entries();
     if (entries.length === 0) return undefined;
-    const { systems, jiraKeys } = pmRegistered(entries);
-    return { systems, jiraKeys, read: (refs) => readPmIssues(gate.pm, entries, { projectId, repoId: repoRef }, repoMembersOf, refs, () => gate.pm.entries()) };
+    return { ...pmRegistered(entries), read: (refs) => readPmIssues(gate.pm, entries, { projectId, repoId: repoRef }, repoMembersOf, refs, () => gate.pm.entries()) };
   };
   const readLinkedIssues =
     runtime.resolveLinkedIssues ??

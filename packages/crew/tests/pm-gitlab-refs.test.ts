@@ -103,7 +103,7 @@ describe('crew#2011 G1b: a launch reads GitLab references through the GitLab pro
     const r = await resolveLinkedIssues(`fix ${KEY}#1: the sample is wrong`, undefined, undefined, ghNever, [], reader(file, calls));
     expect(r.issues).toEqual([expect.objectContaining({ ref: `${KEY}#1`, resolved: true, title: 'Sample issue for delivery tests', system: 'gitlab' })]);
     expect(calls).toEqual([expect.objectContaining({ tool: 'get_work_item', args: expect.objectContaining({ project_id: KEY, work_item_iid: 1 }) })]);
-    expect(r.addresses).toEqual([expect.objectContaining({ system: 'gitlab', closing: true })]);
+    expect(r.addresses).toEqual([expect.objectContaining({ system: 'gitlab', ref: `${KEY}#1` })]);
   });
 
   it('the work item URL names the same tracker', async () => {
@@ -153,7 +153,7 @@ describe('crew#2011 G1b: a two-segment reference shared with a GitHub tracker is
 
   it('#N on a repository both a GitHub and a GitLab tracker link: ambiguous', () => {
     const both = registry([{ tenant: HOST, key: KEY, links: [{ kind: 'repo', id: REPO }] }], [{ tenant: 'github.com', key: 'grp/app', links: [{ kind: 'repo', id: REPO }] }]);
-    const set = trackerSetOf(pmEntriesOf(both), null, [REPO]);
+    const set = trackerSetOf(pmEntriesOf(both), P, [REPO]);
     expect(candidatesFor(githubRef('#4')!, set, REPO).map((t) => t.system).sort()).toEqual(['github', 'gitlab']);
   });
 });

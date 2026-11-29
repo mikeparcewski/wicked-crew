@@ -31,7 +31,7 @@ import { mcpStateDir, type McpRegistryStore } from '../../mcp/registry-store.js'
 import { bindingInForce } from './bindings.js';
 import type { TrackerAddresses } from './addresses.js';
 import { type PmGate, projectOptsVia } from './gate-pm.js';
-import { candidatesFor, githubRef, jiraRefs, pmRegistered, takenRef, type PmRef } from './issues.js';
+import { ambiguousWords, candidatesFor, githubRef, gitlabRefs, jiraRefs, pmRegistered, takenRef, type PmRef } from './issues.js';
 import { profileFor, readPayload, toolArgs } from './bindings.js';
 import { linkedSetOf, type PmEntry, pmEntriesOf, type TrackerSetEntry, trackerSetOf, unitRepos } from './set.js';
 
@@ -82,11 +82,16 @@ export function accountOf(me: unknown): { identity: string | null; principal: st
   return { identity, principal };
 }
 
-/** A reference as a card takes it: `PROJA-1`, `<source>:PROJA-1`, `owner/repo#42`, `#42`. */
-export function parseActionIssue(raw: string, jiraKeys: ReadonlySet<string>): PmRef | null {
+/**
+ * A reference as a card takes it: `PROJA-1`, `<source>:PROJA-1`, `owner/repo#42`, `#42`, and (crew#2011 G1b) a GitLab
+ * project's `group/sub/project#42` or work item URL.
+ */
+export function parseActionIssue(raw: string, jiraKeys: ReadonlySet<string>, gitlabKeys: ReadonlySet<string> = new Set()): PmRef | null {
   const t = raw.trim();
   const j = jiraRefs(t, jiraKeys);
   if (j.length === 1 && j[0]!.ref === t) return j[0]!;
+  const g = gitlabRefs(t, gitlabKeys);
+  if (g.length === 1 && g[0]!.ref === t) return g[0]!;
   return githubRef(t);
 }
 
@@ -99,12 +104,13 @@ async function admit(
   const scope = await deps.runScope(runId);
   if (scope === null) return { ok: false, status: 404, code: 'run_not_found', error: `no run ${runId}` };
   const entries = pmEntriesOf(await deps.store!.read());
-  const ref = parseActionIssue(issue, pmRegistered(entries).jiraKeys);
+  const known = pmRegistered(entries);
+  const ref = parseActionIssue(issue, known.jiraKeys, known.gitlabKeys);
   if (ref === null) return { ok: false, status: 404, code: 'issue_not_in_tracker_set', error: `${issue} is not an issue of this run's trackers` };
   const set = trackerSetOf(entries, scope.projectId, await unitRepos(scope, deps.members));
   const cands = candidatesFor(ref, set, scope.repoId);
   if (cands.length === 0) return { ok: false, status: 404, code: 'issue_not_in_tracker_set', error: `${issue} is not in this run's tracker set (its project's links and its repositories'), so it has no card` };
-  if (cands.length > 1) return { ok: false, status: 409, code: 'ambiguous', error: ref.system === 'jira' ? `${cands.length} linked trackers have ${issue}: name it as <source>:${issue} or <source>@<site>:${issue}` : `${cands.length} GitHub sources link this repository: a person unlinks it from all but one` };
+  if (cands.length > 1) return { ok: false, status: 409, code: 'ambiguous', error: ref.system === 'jira' ? `${cands.length} linked trackers have ${issue}: name it as <source>:${issue} or <source>@<site>:${issue}` : ambiguousWords(cands) };
   const t = cands[0]!;
   const e = entries.find((x) => x.id === t.sourceId)!;
   return { ok: true, entries, set, t, e, ref, scope };

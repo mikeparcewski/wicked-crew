@@ -20,12 +20,15 @@ import { configOf, pmDescriptorHash } from '../../mcp/registry.js';
 import { bindingInForce, GITHUB_TENANT, type PmItem, profileFor, toolArgs } from './bindings.js';
 import { liveTool, type PmGate, projectOptsVia } from './gate-pm.js';
 import { effectiveDisclosure } from '../registry/entry.js';
+import { gitlabUrlIdentity } from './profiles/gitlab.js';
 import { linkedSetOf, type PmEntry, type TrackerScope, type TrackerSetEntry, trackerSetOf, unitRepos } from './set.js';
 
 /** One issue reference of a PM system, as parsed from an intent. */
 export type PmRef =
   | { system: 'github'; ref: string; repo: string | null; number: number; source: null }
-  | { system: 'jira'; ref: string; key: string; number: number; source: string | null; tenant?: string | null };
+  | { system: 'jira'; ref: string; key: string; number: number; source: string | null; tenant?: string | null }
+  /** (crew#2011 G1b) A GitLab issue: `key` is the project's full path, lower-cased; `host` is set when a URL named it. */
+  | { system: 'gitlab'; ref: string; key: string; number: number; host: string | null; source: null };
 
 /** What a PM read of one reference gives the linked-issues block. */
 export interface PmIssueRead {
@@ -59,6 +62,31 @@ export function jiraRefs(intent: string, knownKeys: ReadonlySet<string>): PmRef[
   return out;
 }
 
+/**
+ * (crew#2011 G1b) The GitLab references an intent names, of projects a registered GitLab tracker has (`knownKeys`, full
+ * paths lower-cased), so a path in prose is no reference while no GitLab tracker has it:
+ * - `group/sub/project#N` (three or more segments; a two-segment `group/project#N` is {@link githubRef}'s, and
+ *   {@link candidatesFor} finds it in either system);
+ * - a work item URL, `https://<host>/<path>/-/issues/N` or `/-/work_items/N`, which also names the host.
+ */
+export function gitlabRefs(intent: string, knownKeys: ReadonlySet<string>): PmRef[] {
+  const out: PmRef[] = [];
+  const seen = new Set<string>();
+  const add = (ref: string, key: string, number: number, host: string | null): void => {
+    if (!knownKeys.has(key) || seen.has(ref)) return;
+    seen.add(ref);
+    out.push({ system: 'gitlab', ref, key, number, host, source: null });
+  };
+  for (const m of intent.matchAll(/(?<![\w/#.:@-])((?:[A-Za-z0-9_][\w.-]{0,254}\/){2,20}[A-Za-z0-9_][\w.-]{0,254})#([1-9][0-9]{0,9})(?![\w-])/g)) {
+    add(m[0], m[1]!.toLowerCase(), Number(m[2]), null);
+  }
+  for (const m of intent.matchAll(/https:\/\/[^\s<>()"'`]+?\/-\/(?:issues|work_items)\/[1-9][0-9]{0,9}(?![\w-])/g)) {
+    const id = gitlabUrlIdentity(m[0]);
+    if (id !== null) add(m[0], id.key, id.iid, id.host);
+  }
+  return out;
+}
+
 /** A GitHub reference as `issueRefs` normalized it (`#41`, `owner/repo#41`), or `null` for one PM cannot read (`repo#41`). */
 export function githubRef(ref: string): PmRef | null {
   const m = /^(?:([\w.-]+\/[\w.-]+))?#([1-9][0-9]{0,9})$/.exec(ref);
@@ -73,15 +101,26 @@ export function githubRef(ref: string): PmRef | null {
  */
 export const keyFamily = (system: PmSystem): boolean => profileFor(system)?.link?.family === 'key';
 
-/** Every registered system, and every key a registered key-family tracker (Jira's) has (any link), from one registry read. */
-export function pmRegistered(entries: readonly PmEntry[]): { systems: Set<PmSystem>; jiraKeys: Set<string> } {
+/**
+ * Every registered system, every key a registered key-family tracker (Jira's) has (any link), and (crew#2011 G1b) every
+ * GitLab tracker's project path and every repository a GitLab tracker is linked to, from one registry read.
+ */
+export function pmRegistered(entries: readonly PmEntry[]): { systems: Set<PmSystem>; jiraKeys: Set<string>; gitlabKeys: Set<string>; gitlabRepos: Set<string> } {
   const systems = new Set<PmSystem>();
   const jiraKeys = new Set<string>();
+  const gitlabKeys = new Set<string>();
+  const gitlabRepos = new Set<string>();
   for (const e of entries) {
     systems.add(e.system);
     if (keyFamily(e.system)) for (const t of e.trackers) jiraKeys.add(t.key);
+    if (e.system === 'gitlab') {
+      for (const t of e.trackers) {
+        gitlabKeys.add(t.key.toLowerCase());
+        for (const l of t.links) if (l.target.kind === 'repo') gitlabRepos.add(l.target.id);
+      }
+    }
   }
-  return { systems, jiraKeys };
+  return { systems, jiraKeys, gitlabKeys, gitlabRepos };
 }
 
 const fail = (ref: string, code: NonNullable<LinkedIssue['code']>, error: string, extra: Partial<LinkedIssue> = {}): PmIssueRead => ({
@@ -109,10 +148,21 @@ export const titleKeyed = (system: PmSystem): boolean => profileFor(system)?.lin
 export function candidatesFor(r: PmRef, set: readonly TrackerSetEntry[], repoRef: string | null): TrackerSetEntry[] {
   // A key reference: every key-family tracker with that key, so two families sharing one is `ambiguous`, never a guess.
   if (r.system === 'jira') return set.filter((t) => keyFamily(t.system) && t.key === r.key && (r.source === null || t.source === r.source) && (r.tenant == null || t.tenant === r.tenant));
-  if (r.repo !== null) return set.filter((t) => t.system === 'github' && t.tenant === GITHUB_TENANT && t.key.toLowerCase() === r.repo);
-  // `#N`: the GitHub tracker(s) linked to the run's own repo.
+  // (crew#2011 G1b) A GitLab path or URL: the GitLab trackers of that project (on that host, when a URL named one).
+  if (r.system === 'gitlab') return set.filter((t) => t.system === 'gitlab' && t.key.toLowerCase() === r.key && (r.host === null || t.tenant.toLowerCase() === r.host));
+  // `owner/repo#N`: a GitHub tracker of that repository, or a GitLab tracker of that two-segment project; one of each
+  // is two candidates (`ambiguous`), never a guess.
+  if (r.repo !== null) return set.filter((t) => (t.system === 'github' && t.tenant === GITHUB_TENANT && t.key.toLowerCase() === r.repo) || (t.system === 'gitlab' && t.key.toLowerCase() === r.repo));
+  // `#N`: the GitHub or GitLab tracker(s) linked to the run's own repo.
   if (repoRef === null) return [];
-  return set.filter((t) => t.system === 'github' && t.via.some((v) => v.kind === 'repo' && v.id === repoRef));
+  return set.filter((t) => (t.system === 'github' || t.system === 'gitlab') && t.via.some((v) => v.kind === 'repo' && v.id === repoRef));
+}
+
+/** Why a GitHub or GitLab reference names more than one tracker, in words a person acts on. */
+export function ambiguousWords(cands: readonly TrackerSetEntry[]): string {
+  if (cands.every((c) => c.system === 'github')) return `${cands.length} GitHub sources link this repository: a person unlinks it from all but one`;
+  const names: Partial<Record<PmSystem, string>> = { github: 'GitHub', gitlab: 'GitLab' };
+  return `${cands.length} linked trackers have it (${[...new Set(cands.map((c) => names[c.system] ?? c.system))].join(', ')}): name a GitLab issue by its full path or URL, or a person unlinks all but one`;
 }
 
 /** One issue rendered for the block (vendor text; the caller makes the whole block inert). */
@@ -159,7 +209,7 @@ export async function readPmIssues(
     }
     if (cands.length > 1) {
       out.push(
-        fail(r.ref, 'ambiguous', r.system === 'jira' ? `${cands.length} linked trackers have it: pick one (write ${new Set(cands.map((c) => c.source)).size === cands.length ? '<source>' : '<source>@<site>'}:${r.key}-${r.number})` : `${cands.length} GitHub sources link this repository: a person unlinks it from all but one`, {
+        fail(r.ref, 'ambiguous', r.system === 'jira' ? `${cands.length} linked trackers have it: pick one (write ${new Set(cands.map((c) => c.source)).size === cands.length ? '<source>' : '<source>@<site>'}:${r.key}-${r.number})` : ambiguousWords(cands), {
           candidates: cands.map((c) => ({ source: c.source, tenant: c.tenant, ...(c.tenantLabel !== null ? { tenantLabel: c.tenantLabel } : {}), key: c.key, trackerId: c.trackerId })),
         }),
       );
