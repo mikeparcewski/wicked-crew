@@ -710,6 +710,13 @@ export function registerProductPublishRoutes(app: FastifyInstance, deps: Product
       if (adm.ok && adm.e.id === approved.sourceId) reader = { e: adm.e, t: adm.t };
     }
     const refs = createdRefs(f);
+    // (crew#1999) The site a client binds the issue pages to: the one a card built now names (its tracker as linked
+    // today). A profile that names a site builds each page from the tracker alone (Jira's `https://<host>/browse/<key>`),
+    // so every page is addressed on that tracker now: the pages and the site agree at the source, whatever a journal line
+    // or a fresh read-back recorded. With no reader (the tracker unlinked) crew names no site, and the answer is exactly
+    // what it was before #1999 (DES-1999-RG, rule E).
+    const onSite = reader !== null && x.p.publish.card(reader.t).site !== undefined ? reader.t : null;
+    const site = onSite !== null ? x.p.publish.card(onSite).site : undefined;
     const items: PublicationItemState[] = [];
     for (const it of card.items) {
       const s = f.items.get(it.key);
@@ -721,11 +728,12 @@ export function registerProductPublishRoutes(app: FastifyInstance, deps: Product
         const parent = it.parentKey === null ? null : (refs.get(it.parentKey) ?? null);
         const got = await readBackOf(f.first!.publication, x.p, reader, it, id, parent, reads);
         readBack = got.readBack;
-        if (got.url !== null) url = got.url;
+        if (onSite !== null) url = x.p.publish.readBack.url(onSite, id, null);
+        else if (got.url !== null) url = got.url;
       }
       items.push({ key: it.key, kind: it.kind, title: it.title, state, number: s?.number ?? null, url, readBack, ...(s?.why != null ? { why: s.why } : {}), ...(s?.ref !== undefined ? { ref: s.ref } : {}) });
     }
-    return { ...(card.system !== undefined ? { system: card.system } : {}), repo: card.repo, source: approved.card.source, publishHash: approved.publishHash, items, published: items.every((i) => i.state === 'created' && i.readBack === 'ok') };
+    return { ...(card.system !== undefined ? { system: card.system } : {}), ...(site !== undefined ? { site } : {}), repo: card.repo, source: approved.card.source, publishHash: approved.publishHash, items, published: items.every((i) => i.state === 'created' && i.readBack === 'ok') };
   }
 
   /** `w`: the argument names the saved create takes, when its profile reads them from the saved schema (Jira's). */
