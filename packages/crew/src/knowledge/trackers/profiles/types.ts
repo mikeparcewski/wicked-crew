@@ -232,7 +232,8 @@ export interface PmPublish {
   identity(payload: unknown): { identity: string; principal: string } | null;
   /**
    * What a card carries beside the common fields: the site it names (Jira's). Publish sets the card's `system` itself,
-   * for a `named` profile, and takes nothing else from here.
+   * for a `named` profile, and takes nothing else from here. (crew#1999) A profile that names a site builds every issue
+   * page from the tracker alone (`readBack.url(t, ref, null)`), so a publication's pages are addressed on its site.
    */
   card(t: PublishTracker): { site?: string };
   read: {

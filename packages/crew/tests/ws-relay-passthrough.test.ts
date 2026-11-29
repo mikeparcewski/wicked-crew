@@ -7,6 +7,10 @@
 // This suite pins that property for `unitOutputDelta` (wicked-crew-api-types 0.5.1
 // `UnitOutputDeltaEvent`), the upcoming live streamed-output frame: it must reach a
 // browser-style WS client BYTE-FOR-BYTE unmodified, before any daemon code names it.
+//
+// One field is the daemon's own (studio#1522, DES-2007b): `relayAt`, the relay time it stamps on
+// each live frame and hands its stall watchdog, so the browser can compare a frame with `/system`'s
+// `lastEventAt` on one clock. Every other byte is the engine's, in the engine's order.
 // Driven through the REAL server (createServer → fastify-websocket → registerClient →
 // broadcast) over a mock adapter whose captured onEvent listener stands in for the engine
 // pump — the same seam the daemon's single subscription feeds.
@@ -57,6 +61,14 @@ function onMessage(s: string): void {
       waiters.splice(i, 1);
     }
   }
+}
+
+/** The frame as the engine sent it, plus the daemon's relay stamp: every other byte unmodified, `relayAt` appended. */
+function expectRelayed(received: string, frame: CoreEvent): number {
+  const relayAt = (JSON.parse(received) as { relayAt?: unknown }).relayAt;
+  expect(typeof relayAt).toBe('number');
+  expect(received).toBe(JSON.stringify({ ...frame, relayAt }));
+  return relayAt as number;
 }
 
 function waitForRaw(pred: (s: string) => boolean, label: string, ms = 5000): Promise<string> {
@@ -124,16 +136,17 @@ describe('/ws relay pass-through (no allowlist)', () => {
     emit(frame);
 
     const received = await waitForRaw((s) => s.includes('"unitOutputDelta"'), 'unitOutputDelta frame');
-    // Byte-for-byte: broadcast() stringifies the SAME object the listener got, so any dropped,
-    // added (e.g. a spurious project_id tag), or reordered field breaks this exact-string match.
-    expect(received).toBe(JSON.stringify(frame));
-    // And the parsed shape is exactly the contract's field set — nothing else.
+    // Byte-for-byte: any dropped, added (e.g. a spurious project_id tag), or reordered field breaks this
+    // exact-string match. The one addition is the daemon's relay stamp (studio#1522).
+    const relayAt = expectRelayed(received, frame);
+    // And the parsed shape is exactly the contract's field set plus `relayAt` — nothing else.
     expect(JSON.parse(received)).toEqual({
       type: 'unitOutputDelta',
       session: 'run-delta-1',
       ord: 2,
       attempt: 0,
       text: 'chunk 1 of streamed worker output\nwith a newline and unicode ✓',
+      relayAt,
     });
   });
 
@@ -154,7 +167,7 @@ describe('/ws relay pass-through (no allowlist)', () => {
       (s) => s.includes('"campaignNodeStarted"'),
       'campaignNodeStarted frame',
     );
-    expect(receivedStarted).toBe(JSON.stringify(started));
+    expectRelayed(receivedStarted, started);
 
     const completed = { type: 'campaignCompleted', campaign: 'camp-ws-1' } satisfies CampaignEvent;
     emit(completed);
@@ -162,7 +175,7 @@ describe('/ws relay pass-through (no allowlist)', () => {
       (s) => s.includes('"campaignCompleted"'),
       'campaignCompleted frame',
     );
-    expect(receivedCompleted).toBe(JSON.stringify(completed));
+    expectRelayed(receivedCompleted, completed);
   });
 
   it('relays an arbitrary unknown event type verbatim (the general no-allowlist property)', async () => {
@@ -177,6 +190,25 @@ describe('/ws relay pass-through (no allowlist)', () => {
     emit(frame);
 
     const received = await waitForRaw((s) => s.includes('"someFutureEvent"'), 'someFutureEvent frame');
-    expect(received).toBe(JSON.stringify(frame));
+    expectRelayed(received, frame);
+  });
+
+  it('stamps each live frame with the daemon’s relay time, the clock /system’s lastEventAt reads (studio#1522)', async () => {
+    // Live /ws frames used to carry no time ("the arrival IS the time"), so a browser could only compare its own
+    // arrival times, and a lagged last delta beat crew's evidence forever. A frame now carries the instant the
+    // daemon relayed it, read once, and the watchdog is handed the same instant.
+    const frame = { type: 'unitOutputDelta', session: 'run-stamp-1', ord: 1, attempt: 0, text: 'real output' } satisfies UnitOutputDeltaEvent;
+    const before = Date.now();
+    emit(frame);
+    const received = await waitForRaw((s) => s.includes('"run-stamp-1"'), 'stamped frame');
+    const relayAt = expectRelayed(received, frame);
+    expect(relayAt).toBeGreaterThanOrEqual(before);
+    expect(relayAt).toBeLessThanOrEqual(Date.now());
+    // The engine's own `ts` (its capture time, as in the durable log) is the engine's byte: left as it is. A stale
+    // `relayAt` on a frame is the daemon's field: the relay time replaces it.
+    emit({ ...frame, session: 'run-stamp-2', ts: 123, relayAt: 1 } as CoreEvent);
+    const second = JSON.parse(await waitForRaw((s) => s.includes('"run-stamp-2"'), 'restamped frame')) as { ts: number; relayAt: number };
+    expect(second.ts).toBe(123);
+    expect(second.relayAt).toBeGreaterThanOrEqual(before);
   });
 });

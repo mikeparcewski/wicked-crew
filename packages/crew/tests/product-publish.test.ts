@@ -224,6 +224,8 @@ describe('the card and the confirm', () => {
     expect(g.publishable).toEqual({ ok: true, items: 4 });
     expect(g.targets).toEqual([{ repo: 'owner/app', source: 'gh' }]);
     expect(g.publications.map((p) => p.published)).toEqual([true]);
+    // crew#1999: a GitHub publication names no site (its target names none either, above).
+    expect(g.publications.map((p) => 'site' in p)).toEqual([false]);
     // A second confirm creates nothing again.
     const again = await publish();
     expect(again.body).toMatchObject({ done: true, publication: { published: true } });

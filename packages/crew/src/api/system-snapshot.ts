@@ -880,6 +880,7 @@ function emptyStats(days: number, since: number, asOf: number): SystemCliStats {
     perDay: new Array<number>(days).fill(0),
     runsRead: 0,
     truncated: false,
+    gapped: 0,
   };
 }
 
@@ -1041,6 +1042,8 @@ export async function foldWeek(
     if (rounded > 0) s.costUsd = rounded;
     s.runsRead = runs.length;
     s.truncated = opts.truncated;
+    // crew#2050: fold-wide, like `truncated`: a lost hand-over can hide which seat ran a unit.
+    s.gapped = gapped;
   }
   return { since, until: opts.now, runsRead: runs.length, truncated: opts.truncated, gapped, clis, floors, qe, judgedGates };
 }
@@ -1203,7 +1206,7 @@ export function buildClis(input: {
       health !== null && typeof health.lastErrorAt === 'string'
         ? { at: health.lastErrorAt, message: health.message ?? 'a seat-level error (no excerpt kept)' }
         : null;
-    const stats = input.week === null ? null : (input.week.clis.get(seat.key) ?? { ...emptyStats(SYSTEM_STATS_DAYS, input.week.since, input.week.until), runsRead: input.week.runsRead, truncated: input.week.truncated });
+    const stats = input.week === null ? null : (input.week.clis.get(seat.key) ?? { ...emptyStats(SYSTEM_STATS_DAYS, input.week.since, input.week.until), runsRead: input.week.runsRead, truncated: input.week.truncated, gapped: input.week.gapped });
     const cli: SystemCli = {
       cli: seat.key,
       label: seat.display_name ?? seat.key,
