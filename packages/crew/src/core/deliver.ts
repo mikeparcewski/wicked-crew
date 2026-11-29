@@ -674,7 +674,7 @@ export async function resolvePullRequest(
     return { ok: false, error: `revisesPr #${number} is a fork pull request (its head lives in another repository) — only a same-repository branch can be revised` };
   }
   if (!isSafeRefName(headRef)) return { ok: false, error: `revisesPr #${number}'s head branch name cannot be used as a push target: ${JSON.stringify(headRef)}` };
-  if (!SAFE_PR_URL.test(url)) return { ok: false, error: `revisesPr #${number}: ${who} answered a URL that is not a pull request URL (${url.slice(0, 120)})` };
+  if (!SAFE_PR_URL.test(url) || (url.includes('/-/merge_requests/') && adapter.id !== 'gitlab')) return { ok: false, error: `revisesPr #${number}: ${who} answered a URL that is not a pull request URL (${url.slice(0, 120)})` };
   return { ok: true, pr: { number, headRef, url, state } };
 }
 
@@ -838,19 +838,26 @@ export const REBASING_LINE =
  *    body for `glab api --input` (raw JSON, so nothing in the text is read as a glab placeholder or a typed field);
  *  - `open <host> <project> <source> <target>` (a list on stdin) and `one …` (one merge request): the web URL of an
  *    OPEN merge request for exactly that source and target branch in that project (never a fork's, never a closed one);
- *  - `state` (one merge request): OPEN, MERGED or CLOSED; `login` (the user): the username.
+ *  - `state` (one merge request): OPEN, MERGED or CLOSED; `text` (one merge request): its title, a blank line and its
+ *    description as GitLab holds them; `login` (the user): the username.
+ * Every description and note it writes has GitLab's quick actions neutralised (a line starting `/close`, `/merge`, … is
+ * kept as text), so nothing quoted from the intent or a seat's report can act on the merge request.
  */
 export const GITLAB_JSON_JS = [
   'const fs=require("fs");const [op,...a]=process.argv.slice(1);',
   'const rd=()=>JSON.parse(fs.readFileSync(0,"utf8"));const txt=(f)=>fs.readFileSync(f,"utf8");const say=(x)=>{if(typeof x!=="string"||x==="")process.exit(1);process.stdout.write(x+"\\n");};',
-  'const ok=(m,h,p,s,t)=>m!==null&&typeof m==="object"&&m.state==="opened"&&m.source_branch===s&&m.target_branch===t&&m.source_project_id===m.target_project_id&&typeof m.web_url==="string"&&m.web_url.toLowerCase()===("https://"+h+"/"+p+"/-/merge_requests/"+m.iid).toLowerCase();',
+  // GitLab runs a line that starts with `/word` in a description or note as a quick action (`/close`, `/merge`,
+  // `/target_branch`): a zero-width space before the slash keeps it text, read the same.
+  'const qa=(t)=>t.replace(/^([ \\t>]*)\\//gm,"$1\\u200b/");',
+  'const ok=(m,h,p,s,t)=>m!==null&&typeof m==="object"&&m.state==="opened"&&m.source_branch===s&&m.target_branch===t&&typeof m.source_project_id==="number"&&m.source_project_id===m.target_project_id&&typeof m.web_url==="string"&&m.web_url.toLowerCase()===("https://"+h+"/"+p+"/-/merge_requests/"+m.iid).toLowerCase();',
   'try{',
-  'if(op==="mr")say(JSON.stringify({source_branch:a[2],target_branch:a[3],title:txt(a[0]).replace(/\\n+$/,""),description:txt(a[1]),remove_source_branch:false}));',
-  'else if(op==="edit")say(JSON.stringify({title:txt(a[0]).replace(/\\n+$/,""),description:txt(a[1])}));',
-  'else if(op==="note")say(JSON.stringify({body:txt(a[0])}));',
+  'if(op==="mr")say(JSON.stringify({source_branch:a[2],target_branch:a[3],title:txt(a[0]).replace(/\\n+$/,""),description:qa(txt(a[1])),remove_source_branch:false}));',
+  'else if(op==="edit")say(JSON.stringify({title:txt(a[0]).replace(/\\n+$/,""),description:qa(txt(a[1]))}));',
+  'else if(op==="note")say(JSON.stringify({body:qa(txt(a[0]))}));',
   'else if(op==="open"){const l=rd();const m=Array.isArray(l)?l.filter((x)=>ok(x,a[0],a[1],a[2],a[3])).sort((x,y)=>x.iid-y.iid)[0]:undefined;say(m&&m.web_url);}',
   'else if(op==="one"){const m=rd();say(ok(m,a[0],a[1],a[2],a[3])?m.web_url:"");}',
   'else if(op==="state"){const m=rd();say(m.state==="opened"?"OPEN":m.state==="merged"?"MERGED":typeof m.state==="string"?"CLOSED":"");}',
+  'else if(op==="text"){const m=rd();say(typeof m.title==="string"?m.title+"\\n\\n"+(typeof m.description==="string"?m.description:""):"");}',
   'else if(op==="login"){say(rd().username);}',
   'else process.exit(2);',
   '}catch(e){process.exit(1);}',
@@ -865,27 +872,31 @@ export const GITLAB_JSON_JS = [
  */
 const GITLAB_MR_LINES: readonly string[] = [
   `  printf '%s\\n' "$TITLE" > "$TD/title"`,
-  '  _glopen() { _glab -X GET "$GLAPI/merge_requests" -f source_branch="$B" -f target_branch="$DEF" -f state=opened 2>/dev/null | _gljs open "$GLHOST" "$GLPROJ" "$B" "$DEF" 2>/dev/null; }',
-  '  OUT=""; EOUT=""; URL=$(_glopen || true)',
+  // One page of 100: GitLab allows one open merge request per source branch and project, and the run branch is the run's own.
+  '  _glopen() { _glab -X GET "$GLAPI/merge_requests" -f source_branch="$B" -f target_branch="$DEF" -f state=opened -f per_page=100 2>/dev/null | _gljs open "$GLHOST" "$GLPROJ" "$B" "$DEF" 2>/dev/null; }',
+  '  OUT=""; URL=$(_glopen || true)',
   '  if [ -n "$URL" ]; then EXISTING=1',
   '  else',
   '    _gljs mr "$TD/title" "$TD/body" "$B" "$DEF" > "$TD/mr.json" || { echo "deliver: could not write the merge request body for $B — the branch is pushed; approve to retry the deliver phase"; exit 1; }',
-  '    if OUT=$(_glab -X POST "$GLAPI/merge_requests" --input "$TD/mr.json" 2>&1); then URL=$(printf \'%s\' "$OUT" | _gljs one "$GLHOST" "$GLPROJ" "$B" "$DEF" 2>/dev/null || true); fi',
-  '    if [ -z "$URL" ]; then echo "$OUT"; URL=$(_glopen || true); if [ -n "$URL" ]; then EXISTING=1; fi; fi',
+  // glab's stderr is kept apart from its JSON answer. A create that answers no merge request (a timeout after GitLab
+  // made it) asks again: the one this attempt made is found, never a second created.
+  '    if OUT=$(_glab -X POST "$GLAPI/merge_requests" --input "$TD/mr.json" 2>"$TD/glerr"); then URL=$(printf \'%s\' "$OUT" | _gljs one "$GLHOST" "$GLPROJ" "$B" "$DEF" 2>/dev/null || true); fi',
+  '    if [ -z "$URL" ]; then cat "$TD/glerr" 2>/dev/null || true; URL=$(_glopen || true); [ -z "$URL" ] || echo "deliver: GitLab gave no answer to the create, but the merge request this attempt made is open: $URL"; fi',
   '  fi',
   '  [ -n "$URL" ] || { echo "deliver: the GitLab merge request for $B was not opened (above) — the branch is pushed; approve to retry the deliver phase (it re-pushes $B and opens or adopts the merge request)"; exit 1; }',
   '  P=$(git rev-list --count "$D..origin/$B")',
   '  [ "$P" -ge 1 ] || { echo "deliver: $B is not ahead of $D on the remote after the push — refusing to report a delivery with no commits"; exit 1; }',
-  '  if [ -z "${EXISTING:-}" ]; then',
-  '    echo "deliver: merge request $URL opened for $B with $P commit(s) on top of $D"',
-  `    if [ -n "\${WICKED_DELIVER_TEXT_OUT:-}" ]; then { printf '%s\\n\\n' "$TITLE"; cat "$TD/body"; } > "$WICKED_DELIVER_TEXT_OUT" 2>/dev/null || true; fi`,
+  '  if [ -z "${EXISTING:-}" ]; then echo "deliver: merge request $URL opened for $B with $P commit(s) on top of $D"',
   '  else',
   '    echo "deliver: merge request $URL already exists for $B (an earlier attempt of this run opened it); the push updated it with $P commit(s) on top of $D — recorded as this run\'s delivery"',
   '    if [ -z "$FROMRUN" ]; then echo "deliver: the merge request text is the launch-time fallback, not the run record — the description of $URL is left as it is"',
-  '    elif _gljs edit "$TD/title" "$TD/body" > "$TD/edit.json" && EOUT=$(_glab -X PUT "$GLAPI/merge_requests/${URL##*/}" --input "$TD/edit.json" 2>&1); then',
-  '      echo "deliver: description of $URL rewritten from the run record"',
-  `      if [ -n "\${WICKED_DELIVER_TEXT_OUT:-}" ]; then { printf '%s\\n\\n' "$TITLE"; cat "$TD/body"; } > "$WICKED_DELIVER_TEXT_OUT" 2>/dev/null || true; fi`,
-  '    else echo "$EOUT"; echo "deliver: could not rewrite the description of $URL — it keeps its earlier text, and the rules deferred to delivery are held for you"; fi',
+  '    elif _gljs edit "$TD/title" "$TD/body" > "$TD/edit.json" && _glab -X PUT "$GLAPI/merge_requests/${URL##*/}" --input "$TD/edit.json" >/dev/null 2>"$TD/glerr"; then echo "deliver: description of $URL rewritten from the run record"',
+  '    else cat "$TD/glerr" 2>/dev/null || true; echo "deliver: could not rewrite the description of $URL — it keeps its earlier text"; fi',
+  '  fi',
+  // The rules deferred to delivery are judged on the merge request's text AS GITLAB HOLDS IT, read back; unreadable,
+  // nothing is handed back and the engine holds those rules for a person.
+  '  if [ -n "${WICKED_DELIVER_TEXT_OUT:-}" ]; then',
+  '    if _glab "$GLAPI/merge_requests/${URL##*/}" 2>/dev/null | _gljs text > "$TD/prtext" 2>/dev/null && [ -s "$TD/prtext" ]; then cp "$TD/prtext" "$WICKED_DELIVER_TEXT_OUT" 2>/dev/null || true; else echo "deliver: could not read back the text of $URL — the steering rules deferred to delivery are held for you"; fi',
   '  fi',
 ];
 
@@ -1346,22 +1357,33 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // WHO PUSHES, said once. A keyring pin IS its account (the token was read for that login), so
     // there is nothing to compare. An exported GH_TOKEN is the one credential that can belong to
     // someone other than the configured identity: that mismatch is still refused.
-    'if [ "$GHPIN" = keyring ]; then L="$GH_ACCOUNT"; echo "deliver: pushing as $GH_ACCOUNT with its own gh token, pinned for this phase (gh\'s active account is not used)"',
-    'else',
-    // (crew#2011) On a declared GitHub host, gh's login for THAT host is the one the pull request opens as.
-    // (crew#2011 C2) On a GitLab host, glab's sign-in for it is the one the merge request opens as.
-    fHost !== '' ? '  L=$(gh api --hostname "$FHOST" user -q .login 2>/dev/null || true)' : glHost !== '' ? '  L=$(_glab user 2>/dev/null | _gljs login 2>/dev/null || true)' : '  L=$(_gh api user -q .login 2>/dev/null || true)',
-    '  if [ "$GHPIN" = exported ] && [ -n "${GH_ACCOUNT:-}" ]; then',
-    '    [ "$L" = "$GH_ACCOUNT" ] || { echo "deliver: identity mismatch — the push identity is $GH_ACCOUNT but the exported GH_TOKEN authenticates as ${L:-unreadable}; nothing was staged, committed or pushed. Export $GH_ACCOUNT\'s token as GH_TOKEN in the daemon environment (or unset GH_TOKEN so the phase reads $GH_ACCOUNT\'s own gh token), then approve to retry the deliver phase"; exit 1; }',
-    '    echo "deliver: pushing as $L (pinned by GH_TOKEN)"',
-    '  elif [ "$GHPIN" = exported ]; then echo "deliver: pushing as ${L:-an unknown login} (pinned by GH_TOKEN)"',
-    '  elif [ -n "$L" ]; then echo "deliver: pushing as $L (no push identity configured — not pinned)"',
-    '  else echo "deliver: pushing as an unknown login (gh not authenticated; no push identity configured — not pinned)"; fi',
-    'fi',
+    // (crew#2011 C2) On a GitLab host, glab's sign-in for it is the one the merge request opens as; gh and the GitHub push
+    // identity play no part.
+    ...(glHost !== ''
+      ? [
+          'L=$(_glab user 2>/dev/null | _gljs login 2>/dev/null || true)',
+          'echo "deliver: the merge request opens as ${L:-an unreadable login} (glab\'s sign-in for $GLHOST); the GitHub push identity does not apply to this origin"',
+        ]
+      : [
+      'if [ "$GHPIN" = keyring ]; then L="$GH_ACCOUNT"; echo "deliver: pushing as $GH_ACCOUNT with its own gh token, pinned for this phase (gh\'s active account is not used)"',
+      'else',
+      // (crew#2011) On a declared GitHub host, gh's login for THAT host is the one the pull request opens as.
+      fHost === '' ? '  L=$(_gh api user -q .login 2>/dev/null || true)' : '  L=$(gh api --hostname "$FHOST" user -q .login 2>/dev/null || true)',
+      '  if [ "$GHPIN" = exported ] && [ -n "${GH_ACCOUNT:-}" ]; then',
+      '    [ "$L" = "$GH_ACCOUNT" ] || { echo "deliver: identity mismatch — the push identity is $GH_ACCOUNT but the exported GH_TOKEN authenticates as ${L:-unreadable}; nothing was staged, committed or pushed. Export $GH_ACCOUNT\'s token as GH_TOKEN in the daemon environment (or unset GH_TOKEN so the phase reads $GH_ACCOUNT\'s own gh token), then approve to retry the deliver phase"; exit 1; }',
+      '    echo "deliver: pushing as $L (pinned by GH_TOKEN)"',
+      '  elif [ "$GHPIN" = exported ]; then echo "deliver: pushing as ${L:-an unknown login} (pinned by GH_TOKEN)"',
+      '  elif [ -n "$L" ]; then echo "deliver: pushing as $L (no push identity configured — not pinned)"',
+      '  else echo "deliver: pushing as an unknown login (gh not authenticated; no push identity configured — not pinned)"; fi',
+      'fi',
+        ]),
     // A pinned github.com delivery fetches from and pushes to GHGIT with the pinned token as git's
     // only credential, so git's configured helpers cannot hand it another account: the cross-check
     // below applies to every OTHER delivery, where git still picks its own credential.
-    'if [ -n "$GHGIT" ]; then echo "deliver: git fetches and pushes https://github.com/$GHREPO with the same token (git\'s configured credential helpers are not used)"',
+    // (crew#2011 C2) gh's login says nothing about a GitLab push: git pushes with its own credential for that host.
+    glHost !== ''
+      ? 'if [ -n "$GLHOST" ]; then echo "deliver: git pushes to $GLPROJ on $GLHOST with its own credential for that host (the GitHub identity cross-check does not apply)"'
+      : 'if [ -n "$GHGIT" ]; then echo "deliver: git fetches and pushes https://github.com/$GHREPO with the same token (git\'s configured credential helpers are not used)"',
     'else',
     // (crew#549 / F-RC1-010) THE CREDENTIAL CROSS-CHECK. `gh api user` says who gh is; it says
     // NOTHING about the credential `git push` will use. On the RC1 rig those two disagreed —
@@ -2491,6 +2513,22 @@ export function deliverGateInstructions(opts: DeliverScriptOptions): string {
           ? `Credential: the service principal (${ADO_SP_ENV.join(' / ')}) or ${ADO_PAT_ENV} from the daemon environment; the phase refuses before staging anything without one. `
           : '';
     return `${target} ${credSentence}${how}It refuses if origin no longer points at that repository.${commits}${noreply}`.replace(/\s+$/, '');
+  }
+  // (crew#2011 C2) GitLab: glab's sign-in for the host opens the merge request; gh and the GitHub push identity play no part.
+  const gl = unknownForgeHostOf(opts.originUrl, opts.forgeHosts === undefined ? [] : opts.forgeHosts) === null ? codeHalfOf(opts.originUrl, opts.forgeHosts ?? []) : null;
+  if (gl !== null && gl.adapter === 'gitlab') {
+    const project = gitlabProjectOn(opts.originUrl, gl.host);
+    const glTarget =
+      pr !== null && project !== null
+        ? `Pushes ${deliverRunBranch(opts.runId) ?? 'the run branch'} onto merge request !${pr.number} of ${project} on ${gl.host} (branch ${pr.headRef}); no new merge request.`
+        : target;
+    const how =
+      cred !== null && cred.status === 'configured'
+        ? `${cred.message} `
+        : cred === null
+          ? `Credential: glab's sign-in for ${gl.host} (glab auth login --hostname ${gl.host}); a GITLAB_TOKEN in the daemon environment is not used, and the phase refuses before staging anything without the sign-in. `
+          : '';
+    return `${glTarget} ${credSentence}${how}git pushes with its own credential for ${gl.host}. It refuses if origin no longer points at that project.${commits}${noreply}`.replace(/\s+$/, '');
   }
   // Pinned, git pushes with the same token; otherwise the phase asks git which credential IT would
   // use for the remote's host and refuses when the two logins disagree (F-RC1-010).

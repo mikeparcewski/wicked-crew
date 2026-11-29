@@ -235,12 +235,13 @@ export function deliverCredentialsFor(
 export function missingCredentialsIn(text: string): DeliverCredentials | null {
   const provider = credentialsMissingIn(text);
   if (provider === null) return null;
+  // The host comes from the same line that names the provider (the last such line), never from an earlier one.
   let host: string | null = null;
   for (const line of text.split('\n')) {
-    const m = /^deliver: CREDENTIALS-MISSING (github|azure_devops|gitlab)(?: ([a-z0-9.-]+))?;/.exec(line.trim());
+    const m = /^deliver: CREDENTIALS-MISSING (github|azure_devops|gitlab)\b(?: ([a-z0-9.-]+)(?=;|\s|$))?/.exec(line.trim());
     if (m !== null) host = m[1] === 'azure_devops' ? null : (m[2] ?? null);
   }
-  if (provider === 'gitlab') return gitlabCredentials(false, host ?? 'gitlab.com');
+  if (provider === 'gitlab') return gitlabCredentials(/glab is not installed/.test(text) ? 'absent' : false, host ?? 'gitlab.com');
   return host !== null ? githubEnterpriseCredentials({}, [], host) : missingCredentials(provider);
 }
 

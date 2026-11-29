@@ -9,15 +9,16 @@
 process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 
 import { execFile, execFileSync } from 'node:child_process';
+import { createServer, type Server } from 'node:http';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { deliverPrScript, deliverTargetView, resolvePullRequest, type DeliverScriptOptions, type GhExec, type PullRequestResolution } from '../src/core/deliver.js';
+import { deliverGateInstructions, deliverPrScript, deliverTargetView, resolvePullRequest, type DeliverScriptOptions, type GhExec, type PullRequestResolution } from '../src/core/deliver.js';
 import { credentialsMissingIn, deliverCredentialsProbe, missingCredentialsIn, type DeliverCredentials } from '../src/core/deliver-credentials.js';
 import { codeHalfOf, declarableKinds, forgeHostsFrom, type ForgeHost } from '../src/core/providers.js';
-import { quoteClosingReferences, CLOSING_REFERENCE_MARKER } from '../src/core/deliver-text.js';
+import { quoteClosingReferences, CLOSING_REFERENCE_MARKER, framedDeliverText } from '../src/core/deliver-text.js';
 import { prUrlFrom } from '../src/api/delivery-index.js';
 import { trustedOutcomeIn } from '../src/core/deliver-triage.js';
 
@@ -116,14 +117,14 @@ interface Run {
   gh: string[];
 }
 
-async function runDeliver(fx: Fx, script: DeliverScriptOptions, env: Record<string, string> = {}): Promise<Run> {
+async function runDeliver(fx: Fx, script: DeliverScriptOptions, env: Record<string, string> = {}, intent = 'feat: crew#2011 GitLab delivery'): Promise<Run> {
   const tag = Math.random().toString(16).slice(2);
   const glabRec = join(fx.root, `glab-${tag}`);
   const ghRec = join(fx.root, `gh-${tag}`);
   const res = await new Promise<{ status: number; out: string }>((resolve) => {
     execFile(
       'bash',
-      ['-lc', deliverPrScript('feat: crew#2011 GitLab delivery', { runId: RUN_ID, nonce: NONCE, originUrl: ORIGIN, ...script })],
+      ['-lc', deliverPrScript(intent, { runId: RUN_ID, nonce: NONCE, originUrl: ORIGIN, ...script })],
       {
         cwd: fx.workdir,
         encoding: 'utf8',
@@ -138,6 +139,25 @@ async function runDeliver(fx: Fx, script: DeliverScriptOptions, env: Record<stri
   });
   const lines = (f: string): string[] => (existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(Boolean) : []);
   return { status: res.status, output: res.out, outcome: trustedOutcomeIn(res.out, NONCE), glab: lines(glabRec), gh: lines(ghRec) };
+}
+
+/** A daemon that answers the script's `POST /api/v1/deliver/text` with `text` framed, so the run record is the MR text. */
+async function fakeDaemon(text: { title: string; body: string }): Promise<{ origin: string; close: () => Promise<void> }> {
+  const server: Server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      if (req.method === 'POST' && req.url === '/api/v1/deliver/text') {
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end(framedDeliverText(text));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const addr = server.address();
+  return { origin: `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`, close: () => new Promise<void>((r) => server.close(() => r())) };
 }
 
 const mrsOf = (fx: Fx): Mr[] => (JSON.parse(readFileSync(fx.state, 'utf8')) as { mrs: Mr[] }).mrs;
@@ -169,6 +189,26 @@ describe('crew#2011 C2 GitLab: provider table, setting, closing verbs, URLs (pur
     expect(s).toMatch(/merge request/);
     expect(s).toMatch(/glab/);
     expect(deliverTargetView(SELF_ORIGIN, DECLARED_SELF).sentence).toContain(`${PROJECT} on ${SELF}`);
+  });
+
+  it('the gate card speaks of glab and the project, never of gh or the GitHub push identity (new, declared, revision, no project)', () => {
+    const base = { runId: RUN_ID, nonce: NONCE };
+    const fresh = deliverGateInstructions({ ...base, originUrl: ORIGIN, deliverIdentity: 'octo-cat' });
+    expect(fresh).toContain(`${PROJECT} on gitlab.com`);
+    expect(fresh).toContain('glab auth login --hostname gitlab.com');
+    expect(fresh).toContain('It refuses if origin no longer points at that project.');
+    expect(fresh).not.toMatch(/\bgh\b|Push identity|GH_TOKEN/);
+    expect(deliverGateInstructions({ ...base, originUrl: SELF_ORIGIN, forgeHosts: DECLARED_SELF })).toContain(`glab auth login --hostname ${SELF}`);
+    const rev = deliverGateInstructions({ ...base, originUrl: ORIGIN, revisesPr: { number: 3, headRef: 'feat/x', url: MR_URL(3) } });
+    expect(rev).toContain(`onto merge request !3 of ${PROJECT} on gitlab.com (branch feat/x)`);
+    expect(deliverGateInstructions({ ...base, originUrl: 'git@gitlab.com:lonely.git' })).toMatch(/names no project there/);
+  });
+
+  it('a credentials-missing line is read with the host on that same line, and "not installed" is kept', () => {
+    const notInstalled = 'deliver: GitLab credentials not configured: glab is not installed, so no merge request can be opened on gitlab.com.\ndeliver: CREDENTIALS-MISSING gitlab gitlab.com; deliver: PUSH-REJECTED';
+    expect(missingCredentialsIn(notInstalled)!.message).toMatch(/glab is not installed/);
+    const mixed = `deliver: CREDENTIALS-MISSING gitlab ${SELF}; deliver: PUSH-REJECTED\ndeliver: CREDENTIALS-MISSING github; deliver: PUSH-REJECTED`;
+    expect(missingCredentialsIn(mixed)).toMatchObject({ provider: 'github', missing: ['gh auth login', 'GH_TOKEN'] });
   });
 
   it('a merge request URL is a delivered URL', () => {
@@ -293,6 +333,59 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
     expect(r.gh).toEqual([]);
   });
 
+  it('quick actions quoted in the text never act on the merge request: not on create, not in a revision\'s note', async () => {
+    const intent = 'feat: crew#2011 GitLab delivery\n\n/close\n/merge\n  /target_branch release';
+    const fx = fixture();
+    const r = await runDeliver(fx, {}, {}, intent);
+    expect(r.outcome, r.output).toBe('pr');
+    const [mr] = mrsOf(fx);
+    expect(mr).toMatchObject({ state: 'opened', target_branch: 'main' });
+    expect(mr!.description).toContain('\u200b/close');
+    expect(mr!.description).not.toMatch(/^[ \t]*\/(close|merge|target_branch)/m);
+    // A revision notes the run record on the merge request: the note is neutralised the same way.
+    const fx2 = fixture(ORIGIN, [{ iid: 1, state: 'opened', source_branch: 'feat/x', target_branch: 'main', title: 't', description: 'd', source_project_id: 42, target_project_id: 42 }]);
+    git(fx2.bare, 'branch', 'feat/x', 'main');
+    const rev = await runDeliver(fx2, { revisesPr: { number: 1, headRef: 'feat/x', url: MR_URL(1) } }, {}, intent);
+    expect(rev.outcome, rev.output).toBe('pr');
+    expect(mrsOf(fx2)[0]).toMatchObject({ state: 'opened', target_branch: 'main' });
+    expect(notesOf(fx2)[0]!.body).toContain('\u200b/close');
+  });
+
+  it('a FORK\'s open merge request on the same branch names is never adopted: this project\'s own is opened', async () => {
+    const fx = fixture(ORIGIN, [{ iid: 1, state: 'opened', source_branch: `wicked/${RUN_ID}`, target_branch: 'main', title: 'fork', description: 'fork', source_project_id: 99, target_project_id: 42 }]);
+    const r = await runDeliver(fx, {});
+    expect(r.outcome, r.output).toBe('pr');
+    expect(creates(r)).toHaveLength(1);
+    expect(lastLine(r)).toBe(MR_URL(2));
+    expect(mrsOf(fx)[0]).toMatchObject({ title: 'fork', state: 'opened' });
+  });
+
+  it('the text handed to the rules deferred to delivery is the merge request\'s as GitLab holds it, read back', async () => {
+    const fx = fixture();
+    const out = join(fx.root, 'text-out');
+    const r = await runDeliver(fx, {}, { WICKED_DELIVER_TEXT_OUT: out });
+    expect(r.outcome, r.output).toBe('pr');
+    const [mr] = mrsOf(fx);
+    expect(readFileSync(out, 'utf8')).toBe(`${mr!.title}\n\n${mr!.description}\n`);
+  });
+
+  it('an adopted merge request\'s description is rewritten from this attempt\'s run record, and read back for the rules', async () => {
+    const fx = fixture();
+    expect((await runDeliver(fx, {})).outcome).toBe('pr');
+    writeFileSync(join(fx.workdir, 'src', 'more.ts'), 'export const more = 1;\n');
+    const daemon = await fakeDaemon({ title: 'feat: from the run record', body: '## Intent\n\nfrom the run record\n/close\n' });
+    const out = join(fx.root, 'text-out');
+    const retry = await runDeliver(fx, { apiOrigin: daemon.origin }, { WICKED_DELIVER_TEXT_OUT: out }).finally(() => daemon.close());
+    expect(retry.outcome, retry.output).toBe('pr');
+    expect(creates(retry)).toEqual([]);
+    expect(retry.glab.some((c) => c.includes('-X PUT') && c.includes('merge_requests/1'))).toBe(true);
+    const [mr] = mrsOf(fx);
+    expect(mr).toMatchObject({ state: 'opened', title: 'feat: from the run record' });
+    expect(mr!.description).toContain('from the run record');
+    expect(mr!.description).toContain('\u200b/close');
+    expect(readFileSync(out, 'utf8')).toBe(`${mr!.title}\n\n${mr!.description}\n`);
+  });
+
   it('a declared self-managed host delivers through glab\'s sign-in for that host', async () => {
     const fx = fixture(SELF_ORIGIN);
     const r = await runDeliver(fx, { originUrl: SELF_ORIGIN, forgeHosts: DECLARED_SELF }, { GL_STUB_HOST: SELF });
@@ -304,7 +397,7 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
 
 describe('crew#2011 C2 the revision read through glab', () => {
   const gh: GhExec = async () => ({ stdout: '', stderr: 'gh: not expected', code: 2 });
-  const glabAnswering = (mr: Partial<Mr> & { web_url?: string }): { calls: string[][]; exec: (args: string[]) => Promise<{ stdout: string; stderr: string; code: number }> } => {
+  const glabAnswering = (mr: { [K in keyof Mr]?: Mr[K] | null } & { web_url?: string }): { calls: string[][]; exec: (args: string[]) => Promise<{ stdout: string; stderr: string; code: number }> } => {
     const calls: string[][] = [];
     return {
       calls,
@@ -329,5 +422,12 @@ describe('crew#2011 C2 the revision read through glab', () => {
     expect(await resolveWith(fx.workdir, 1, gh, undefined, [], glabAnswering({ state: 'closed' }).exec)).toMatchObject({ ok: false });
     const fork = await resolveWith(fx.workdir, 1, gh, undefined, [], glabAnswering({ source_project_id: 99 }).exec);
     expect(fork.ok ? '' : fork.error).toMatch(/fork/);
+  });
+
+  it('an answer that is not merge request !n of this project on this host (moved, renamed, ids missing) is refused, not handed to the script', async () => {
+    const fx = fixture();
+    expect(await resolveWith(fx.workdir, 1, gh, undefined, [], glabAnswering({ web_url: 'https://gitlab.com/grp/moved/proj/-/merge_requests/1' }).exec)).toMatchObject({ ok: false });
+    expect(await resolveWith(fx.workdir, 1, gh, undefined, [], glabAnswering({ web_url: MR_URL(2) }).exec)).toMatchObject({ ok: false });
+    expect(await resolveWith(fx.workdir, 1, gh, undefined, [], glabAnswering({ source_project_id: null, target_project_id: null }).exec)).toMatchObject({ ok: false });
   });
 });

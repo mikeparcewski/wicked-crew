@@ -64,6 +64,15 @@ for (const [k, v] of new URLSearchParams(query ?? '')) fields[k] = v;
 const file = process.env.GL_STUB_STATE;
 const st = JSON.parse(readFileSync(file, 'utf8'));
 const save = () => writeFileSync(file, JSON.stringify(st));
+// GitLab runs a line that starts with `/close`, `/merge` or `/target_branch <b>` in a description or note as a quick
+// action. The stub does too, so a delivery that lets one through shows up as a changed merge request.
+const quickActions = (mr, text) => {
+  for (const m of String(text ?? '').matchAll(/^[ \t]*\/(close|merge|target_branch)(?:[ \t]+(\S+))?/gm)) {
+    if (m[1] === 'close') mr.state = 'closed';
+    else if (m[1] === 'merge') mr.state = 'merged';
+    else if (m[2]) mr.target_branch = m[2];
+  }
+};
 const web = (mr) => `https://${host}/${st.project}/-/merge_requests/${mr.iid}`;
 const view = (mr) => ({
   id: 1000 + mr.iid,
@@ -92,10 +101,12 @@ if (rest === 'merge_requests' && method === 'GET') {
   out(st.mrs.filter((mr) => (!fields.state || fields.state === 'all' || mr.state === fields.state) && (!fields.source_branch || mr.source_branch === fields.source_branch) && (!fields.target_branch || mr.target_branch === fields.target_branch)).map(view));
 } else if (rest === 'merge_requests' && method === 'POST') {
   for (const k of ['source_branch', 'target_branch', 'title']) if (!fields[k]) fail(400, `${k} is missing`);
-  const open = st.mrs.find((mr) => mr.state === 'opened' && mr.source_branch === fields.source_branch && mr.target_branch === fields.target_branch);
+  // GitLab's conflict check is per source PROJECT: a fork's open merge request on the same branch names is no conflict.
+  const open = st.mrs.find((mr) => mr.state === 'opened' && mr.source_project_id === 42 && mr.source_branch === fields.source_branch && mr.target_branch === fields.target_branch);
   if (open) fail(409, [`Another open merge request already exists for this source branch: !${open.iid}`]);
   const mr = { iid: st.mrs.length + 1, state: 'opened', source_branch: fields.source_branch, target_branch: fields.target_branch, title: fields.title, description: fields.description ?? '', remove_source_branch: fields.remove_source_branch, source_project_id: 42, target_project_id: 42 };
   st.mrs.push(mr);
+  quickActions(mr, mr.description);
   save();
   if (process.env.GL_STUB_CREATE_TIMEOUT) {
     process.stderr.write('glab: Post "https://' + host + '/api/v4/' + path + '": context deadline exceeded\n');
@@ -108,11 +119,14 @@ if (rest === 'merge_requests' && method === 'GET') {
   if (method === 'PUT') {
     if (fields.description !== undefined) mr.description = fields.description;
     if (fields.title !== undefined) mr.title = fields.title;
+    quickActions(mr, fields.description);
     save();
   }
   out(view(mr));
 } else if ((m = /^merge_requests\/(\d+)\/notes$/.exec(rest)) !== null && method === 'POST') {
   st.notes.push({ iid: Number(m[1]), body: fields.body });
+  const mr = st.mrs.find((x) => x.iid === Number(m[1]));
+  if (mr) quickActions(mr, fields.body);
   save();
   out({ id: 1, body: fields.body });
 } else fail(404, '404 Not found');

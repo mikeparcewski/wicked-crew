@@ -100,13 +100,16 @@ export function gitlabCredentials(signedIn: boolean | 'absent' | null, host: str
 
 /** GitLab's merge request in gh's `pr view --json headRefName,state,isCrossRepository,url` shape, so the one parse in
  *  `resolvePullRequest` serves it: opened → OPEN, merged → MERGED, closed (and locked) → CLOSED; a source project other
- *  than the target is a fork. */
-function ghShapeOfMergeRequest(stdout: string): string | null {
+ *  than the target is a fork. The answer must be merge request `n` of `project` on `host` (its web URL, as the deliver
+ *  script checks it), with numeric project ids: anything else is no answer. */
+function ghShapeOfMergeRequest(stdout: string, host: string, project: string, n: number): string | null {
   try {
     const mr = JSON.parse(stdout) as Record<string, unknown>;
     const state = mr['state'] === 'opened' ? 'OPEN' : mr['state'] === 'merged' ? 'MERGED' : typeof mr['state'] === 'string' ? 'CLOSED' : null;
-    if (state === null) return null;
-    return JSON.stringify({ headRefName: mr['source_branch'], state, isCrossRepository: mr['source_project_id'] !== mr['target_project_id'], url: mr['web_url'] });
+    if (state === null || typeof mr['source_project_id'] !== 'number' || typeof mr['target_project_id'] !== 'number') return null;
+    const url = mr['web_url'];
+    if (typeof url !== 'string' || url.toLowerCase() !== `https://${host}/${project}/-/merge_requests/${n}`.toLowerCase()) return null;
+    return JSON.stringify({ headRefName: mr['source_branch'], state, isCrossRepository: mr['source_project_id'] !== mr['target_project_id'], url });
   } catch {
     return null;
   }
@@ -125,8 +128,8 @@ const GITLAB: CodeAdapter = {
     if (project === null) return { stdout: '', stderr: `the origin names no project on ${half.host}`, code: 1 };
     const out = await execs.glab(['api', '--hostname', half.host, `projects/${encodeURIComponent(project)}/merge_requests/${n}`], { cwd: repoRoot, timeoutMs: 10_000 });
     if (out.code !== 0) return out;
-    const shaped = ghShapeOfMergeRequest(out.stdout);
-    return shaped === null ? { stdout: '', stderr: 'its answer was not a merge request', code: 1 } : { stdout: shaped, stderr: '', code: 0 };
+    const shaped = ghShapeOfMergeRequest(out.stdout, half.host, project, n);
+    return shaped === null ? { stdout: '', stderr: `its answer was not merge request !${n} of ${project} on ${half.host}`, code: 1 } : { stdout: shaped, stderr: '', code: 0 };
   },
 };
 
