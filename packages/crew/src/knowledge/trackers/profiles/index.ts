@@ -35,19 +35,41 @@ export function checkProfiles(list: readonly PmProfile[]): void {
       if (tools.has(b.tool)) throw new Error(`PM profiles: ${p.system} binds ${b.tool} twice`);
       tools.add(b.tool);
     }
+    // Every verb crew uses names a tool; only the transitions list may be an `op`.
+    for (const verb of ['read', 'search', 'account', 'comment', 'transition'] as const) {
+      const use = p.tools?.[verb];
+      if (use === undefined || typeof use.tool !== 'string' || use.tool === '') throw new Error(`PM profiles: ${p.system} names no ${verb} tool`);
+      if ('via' in use) throw new Error(`PM profiles: ${p.system}'s ${verb} tool is always called by name`);
+    }
+    const list = p.tools.transitions;
+    if (list !== undefined && (typeof list.tool !== 'string' || list.tool === '')) throw new Error(`PM profiles: ${p.system} names no transitions tool`);
+    if ((list !== undefined) !== (p.actions?.transitionsArgs !== undefined)) throw new Error(`PM profiles: ${p.system} lists transitions with no arguments for them, or has arguments with no list`);
+    // Crew's own reads go through a binding (the agent's rules): a read or search verb names a bound tool.
+    for (const verb of ['read', 'search'] as const) {
+      if (!tools.has(p.tools[verb].tool)) throw new Error(`PM profiles: ${p.system}'s ${verb} tool ${p.tools[verb].tool} has no binding`);
+    }
+    // A write is a person's governed act, never an agent's, and never a read's: no binding, read verb or transitions
+    // list names a write verb's tool.
+    const writes = new Set([p.tools.comment.tool, p.tools.transition.tool]);
+    for (const w of writes) if (tools.has(w)) throw new Error(`PM profiles: ${p.system}'s write tool ${w} is bound for agents`);
+    for (const [verb, use] of [['read', p.tools.read], ['search', p.tools.search], ['account', p.tools.account], ['transitions', list]] as const) {
+      if (use !== undefined && writes.has(use.tool)) throw new Error(`PM profiles: ${p.system}'s ${verb} tool ${use.tool} is a write tool`);
+    }
+    // The picker reads: named tools, each once, none of them a write verb's.
+    const picks = p.picker?.tools;
+    if (!Array.isArray(picks) || picks.length === 0 || picks.some((t) => typeof t !== 'string' || t === '') || new Set(picks).size !== picks.length) throw new Error(`PM profiles: ${p.system}'s picker tools are not a list of distinct tool names`);
+    for (const w of writes) if (picks.includes(w)) throw new Error(`PM profiles: ${p.system}'s picker may call its write tool ${w}`);
   }
 }
 
-/** A profile frozen all the way down: the profile, its tenant and origins, its bindings list and each binding. */
-function frozen(p: PmProfile): PmProfile {
-  if (p.tenant.proof === 'arg') Object.freeze(p.tenant.vendorOrigins);
-  Object.freeze(p.tenant);
-  for (const b of p.bindings) Object.freeze(b);
-  Object.freeze(p.bindings);
-  return Object.freeze(p);
+/** A value frozen all the way down (a profile is plain data and functions; a RegExp is left as it is). */
+function deepFrozen<T>(v: T): T {
+  if (typeof v !== 'object' || v === null || v instanceof RegExp || Object.isFrozen(v)) return v;
+  for (const x of Object.values(v as Record<string, unknown>)) deepFrozen(x);
+  return Object.freeze(v);
 }
 
 const LIST: readonly PmProfile[] = [githubProfile, jiraProfile];
 checkProfiles(LIST);
 
-export const PROFILES: readonly PmProfile[] = Object.freeze(LIST.map(frozen));
+export const PROFILES: readonly PmProfile[] = Object.freeze(LIST.map(deepFrozen));
