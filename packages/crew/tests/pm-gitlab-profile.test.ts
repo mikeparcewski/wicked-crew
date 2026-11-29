@@ -8,8 +8,8 @@
 // (group path, account, ids, cursors, text): get_work_item.json, list_work_items.json, get_user.json, get_project.json
 // and list_projects.json under tests/fixtures/pm/gitlab/ (each tool result as crew received it), access_denied.json
 // (list_work_items refused for a token without Namespace: Read) and tools-list-subset.json (the server's input schemas
-// for the tools this profile names). The capture's LABELS widget came back empty (crew#2052: unknown, never []), so the
-// one label node below is added by hand.
+// for the tools this profile names). The capture's LABELS widget came back empty (crew#2052: [] with a note that it may be
+// hidden), so the one label node below is added by hand.
 
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -184,15 +184,16 @@ describe('crew#2011 G1: list_work_items lists one linked project', () => {
   });
 });
 
-describe('crew#2052: labels GitLab did not return are unknown, never an empty list', () => {
+describe('crew#2052: labels GitLab may have hidden are never read as certain', () => {
   // GitLab's MCP server answered the captured item's LABELS widget with `nodes: []` although the issue has a label, with
-  // no refusal; a token's grants can hide labels and the answer cannot tell that from "none". So no label read is null.
-  it('an empty LABELS widget (captured get_work_item) reads labels unknown, and the item says why', () => {
+  // no refusal; a token's grants can hide labels and the answer cannot tell that from "none". The empty list stays what
+  // an unlabelled item reads, and the item says it may be hidden.
+  it('an empty LABELS widget (captured get_work_item) reads [] with a note that it may be hidden', () => {
     const p = prep(get, { project_id: SUB.key, work_item_iid: 1 });
     const ok = get.project(CAPTURED, p, PROVEN) as { ok: true; items: Array<{ value: Record<string, unknown> }> };
     const value = ok.items[0]!.value;
-    expect(value['labels']).toBeNull();
-    expect(value['labelsUnknown']).toMatch(/cannot tell/);
+    expect(value['labels']).toEqual([]);
+    expect(value['labelsNote']).toMatch(/cannot tell no labels from hidden ones/);
     // The rest of the item is read as before.
     expect(value).toMatchObject({ author: 'gl-user-a', assignees: ['gl-user-a'], state: 'open' });
   });
@@ -202,7 +203,7 @@ describe('crew#2052: labels GitLab did not return are unknown, never an empty li
     const widgets = (CAPTURED_ITEM['widgets'] as Array<Record<string, unknown>>).map((w) => (w['type'] === 'LABELS' ? { ...w, labels: { nodes: [{ id: 'gid://gitlab/ProjectLabel/1', title: 'sample' }] } } : w));
     const value = (get.project(text(item({ widgets })), p, PROVEN) as { items: Array<{ value: Record<string, unknown> }> }).items[0]!.value;
     expect(value['labels']).toEqual(['sample']);
-    expect(value).not.toHaveProperty('labelsUnknown');
+    expect(value).not.toHaveProperty('labelsNote');
   });
 
   it('a list_work_items row (captured: no widgets at all) reads labels and assignees unknown, not empty', () => {
@@ -211,7 +212,7 @@ describe('crew#2052: labels GitLab did not return are unknown, never an empty li
     const value = r.items[0]!.value;
     expect(value['labels']).toBeNull();
     expect(value['assignees']).toBeNull();
-    expect(value).not.toHaveProperty('labelsUnknown');
+    expect(value).not.toHaveProperty('labelsNote');
   });
 });
 

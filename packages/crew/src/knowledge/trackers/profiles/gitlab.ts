@@ -95,16 +95,17 @@ const widget = (i: Record<string, unknown>, type: string): Record<string, unknow
 
 /**
  * (crew#2052) GitLab's MCP server answers the LABELS widget with `nodes: []` for an item that has labels when the token's
- * grants hide them, with no refusal and no documented grant that un-hides them (captured 2026-11-29; `search_labels`
- * answers `[]` too). An empty answer cannot be told from "no labels", so it reads `null` (unknown) with this note, never
- * `[]`. A list_work_items row has no widgets at all: its labels and assignees are `null` (not read), with no note.
+ * grants hide them, with no refusal and no documented grant that shows them (captured 2026-11-29; `search_labels`
+ * answers `[]` too). An empty answer cannot be told from "no labels", so it stays `[]` (what an unlabelled item is) and
+ * the item carries this note, so the empty list is never read as certain. A list_work_items row has no widgets at all:
+ * its labels and assignees are `null` (not read), with no note.
  */
-export const GITLAB_LABELS_UNKNOWN = "GitLab's MCP server answered no labels for this item. It answers none to a token it hides labels from, so crew cannot tell no labels from hidden ones: see the item in GitLab.";
+export const GITLAB_LABELS_NOTE = "GitLab's MCP server answered no labels for this item. It also answers none to a token it hides labels from, so crew cannot tell no labels from hidden ones: see the item in GitLab.";
 
 function gitlabItemValue(i: Record<string, unknown>, iid: number): Record<string, unknown> {
   const labelsWidget = widgetOrNull(i, 'LABELS');
   const titles = nodes(labelsWidget?.['labels']).map((l) => (isObj(l) ? str(l['title']) : null)).filter((l): l is string => l !== null).slice(0, 20);
-  const labels = titles.length > 0 ? titles : null;
+  const labels = labelsWidget === null ? null : titles;
   const assigneesWidget = widgetOrNull(i, 'ASSIGNEES');
   const state = str(i['state']);
   return {
@@ -114,7 +115,7 @@ function gitlabItemValue(i: Record<string, unknown>, iid: number): Record<string
     type: isObj(i['workItemType']) ? str(i['workItemType']['name']) : null,
     author: username(i['author']),
     labels,
-    ...(labels === null && labelsWidget !== null ? { labelsUnknown: GITLAB_LABELS_UNKNOWN } : {}),
+    ...(labels !== null && labels.length === 0 ? { labelsNote: GITLAB_LABELS_NOTE } : {}),
     assignees: assigneesWidget === null ? null : nodes(assigneesWidget['assignees']).map(username).filter((x): x is string => x !== null).slice(0, 20),
     created: str(i['createdAt']),
     updated: str(i['updatedAt']),
