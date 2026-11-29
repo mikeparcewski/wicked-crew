@@ -427,3 +427,117 @@ describe('crew#2011 C1 forgeHosts setting: PUT/GET /settings and the settings.js
     });
   });
 });
+
+// crew#2032: when the daemon cannot establish its declared forge hosts (settings.json unreadable or unparseable, or a
+// forgeHosts value the validator refuses), a delivery whose origin is on a host the built-in table does not name
+// REFUSES ("settings unreadable, declared hosts unknown") instead of composing as if nothing were declared. Fail
+// closed, no fallback. A built-in host and a local path are unaffected, byte for byte.
+const UNKNOWN = null as unknown as ForgeHost[];
+const UNREADABLE = /settings unreadable, declared hosts unknown/;
+
+describe('crew#2032 declared forge hosts unknown: a delivery to a host that is not built in refuses', () => {
+  it('the deliver script refuses before anything is staged, and no gh call opens a pull request', async () => {
+    const fx = fixture();
+    stubGh(fx);
+    const r = await runDeliver(fx, { forgeHosts: UNKNOWN });
+    expect(r.status, r.output).not.toBe(0);
+    expect(r.outcome, r.output).not.toBe('pr');
+    expect(r.outcome, r.output).not.toBe('pushed');
+    expect(r.output).toMatch(UNREADABLE);
+    expect(r.output).toContain(GHES);
+    expect(r.ghCalls).toEqual([]);
+    expectNothingStaged(fx);
+  });
+
+  it('a revision on that host refuses the same way, before its pull request is read or pushed onto', async () => {
+    const fx = fixture();
+    stubGh(fx);
+    git(fx.bare, 'branch', 'feat/x', 'main');
+    const r = await runDeliver(fx, { forgeHosts: UNKNOWN, revisesPr: { number: 4, headRef: 'feat/x', url: `https://${GHES}/o/r/pull/4` } });
+    expect(r.status, r.output).not.toBe(0);
+    expect(r.output).toMatch(UNREADABLE);
+    expect(r.ghCalls).toEqual([]);
+    expect(git(fx.bare, 'rev-parse', 'feat/x')).toBe(git(fx.bare, 'rev-parse', 'main'));
+  });
+
+  it('a built-in host, an Azure DevOps origin and a local path compose byte for byte as with nothing declared', () => {
+    for (const originUrl of ['https://github.com/o/r.git', 'git@github.com:o/r.git', 'https://dev.azure.com/org/proj/_git/repo', '/srv/git/r.git']) {
+      const opts = { runId: RUN_ID, nonce: NONCE, originUrl };
+      expect(deliverPrScript('feat: x', { ...opts, forgeHosts: UNKNOWN }), originUrl).toBe(deliverPrScript('feat: x', opts));
+      expect(deliverTargetView(originUrl, UNKNOWN), originUrl).toEqual(deliverTargetView(originUrl, []));
+    }
+  });
+
+  it('the card says so up front, naming the host', () => {
+    const s = deliverTargetView(ORIGIN, UNKNOWN).sentence;
+    expect(s).toMatch(UNREADABLE);
+    expect(s).toContain(GHES);
+    expect(s).not.toMatch(/opens a pull request/);
+  });
+
+  it('the revision read refuses without asking gh', async () => {
+    const fx = fixture();
+    const calls: string[][] = [];
+    const exec: GhExec = async (args) => {
+      calls.push(args);
+      return { stdout: '{}', stderr: '', code: 0 };
+    };
+    const r = await resolvePullRequest(fx.workdir, 9, exec, undefined, UNKNOWN);
+    expect(r.ok).toBe(false);
+    expect(r.ok ? '' : r.error).toMatch(UNREADABLE);
+    expect(calls).toEqual([]);
+  });
+
+  it('GET /repos/:id/deliver-target: a settings read that fails leaves the hosts unknown, never "none declared"', async () => {
+    const fx = fixture();
+    const adapter = {
+      listRepos: async () => [{ id: 'r', name: 'r', root_path: fx.workdir }],
+      getSettings: async () => {
+        throw new Error('settings.json: Unexpected token');
+      },
+      declaredForgeHosts: async () => null,
+    } as unknown as CoreAdapter;
+    const app = Fastify({ logger: false });
+    try {
+      registerRoutes(app, adapter, new GateCache(), new ElicitationCache());
+      const res = await app.inject({ method: 'GET', url: '/api/v1/repos/r/deliver-target' });
+      expect(res.statusCode, res.body).toBe(200);
+      expect(res.json().sentence).toMatch(UNREADABLE);
+    } finally {
+      await app.close();
+    }
+  });
+
+  describe('CoreAdapter.declaredForgeHosts', () => {
+    const saved = process.env['WICKED_CREW_SYSTEM_SETTINGS'];
+    let home: string;
+    beforeEach(() => {
+      home = mkdtempSync(join(tmpdir(), 'crew-2032-settings-'));
+      roots.push(home);
+      process.env['WICKED_CREW_SYSTEM_SETTINGS'] = join(home, 'settings.json');
+    });
+    afterEach(() => {
+      if (saved === undefined) delete process.env['WICKED_CREW_SYSTEM_SETTINGS'];
+      else process.env['WICKED_CREW_SYSTEM_SETTINGS'] = saved;
+    });
+    const declared = async (body: string | null): Promise<ForgeHost[] | null> => {
+      if (body !== null) writeFileSync(settingsFilePath(), body);
+      const adapter = Object.create(CoreAdapter.prototype) as { declaredForgeHosts(): Promise<ForgeHost[] | null> };
+      return adapter.declaredForgeHosts();
+    };
+
+    it('a readable file answers its list; no file at all is a known "none declared"', async () => {
+      expect(await declared(JSON.stringify({ forgeHosts: [{ host: GHES, kind: 'github' }] }))).toEqual(DECLARED);
+      expect(await declared(JSON.stringify({ graphNodeLimit: 150 }))).toEqual([]);
+    });
+
+    it('no settings file: none declared', async () => {
+      expect(await declared(null)).toEqual([]);
+    });
+
+    it('a file that does not parse, or a forgeHosts value the validator refuses: unknown (null), never []', async () => {
+      expect(await declared('{"forgeHosts": [')).toBeNull();
+      expect(await declared(JSON.stringify({ forgeHosts: [{ host: 'github.com', kind: 'github' }] }))).toBeNull();
+    });
+  });
+});
