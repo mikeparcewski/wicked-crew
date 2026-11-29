@@ -846,7 +846,7 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== 
 const RATE_LIMIT = /quota|rate[ _-]?limit|usage[ _-]?limit|429|too many requests/i;
 /** Frames folded between yields to the event loop. */
 const FOLD_YIELD_EVERY = 2_000;
-/** One run's event-log read inside the week fold; a read past it is skipped (`truncated`). */
+/** One run's event-log read inside the week fold; a read past it fails the fold (crew#2036). */
 const RUN_READ_TIMEOUT_MS = 10_000;
 /** The whole week fold; past it the in-flight fold is dropped (never cached) and retried later. */
 export const WEEK_FOLD_MAX_MS = 90_000;
@@ -1050,20 +1050,18 @@ export async function readWeek(
     .sort((a, b) => (num(b.session.created_at) ?? -Infinity) - (num(a.session.created_at) ?? -Infinity) || a.session.id.localeCompare(b.session.id));
   const read = candidates.slice(0, SYSTEM_STATS_RUN_CAP);
   const runs: Array<{ view: SessionView; events: readonly RecordedEvent[] }> = [];
-  let skipped = 0;
+  const bound = opts.runReadTimeoutMs ?? RUN_READ_TIMEOUT_MS;
   for (const view of read) {
-    const got = await settleWithin(() => readEvents(view.session.id), opts.runReadTimeoutMs ?? RUN_READ_TIMEOUT_MS);
-    // crew#2024: a log the engine cannot vouch for fails the fold whole (the snapshot says "the 7-day fold failed", the
-    // cache keeps nothing): left out, its run would read as "no floor ran" / "no QE gate" in the governance cards.
+    const got = await settleWithin(() => readEvents(view.session.id), bound);
+    // crew#2024, crew#2036: a log the engine cannot vouch for, or one whose read does not answer within its bound, fails
+    // the fold whole (the snapshot says "the 7-day fold failed"; the cache keeps nothing). Left out, its run would read as
+    // "no floor ran" / "no QE gate" in the governance cards, and a hung read still never wedges the fold.
     if (got.kind === 'error') throw new RunHistoryUnreadable(view.session.id, got.full);
-    if (got.kind !== 'ok') {
-      skipped += 1; // a hung read never wedges the fold: the run is left out, and said so
-      continue;
-    }
+    if (got.kind === 'timeout') throw new RunHistoryUnreadable(view.session.id, `its read did not answer within ${bound / 1000} s`);
     if (got.value === null) return null;
     runs.push({ view, events: got.value });
   }
-  return foldWeek(runs, { days: opts.days, now: opts.now, truncated: candidates.length > read.length || skipped > 0 });
+  return foldWeek(runs, { days: opts.days, now: opts.now, truncated: candidates.length > read.length });
 }
 
 /** A short-TTL, in-flight-deduplicated holder for the week fold: the snapshot never waits past its
