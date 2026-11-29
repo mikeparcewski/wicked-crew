@@ -28,6 +28,10 @@ import { projectGraphDb, projectGraphManifest } from '../src/projects/graph-path
 import type { CoreAdapter } from '../src/core/adapter.js';
 import type { ProjectMember, RepoEntry } from '../src/core/types.js';
 import { removeScratch } from './setup/scratch.js';
+import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
+
+/** The harness-armed state home, restored after each test that moves it (never left unset, crew#986). */
+const armedStateHome = crewStateHome();
 
 const PROJECT_ID = 'proj_bind';
 
@@ -87,16 +91,16 @@ function buildGraph(labels: string[]): void {
   );
 }
 
-let graphRoot: string;
+let stateDir: string;
 
 beforeEach(() => {
-  graphRoot = mkdtempSync(join(tmpdir(), 'crew-bind-'));
-  process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'] = graphRoot;
+  stateDir = mkdtempSync(join(tmpdir(), 'crew-bind-'));
+  setCrewStateHome(stateDir); // the graphs follow the state home (crew#2013)
 });
 
 afterEach(() => {
-  delete process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'];
-  removeScratch(graphRoot);
+  setCrewStateHome(armedStateHome);
+  removeScratch(stateDir);
 });
 
 describe('resolveProjectGraphBinding — what a run launched into a project gets to see', () => {
@@ -237,7 +241,7 @@ describe('resolveProjectGraphBinding — what a run launched into a project gets
   it('tells a CHAT that it still reads the repositories directly, in customer copy, with the UI action to build the graph', async () => {
     const adapter = adapterFor([repoMember('engine-repo')], [repo('engine-repo')]);
 
-    const decision = await resolveProjectGraphBinding(adapter, PROJECT_ID, undefined, process.env, { subject: 'chat' });
+    const decision = await resolveProjectGraphBinding(adapter, PROJECT_ID, undefined, { subject: 'chat' });
 
     expect(decision.binding).toBeNull();
     expect(decision.reason).toBe(

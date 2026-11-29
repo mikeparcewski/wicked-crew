@@ -150,10 +150,11 @@ export function countsAsChange(path: string, root: string, outside: string | nul
   return true;
 }
 
-/** The directories a checkout's changes never count under, canonical (codex r2: `/tmp` vs `/private/tmp`, and the graph
- *  roots an operator variable can point inside a checkout). */
+/** The directories a checkout's changes never count under, canonical (codex r2: `/tmp` vs `/private/tmp`, and the
+ *  engine's repo-graph root, which an operator variable can point inside a checkout; the project graphs live under the
+ *  state home since crew#2013). */
 export function outsideDirs(stateHome: string | null, env: NodeJS.ProcessEnv = process.env): string[] {
-  const raw = [stateHome, env['WICKED_ESTATE_REPO_GRAPH_ROOT'], env['WICKED_CREW_PROJECT_GRAPH_ROOT']].filter((d): d is string => typeof d === 'string' && d !== '');
+  const raw = [stateHome, env['WICKED_ESTATE_REPO_GRAPH_ROOT']].filter((d): d is string => typeof d === 'string' && d !== '');
   const out = new Set<string>();
   for (const d of raw) {
     const abs = resolve(d);

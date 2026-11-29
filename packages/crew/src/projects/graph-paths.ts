@@ -39,10 +39,9 @@
  * resolved state home IS `~/.wicked-crew`, so the default daemon's paths are byte-identical to
  * what they were before the fix.
  *
- * Overridable with `WICKED_CREW_PROJECT_GRAPH_ROOT` — the same escape hatch
- * `WICKED_CREW_PROJECT_SETTINGS` gives the settings store, and what lets the tests and the proof
- * scripts run without touching a developer's real home. The env override outranks the configured
- * state home: it is the more specific instruction ("graphs go THERE") and the one CI already uses.
+ * No env override: crew#2013 retired `WICKED_CREW_PROJECT_GRAPH_ROOT`, a second path for the same
+ * concern. Tests and proof scripts isolate the graphs the way a daemon does, by moving the state
+ * home (`--db`, or `setCrewStateHome` in a test).
  */
 
 import { createHash } from 'node:crypto';
@@ -128,24 +127,22 @@ export function assertProjectIdIsPathSafe(projectId: string): void {
   }
 }
 
-/** The root every project graph directory hangs off. Precedence: explicit env override, then the
- *  daemon's state home (the `--db` parent when configured — crew#330 — and the `~/.wicked-crew`
- *  default otherwise, which is also what the configured state home resolves to without `--db`). */
-export function projectGraphRoot(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env['WICKED_CREW_PROJECT_GRAPH_ROOT'];
-  if (override !== undefined) return override;
+/** The root every project graph directory hangs off: the daemon's state home (the `--db` parent
+ *  when configured — crew#330 — and the `~/.wicked-crew` default otherwise, which is also what the
+ *  configured state home resolves to without `--db`). */
+export function projectGraphRoot(): string {
   return join(crewStateHome(), 'project-graphs');
 }
 
 /** One project's graph directory — holds the database and the manifest that describes it. */
-export function projectGraphDir(projectId: string, env: NodeJS.ProcessEnv = process.env): string {
+export function projectGraphDir(projectId: string): string {
   assertProjectIdIsPathSafe(projectId);
-  return join(projectGraphRoot(env), projectId);
+  return join(projectGraphRoot(), projectId);
 }
 
 /** The ONE database holding every member repo of this project, co-located under their labels. */
-export function projectGraphDb(projectId: string, env: NodeJS.ProcessEnv = process.env): string {
-  return join(projectGraphDir(projectId, env), 'code-graph.db');
+export function projectGraphDb(projectId: string): string {
+  return join(projectGraphDir(projectId), 'code-graph.db');
 }
 
 /**
@@ -156,6 +153,6 @@ export function projectGraphDb(projectId: string, env: NodeJS.ProcessEnv = proce
  * whether to re-index a repo by regex-matching a report is the kind of coupling that breaks on a
  * formatting change with no test to catch it.
  */
-export function projectGraphManifest(projectId: string, env: NodeJS.ProcessEnv = process.env): string {
-  return join(projectGraphDir(projectId, env), 'manifest.json');
+export function projectGraphManifest(projectId: string): string {
+  return join(projectGraphDir(projectId), 'manifest.json');
 }
