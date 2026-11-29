@@ -744,6 +744,58 @@ describe('crew#2044: a read log with lost records in the window says its count i
   });
 });
 
+describe('crew#2050: the per-CLI stats over a gapped log say how many read runs lost records', () => {
+  // A gap can hide a `unitDistributed` / `unitReassigned`, so which seat the lost records belonged to cannot be told:
+  // like `truncated`, the count is fold-wide and every seat carries it (the empty-seat fallback included).
+  const gap = (ts: number, seq: number, dropped = 1) => ev('eventLogGap', ts, { session: 'run-gap', reason: 'writeFailed', dropped }, seq);
+  const runGap = view('run-gap', 'completed', [{ ord: 0, status: 'done', phase_ref: 'build', assigned_cli: 'claude' }], {
+    created_at: Math.floor(D(10) / 1000),
+    ended_at: Math.floor(D(2) / 1000),
+  });
+  const runClean = view('run-clean', 'completed', [{ ord: 0, status: 'done', phase_ref: 'build', assigned_cli: 'codex' }], {
+    created_at: Math.floor(D(10) / 1000),
+    ended_at: Math.floor(D(2) / 1000),
+  });
+  // The R-B repro (#2046): a priced seat over a gapped log read `costUsd: 0.5` with `truncated: false` and nothing else.
+  const gapped: RecordedEvent[] = [
+    ev('unitDistributed', D(3), { ord: 0, cli: 'claude' }, 1),
+    ev('unitDispatched', D(3, 1000), { ord: 0, attempt: 0 }, 2),
+    ev('cliUsage', D(3, 2000), { ord: 0, attempt: 0, inputTokens: 10, outputTokens: 5, costUsd: 0.5 }, 3),
+    gap(D(3, 62_500), 4),
+    ev('unitOutputCaptured', D(3, 70_000), { ord: 0, attempt: 0 }, 5),
+  ];
+  const clean: RecordedEvent[] = [
+    ev('unitDistributed', D(3), { ord: 0, cli: 'codex' }, 1),
+    ev('unitDispatched', D(3, 1000), { ord: 0, attempt: 0 }, 2),
+    ev('unitOutputCaptured', D(3, 70_000), { ord: 0, attempt: 0 }, 3),
+  ];
+  const roster = [seat('claude'), seat('codex'), seat('pi')];
+  const statsOf = async (runs: Array<{ view: SessionView; events: RecordedEvent[] }>) => {
+    const week = await readWeek(runs.map((r) => r.view), async (id) => runs.find((r) => r.view.session.id === id)!.events, { days: 7, now: NOW });
+    const clis = buildClis({ roster, acp: {}, seatGovernance: [], containerFloor: true, hostBoundary: null, week });
+    return Object.fromEntries(clis.map((c) => [c.cli, c.stats!]));
+  };
+
+  it('one gapped run of two: every seat says 1 of 2 read runs lost records, the seat that ran there, a clean seat and an idle one alike', async () => {
+    const by = await statsOf([{ view: runGap, events: gapped }, { view: runClean, events: clean }]);
+    expect(by['claude']).toMatchObject({ units: 1, costUsd: 0.5, runsRead: 2, truncated: false, gapped: 1 });
+    expect(by['codex']).toMatchObject({ units: 1, runsRead: 2, truncated: false, gapped: 1 });
+    // The empty-seat fallback (no frame in the window): a lost `unitDistributed` could have been its.
+    expect(by['pi']).toMatchObject({ units: 0, runsRead: 2, truncated: false, gapped: 1 });
+  });
+
+  it('a gap dated before the window still counts (the whole log, as the governance cards read it)', async () => {
+    const by = await statsOf([{ view: runGap, events: [gapped[0]!, gapped[1]!, gap(D(9), 3, 2), gapped[4]!] }]);
+    expect(by['claude']!.gapped).toBe(1);
+    expect(by['pi']!.gapped).toBe(1);
+  });
+
+  it('whole logs: every seat says 0, never absent', async () => {
+    const by = await statsOf([{ view: runClean, events: clean }]);
+    for (const key of ['claude', 'codex', 'pi']) expect(by[key]!.gapped).toBe(0);
+  });
+});
+
 describe('review fixes (xreview r1 on #1137)', () => {
   const cli = (key: string, extra: Partial<SystemCli> = {}): SystemCli =>
     ({ cli: key, label: key, state: 'signed_in', stateReason: null, canSignIn: false, councilEligible: true, workEligible: true, ...extra }) as SystemCli;

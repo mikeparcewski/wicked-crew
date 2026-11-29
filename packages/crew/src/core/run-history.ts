@@ -8,6 +8,8 @@
  * happened", never a 500, and nothing derived from it is kept (the crew#1880 run-facts rule).
  */
 
+import type { EventLogGapEntry } from './types.js';
+
 /** The wire code every "cannot tell" answer about one run's history carries. */
 export const HISTORY_UNREADABLE = 'history_unreadable';
 
@@ -55,6 +57,12 @@ export async function readRunHistory<T>(runId: string, read: (runId: string) => 
  */
 export const EVENT_LOG_GAP = 'eventLogGap';
 
+/** (crew#2024 item 3) Whether `e` is the gap record core's writer puts in a log in place of lost records. Checks the
+ *  type only: the fields of a record from an older or damaged log are still read loosely ({@link lostFrom}). */
+export function isEventLogGap(e: unknown): e is EventLogGapEntry {
+  return typeof e === 'object' && e !== null && (e as { type?: unknown }).type === EVENT_LOG_GAP;
+}
+
 /** One `eventLogGap` record, read loosely. */
 export interface LostRecords {
   /** The last lost record's `ts` (NaN when unreadable): for the record only, never a range bound. */
@@ -68,9 +76,8 @@ export interface LostRecords {
 export function lostFrom(events: ReadonlyArray<unknown> | null | undefined): LostRecords[] {
   const out: LostRecords[] = [];
   for (const e of events ?? []) {
-    if (typeof e !== 'object' || e === null) continue;
+    if (!isEventLogGap(e)) continue;
     const r = e as Record<string, unknown>;
-    if (r['type'] !== EVENT_LOG_GAP) continue;
     const ts = typeof r['ts'] === 'number' && Number.isFinite(r['ts']) ? r['ts'] : Number.NaN;
     out.push({
       ts,
