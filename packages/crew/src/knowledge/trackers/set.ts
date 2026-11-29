@@ -133,7 +133,13 @@ function projectPublishSet(entries: readonly PmEntry[], projectId: string, p: Pm
   return trackerSetOf(entries, projectId, []).filter((t) => t.system === p.system && p.publish.target.reaches(t) && t.via.some((v) => v.kind === 'project'));
 }
 
-/** The publish targets of `p` linked to `projectId` itself, as {@link projectPublishTracker} admits them. */
+/**
+ * The publish targets of `p` linked to `projectId` itself, as {@link projectPublishTracker} admits them. (crew#1999) Each
+ * names the site its card would name (Jira's host, or its cloudId), so a client binds an issue page to it.
+ */
 export function projectPublishTargets(entries: readonly PmEntry[], projectId: string, p: PmProfile & { publish: PmPublish }): Array<{ repo: string; source: string } & Record<string, unknown>> {
-  return projectPublishSet(entries, projectId, p).map((t) => ({ repo: p.publish.target.name(t.key, t.tenant), source: t.source, ...p.publish.target.listed(t) }));
+  return projectPublishSet(entries, projectId, p).map((t) => {
+    const site = p.publish.card(t).site;
+    return { repo: p.publish.target.name(t.key, t.tenant), source: t.source, ...p.publish.target.listed(t), ...(typeof site === 'string' ? { site } : {}) };
+  });
 }

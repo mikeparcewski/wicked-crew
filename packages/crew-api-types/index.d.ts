@@ -18100,6 +18100,11 @@ export interface PublicationState {
    * (api-types next, wicked-crew#2011) The card's `system`, for any target whose profile names it.
    */
   system?: Exclude<PmSystem, 'github'>;
+  /**
+   * (api-types next, wicked-crew#1999) The `site` of the card a person confirmed (Jira's: the site's host, or its cloudId
+   * when it was linked without one); a client binds each issue page to it. Absent for GitHub.
+   */
+  site?: string;
   repo: string;
   source: string;
   publishHash: string;
@@ -18124,9 +18129,10 @@ export interface ProductPublicationsResponse {
    * (api-types 0.237.0, wicked-crew#1901) A Jira project has `system: 'jira'`, a `label` to show (`PROJA on
    * acme.atlassian.net`) and its own `publishable`: the plan judged by Jira's text rules (a summary of at most 255
    * characters, for one). The top-level `publishable` is GitHub's, as before. (api-types next, wicked-crew#2011) Any
-   * target whose profile names its system lists as a Jira project does, after the GitHub repositories.
+   * target whose profile names its system lists as a Jira project does, after the GitHub repositories. (api-types next,
+   * wicked-crew#1999) `site` is the site its card would name (Jira's host, or its cloudId); absent for GitHub.
    */
-  targets: Array<{ repo: string; source: string; system?: Exclude<PmSystem, 'github'>; label?: string; publishable?: { ok: true; items: number } | { ok: false; code: string; error: string } }>;
+  targets: Array<{ repo: string; source: string; system?: Exclude<PmSystem, 'github'>; label?: string; site?: string; publishable?: { ok: true; items: number } | { ok: false; code: string; error: string } }>;
   publications: PublicationState[];
 }
 
