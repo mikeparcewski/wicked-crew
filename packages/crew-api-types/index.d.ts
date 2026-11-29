@@ -18103,7 +18103,8 @@ export interface PublicationState {
   /**
    * (api-types next, wicked-crew#1999) The site a client binds each issue page to (Jira's: the site's host, or its cloudId
    * when it is linked without one): the site a card built now names, with every page addressed on it (none for a
-   * cloudId), or the confirmed card's when crew can no longer read through the publication's tracker. Absent for GitHub.
+   * cloudId). Absent for GitHub, and absent when crew can no longer read through the publication's tracker (it was
+   * unlinked): that answer is the same as before #1999, and its target is not among the GET's `targets`.
    */
   site?: string;
   repo: string;
