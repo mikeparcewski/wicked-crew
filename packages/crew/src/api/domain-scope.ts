@@ -28,8 +28,9 @@ const STDERR_CAP = 64 * 1024;
 /**
  * Runs the launcher in its own process group, so the time limit ends the whole tree (the launcher runs Python, maybe
  * through uv, as children of its own): it stops the group, then kills it, so a parent runs no next command once its
- * child has died.
- * Resolves once every process holding its output has closed.
+ * child has died. A descendant that leaves the group (setsid) is out of the kill's reach.
+ * Resolves once every process holding its output has closed, so such a descendant that still holds stderr keeps the
+ * answer waiting until it ends (a known limit).
  */
 export const execScope: ScopeExec = (cmd, args, opts) =>
   new Promise((resolve) => {
@@ -53,9 +54,18 @@ export const execScope: ScopeExec = (cmd, args, opts) =>
         // time, newest first), so a child could die while its parent, still to be signalled, ran its next command in
         // the gap (a write after the scratch directory is gone). A stopped parent runs no next command; the kill then
         // ends them all. Each is sent on its own, so the kill is sent whatever the stop met.
-        for (const signal of ['SIGSTOP', 'SIGKILL'] as const) {
+        try {
+          process.kill(-pid, 'SIGSTOP');
+        } catch {
+          // The group is gone already.
+        }
+        try {
+          process.kill(-pid, 'SIGKILL');
+        } catch {
+          // Gone already, or the kill was refused after the stop landed: a stopped group would keep the answer waiting
+          // for good, so it runs on, as it did before the stop.
           try {
-            process.kill(-pid, signal);
+            process.kill(-pid, 'SIGCONT');
           } catch {
             // The group is gone already.
           }
