@@ -878,7 +878,7 @@ interface CoreConstructor {
   supportsPowerMode?(): boolean;
   /** core#920 (wicked-core-ts ≥ the release carrying it): the engine's worktree bench as a pure
    *  predicate — the `BenchedSeat` JSON array a run BOUND to one repository benches before routing
-   *  (every codex seat unless the host sets `WICKED_CODEX_WORKTREE_OK`). Optional: the pinned addon
+   *  (every codex seat; wicked-core#2050 retired the `WICKED_CODEX_WORKTREE_OK` hatch). Optional: the pinned addon
    *  may predate it, and then the roster says nothing about that bench rather than restate it.
    *  wicked-core#976: on the interim host floor the array also carries the HOST-FLOOR bench (bound
    *  or not) — every seat that keeps no per-call check there, entries marked `governed_only: true`

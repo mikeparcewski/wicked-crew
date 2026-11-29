@@ -4,7 +4,7 @@
  * schedule; the topic's files in the repository do not repeat it.
  *
  * Same storage posture as `projects/settings.ts`: a small JSON map in the daemon's state home
- * (`learn-schedules.json`, following `--db`; `WICKED_CREW_LEARN_SCHEDULES` overrides), written
+ * (`learn-schedules.json`, following `--db`), written
  * atomically (tmp + rename), read tolerantly per row (a malformed row is dropped, never the map).
  */
 
@@ -25,8 +25,9 @@ export function scheduleId(repoRef: string, slug: string): string {
   return `${repoRef}:${slug}`;
 }
 
-export function defaultSchedulesPath(env: NodeJS.ProcessEnv = process.env): string {
-  return env['WICKED_CREW_LEARN_SCHEDULES'] ?? join(crewStateHome(), 'learn-schedules.json');
+/** The learn schedules file, under the state home (crew#2013 retired the `WICKED_CREW_LEARN_SCHEDULES` override). */
+export function defaultSchedulesPath(): string {
+  return join(crewStateHome(), 'learn-schedules.json');
 }
 
 const str = (v: unknown): v is string => typeof v === 'string';

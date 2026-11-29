@@ -9808,8 +9808,8 @@ export interface InteractiveDocSummary {
 /**
  * `GET /api/v1/interactive/docs` (api-types 0.36.0, studio #263) — every interactive document across
  * projects, listed by the DAEMON from disk WITHOUT spawning a bridge: each project's docs root
- * (the per-project `interactiveRoot` binding, else `WICKED_INTERACTIVE_ROOT`, else the default
- * root / its `projects/<id>` partition), each slug-named child carrying a `versions.json`, read by
+ * (the per-project `interactiveRoot` binding, else the default root / its `projects/<id>`
+ * partition; crew#2013 retired `WICKED_INTERACTIVE_ROOT`), each slug-named child carrying a `versions.json`, read by
  * the bridge's own `listDocs` rules — plus what only the daemon knows: the seams that answered
  * the document and the governed runs they launched (the handoff ledgers). The per-project
  * `GET /projects/:id/interactive/api/docs` spawns one bridge per project (≈60 s cold start) — a
@@ -9831,8 +9831,8 @@ export type InteractiveSeamKind = 'draft' | 'edit' | 'chat' | 'demo' | 'theme' |
 
 /** One document on the daemon-wide listing (api-types 0.36.0). */
 export interface InteractiveDocIndexRow {
-  /** The project whose docs root holds the document. A root SHARED by several projects (an
-   *  explicit `interactiveRoot` binding, or `WICKED_INTERACTIVE_ROOT` applying to all) lists once,
+  /** The project whose docs root holds the document. A root SHARED by several projects (the same
+   *  explicit `interactiveRoot` binding on each) lists once,
    *  under the first project in listing order (the synthesized `default` first). */
   projectId: string;
   /** The doc name (slug). */

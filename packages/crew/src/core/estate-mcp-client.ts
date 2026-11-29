@@ -97,7 +97,7 @@ export interface EstateMcpIo {
   timeoutMs?: number;
 }
 
-/** `wicked-estate-mcp`, overridable via `WICKED_ESTATE_MCP_EXE` (mirrors `WICKED_ESTATE_EXE` in
+/** `wicked-estate-mcp`, overridable via `WICKED_ESTATE_MCP_EXE` (mirrors `WICKED_ESTATE_BIN` in
  *  `projects/graph.ts` and `WICKED_CORE_EXE` in the adapter). */
 export function estateMcpExe(env: NodeJS.ProcessEnv = process.env): string {
   const override = env['WICKED_ESTATE_MCP_EXE'];
