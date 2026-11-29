@@ -1,0 +1,10 @@
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "Access denied: This operation requires a fine-grained personal access token with the following permissions: [Namespace: Read]."
+    }
+  ],
+  "structuredContent": {},
+  "isError": true
+}

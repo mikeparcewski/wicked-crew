@@ -1,6 +1,6 @@
 // crew#2011 P4 (DES-2011 §10, §6 IDENTITY REUSE): how a PR names a tracker's issues is the PROFILE's `link`, and two
 // reference families never share one key. The registry here holds a fake key-family profile (`gitlab` labels it; its
-// keys read `KAN-7`, as Linear's do) beside the real GitHub and Jira ones. RED before P4:
+// keys read `KAN-7`, as Linear's do) in place of the real GitLab profile, beside the real GitHub and Jira ones. RED before P4:
 // - deliver-text named Jira's title key and `Tracks:` line itself, so the fake's refs never reached the PR;
 // - a fake key-family tracker could be linked beside Jira's with the same key, and a launch read `SQR-1` as Jira's;
 // - the crew#1377 marker knew GitHub's forms only, so a quoted `Fixes a/b/c#1` (a GitLab subgroup path), a GitLab
@@ -47,7 +47,8 @@ vi.mock('../src/knowledge/trackers/profiles/index.js', async (importOriginal) =>
       bareAs: false,
     },
   };
-  return { ...real, PROFILES: Object.freeze([...real.PROFILES, fake]) };
+  // The fake takes the place of the real GitLab profile (crew#2011 G1), so `gitlab` names this fake alone.
+  return { ...real, PROFILES: Object.freeze([...real.PROFILES.filter((p) => p['system'] !== 'gitlab'), fake]) };
 });
 
 const HERE = dirname(fileURLToPath(import.meta.url));

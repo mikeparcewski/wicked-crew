@@ -14,7 +14,7 @@ import type { PmProfile } from '../src/knowledge/trackers/profiles/types.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TRACKERS = join(HERE, '..', 'src', 'knowledge', 'trackers');
-const FIRST = ['profiles/jira.ts', 'profiles/github.ts', 'profiles/index.ts', 'bindings.ts', 'binding-kit.ts', '../registry/entry.ts'];
+const FIRST = ['profiles/jira.ts', 'profiles/github.ts', 'profiles/gitlab.ts', 'profiles/index.ts', 'bindings.ts', 'binding-kit.ts', '../registry/entry.ts'];
 
 describe('crew#2011 P1: the profile registry', () => {
   it.each(FIRST)('loads with %s imported first (vitest)', async (first) => {
@@ -22,7 +22,7 @@ describe('crew#2011 P1: the profile registry', () => {
     await import(pathToFileURL(join(TRACKERS, first)).href);
     const idx = (await import('../src/knowledge/trackers/profiles/index.js')) as { PROFILES: readonly PmProfile[] };
     const b = (await import('../src/knowledge/trackers/bindings.js')) as typeof import('../src/knowledge/trackers/bindings.js');
-    expect(idx.PROFILES.map((p) => p.system)).toEqual(['github', 'jira']);
+    expect(idx.PROFILES.map((p) => p.system)).toEqual(['github', 'jira', 'gitlab']);
     expect(b.boundToolNames('jira')).toHaveLength(5);
   });
 
@@ -30,7 +30,7 @@ describe('crew#2011 P1: the profile registry', () => {
     for (const first of FIRST) {
       const code = `await import(${JSON.stringify(pathToFileURL(join(TRACKERS, first)).href)}); const { PROFILES } = await import(${JSON.stringify(pathToFileURL(join(TRACKERS, 'profiles/index.ts')).href)}); process.stdout.write(PROFILES.map((p) => p.system).join(','));`;
       const out = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], { cwd: join(HERE, '..'), encoding: 'utf8', timeout: 30_000 });
-      expect({ first, out }).toEqual({ first, out: 'github,jira' });
+      expect({ first, out }).toEqual({ first, out: 'github,jira,gitlab' });
     }
   });
 
@@ -108,7 +108,7 @@ describe('crew#2011 P1: the profile registry', () => {
   });
 
   it("each real profile's picker and reads name no write tool, and every verb names a tool", () => {
-    expect(PROFILES.map((x) => x.system).sort()).toEqual(['github', 'jira']);
+    expect(PROFILES.map((x) => x.system).sort()).toEqual(['github', 'gitlab', 'jira']);
     for (const x of PROFILES) {
       const writes = [x.tools.comment.tool, x.tools.transition.tool, ...(x.publish !== undefined ? [x.publish.write.tool] : [])];
       for (const w of writes) expect(typeof w === 'string' && w !== '').toBe(true);

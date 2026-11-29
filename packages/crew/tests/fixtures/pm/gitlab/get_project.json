@@ -1,0 +1,16 @@
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "{\"id\":5001,\"path_with_namespace\":\"acme-group/sub/tracker\",\"default_branch\":null,\"visibility\":\"private\",\"web_url\":\"https://gitlab.com/acme-group/sub/tracker\"}"
+    }
+  ],
+  "structuredContent": {
+    "id": 5001,
+    "path_with_namespace": "acme-group/sub/tracker",
+    "default_branch": null,
+    "visibility": "private",
+    "web_url": "https://gitlab.com/acme-group/sub/tracker"
+  },
+  "isError": false
+}

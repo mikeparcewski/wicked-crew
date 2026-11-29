@@ -43,6 +43,11 @@ export type Projected = { ok: true; items: PmItem[]; next: string | null } | { o
 export interface ProjectOpts {
   vendorBindsTenant?: boolean;
   soleSite?: string | null;
+  /**
+   * (crew#2011 G1) For a profile whose tenant is its server's host (`tenant.proof: 'origin'`): the host the entry's own
+   * server proves, the profile's fixed `tenant.host` or the https server URL's host (`null`: it proves none).
+   */
+  tenantHost?: string | null;
 }
 
 /** Whether an item without an address may be admitted on the tenant crew bound (both conditions of {@link ProjectOpts}). */
