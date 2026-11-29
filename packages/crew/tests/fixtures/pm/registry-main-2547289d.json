@@ -1,0 +1,561 @@
+{
+  "version": 1,
+  "servers": [
+    {
+      "id": "2ca089bf-814e-4bbf-8044-28edbf50c038",
+      "name": "jira",
+      "kind": "mcp-stdio",
+      "command": "/bin/echo",
+      "args": [
+        "jira"
+      ],
+      "url": null,
+      "auth": {
+        "ref": "env:PM_X",
+        "env": "T"
+      },
+      "pm": {
+        "system": "jira"
+      },
+      "enabled": true,
+      "health": {
+        "state": "ok",
+        "consecutiveFailures": 0,
+        "checkedAt": "2026-11-28T23:04:53.801Z",
+        "lastError": null
+      },
+      "registeredAt": "2026-11-28T23:04:53.801Z",
+      "updatedAt": "2026-11-28T23:04:53.801Z",
+      "tools": [
+        {
+          "name": "getAccessibleAtlassianResources",
+          "description": "getAccessibleAtlassianResources",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "getAccessibleAtlassianResources": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "ae5309193ff3c9e858b2c12d74e01d627cecc9302cbee606cfad8c36e5cf9a06",
+          "observedSchemaHash": "ae5309193ff3c9e858b2c12d74e01d627cecc9302cbee606cfad8c36e5cf9a06",
+          "present": true,
+          "disclosure": {
+            "class": "structure",
+            "schemaHash": "ae5309193ff3c9e858b2c12d74e01d627cecc9302cbee606cfad8c36e5cf9a06"
+          },
+          "readAccepted": null,
+          "binding": {
+            "policy": "jira/getAccessibleAtlassianResources@1",
+            "schemaHash": "ae5309193ff3c9e858b2c12d74e01d627cecc9302cbee606cfad8c36e5cf9a06"
+          }
+        },
+        {
+          "name": "atlassianUserInfo",
+          "description": "atlassianUserInfo",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "atlassianUserInfo": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "10895f4a87f55eb30d48c81bf347e37fca6dd70ff15fd4666bef60eb26a7336f",
+          "observedSchemaHash": "10895f4a87f55eb30d48c81bf347e37fca6dd70ff15fd4666bef60eb26a7336f",
+          "present": true,
+          "disclosure": {
+            "class": "structure",
+            "schemaHash": "10895f4a87f55eb30d48c81bf347e37fca6dd70ff15fd4666bef60eb26a7336f"
+          },
+          "readAccepted": null,
+          "binding": {
+            "policy": "jira/atlassianUserInfo@1",
+            "schemaHash": "10895f4a87f55eb30d48c81bf347e37fca6dd70ff15fd4666bef60eb26a7336f"
+          }
+        },
+        {
+          "name": "listJiraProjects",
+          "description": "listJiraProjects",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "listJiraProjects": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "6a8d8a05cc506e63bba5df453b0541f0f1e8e2a744c395cdf052be2ff2b11944",
+          "observedSchemaHash": "6a8d8a05cc506e63bba5df453b0541f0f1e8e2a744c395cdf052be2ff2b11944",
+          "present": true,
+          "disclosure": null,
+          "readAccepted": null,
+          "binding": null
+        },
+        {
+          "name": "getJiraIssue",
+          "description": "getJiraIssue",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "getJiraIssue": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "61d4f8bd8ea91c4d5fcc6a505f020f60f5fe004fcb3ab95bcd156e0bd6c5a020",
+          "observedSchemaHash": "61d4f8bd8ea91c4d5fcc6a505f020f60f5fe004fcb3ab95bcd156e0bd6c5a020",
+          "present": true,
+          "disclosure": {
+            "class": "rows",
+            "schemaHash": "61d4f8bd8ea91c4d5fcc6a505f020f60f5fe004fcb3ab95bcd156e0bd6c5a020"
+          },
+          "readAccepted": null,
+          "binding": {
+            "policy": "jira/getJiraIssue@1",
+            "schemaHash": "61d4f8bd8ea91c4d5fcc6a505f020f60f5fe004fcb3ab95bcd156e0bd6c5a020"
+          }
+        },
+        {
+          "name": "searchJiraIssuesUsingJql",
+          "description": "searchJiraIssuesUsingJql",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "searchJiraIssuesUsingJql": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "b28cb24b9da2e01b083b3f36937c27e5be918f0c27dee9c1ca0bab0d25a43e7c",
+          "observedSchemaHash": "b28cb24b9da2e01b083b3f36937c27e5be918f0c27dee9c1ca0bab0d25a43e7c",
+          "present": true,
+          "disclosure": {
+            "class": "rows",
+            "schemaHash": "b28cb24b9da2e01b083b3f36937c27e5be918f0c27dee9c1ca0bab0d25a43e7c"
+          },
+          "readAccepted": null,
+          "binding": {
+            "policy": "jira/searchJiraIssuesUsingJql@1",
+            "schemaHash": "b28cb24b9da2e01b083b3f36937c27e5be918f0c27dee9c1ca0bab0d25a43e7c"
+          }
+        },
+        {
+          "name": "listJiraIssueComments",
+          "description": "listJiraIssueComments",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "listJiraIssueComments": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "d82ef53032a5c024755c83fd06c2028b41b11bee7c60aa1e4d9f0331a45e99d1",
+          "observedSchemaHash": "d82ef53032a5c024755c83fd06c2028b41b11bee7c60aa1e4d9f0331a45e99d1",
+          "present": true,
+          "disclosure": {
+            "class": "rows",
+            "schemaHash": "d82ef53032a5c024755c83fd06c2028b41b11bee7c60aa1e4d9f0331a45e99d1"
+          },
+          "readAccepted": null,
+          "binding": {
+            "policy": "jira/listJiraIssueComments@1",
+            "schemaHash": "d82ef53032a5c024755c83fd06c2028b41b11bee7c60aa1e4d9f0331a45e99d1"
+          }
+        },
+        {
+          "name": "listJiraIssueTransitions",
+          "description": "listJiraIssueTransitions",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "listJiraIssueTransitions": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "42ca039683592bd87887d9297b2e038bfde046a65b7fa66ee7ed1faa202108ee",
+          "observedSchemaHash": "42ca039683592bd87887d9297b2e038bfde046a65b7fa66ee7ed1faa202108ee",
+          "present": true,
+          "disclosure": null,
+          "readAccepted": null,
+          "binding": null
+        },
+        {
+          "name": "transitionJiraIssue",
+          "description": "transitionJiraIssue",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "transitionJiraIssue": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "34d0979f69580a230b91bf20ce1f950cdb680b4e97a207d5f4ebe9d76eb81034",
+          "observedSchemaHash": "34d0979f69580a230b91bf20ce1f950cdb680b4e97a207d5f4ebe9d76eb81034",
+          "present": true,
+          "disclosure": null,
+          "readAccepted": null,
+          "binding": null
+        },
+        {
+          "name": "addOrEditJiraIssueComment",
+          "description": "addOrEditJiraIssueComment",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "addOrEditJiraIssueComment": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "9b515fcc4063d4e4b41ca907d395cabceabfb5da59c04bf6b028a7103baccc1c",
+          "observedSchemaHash": "9b515fcc4063d4e4b41ca907d395cabceabfb5da59c04bf6b028a7103baccc1c",
+          "present": true,
+          "disclosure": null,
+          "readAccepted": null,
+          "binding": null
+        },
+        {
+          "name": "createJiraIssue",
+          "description": "createJiraIssue",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "createJiraIssue": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "f71493d3a7d8a17d11623a0904ad5288732af88d5cd7b0fde62e8391cbbbc7f4",
+          "observedSchemaHash": "f71493d3a7d8a17d11623a0904ad5288732af88d5cd7b0fde62e8391cbbbc7f4",
+          "present": true,
+          "disclosure": null,
+          "readAccepted": null,
+          "binding": null
+        },
+        {
+          "name": "listJiraProjectIssueTypesMetadata",
+          "description": "listJiraProjectIssueTypesMetadata",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "listJiraProjectIssueTypesMetadata": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "d6d786129b175f12874478f1a76dcc2236e32891fced93e027688b363c7768bc",
+          "observedSchemaHash": "d6d786129b175f12874478f1a76dcc2236e32891fced93e027688b363c7768bc",
+          "present": true,
+          "disclosure": null,
+          "readAccepted": null,
+          "binding": null
+        },
+        {
+          "name": "search",
+          "description": "search",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "search": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "3bef0709a7f57c74d24cc824b4d35a98fd5f17d26f15158cc67651113e008a12",
+          "observedSchemaHash": "3bef0709a7f57c74d24cc824b4d35a98fd5f17d26f15158cc67651113e008a12",
+          "present": true,
+          "disclosure": null,
+          "readAccepted": null,
+          "binding": null
+        }
+      ]
+    },
+    {
+      "id": "d11a6c6c-bd3c-44bd-b414-9400f0387590",
+      "name": "github",
+      "kind": "mcp-stdio",
+      "command": "/bin/echo",
+      "args": [
+        "github"
+      ],
+      "url": null,
+      "auth": {
+        "ref": "env:PM_X",
+        "env": "T"
+      },
+      "pm": {
+        "system": "github"
+      },
+      "enabled": true,
+      "health": {
+        "state": "ok",
+        "consecutiveFailures": 0,
+        "checkedAt": "2026-11-28T23:04:53.824Z",
+        "lastError": null
+      },
+      "registeredAt": "2026-11-28T23:04:53.824Z",
+      "updatedAt": "2026-11-28T23:04:53.824Z",
+      "tools": [
+        {
+          "name": "get_me",
+          "description": "get_me",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "get_me": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "a804c5e1147c4ab9ebbcddbef9ea0a6e655b1e84316d5ef427a8196d30ae8a96",
+          "observedSchemaHash": "a804c5e1147c4ab9ebbcddbef9ea0a6e655b1e84316d5ef427a8196d30ae8a96",
+          "present": true,
+          "disclosure": null,
+          "readAccepted": null,
+          "binding": null
+        },
+        {
+          "name": "search_repositories",
+          "description": "search_repositories",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "search_repositories": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "76602162f4c4c6365bb4782023d0f2529f23d1078d3d3b62a4cd8ad7a4c91af2",
+          "observedSchemaHash": "76602162f4c4c6365bb4782023d0f2529f23d1078d3d3b62a4cd8ad7a4c91af2",
+          "present": true,
+          "disclosure": null,
+          "readAccepted": null,
+          "binding": null
+        },
+        {
+          "name": "issue_read",
+          "description": "issue_read",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "issue_read": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "521eb79e34d501bfa6014ca08138c5569e1ee1383fd012269ff524fd44ea90f4",
+          "observedSchemaHash": "521eb79e34d501bfa6014ca08138c5569e1ee1383fd012269ff524fd44ea90f4",
+          "present": true,
+          "disclosure": {
+            "class": "rows",
+            "schemaHash": "521eb79e34d501bfa6014ca08138c5569e1ee1383fd012269ff524fd44ea90f4"
+          },
+          "readAccepted": null,
+          "binding": {
+            "policy": "github/issue_read@1",
+            "schemaHash": "521eb79e34d501bfa6014ca08138c5569e1ee1383fd012269ff524fd44ea90f4"
+          }
+        },
+        {
+          "name": "list_issues",
+          "description": "list_issues",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "list_issues": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "85ad10d7934316a803b59ff475236d3cb15d8b39e38c203ab9562f12b571fbfd",
+          "observedSchemaHash": "85ad10d7934316a803b59ff475236d3cb15d8b39e38c203ab9562f12b571fbfd",
+          "present": true,
+          "disclosure": null,
+          "readAccepted": null,
+          "binding": null
+        },
+        {
+          "name": "search_issues",
+          "description": "search_issues",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "search_issues": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "a2b050b346d0cf504671491dea8ef15e6eb7daff802b217728641f7f3262b4eb",
+          "observedSchemaHash": "a2b050b346d0cf504671491dea8ef15e6eb7daff802b217728641f7f3262b4eb",
+          "present": true,
+          "disclosure": {
+            "class": "rows",
+            "schemaHash": "a2b050b346d0cf504671491dea8ef15e6eb7daff802b217728641f7f3262b4eb"
+          },
+          "readAccepted": null,
+          "binding": {
+            "policy": "github/search_issues@1",
+            "schemaHash": "a2b050b346d0cf504671491dea8ef15e6eb7daff802b217728641f7f3262b4eb"
+          }
+        },
+        {
+          "name": "add_issue_comment",
+          "description": "add_issue_comment",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "add_issue_comment": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "371a8935a4f8bde025a89ef5e1627c73759d06fdb8df8089955b05706fc3be7b",
+          "observedSchemaHash": "371a8935a4f8bde025a89ef5e1627c73759d06fdb8df8089955b05706fc3be7b",
+          "present": true,
+          "disclosure": null,
+          "readAccepted": null,
+          "binding": null
+        },
+        {
+          "name": "issue_write",
+          "description": "issue_write",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "issue_write": {
+                "type": "string"
+              }
+            }
+          },
+          "outputSchema": null,
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "classOverride": null,
+          "enabled": true,
+          "schemaHash": "12a6f016a76f2b0b4a0223841514999dc5217b9be725f4f52848ef58ce5b933a",
+          "observedSchemaHash": "12a6f016a76f2b0b4a0223841514999dc5217b9be725f4f52848ef58ce5b933a",
+          "present": true,
+          "disclosure": null,
+          "readAccepted": null,
+          "binding": null
+        }
+      ]
+    }
+  ],
+  "readAcceptance": 1,
+  "generation": 2
+}
