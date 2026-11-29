@@ -9,6 +9,8 @@
 // - `ingest` stamps the run's last-observed-event time on EVERY frame carrying a `session`
 //   (any CoreEvent counts, `unitOutputDelta` included) EXCEPT a heartbeat (`isHeartbeatFrame`):
 //   a live but wedged seat heartbeats every 15 s and must still read as stalled (crew#1501) and RE-ARMS the alert for that run.
+//   A `cliOutputDelta` does not count either: it is the raw copy of a seat's output, read from its `unitOutputDelta`
+//   (crew#2057).
 // - a periodic sweep lists the runs whose engine status is `executing` (`awaiting_human` is
 //   quiet BY DESIGN and never counts) and, when a run has been silent past the threshold
 //   (`workerStallMinutes` setting, default 15), broadcasts ONE synthetic frame on /ws —
@@ -382,6 +384,11 @@ export class WorkerStallWatchdog {
     if (session === undefined) return;
     // A heartbeat is not output: it never stamps the clock, never re-arms a quiet period.
     if (isHeartbeatFrame(event as { type?: unknown; state?: unknown; kind?: unknown })) return;
+    // crew#2057: nor is a `cliOutputDelta`, the raw copy of a seat's output. Core sends every chunk again as a
+    // `unitOutputDelta` (after its per-unit throttle, at most 500 ms later, and the held tail when the result folds),
+    // which is where the seat's output is read, reconnect lines included. Read here too, a copy of a reconnect line
+    // stamped the clock and cleared the reading, so a seat with no gateway read Working.
+    if (event.type === 'cliOutputDelta') return;
     // crew#2007: nor is a seat's reconnect line ("cannot reach my model"): no stamp, no re-arm, no output count.
     if (event.type === 'unitOutputDelta') {
       const text = (event as { text?: unknown }).text;
