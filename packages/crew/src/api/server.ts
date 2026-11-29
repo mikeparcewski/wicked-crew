@@ -2291,7 +2291,14 @@ export async function createServer(
   // Power mode spike 3: the working-document service is built further down; it hears the frames through this one
   // subscription (late-bound), never a second `adapter.onEvent`.
   let workingDocTap: ((event: CoreEvent) => void) | null = null;
-  const onEngineEvent = (event: CoreEvent): void => {
+  const onEngineEvent = (frame: CoreEvent): void => {
+    // studio#1522 (DES-2007b): ONE relay time per live frame, read once here. It rides the frame to `/ws` as
+    // `relayAt` and is handed to the stall watchdog below, so `/system`'s `lastEventAt` and the browser's frame share
+    // one server instant (a live frame used to carry no time, and a browser could only compare its own arrival times).
+    // Its own field, not `ts`: `ts` is the engine's capture time in the durable log, a few ms earlier for the same
+    // frame, and one field must not carry two times.
+    const relayAt = Date.now();
+    const event: CoreEvent = { ...frame, relayAt };
     gateCache.ingest(event);
     workingDocTap?.(event);
     // `GET /search`: frames keep the index current (a no-op until the first search).
@@ -2368,7 +2375,7 @@ export async function createServer(
     // Only feed the watchdog when its sweep is (or will be) armed: sweeping is what
     // prunes its per-run maps, so ingesting while disabled grows without bound
     // (Copilot on #301).
-    if (stallWatchdogArmed) stallWatchdog.ingest(event);
+    if (stallWatchdogArmed) stallWatchdog.ingest(event, relayAt);
     terminals.route(event);
     // Skills keystone: a live run pins the snapshot generation it may be reading; its terminal
     // frame releases the pin and reaps generations no other live run holds (design v3 §1).
