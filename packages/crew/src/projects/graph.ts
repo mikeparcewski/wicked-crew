@@ -107,11 +107,14 @@ export const EXACT_NAME_NOTE =
   'returns no matches even when the symbol exists. An empty `matches` means "no symbol by that ' +
   'exact name", never "not in this project".';
 
-/** `wicked-estate`, overridable exactly as `WICKED_CORE_EXE` overrides `wicked-core` in routes.ts.
- *  Exported (DES-L8 PR-8D) so the repo-graph route's `stats` spawn rides the same override the
- *  project-graph refresh and its test stub already use — one spelling of which binary answers. */
+/** `wicked-estate`, overridable by `WICKED_ESTATE_BIN`: the same name the engine's code graph reads
+ *  (wicked-core `code_graph.rs`), so crew's indexer and the engine run one binary (crew#2013 retired
+ *  crew's own `WICKED_ESTATE_EXE`). Exported (DES-L8 PR-8D) so the repo-graph route's `stats` spawn
+ *  rides the same override the project-graph refresh and its test stub already use. */
 export function estateExe(env: NodeJS.ProcessEnv = process.env): string {
-  return env['WICKED_ESTATE_EXE'] ?? 'wicked-estate';
+  // An empty value is unset, exactly as the engine's `indexer_bin` reads it (no trim there either).
+  const bin = env['WICKED_ESTATE_BIN'];
+  return bin === undefined || bin === '' ? 'wicked-estate' : bin;
 }
 
 /**
@@ -1014,7 +1017,7 @@ async function refreshOnce(
       `${estateExe(env)} does not support 'index --repo <name>' (wicked-estate#117). ` +
         `Older builds ACCEPT the flag, ignore it, and exit 0 — every member repo after the first ` +
         `would silently overwrite the one before it. Upgrade that binary, or point ` +
-        `WICKED_ESTATE_EXE at a build that has it.`,
+        `WICKED_ESTATE_BIN at a build that has it.`,
     );
   }
 
@@ -1054,7 +1057,7 @@ async function refreshOnce(
   // Seeding it from "a previous run wrote labels" makes the evidence check a one-time initiation
   // rite, and the thing it guards against is not a property of the graph, it is a property of the
   // BINARY THIS RUN WILL USE. A `wicked-estate` that advertises `--repo` and drops it (0.14.4's
-  // behaviour under a newer usage banner — a vendored build, a downgrade, a WICKED_ESTATE_EXE
+  // behaviour under a newer usage banner — a vendored build, a downgrade, a WICKED_ESTATE_BIN
   // pointed somewhere else) sails past the help-text probe, and with the check already "verified"
   // nothing looks at the database again: the refresh answers 200 / `indexed: [...]` / `failed: []`
   // and the status reads `ready` with `missingRepos: []` while every repo's rows have been
