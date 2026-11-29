@@ -73,8 +73,10 @@ export interface KeptFacts {
  * core-ts 0.18.0 and later write one (core#2052, published 2026-11-29T05:14Z), and a kept fact is wrong only when
  * records were lost AHEAD of its frame, so that frame, and the run's end after it, landed after gap records existed.
  * The engine sets `finished_at` at every terminal transition. This is 2026-11-28T00:00Z: a day of margin for a host
- * clock. An unstamped line of a run that finished since then is not served; the caller reads that run's log once
- * and keeps the result stamped. Every other line answers with no read (no crew#1880 cold start, no format bump).
+ * clock. An unstamped line of a run that finished since then is not served; the caller reads that run's log instead.
+ * A log that settles (crew#2044: no gap ahead of either fact) is kept stamped and not read again; one with records
+ * lost ahead of a fact keeps nothing and is read again on a later start, as any such log. Every other line answers
+ * with no read (no crew#1880 cold start, no format bump).
  */
 export const GAPS_POSSIBLE_SINCE = Date.parse('2026-11-28T00:00:00Z');
 
