@@ -2,6 +2,7 @@
 // 7-day CLI fold and the governance cards over fixture stores, and the attention ordering.
 
 import { beforeAll, describe, expect, it } from 'vitest';
+import { RunHistoryUnreadable } from '../src/core/run-history.js';
 import type { RecordedEvent, SessionView, SystemCli } from 'wicked-crew-api-types';
 
 import {
@@ -630,9 +631,22 @@ describe('review fixes (xreview r1 on #1137)', () => {
     expect(claude?.costUsd).toBeUndefined();
   });
 
-  it('a run whose log read hangs is skipped (truncated), and a fold that never settles is dropped, never cached', async () => {
-    const fold = await readWeek([runA, runB], async (id) => (id === 'run-a' ? eventsA : never()), { days: 7, now: NOW, runReadTimeoutMs: 30 });
-    expect(fold).toMatchObject({ runsRead: 1, truncated: true });
+  it('crew#2036: a run whose log read hangs fails the fold whole (as a rejection does), and the cache keeps nothing', async () => {
+    // Left out, the run would read as "no floor ran" / "no QE gate" in the governance cards, cached for the TTL.
+    let hang = true;
+    const read = async (id: string) => (id === 'run-a' || !hang ? eventsA : never());
+    const compute = () => readWeek([runA, runB], read, { days: 7, now: NOW, runReadTimeoutMs: 30 });
+    const err = await compute().then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(RunHistoryUnreadable);
+    expect(err).toMatchObject({ runId: 'run-b' });
+    expect((err as Error).message).toMatch(/did not answer within/);
+    const folds = new WeekFoldCache(60_000, () => 0, 5_000);
+    await expect(folds.get(compute)).rejects.toThrow(/run run-b/);
+    hang = false;
+    await expect(folds.get(compute)).resolves.toMatchObject({ runsRead: 2, truncated: false });
+  });
+
+  it('a fold that never settles is dropped, never cached', async () => {
     let t = 0;
     const cache = new WeekFoldCache(1000, () => t, 30);
     await expect(cache.get(never)).rejects.toThrow(/did not finish/);
