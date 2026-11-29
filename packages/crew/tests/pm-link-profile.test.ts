@@ -15,7 +15,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { CLOSING_REFERENCE_MARKER, composeDeliverText, type DeliverTextFacts, issueRefs, quoteClosingReferences } from '../src/core/deliver-text.js';
 import { trackerIdOf, trackerLinkIdOf } from '../src/knowledge/registry/entry.js';
 import { resolveLinkedIssues } from '../src/core/linked-issues.js';
-import { candidatesFor, jiraRefs, pmRegistered, type PmRef } from '../src/knowledge/trackers/issues.js';
+import { candidatesFor, jiraRefs, pmRegistered, type PmRef, takenRef } from '../src/knowledge/trackers/issues.js';
+import { PROFILES } from '../src/knowledge/trackers/profiles/index.js';
 import { registerTrackerRoutes } from '../src/knowledge/trackers/routes.js';
 import { pmEntriesOf, type TrackerSetEntry } from '../src/knowledge/trackers/set.js';
 import type { McpRegistryFile } from '../src/mcp/registry-store.js';
@@ -196,9 +197,35 @@ describe('crew#2011 P4: two key families never share one key (409 tracker_key_am
     const out = await resolveLinkedIssues('Fix KAN-7 now', undefined, 'r', async () => { throw new Error('gh is never asked'); }, [], pm);
     expect(asked).toEqual(['KAN-7']);
     expect(out.addresses).toEqual([{ trackerId: 't-gl', source: 'gl', system: 'gitlab', ref: 'KAN-7', asked: 'KAN-7', closing: true }]);
+    // Closing comes from the profile's declared title key, not from the key syntax (review round 2): a key-family
+    // profile whose PR title does not name the issue does not claim to close it.
+    const link = PROFILES.find((x) => x.system === 'gitlab')!.link as { titleKey: boolean };
+    link.titleKey = false;
+    try {
+      const plain = await resolveLinkedIssues('Compare KAN-7', undefined, 'r', async () => { throw new Error('gh is never asked'); }, [], pm);
+      expect(plain.addresses?.map((a) => a.closing)).toEqual([false]);
+    } finally {
+      link.titleKey = true;
+    }
   });
 
   it('a key qualified by a dotted tenant is read whole, never as a source named after its last label (review round 1)', () => {
     expect(jiraRefs('see gl@gl.example:KAN-7', new Set(['KAN']))).toEqual([{ system: 'jira', ref: 'gl@gl.example:KAN-7', key: 'KAN', number: 7, source: 'gl', tenant: 'gl.example' }]);
+    // A tenant past the 64-character bound is no reference at all, never `com:KAN-7` (review round 2).
+    expect(jiraRefs(`gl@${'a'.repeat(60)}.example.com:KAN-7`, new Set(['KAN']))).toEqual([]);
+    expect(jiraRefs('gl.example.com:KAN-7 and x.KAN-8', new Set(['KAN']))).toEqual([]);
+  });
+
+  it('the reference the picker and the action list hand out names that tracker alone when another key-family tracker shares its key (review round 2)', () => {
+    const row = (system: 'jira' | 'gitlab', source: string, tenant: string, key: string): TrackerSetEntry => ({ sourceId: source, source, system, trackerId: `t-${source}-${key}`, tenant, tenantLabel: null, siteHost: null, key, label: key, via: [{ kind: 'project' }] });
+    const set = [row('jira', 'jira', SITE, 'SQR'), row('gitlab', 'gl', 'gl.example', 'SQR'), row('gitlab', 'gl', 'gl.example', 'KAN'), row('gitlab', 'gl2', 'gl.example', 'KAN'), row('gitlab', 'gl', 'gl.example', 'ONE')];
+    const keys = new Set(set.map((t) => t.key));
+    for (const t of set) {
+      const ref = takenRef(t, set, `${t.key}-3`);
+      if (t.key === 'ONE') expect(ref).toBe('ONE-3');
+      const parsed = jiraRefs(ref, keys);
+      expect([ref, parsed.length]).toEqual([ref, 1]);
+      expect([ref, candidatesFor(parsed[0]!, set, null).map((c) => c.trackerId)]).toEqual([ref, [t.trackerId]]);
+    }
   });
 });

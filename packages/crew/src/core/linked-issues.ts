@@ -27,7 +27,7 @@ import { issueRefs } from './deliver-text.js';
 import { adoRepoOf, ADO_PAT_ENV, ADO_SP_ENV, type AdoRepo } from './deliver-credentials.js';
 import { defaultAdoHelperExec, defaultGhExec, readDeliverOriginUrl, type AdoHelperExec, type GhExec } from './deliver.js';
 import type { RunAddress } from '../knowledge/trackers/addresses.js';
-import { githubRef, jiraRefs, keyFamily, type PmIssueRead, type PmRef } from '../knowledge/trackers/issues.js';
+import { githubRef, jiraRefs, titleKeyed, type PmIssueRead, type PmRef } from '../knowledge/trackers/issues.js';
 
 export const LINKED_ISSUES_OPEN = '<!-- wicked-crew:linked-issues -->';
 export const LINKED_ISSUES_CLOSE = '<!-- /wicked-crew:linked-issues -->';
@@ -362,7 +362,7 @@ export async function resolveLinkedIssues(
     }),
   );
   const addresses: RunAddress[] = [];
-  for (const r of read) if (r.address !== undefined) addresses.push({ ...r.address, closing: keyFamily(r.address.system) || fixes.includes(r.issue.ref) });
+  for (const r of read) if (r.address !== undefined) addresses.push({ ...r.address, closing: titleKeyed(r.address.system) || fixes.includes(r.issue.ref) });
   const skipped: LinkedIssue[] = all.slice(MAX_LINKED_ISSUES).map((ref) => ({
     ref,
     resolved: false,

@@ -28,14 +28,12 @@ import { agentMay } from '../gate/access.js';
 import { type PmSystem, type StoredTracker, type TrackerLinkTarget, type TrackerStructure, trackerIdOf, trackerLinkIdOf, trackersOf } from '../registry/entry.js';
 import { bindingInForce, type PickerIo, profileFor, toolArgs } from './bindings.js';
 import { type PmGate, pickerIo, projectOptsVia } from './gate-pm.js';
+import { keyFamily, takenRef } from './issues.js';
 import type { PickerFound, PickerPage, PmProfile } from './profiles/types.js';
 import { type PmEntry, pmEntriesOf } from './set.js';
 import { PROJECTION_UNKNOWN, type TrackerProjectionLookup, trackerLinkView } from './view.js';
 
 const V = API_PREFIX;
-
-/** Whether a system's issues are named by a project key (`KEY-N`): its profile's `link` (crew#2011 P4). */
-const keyFamily = (system: PmSystem): boolean => profileFor(system)?.link?.family === 'key';
 
 export interface TrackerRouteDeps {
   store?: Pick<McpRegistryStore, 'read' | 'mutate'>;
@@ -257,10 +255,9 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
           continue;
         }
         // A key two trackers of this set share is qualified, so the reference a launch takes is never ambiguous.
-        const shared = e.system === 'jira' && set.filter((x) => x.system === 'jira' && x.key === t.key).length > 1;
         row.issues = p.items.map((i) => {
           const shown = profile.issue.view(i.value);
-          return { key: i.ref, ref: shared ? `${t.source}@${t.tenant}:${i.ref}` : i.ref, title: String(shown.title ?? ''), state: shown.state };
+          return { key: i.ref, ref: takenRef(t, set, i.ref), title: String(shown.title ?? ''), state: shown.state };
         });
       }
       const body: TrackerIssuesResponse = { trackers: out };
