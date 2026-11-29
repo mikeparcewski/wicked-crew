@@ -7245,12 +7245,14 @@ export interface SetGuidanceResult {
  *    (`'gh_login'`); gh absent or signed out is `missing` (`missing: ['gh auth login', 'GH_TOKEN']`).
  *  - Azure DevOps: the service principal `CREW_ADO_TENANT_ID` + `CREW_ADO_CLIENT_ID` +
  *    `CREW_ADO_CLIENT_SECRET` (`'service_principal'`), else `AZURE_DEVOPS_EXT_PAT` (`'pat'`).
- * `unknown` = the probe could not answer (gh timed out) — never read it as missing.
+ *  - GitLab (crew#2011 C2, api-types next): glab's own sign-in for the origin's host (`'glab_login'`); glab absent or
+ *    signed out is `missing` (`missing: ['glab auth login --hostname <host>']`).
+ * `unknown` = the probe could not answer (gh or glab timed out) — never read it as missing.
  */
 export interface DeliverCredentials {
-  provider: 'github' | 'azure_devops';
+  provider: 'github' | 'azure_devops' | 'gitlab';
   status: 'configured' | 'missing' | 'unknown';
-  source: 'gh_token' | 'gh_login' | 'service_principal' | 'pat' | null;
+  source: 'gh_token' | 'gh_login' | 'glab_login' | 'service_principal' | 'pat' | null;
   /** What to set when `missing` (env var names, commands), in the order the phase tries them. */
   missing: string[];
   /** One sentence, for the gate card and the run record. */
@@ -7731,8 +7733,9 @@ export interface StartOnLoginStatus {
  *  name as the origin URL's host reads (no scheme, port, path or userinfo), and the provider it is. */
 export interface ForgeHost {
   host: string;
-  /** The providers crew can deliver to on a host of the operator's own. */
-  kind: 'github';
+  /** The providers crew can deliver to on a host of the operator's own: a GitHub Enterprise Server, or (crew#2011 C2,
+   *  api-types next) a self-managed GitLab. */
+  kind: 'github' | 'gitlab';
 }
 
 export interface SystemSettings {
@@ -15406,7 +15409,19 @@ export interface McpAuthConfig {
   env?: string;
   header?: string;
   prefix?: string;
+  /**
+   * (wicked-crew#2011, DES-2011 §4.2) `mcp-stdio` and `mcp-http` only (a 400 elsewhere): how crew shapes the
+   * stored value before it injects it. Absent = as stored. `basic-user` = base64 of `crew:<value>`, the
+   * `<user>:<token>` pair a Basic-style reader expects: the Azure DevOps MCP server's `-a pat` mode reads
+   * `PERSONAL_ACCESS_TOKEN` that way, so the operator pastes the raw PAT. An `mcp-http` header still gets `prefix`
+   * first (`Basic ` for a Basic header). Answers are scrubbed of the value as sent and of the stored value inside it; a change to `encode` changes the
+   * source's descriptor, so the Apps queries, caches and action grants bound to it are refused until reviewed again.
+   */
+  encode?: McpAuthEncoding;
 }
+
+/** (wicked-crew#2011) `McpAuthConfig.encode`: `basic-user` = base64 of `crew:<value>`. */
+export type McpAuthEncoding = 'basic-user';
 
 /**
  * (api-types 0.174.0, DES-APPS-001 §5.2) The ranges the person confirmed for one server's (or

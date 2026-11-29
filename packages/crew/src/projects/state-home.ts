@@ -18,10 +18,9 @@
  * store should resolve here too, never from `homedir()` directly.
  *
  * With no `--db` the resolved state home IS `~/.wicked-crew`, so the default daemon's paths are
- * byte-identical to what they were before either fix. Per-store env overrides
- * (`WICKED_CREW_PROJECT_GRAPH_ROOT`, `WICKED_CREW_PROJECT_SETTINGS`) still outrank the configured
- * state home at their own resolution sites: they are the more specific instruction, and the one
- * the tests and proof scripts already use.
+ * byte-identical to what they were before either fix. The settings store's env override
+ * (`WICKED_CREW_PROJECT_SETTINGS`) still outranks the configured state home at its own resolution
+ * site; crew#2013 retired the project graphs' `WICKED_CREW_PROJECT_GRAPH_ROOT`.
  */
 
 import { homedir, userInfo } from 'node:os';

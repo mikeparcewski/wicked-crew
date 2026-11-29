@@ -9,13 +9,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { tmpdir } from 'node:os';
 import { graphReadersError, prepareGraphForReaders, prepareProjectGraphForReaders, projectGraphRefreshState, readManifest, readProjectGraph, writeManifest } from '../src/projects/graph.js';
 import { sweepProjectGraphsForReaders } from '../src/projects/auto-refresh.js';
-import { projectGraphManifest } from '../src/projects/graph-paths.js';
+import { projectGraphManifest, projectGraphRoot } from '../src/projects/graph-paths.js';
+import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
+
+/** The harness-armed state home, restored after each test that moves it (never left unset, crew#986). */
+const armedStateHome = crewStateHome();
 
 const PROJECT = 'p-readonly-1497';
 let victim: string;
 
 beforeEach(() => {
-  const dir = dirname(projectGraphManifest(PROJECT, process.env));
+  const dir = dirname(projectGraphManifest(PROJECT));
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   victim = join(dirname(dir), `victim-${process.pid}.txt`);
@@ -23,7 +27,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  rmSync(dirname(projectGraphManifest(PROJECT, process.env)), { recursive: true, force: true });
+  rmSync(dirname(projectGraphManifest(PROJECT)), { recursive: true, force: true });
   rmSync(victim, { force: true });
 });
 
@@ -31,26 +35,26 @@ const manifest = { version: 1 as const, projectId: PROJECT, repos: [{ repoId: 'r
 
 describe.skipIf(process.platform === 'win32')('crew#1497: the manifest never writes through a link', () => {
   it('a link planted at the old fixed temp name is neither followed nor reused', async () => {
-    const path = projectGraphManifest(PROJECT, process.env);
+    const path = projectGraphManifest(PROJECT);
     symlinkSync(victim, `${path}.tmp-${process.pid}`);
-    await writeManifest(PROJECT, manifest, process.env);
+    await writeManifest(PROJECT, manifest);
     expect(readFileSync(victim, 'utf8')).toBe('OPERATIONAL\n');
     expect(lstatSync(path).isFile()).toBe(true);
-    expect(await readManifest(PROJECT, process.env)).toEqual(manifest);
+    expect(await readManifest(PROJECT)).toEqual(manifest);
   });
 
   it('a link at the manifest itself is replaced, never written through, and never read as the manifest', async () => {
-    const path = projectGraphManifest(PROJECT, process.env);
+    const path = projectGraphManifest(PROJECT);
     const forged = join(dirname(victim), `forged-${process.pid}.json`);
     writeFileSync(forged, JSON.stringify({ ...manifest, repos: [{ ...manifest.repos[0], head: 'forged' }] }));
     try {
       symlinkSync(forged, path);
       // A falsified manifest reached through a link reads as missing: the refresh re-indexes everything.
-      expect(await readManifest(PROJECT, process.env)).toBeNull();
-      await writeManifest(PROJECT, manifest, process.env);
+      expect(await readManifest(PROJECT)).toBeNull();
+      await writeManifest(PROJECT, manifest);
       expect(JSON.parse(readFileSync(forged, 'utf8')).repos[0].head).toBe('forged');
       expect(lstatSync(path).isSymbolicLink()).toBe(false);
-      expect(await readManifest(PROJECT, process.env)).toEqual(manifest);
+      expect(await readManifest(PROJECT)).toEqual(manifest);
     } finally {
       rmSync(forged, { force: true });
     }
@@ -141,9 +145,12 @@ describe('crew#1497: the owner migrates a graph before read-only seats read it',
   });
 
   it('a boot preparation that fails is a visible refresh failure for that project, with the reason (coord, #1597)', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'pg-bootfail-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'pg-bootfail-'));
     try {
-      const env = { WICKED_CREW_PROJECT_GRAPH_ROOT: root, WICKED_ESTATE_BIN: 'estate-x' };
+      setCrewStateHome(stateDir); // the graphs follow the state home (crew#2013)
+      const root = projectGraphRoot();
+      mkdirSync(root);
+      const env = { WICKED_ESTATE_BIN: 'estate-x' };
       mkdirSync(join(root, 'p-fail'));
       writeFileSync(join(root, 'p-fail', 'code-graph.db'), '');
       const failing = vi.fn(async () => {
@@ -154,14 +161,18 @@ describe('crew#1497: the owner migrates a graph before read-only seats read it',
       expect(projectGraphRefreshState('p-fail')?.lastFailure?.error).toMatch(/^the graph is not ready for read-only seats: .*unexpected flag --journal/);
       expect(graphReadersError(join(root, 'p-fail', 'code-graph.db'))).toMatch(/unexpected flag/);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      setCrewStateHome(armedStateHome);
+      rmSync(stateDir, { recursive: true, force: true });
     }
   });
 
   it("puts a project graph back in DELETE mode after crew's own CLI read, and leaves any other graph alone", async () => {
-    const root = mkdtempSync(join(tmpdir(), 'pg-read-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'pg-read-'));
     try {
-      const env = { WICKED_CREW_PROJECT_GRAPH_ROOT: root };
+      setCrewStateHome(stateDir); // the graphs follow the state home (crew#2013)
+      const root = projectGraphRoot();
+      mkdirSync(root);
+      const env = {};
       mkdirSync(join(root, 'p1'));
       const db = join(root, 'p1', 'code-graph.db');
       writeFileSync(db, '');
@@ -177,7 +188,8 @@ describe('crew#1497: the owner migrates a graph before read-only seats read it',
       expect(await readProjectGraph(other, async () => 'x', env, run as never)).toBe('x');
       expect(run).toHaveBeenCalledTimes(2);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      setCrewStateHome(armedStateHome);
+      rmSync(stateDir, { recursive: true, force: true });
     }
   });
 });

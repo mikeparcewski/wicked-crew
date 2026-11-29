@@ -1,0 +1,648 @@
+set -euo pipefail
+{ set +x; } 2>/dev/null
+exec 2>&1
+DELIVER_NONCE='fedcba9876543210fedcba9876543210'
+VERDICT=failed
+TD=""
+_outcome() { local rc=$?; [ -z "$TD" ] || rm -rf "$TD" || true; echo "deliver: OUTCOME $DELIVER_NONCE $VERDICT"; exit "$rc"; }
+trap _outcome EXIT
+export -n AZURE_DEVOPS_EXT_PAT CREW_ADO_TENANT_ID CREW_ADO_CLIENT_ID CREW_ADO_CLIENT_SECRET
+for _v in $(compgen -e); do case "$_v" in [aA][zZ][uU][rR][eE]_[dD][eE][vV][oO][pP][sS]_[eE][xX][tT]_[pP][aA][tT]|[cC][rR][eE][wW]_[aA][dD][oO]_[tT][eE][nN][aA][nN][tT]_[iI][dD]|[cC][rR][eE][wW]_[aA][dD][oO]_[cC][lL][iI][eE][nN][tT]_[iI][dD]|[cC][rR][eE][wW]_[aA][dD][oO]_[cC][lL][iI][eE][nN][tT]_[sS][eE][cC][rR][eE][tT]) export -n "$_v";; esac; done
+export GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }'core.fsmonitor=false'"
+_credmissing() { VERDICT=rejected; : > .wicked-crew-delivery-stranded || true; echo "deliver: $2 Nothing was staged, committed or pushed and the work stays in the worktree; set the credential, then approve to retry the deliver phase."; echo "deliver: CREDENTIALS-MISSING $1; deliver: PUSH-REJECTED"; exit 1; }
+ADOGIT=''
+ADOAPI=''
+ADOWEB=''
+ADOLOGIN=''
+ADOPROTO=''
+ADOHDR=''
+ADOWI=''
+FHOST='ghe.example.test'
+FREPO='o/r'
+GHT=''
+GHPIN=''
+GHGIT=''
+NETGIT=''
+_gh() { if [ -n "$GHT" ]; then GH_TOKEN="$GHT" GH_HOST=github.com GH_REPO="github.com/$GHREPO" gh "$@"; else gh "$@"; fi; }
+_gnet() { if [ -n "$ADOHDR" ]; then GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_2="Authorization: $ADOHDR" GIT_CONFIG_KEY_3=http.followRedirects GIT_CONFIG_VALUE_3=false GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL="$ADOPROTO" git -c core.hooksPath=/dev/null -c credential.helper= "$@"; elif [ -n "$GHGIT" ]; then GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$GHGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2=http.followRedirects GIT_CONFIG_VALUE_2=false GIT_CONFIG_KEY_3="http.$GHGIT.followRedirects" GIT_CONFIG_VALUE_3=false GIT_ALLOW_PROTOCOL=https GH_TOKEN="$GHT" GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.https://github.com.helper=!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f' "$@"; else git "$@"; fi; }
+if [ -n "$ADOGIT" ]; then
+  echo "deliver: Azure DevOps origin — $ADOWEB (the push and the pull request use the daemon's Azure DevOps credential; gh is not used)"
+  if ! { [ -n "${AZURE_DEVOPS_EXT_PAT:-}" ] || { [ -n "${CREW_ADO_TENANT_ID:-}" ] && [ -n "${CREW_ADO_CLIENT_ID:-}" ] && [ -n "${CREW_ADO_CLIENT_SECRET:-}" ]; }; }; then _credmissing azure_devops "Azure DevOps credentials not configured: set CREW_ADO_TENANT_ID, CREW_ADO_CLIENT_ID, CREW_ADO_CLIENT_SECRET (a service principal) or AZURE_DEVOPS_EXT_PAT in the daemon's environment and restart it."; fi
+  ADONODE=$(command -v node || true); [ -n "$ADONODE" ] || ADONODE='<NODE>'
+  [ -x "$ADONODE" ] || { echo "deliver: no node binary to run the Azure DevOps step; nothing was staged, committed or pushed"; exit 1; }
+  TD=$(mktemp -d "${TMPDIR:-/tmp}/wicked-deliver.XXXXXX")
+  "$ADONODE" "$TD/ado.mjs" same "$ADOGIT" "$(git remote get-url --push --all origin 2>/dev/null | sed -E "s#^(https?://)[^@/]*@#\1#" || true)" || { echo "deliver: origin no longer points at $ADOWEB alone, the repository this delivery was approved for — nothing was staged, committed or pushed. Point origin back at it, or reject and relaunch against the new remote"; exit 1; }
+  if ! ADOHDR=$(export AZURE_DEVOPS_EXT_PAT CREW_ADO_TENANT_ID CREW_ADO_CLIENT_ID CREW_ADO_CLIENT_SECRET; "$ADONODE" "$TD/ado.mjs" header "$ADOLOGIN"); then VERDICT=rejected; : > .wicked-crew-delivery-stranded || true; echo "deliver: could not obtain the Azure DevOps credential (above) — nothing was staged, committed or pushed; fix the credential, then approve to retry the deliver phase; deliver: PUSH-REJECTED"; exit 1; fi
+  unset AZURE_DEVOPS_EXT_PAT CREW_ADO_TENANT_ID CREW_ADO_CLIENT_ID CREW_ADO_CLIENT_SECRET
+  NETGIT="$ADOGIT"
+else
+CFG=''
+if [ -n "$CFG" ]; then GH_ACCOUNT="$CFG"; fi
+GHREPO=''
+if [ -n "$GHREPO" ]; then
+  if [ -n "${GH_TOKEN:-}" ]; then GHT="$GH_TOKEN"; GHPIN=exported
+  elif [ -n "${GH_ACCOUNT:-}" ]; then
+    command -v gh >/dev/null 2>&1 || _credmissing github "GitHub credentials not configured: gh is not installed and no GH_TOKEN is exported, so $GH_ACCOUNT's token cannot be read. Install gh and run gh auth login as $GH_ACCOUNT, or export GH_TOKEN in the daemon's environment."
+    GHT=$(gh auth token --hostname github.com --user "$GH_ACCOUNT" 2>/dev/null || true); [ -n "$GHT" ] || _credmissing github "GitHub credentials not configured: gh holds no token for $GH_ACCOUNT on this machine and no GH_TOKEN is exported. Run gh auth login as $GH_ACCOUNT on this machine (gh 2.40 or newer), or export GH_TOKEN in the daemon's environment."
+    GHPIN=keyring
+  else
+    if ! command -v gh >/dev/null 2>&1; then _credmissing github "GitHub credentials not configured: gh is not installed and no GH_TOKEN is exported. Install gh and run gh auth login, or export GH_TOKEN in the daemon's environment."; fi
+    gh auth status --hostname github.com >/dev/null 2>&1 || _credmissing github "GitHub credentials not configured: gh is not signed in to github.com and no GH_TOKEN is exported. Run gh auth login on this machine, or export GH_TOKEN in the daemon's environment."
+  fi
+  if [ -n "$GHT" ]; then GHGIT="https://github.com/$GHREPO.git"; NETGIT="$GHGIT"; fi
+  if [ -n "$GHGIT" ]; then while IFS= read -r RW; do RWV=${RW#* }; [ -n "$RW" ] && [ -n "$RWV" ] || continue; case "$GHGIT" in "$RWV"*) echo "deliver: git config rewrites $RWV (a url.*.insteadOf), so the push would not go to $GHGIT with the pinned token; nothing was staged, committed or pushed. Remove the rewrite for this repository, then approve to retry the deliver phase"; exit 1;; esac; done <<GHRW_EOF
+$(git config --get-regexp '^url\..*\.(push)?insteadof$' 2>/dev/null || true)
+GHRW_EOF
+  fi
+  if [ -n "$GHT" ]; then unset GH_TOKEN; fi
+elif [ -n "${GH_ACCOUNT:-}" ]; then
+  echo "deliver: the push identity $GH_ACCOUNT applies to github.com origins only; this origin is not one, so gh and git use their own credentials"
+fi
+unset GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+[ -n "$FREPO" ] || { echo "deliver: origin on $FHOST (declared a GitHub host in forgeHosts) names no owner/repository there; nothing was staged, committed or pushed. The repository is fixed when the delivery is composed, so a retry refuses the same way: reject, point origin at <owner>/<repo> on $FHOST, and relaunch"; exit 1; }
+command -v gh >/dev/null 2>&1 || _credmissing "github $FHOST" "GitHub credentials not configured: gh is not installed, so no pull request can be opened on $FHOST (declared a GitHub host in forgeHosts). Install gh and run gh auth login --hostname $FHOST on this machine."
+gh auth status --hostname "$FHOST" >/dev/null 2>&1 || _credmissing "github $FHOST" "GitHub credentials not configured: gh is not signed in to $FHOST (declared a GitHub host in forgeHosts). Run gh auth login --hostname $FHOST on this machine."
+export GH_REPO="$FHOST/$FREPO" GH_HOST="$FHOST"
+if [ "$GHPIN" = keyring ]; then L="$GH_ACCOUNT"; echo "deliver: pushing as $GH_ACCOUNT with its own gh token, pinned for this phase (gh's active account is not used)"
+else
+  L=$(gh api --hostname "$FHOST" user -q .login 2>/dev/null || true)
+  if [ "$GHPIN" = exported ] && [ -n "${GH_ACCOUNT:-}" ]; then
+    [ "$L" = "$GH_ACCOUNT" ] || { echo "deliver: identity mismatch — the push identity is $GH_ACCOUNT but the exported GH_TOKEN authenticates as ${L:-unreadable}; nothing was staged, committed or pushed. Export $GH_ACCOUNT's token as GH_TOKEN in the daemon environment (or unset GH_TOKEN so the phase reads $GH_ACCOUNT's own gh token), then approve to retry the deliver phase"; exit 1; }
+    echo "deliver: pushing as $L (pinned by GH_TOKEN)"
+  elif [ "$GHPIN" = exported ]; then echo "deliver: pushing as ${L:-an unknown login} (pinned by GH_TOKEN)"
+  elif [ -n "$L" ]; then echo "deliver: pushing as $L (no push identity configured — not pinned)"
+  else echo "deliver: pushing as an unknown login (gh not authenticated; no push identity configured — not pinned)"; fi
+fi
+if [ -n "$GHGIT" ]; then echo "deliver: git fetches and pushes https://github.com/$GHREPO with the same token (git's configured credential helpers are not used)"
+else
+RU=$(git remote get-url origin 2>/dev/null || true)
+case "$RU" in
+  https://*)
+    RH=${RU#https://}; RH=${RH%%/*}; RU_USER=""
+    case "$RH" in *@*) RU_USER=${RH%@*}; RH=${RH##*@};; esac
+    case "$RU_USER" in *:*) RU_USER=${RU_USER%%:*};; esac
+    case "${RU_USER:-}" in
+      ""|x-access-token|oauth2|token|PRIVATE-TOKEN) ;;
+      *) if [ -n "$L" ] && [ "$RU_USER" != "$L" ]; then echo "deliver: identity mismatch — gh's active login is $L but origin's URL authenticates as $RU_USER (https://$RU_USER@$RH/…); nothing was staged, committed or pushed. The push would use $RU_USER, not $L. Point origin at https://$RH/… and pin ONE identity (export GH_TOKEN in the daemon environment, or fix the credential helper for $RH), then approve to retry the deliver phase"; exit 1; fi
+         echo "deliver: origin authenticates as $RU_USER (agrees with gh)";; esac
+    GC=$(printf "protocol=https\nhost=%s\n%s\n" "$RH" "${RU_USER:+username=$RU_USER}" | GIT_TERMINAL_PROMPT=0 git credential fill 2>/dev/null | sed -n "s/^username=//p" | head -1 || true)
+    case "${GC:-}" in
+      "") echo "deliver: git's credential identity for $RH is unresolved (no credential helper answered) — the push uses whatever the helper hands git at push time";;
+      x-access-token|oauth2|token|PRIVATE-TOKEN) echo "deliver: git's credential for $RH is a token ($GC), so it names no account — gh reports ${L:-an unknown login}";;
+      *)
+        if [ -n "$L" ] && [ "$GC" != "$L" ]; then echo "deliver: identity mismatch — gh's active login is $L but git's credential for $RH is $GC; nothing was staged, committed or pushed. The push would use $GC, not $L. Pin ONE identity (export GH_TOKEN in the daemon environment, or fix the credential helper for $RH) and approve to retry the deliver phase"; exit 1; fi
+        echo "deliver: git's credential for $RH is $GC (agrees with gh)";;
+    esac;;
+  "") echo "deliver: this worktree has no origin remote — no git credential applies";;
+  *) echo "deliver: origin is not an https remote — no git credential applies (ssh keys or a local path authenticate the push)";;
+esac
+fi
+fi
+PRNUM=''
+TARGET=''
+PRURL=''
+GHREPO=''
+if [ -n "$GHREPO" ]; then
+  GL=$(printf '%s' "$GHREPO" | tr 'A-Z' 'a-z'); ODRIFT=''; OANY=''
+  while IFS= read -r OU; do
+    [ -n "$OU" ] || continue; OANY=1
+    case "$OU" in
+      *://*) OH=${OU#*://}; OH=${OH%%/*}; OH=${OH##*@}; OH=${OH%%:*}; OP=${OU#*://*/};;
+      *) OH=${OU%%:*}; OH=${OH##*@}; OP=${OU#*:};;
+    esac
+    OH=$(printf '%s' "$OH" | tr 'A-Z' 'a-z'); OP=$(printf '%s' "$OP" | tr 'A-Z' 'a-z'); OP=${OP#/}; OP=${OP%/}; OP=${OP%.git}
+    case "$OH" in github.com|ssh.github.com) [ "$OP" = "$GL" ] || ODRIFT=1;; *) ODRIFT=1;; esac
+  done <<GHREPO_URLS
+$(git remote get-url --push --all origin 2>/dev/null || true)
+GHREPO_URLS
+  if [ -n "$ODRIFT" ] || [ -z "$OANY" ]; then echo "deliver: origin no longer points at $GHREPO (or also pushes elsewhere), the repository this delivery was approved for — nothing was staged, committed or pushed. Point origin back at $GHREPO alone, or reject and relaunch against the new remote"; exit 1; fi
+fi
+FL=$(printf '%s' "$FREPO" | tr 'A-Z' 'a-z'); FDRIFT=''; FANY=''
+while IFS= read -r OU; do
+  [ -n "$OU" ] || continue; FANY=1
+  case "$OU" in
+    *://*) OH=${OU#*://}; OH=${OH%%/*}; OH=${OH##*@}; OH=${OH%%:*}; OP=${OU#*://*/};;
+    *) OH=${OU%%:*}; OH=${OH##*@}; OP=${OU#*:};;
+  esac
+  OH=$(printf '%s' "$OH" | tr 'A-Z' 'a-z'); OP=$(printf '%s' "$OP" | tr 'A-Z' 'a-z'); OP=${OP#/}; OP=${OP%/}; OP=${OP%.git}
+  [ "$OH" = "$FHOST" ] && [ "$OP" = "$FL" ] || FDRIFT=1
+done <<FHOST_URLS
+$(git remote get-url --push --all origin 2>/dev/null || true)
+FHOST_URLS
+if [ -n "$FDRIFT" ] || [ -z "$FANY" ]; then echo "deliver: origin no longer points at $FREPO on $FHOST (or also pushes elsewhere), the repository this delivery was approved for — nothing was staged, committed or pushed. Point origin back at $FREPO on $FHOST alone, or reject and relaunch against the new remote"; exit 1; fi
+R=$(basename "$PWD")
+B="wicked/$R"
+git rev-parse --verify "$B" >/dev/null 2>&1 || B=$(git branch --show-current)
+if [ -n "$ADOGIT" ]; then _gnet fetch -q "$ADOGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > .wicked-crew-delivery-stranded || true; echo "deliver: Azure DevOps refused the fetch of $ADOWEB (above) — check that the credential can read the repository; nothing was staged, committed or pushed; approve to retry the deliver phase; deliver: PUSH-REJECTED"; exit 1; }; elif [ -n "$GHGIT" ]; then _gnet fetch -q "$GHGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > .wicked-crew-delivery-stranded || true; echo "deliver: GitHub refused the fetch of https://github.com/$GHREPO as $L (above) — check that the credential can read the repository; nothing was staged, committed or pushed; approve to retry the deliver phase; deliver: PUSH-REJECTED"; exit 1; }; else git fetch origin; fi
+D=$(git symbolic-ref -q --short refs/remotes/origin/HEAD || true)
+if [ -z "$D" ] || ! git rev-parse --verify -q "$D^{commit}" >/dev/null; then if git rev-parse --verify -q origin/main^{commit} >/dev/null; then D=origin/main; elif git rev-parse --verify -q origin/master^{commit} >/dev/null; then D=origin/master; else D=origin/main; fi; fi
+DEF="${D#origin/}"
+case "$B" in ""|main|master|"$DEF") echo "deliver: refusing to push branch '$B' — the deliver phase only pushes run branches, never the default branch"; exit 1;; esac
+C=$(git branch --show-current)
+[ "$C" = "$B" ] || { echo "deliver: the worktree is on '$C' but the run branch is '$B' — refusing to commit one branch's work onto another; nothing was pushed"; exit 1; }
+if [ -n "$TARGET" ]; then
+  case "$TARGET" in ""|main|master|"$DEF") echo "deliver: refusing to revise pull request #$PRNUM — its head branch '$TARGET' is the default branch; nothing was staged, committed or pushed"; exit 1;; esac
+  _gnet ls-remote --exit-code --heads "${NETGIT:-origin}" "$TARGET" >/dev/null 2>&1 && git rev-parse --verify -q "origin/$TARGET^{commit}" >/dev/null || { echo "deliver: pull request #$PRNUM's branch origin/$TARGET no longer exists on the remote; nothing was staged, committed or pushed"; exit 1; }
+  git merge-base --is-ancestor "origin/$TARGET" "$B" || { echo "deliver: pull request #$PRNUM's branch moved since this run based on it (origin/$TARGET is no longer an ancestor of $B); nothing was staged, committed or pushed — launch a new revision on the current head, or rebase $B onto origin/$TARGET by hand and approve to retry"; echo "deliver: pull request #$PRNUM's branch moved — refused; nothing was pushed"; exit 1; }
+fi
+if [ -n "${WICKED_DELIVER_VERIFIED_BASE:-}" ] && [ -z "$TARGET" ]; then
+  T=$(git rev-parse --verify -q "$D^{commit}" || true)
+  [ "$T" = "$WICKED_DELIVER_VERIFIED_BASE" ] || { echo "deliver: the engine verified this work against $WICKED_DELIVER_VERIFIED_BASE but $D is now ${T:-unresolvable} — refusing to rebase past the verified base; approve to retry the deliver phase (the engine lifts onto the new tip and re-runs the repository checks before pushing). Nothing was staged, committed or pushed; deliver: BASE MOVED since verification ($D now ${T:-unresolvable}, verified $WICKED_DELIVER_VERIFIED_BASE)"; exit 1; }
+fi
+S=.wicked-crew-delivery-stranded
+rm -f -- "$S"
+[ -n "$TD" ] || TD=$(mktemp -d "${TMPDIR:-/tmp}/wicked-deliver.XXXXXX")
+_urlenc() { local LC_ALL=C s="$1" out="" i c; for ((i=0; i<${#s}; i++)); do c="${s:i:1}"; case "$c" in [A-Za-z0-9._~-]) out+="$c";; *) out+=$(printf '%%%02X' "'$c");; esac; done; printf '%s' "$out"; }
+RUNID='c2c2c2c2-0000-4000-8000-0000000c2c2c'
+[ -n "$RUNID" ] || RUNID=$(_urlenc "${B#wicked/}")
+_framed() { [ -s "$1" ] && [ -n "$(sed -n 1p "$1")" ] && [ -z "$(sed -n 2p "$1")" ] && [ -n "$(sed -n '3,$p' "$1" | tr -d '[:space:]' | head -c 1)" ]; }
+API=''
+DELIVER_KEY_FILE=''
+FROMRUN=''
+_norecord() { VERDICT=rejected; : > .wicked-crew-delivery-stranded || true; echo "deliver: $1, so the pull request could not say how this run was checked (stand-ins, reduced assurance, the QE decision, floor overrides); a PR without that is not opened. Nothing was staged, committed or pushed and the work stays in the worktree; once the daemon at $API answers, approve to retry the deliver phase, or, if the run has already ended, deliver it again from its run page (a post-hoc delivery, which reads the record itself). deliver: PUSH-REJECTED"; exit 1; }
+if [ -z "$API" ]; then
+  echo "deliver: no daemon origin was known when this run launched — using the launch-time PR text"
+elif ! command -v curl >/dev/null 2>&1; then
+  _norecord "curl is not available in this shell to read the run record"
+elif ! { [ -n "$DELIVER_KEY_FILE" ] && IFS= builtin read -r DKEY < "$DELIVER_KEY_FILE"; } 2>/dev/null; then
+  _norecord "this script's read key for the daemon could not be read"
+elif builtin printf '{"run":"%s","key":"%s"}' "$RUNID" "$DKEY" | curl -fsS -m 20 --noproxy "*" -H "Accept: text/plain" -H "Content-Type: application/json" --data-binary @- "$API/api/v1/deliver/text" -o "$TD/text" 2>/dev/null && _framed "$TD/text"; then
+  echo "deliver: PR text composed from the run record ($API)"; FROMRUN=1
+else
+  rm -f "$TD/text"
+  _norecord "the daemon at $API did not answer with the run record"
+fi
+if [ ! -s "$TD/text" ]; then
+  cat > "$TD/text" <<'WICKED_CREW_DELIVER_TEXT_EOF'
+feat: golden
+
+## Intent
+
+feat: golden
+
+## Run
+
+- Run: `c2c2c2c2-0000-4000-8000-0000000c2c2c`
+
+## Phases
+
+_From the workflow definition at launch — the daemon could not be asked for the run record when this PR opened, so seats and gate outcomes are not shown. Every phase before `deliver` had passed its gate for the deliver phase to run._
+
+_(no phases recorded)_
+
+## Repo checks
+
+_Not available at composition time — the run record has them._
+
+## Evaluator gate
+
+_Not available at composition time — the run record has it._
+
+## Creator report
+
+_Not available at composition time — the run record has it._
+
+---
+
+Delivered by [wicked-crew](https://wc.wickedagile.com) run `c2c2c2c2-0000-4000-8000-0000000c2c2c`. Merge stays human: the phase opens the PR, never merges it.
+
+Delivered-By: wicked-crew run c2c2c2c2-0000-4000-8000-0000000c2c2c
+WICKED_CREW_DELIVER_TEXT_EOF
+fi
+TITLE=$(sed -n 1p "$TD/text")
+cat > "$TD/subject" <<'WICKED_CREW_DELIVER_TEXT_EOF_1'
+feat: golden
+WICKED_CREW_DELIVER_TEXT_EOF_1
+cat > "$TD/fbtitle" <<'WICKED_CREW_DELIVER_TEXT_EOF_1'
+feat: golden
+WICKED_CREW_DELIVER_TEXT_EOF_1
+if [ "$(cat "$TD/fbtitle")" != "$TITLE" ]; then printf '%s\n' "$TITLE" | awk '{ if (length($0) <= 72) print; else { s = substr($0, 1, 71); sub(/ [^ ]*$/, "", s); print s "…" } }' > "$TD/subject"; fi
+if [ "$(cat "$TD/subject")" = "$TITLE" ]; then cp "$TD/text" "$TD/commit"; else { cat "$TD/subject"; echo; cat "$TD/text"; } > "$TD/commit"; fi
+sed '1,2d' "$TD/text" > "$TD/body"
+_tree() { rm -f "$TD/preidx"; GIT_INDEX_FILE="$TD/preidx" git read-tree HEAD && GIT_INDEX_FILE="$TD/preidx" git add -A -- . && GIT_INDEX_FILE="$TD/preidx" git write-tree; }
+if [ -f package.json ] && [ -f package-lock.json ] && [ -f packages/crew/package.json ] && [ -f packages/crew-api-types/package.json ]; then
+  T0=$(_tree) || { echo "deliver: could not snapshot the worktree before the preflight; nothing was staged, committed or pushed"; exit 1; }
+  npm install --prefer-offline --no-audit --no-fund
+  npm run manifest:endpoints -w packages/crew
+  npm run generate:api-tests -w packages/crew
+  T1=$(_tree) || { echo "deliver: could not snapshot the worktree after the preflight; nothing was staged, committed or pushed"; exit 1; }
+  if [ "$T0" != "$T1" ]; then
+    CH=$(git diff-tree -r --name-only "$T0" "$T1" | tr "\n" " ")
+    if [ -z "${WICKED_DELIVER_POSTHOC:-}" ]; then echo "deliver: the crew#426 lockfile/codegen re-sync CHANGED the worktree after the engine verified it — refusing to push a tree the engine did not verify. The regenerated files are left in the worktree (unstaged); approve to retry the deliver phase: the engine re-verifies the changed tree first and this script then delivers it (a second regeneration changes nothing). Nothing was staged, committed or pushed; deliver: PREFLIGHT CHANGED the verified tree: ${CH}"; exit 1; fi
+    echo "deliver: preflight regenerated tracked files on a post-hoc lift (no engine verification to protect): $CH"
+  fi
+fi
+git add -u
+for SD in tmp .tmp scratch .cache coverage .vitest playwright-report test-results node_modules .nyc_output __pycache__ .pytest_cache; do
+  case "$SD" in tmp|.tmp|scratch|.cache|coverage) DR="scratch-dir";; *) DR="tool-artifact-dir";; esac
+  if [ -d "$SD" ]; then N=$(git ls-files --others --exclude-standard -- "$SD" | wc -l | tr -d " "); if [ "${N:-0}" -gt 0 ]; then echo "deliver: EXCLUDED ($DR): $SD/ ($N files)"; printf "%s %s\n" "$DR" "$SD/ ($N files)" >> "$TD/excluded"; fi; fi
+done
+while IFS= read -r -d "" F; do
+  [ -n "$F" ] || continue
+  BN=${F##*/}; RN=""
+  [ "$F" = "$S" ] && RN="delivery-sentinel"
+  LBN=$(printf "%s" "$BN" | tr "[:upper:]" "[:lower:]")
+  ENVT=""; case "$LBN" in *.env.example|*.env.sample|*.env.template) ENVT=1; if [ ! -r "$F" ] || { [ -s "$F" ] && grep -q -v -E '^[[:space:]]*(#.*)?$|^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*(""|'\'''\''|<[^>]*>)?[[:space:]]*$' -- "$F"; }; then RN="env-template-with-values"; fi;; esac
+  [ -n "$ENVT" ] || case "$LBN" in
+    *.db|*.db-wal|*.db-shm|*.sqlite|*.sqlite2|*.sqlite3|*.sqlite-wal|*.sqlite-shm|*.sock|*.pid|*.env|*.env.*|.envrc|*.gif|*.webm|*.mp4|*.mov|*.pem|*.key|*.p12|*.pfx|id_rsa*|*credentials*) RN="denylisted-name";;
+  esac
+  case "$LBN" in *socket*) [ -n "$RN" ] || RN="socket-name";; esac
+  [ "$BN" = ".DS_Store" ] && [ -z "$RN" ] && RN="ds-store"
+  case "/$F" in */tmp/*|*/.tmp/*|*/scratch/*|*/.cache/*|*/coverage/*) [ -n "$RN" ] || RN="scratch-dir";; esac
+  case "/$F" in */.vitest/*|*/playwright-report/*|*/test-results/*|*/node_modules/*|*/.nyc_output/*|*/__pycache__/*|*/.pytest_cache/*) [ -n "$RN" ] || RN="tool-artifact-dir";; esac
+  case "$LBN" in *.log) [ -n "$RN" ] || RN="tool-artifact-name";; esac
+  if [ -z "$RN" ]; then SZ=$(wc -c < "$F" 2>/dev/null || echo 0); [ "${SZ:-0}" -gt 1048576 ] && RN="oversize-1mib"; fi
+  if [ -n "$RN" ]; then echo "deliver: EXCLUDED ($RN): $F"; HL="$RN $(printf "%s" "$F" | tr "\n\r\t" "???" | sed -E 's#(^|/)(tmp|\.tmp|scratch|\.cache|coverage|\.vitest|playwright-report|test-results|node_modules|\.nyc_output|__pycache__|\.pytest_cache)/.*$#\1\2/…#')"; grep -qxF -- "$HL" "$TD/excluded" 2>/dev/null || printf "%s\n" "$HL" >> "$TD/excluded"; else git add -- "$F"; fi
+done < <(git ls-files --others --exclude-standard -z -- . ':(exclude)tmp' ':(exclude).tmp' ':(exclude)scratch' ':(exclude).cache' ':(exclude)coverage' ':(exclude).vitest' ':(exclude)playwright-report' ':(exclude)test-results' ':(exclude)node_modules' ':(exclude).nyc_output' ':(exclude)__pycache__' ':(exclude).pytest_cache')
+git ls-files --others --ignored --exclude-standard --directory -z -- . | tr "\n\0" "?\n" | sed "/^$/d" > "$TD/ignored" || true
+NI=$(wc -l < "$TD/ignored" | tr -d " ")
+if [ "${NI:-0}" -gt 0 ]; then echo "deliver: SKIPPED $NI gitignored (never staged): $(head -n 10 "$TD/ignored" | tr "\n" " ")$([ "$NI" -gt 10 ] && echo "…")"; else NI=0; fi
+_splice() { awk -v sec="$2" 'BEGIN { while ((getline l < sec) > 0) s = s l "\n" } { a[NR] = $0; if ($0 == "---") last = NR } END { for (i = 1; i <= NR; i++) { if (i == last) printf "%s", s; print a[i] } if (!last) printf "%s", s }' "$1" > "$1.new" && mv "$1.new" "$1"; }
+if [ -s "$TD/excluded" ] || [ "$NI" -gt 0 ]; then
+  { echo '## Not shipped'; echo; echo "_Untracked paths the deliver phase found in the worktree and did NOT commit — they match the repository's ignore rules or the scratch / tool-artifact / key-material classifier (crew#434, crew#861). They are still in the worktree; the phase output names every one._"; echo;
+    if [ -s "$TD/excluded" ]; then head -n 40 "$TD/excluded" | while read -r RN P; do echo "- \`$(printf "%s" "$P" | tr -d "\`")\` — $RN"; done; NE=$(wc -l < "$TD/excluded" | tr -d " "); [ "$NE" -gt 40 ] && echo "- … and $((NE - 40)) more excluded paths (see the deliver phase output)"; fi
+    [ "$NI" -gt 0 ] && echo "- $NI gitignored entr$([ "$NI" -eq 1 ] && echo y || echo ies) (\`git ls-files --others --ignored --directory\`) — never staged"
+    echo; } > "$TD/notshipped"
+  _splice "$TD/body" "$TD/notshipped"; _splice "$TD/commit" "$TD/notshipped"
+fi
+git diff --cached --quiet || git commit -q --cleanup=whitespace -F "$TD/commit"
+TB=$(git rev-parse --verify -q "$B^{tree}" || true)
+if [ -n "$TARGET" ]; then A=$(git rev-list --count "origin/$TARGET..$B"); [ "$A" -ge 1 ] || { echo "deliver: nothing to deliver — the run added no commit on top of PR #$PRNUM"; exit 1; }; else
+A=$(git rev-list --count "$D..$B")
+[ "$A" -ge 1 ] || { echo "deliver: nothing to deliver — the run produced no committed change ($B is not ahead of $D); nothing was pushed"; exit 1; }
+fi
+_rebasing() { [ -d "$(git rev-parse --git-path rebase-merge 2>/dev/null)" ] || [ -d "$(git rev-parse --git-path rebase-apply 2>/dev/null)" ]; }
+if [ -z "$TARGET" ]; then
+if ! git rebase "$D" "$B"; then
+  if ! _rebasing; then echo "deliver: git rebase of $B onto $D failed before it started (preflight error); nothing was pushed"; exit 1; fi
+  while _rebasing; do
+    CF=$(git diff --name-only --diff-filter=U || true)
+    [ -n "$CF" ] || break
+    if printf "%s\n" "$CF" | grep -qvE "(^|/)CHANGELOG\.md$"; then break; fi
+    if ! printf "%s\n" "$CF" | while IFS= read -r F; do
+          [ -n "$F" ] || continue;
+          (
+            TB= TO= TT= BB= BT= DF= RF=
+            trap 'rm -f "$TB" "$TO" "$TT" "$BB" "$BT" "$DF" "$RF"' 0
+            TB=$(mktemp "${TMPDIR:-/tmp}/wicked-deliver.XXXXXX") || exit 1
+            TO=$(mktemp "${TMPDIR:-/tmp}/wicked-deliver.XXXXXX") || exit 1
+            TT=$(mktemp "${TMPDIR:-/tmp}/wicked-deliver.XXXXXX") || exit 1
+            BB=$(mktemp "${TMPDIR:-/tmp}/wicked-deliver.XXXXXX") || exit 1
+            BT=$(mktemp "${TMPDIR:-/tmp}/wicked-deliver.XXXXXX") || exit 1
+            DF=$(mktemp "${TMPDIR:-/tmp}/wicked-deliver.XXXXXX") || exit 1
+            RF=$(mktemp "${TMPDIR:-/tmp}/wicked-deliver.XXXXXX") || exit 1
+            git show ":1:$F" >"$TB" 2>/dev/null || exit 1
+            git show ":2:$F" >"$TO" 2>/dev/null || exit 1
+            git show ":3:$F" >"$TT" 2>/dev/null || exit 1
+            awk -v bb="$BB" -v bt="$BT" '
+              FNR == 1 { body = 0 }
+              /^## \[Unreleased\]/ { body = 1; found[FILENAME]++; next }
+              body && /^## / { body = 0 }
+              body {
+                if (FILENAME == ARGV[1]) print > bb
+                if (FILENAME == ARGV[3]) print > bt
+                next
+              }
+              # Prefix lines so numeric-looking text (01 vs 1) compares verbatim.
+              FILENAME == ARGV[1] { outside[++nb] = "x" $0 }
+              FILENAME == ARGV[3] { if (("x" $0) != outside[++nt] || nt > nb) bad = 1 }
+              END { if (!found[ARGV[2]] || !found[ARGV[3]] || nb != nt || bad) exit 1 }
+            ' "$TB" "$TO" "$TT" || exit 1
+            DC=0; diff "$BB" "$BT" >"$DF" || DC=$?
+            [ "$DC" -le 1 ] || exit 1
+            awk '
+              FILENAME == ARGV[1] {
+                if ($0 ~ /^[0-9,]+[cd]/) bad = 1
+                if ($0 ~ /^[0-9,]+a/) {
+                  sub(/^[0-9,]+a/, ""); n = split($0, range, ",")
+                  for (i = range[1]; i <= range[n]; i++) added[i] = 1
+                }
+                next
+              }
+              FILENAME == ARGV[2] {
+                if (/^### /) section = $0
+                if ((FNR in added) && /[^[:space:]]/) {
+                  line[++nl] = $0; subsection[nl] = section
+                }
+                next
+              }
+              {
+                ours[FNR] = $0; total = FNR
+                if (/^## \[Unreleased\]/) { start = FNR; body = 1; section = ""; next }
+                if (body && /^## /) { stop = FNR; body = 0 }
+                if (body) {
+                  seen[$0] = 1
+                  if (/^### /) { section = $0; present[section] = 1 }
+                  if (/[^[:space:]]/) last[section] = FNR
+                }
+              }
+              END {
+                if (bad) exit 1
+                if (!stop) stop = total + 1
+                for (i = 1; i <= nl; i++) {
+                  if (line[i] in seen) continue
+                  seen[line[i]] = 1; s = subsection[i]
+                  if (!(s in wanted)) { order[++ns] = s; wanted[s] = 1 }
+                  if (line[i] !~ /^### /) extra[s] = extra[s] line[i] "\n"
+                }
+                for (s in present) at[last[s]] = s
+                for (i = 1; i <= total + 1; i++) {
+                  if (i == stop) {
+                    for (j = 1; j <= ns; j++) {
+                      s = order[j]
+                      if (s == "" || (s in present)) continue
+                      if (appended || i == start + 1 || ours[i - 1] ~ /[^[:space:]]/) print ""
+                      print s; printf "%s", extra[s]; appended = 1
+                    }
+                    if (appended && i <= total) print ""
+                  }
+                  if (i > total) break
+                  print ours[i]
+                  if (i == start && ("" in wanted)) { print ""; printf "%s", extra[""] }
+                  if (i in at) printf "%s", extra[at[i]]
+                }
+              }
+            ' "$DF" "$BT" "$TO" >"$RF" || exit 1
+            cat "$RF" >"$F" && git add -- "$F" || exit 1
+          ) || exit 1
+        done; then break; fi
+    GIT_EDITOR=true git -c core.editor=true rebase --continue >/dev/null 2>&1 || break;
+  done
+  if _rebasing; then git rebase --abort >/dev/null 2>&1 || true; VERDICT=stranded; echo "deliver: LIFT-CONFLICT — rebase of $B onto $D hit conflicts outside the changelog; resolve on the branch and re-run; nothing was pushed"; exit 1; fi
+fi
+A=$(git rev-list --count "$D..$B")
+[ "$A" -ge 1 ] || { echo "deliver: nothing to deliver — the run produced no committed change (after rebasing onto $D, $B carries no commit of its own); nothing was pushed"; exit 1; }
+fi
+_seatscratch() { RN=""; local re1='(^|/)claude-[0-9]+/|(^|/)pi-bash-[0-9a-f]{16}\.log$' re2='(^|/)(-(Users|home|root|private|var|tmp)-[^/]|[A-Za-z]--Users-[^/])'; if [[ $1 =~ $re1 ]]; then RN="seat-temp"; return 0; fi; if [[ $1 =~ $re2 ]]; then RN="home-derived"; return 0; fi; case "$HH" in /?*/?*) case "/$1" in *"/$HS"*|*"$HH/"*) RN="home-derived";; esac;; esac; return 0; }
+HH=${HOME:-}; HH=${HH%/}; HS=${HH//\//-}
+SB=$D; [ -z "$TARGET" ] || SB="origin/$TARGET"
+TL=$(git rev-parse --verify -q "$B^{tree}" || true)
+NSU=0; HFAIL="deliver: the history scrub could not read the run's commits; nothing was pushed"
+git rev-list --reverse --topo-order --parents "$SB..$B" > "$TD/hlist" || { echo "$HFAIL"; exit 1; }
+git diff-tree --stdin -r -z --name-only --no-renames --no-commit-id -m --root --diff-filter=AMT < "$TD/hlist" > "$TD/hraw" || { echo "$HFAIL"; exit 1; }
+git rev-list --boundary "$SB..$B" > "$TD/hbnd" || { echo "$HFAIL"; exit 1; }
+HSBC=$(git rev-parse "$SB^{commit}")
+while read -r HX; do case "$HX" in -*) HX=${HX#-}; [ "$HX" = "$HSBC" ] || git diff-tree -r -z --name-only --no-renames --diff-filter=AMT "$HSBC" "$HX" >> "$TD/hraw" || { echo "$HFAIL"; exit 1; };; esac; done < "$TD/hbnd"
+sort -z -u "$TD/hraw" > "$TD/hent.u"; : > "$TD/hstrip"; : > "$TD/hwhy"
+while IFS= read -r -d "" HP; do
+  _seatscratch "$HP"
+  [ -n "$RN" ] || continue
+  HBT=$(GIT_LITERAL_PATHSPECS=1 git ls-tree --full-tree "$SB" -- "$HP") || { echo "$HFAIL"; exit 1; }
+  HBT=${HBT#* }; HBT=${HBT%% *}; case "$HBT" in blob|commit) continue;; esac
+  printf "%s\0" "$HP" >> "$TD/hstrip"; printf "%s\n" "$RN" >> "$TD/hwhy"
+  echo "deliver: SCRUBBED ($RN) from the run's commits: $(printf "%s" "$HP" | tr "\n\r\t" "???")"
+done < "$TD/hent.u"
+if [ -s "$TD/hstrip" ]; then
+  mkdir -p "$TD/map"
+  while read -r HC HPS <&3; do
+    HPL=""; HMV=""
+    for HQ in $HPS; do HNP=$HQ; [ ! -f "$TD/map/$HQ" ] || HNP=$(cat "$TD/map/$HQ"); [ "$HNP" = "$HQ" ] || HMV=1; case " $HPL " in *" $HNP "*) ;; *) HPL="${HPL:+$HPL }$HNP";; esac; done
+    rm -f "$TD/sidx"
+    GIT_INDEX_FILE="$TD/sidx" git read-tree "$HC"
+    GIT_INDEX_FILE="$TD/sidx" git update-index --force-remove -z --stdin < "$TD/hstrip"
+    HT=$(GIT_INDEX_FILE="$TD/sidx" git write-tree)
+    HT0=$(git rev-parse "$HC^{tree}")
+    if [ "$HT" = "$HT0" ] && [ -z "$HMV" ]; then continue; fi
+    git cat-file commit "$HC" > "$TD/hraw.c" || { echo "$HFAIL"; exit 1; }; sed -n "1,/^$/p" "$TD/hraw.c" > "$TD/hhdr"
+    if grep -q -E "^(gpgsig|gpgsig-sha256|mergetag) " "$TD/hhdr"; then echo "deliver: refusing to push — commit ${HC:0:12} is signed, and removing the seat temp file(s) named above from the run's commits would rewrite it; delivery never re-signs or drops a signed commit. Re-run the step so its commits leave the temp file out, or remove it from the branch history by hand, then approve to retry; nothing was pushed"; exit 1; fi
+    HDROP=""
+    if [ -n "$HPL" ] && [ "$HPL" = "${HPL%% *}" ]; then HPT=$(git rev-parse "$HPL^{tree}"); HOPT=$(git rev-parse "${HPS%% *}^{tree}"); [ "$HT" != "$HPT" ] || [ "$HT0" = "$HOPT" ] || HDROP=1; fi
+    if [ -n "$HDROP" ]; then printf "%s" "$HPL" > "$TD/map/$HC"; continue; fi
+    git -c log.showSignature=false log -1 --format="%an%n%ae%n%ad%n%cn%n%ce%n%cd" --date=raw "$HC" > "$TD/hmeta"
+    { IFS= read -r HAN; IFS= read -r HAE; IFS= read -r HAD; IFS= read -r HCN; IFS= read -r HCE; IFS= read -r HCD; } < "$TD/hmeta"
+    sed "1,/^$/d" "$TD/hraw.c" > "$TD/msg"
+    HPA=""; for HQ in $HPL; do HPA="$HPA -p $HQ"; done
+    HNC=$(GIT_AUTHOR_NAME="$HAN" GIT_AUTHOR_EMAIL="$HAE" GIT_AUTHOR_DATE="$HAD" GIT_COMMITTER_NAME="$HCN" GIT_COMMITTER_EMAIL="$HCE" GIT_COMMITTER_DATE="$HCD" git commit-tree --no-gpg-sign "$HT" $HPA -F "$TD/msg") || { echo "$HFAIL"; exit 1; }
+    printf "%s" "$HNC" > "$TD/map/$HC"
+  done 3< "$TD/hlist"
+  HOT=$(git rev-parse "$B"); HNT=$HOT; [ ! -f "$TD/map/$HOT" ] || HNT=$(cat "$TD/map/$HOT")
+  git diff-tree -r -z --name-status --no-renames "$HOT^{tree}" "$HNT^{tree}" > "$TD/hinv" || { echo "$HFAIL"; exit 1; }
+  HBAD=""; while IFS= read -r -d "" HS0 && IFS= read -r -d "" HP; do _seatscratch "$HP"; { [ "$HS0" = D ] && [ -n "$RN" ]; } || HBAD=$(printf "%s %s" "$HS0" "$HP" | tr "\n\r\t" "???"); done < "$TD/hinv"
+  [ -z "$HBAD" ] || { echo "deliver: refusing to push — the history scrub would change the delivered tree beyond removing seat temp files ($HBAD); nothing was pushed"; exit 1; }
+  git reset -q "$HNT"
+  NSU=$(tr -cd "\000" < "$TD/hstrip" | wc -c | tr -d " ")
+  echo "deliver: scrubbed $NSU seat temp path(s) from the run's commits before the push; $B is now $HNT (was $HOT)"
+  A=$(git rev-list --count "$SB..$B")
+  [ "$A" -ge 1 ] || { echo "deliver: nothing to deliver — every commit the run made carried only seat temp files; nothing was pushed"; exit 1; }
+  { echo "## Removed from the run's commits"; echo; echo "_$NSU path(s) the run committed are a seat's own temp files or carry a home-derived name, and were removed from every commit pushed here (wicked-core#1573). The deliver phase output names them._"; echo;
+    sort "$TD/hwhy" | uniq -c | while read -r HN HW; do echo "- $HW: $HN"; done; echo; } > "$TD/scrubsec"
+  _splice "$TD/body" "$TD/scrubsec"
+fi
+if [ -n "${WICKED_DELIVER_POSTHOC:-}" ]; then
+  TA=$(git rev-parse --verify -q "$B^{tree}" || true)
+  if [ "$TL" = "$TB" ]; then MOVED="the lift did not change it"; else MOVED="the lift changed it: the rebase onto $D moved the work onto newer code"; fi
+  if [ "$NSU" -gt 0 ]; then if [ "$TA" != "$TL" ]; then MOVED="$MOVED; the history scrub removed $NSU seat temp path(s) from it"; else MOVED="$MOVED; the history scrub removed $NSU seat temp path(s) from earlier commits only"; fi; fi
+  { echo; echo "---"; echo; echo "**Unverified delivery.** This pull request was delivered post-hoc (\`POST /runs/$RUNID/deliver\`), so no engine lift re-verified the tree it pushes. Run tree before the lift: \`${TB:-unknown}\`; delivered tree: \`${TA:-unknown}\` ($MOVED). Review it as unverified work."; } >> "$TD/body"
+  echo "deliver: UNVERIFIED post-hoc tree-before=${TB:-unknown} tree-after=${TA:-unknown}"
+fi
+_push() { if [ -n "$NETGIT" ]; then _gnet push "$NETGIT" "$B:refs/heads/${TARGET:-$B}" && _gnet fetch -q "$NETGIT" "+refs/heads/${TARGET:-$B}:refs/remotes/origin/${TARGET:-$B}"; elif [ -n "$TARGET" ]; then git push origin "$B:refs/heads/$TARGET"; else git push -u origin "$B"; fi; }
+if PUSHOUT=$(_push 2>&1); then echo "$PUSHOUT"; echo "deliver: pushed $B to origin"; else
+  echo "$PUSHOUT"
+  case "$PUSHOUT" in
+    *non-fast-forward*|*"fetch first"*|*"[rejected]"*|*"Updates were rejected"*) : > "$S"; VERDICT=rejected; echo "deliver: the remote refused the push of $B because its branch moved (non-fast-forward); the work is committed on $B and nothing was pushed — approve to retry the deliver phase; deliver: PUSH-REJECTED"; exit 1;;
+    *) : > "$S"; VERDICT=rejected; PUSHR=$(printf '%s' "$PUSHOUT" | sed -E 's#://[^/@ ]+@#://#g' || true); PUSHL=$(printf '%s\n' "$PUSHR" | grep -E '^(remote: *[^ ]|error: |fatal: | ! )' | grep -v -E '^error: failed to push some refs' || true); PUSHV=$(printf '%s\n' "$PUSHL" | grep -i -E 'error|denied|declined|reject|refus|violat|forbidden|required|not allowed|permission|authenticat|[0-9]{3}' || true); PUSHERR=$(printf '%s\n' "${PUSHV:-$PUSHL}" | head -c 320 | tr '\n' ' ' | sed -E 's/ +$//' || true); [ -n "$PUSHERR" ] || { PUSHERR="${PUSHR:0:96} ... ${PUSHR: -128}"; PUSHERR=${PUSHERR//$'\n'/ }; }; echo "deliver: the remote refused the push of $B after commit — nothing was pushed and the work is committed on $B; fix the remote condition, then approve to retry the deliver phase (it re-pushes $B to origin as ${L:-an unknown login}). The remote said: $PUSHERR; deliver: PUSH-REJECTED"; exit 1;;
+  esac
+fi
+if [ -n "$TARGET" ]; then
+  _gnet fetch -q "${NETGIT:-origin}" "+refs/heads/$TARGET:refs/remotes/origin/$TARGET"
+  RT=$(git rev-parse "origin/$TARGET"); LT=$(git rev-parse "$B")
+  [ "$RT" = "$LT" ] || { echo "deliver: origin/$TARGET is at ${RT:0:10} after the push, not at $B (${LT:0:10}) — refusing to report a delivery the remote does not show"; exit 1; }
+  if [ -n "$ADOGIT" ]; then ST=$(WICKED_ADO_AUTH="$ADOHDR" "$ADONODE" "$TD/ado.mjs" state "$ADOAPI" "$PRNUM" 2>/dev/null || true); else ST=$(_gh pr view "$PRNUM" ${GHREPO:+--repo "github.com/$GHREPO"} --json state -q .state 2>/dev/null || true); fi
+  if [ "$ST" = "OPEN" ]; then echo "deliver: pull request #$PRNUM is OPEN and its branch $TARGET is at $B"; else echo "deliver: warning — pull request #$PRNUM reads ${ST:-unknown} (not OPEN) after the push; the commits landed on origin/$TARGET"; fi
+  if COUT=$(if [ -n "$ADOGIT" ]; then WICKED_ADO_AUTH="$ADOHDR" "$ADONODE" "$TD/ado.mjs" comment "$ADOAPI" "$PRNUM" "$TD/body"; else _gh pr comment "$PRNUM" ${GHREPO:+--repo "github.com/$GHREPO"} --body-file "$TD/body"; fi 2>&1); then echo "deliver: run record commented on pull request #$PRNUM"; else echo "$COUT"; echo "deliver: could not comment on pull request #$PRNUM — the commits landed; the record is in the commit message"; fi
+  URL="$PRURL"
+else
+  if [ -n "$ADOGIT" ]; then
+  printf '%s\n' "$TITLE" > "$TD/title"
+  if ! OUT=$(WICKED_ADO_AUTH="$ADOHDR" "$ADONODE" "$TD/ado.mjs" pr "$ADOAPI" "$ADOWEB" "$B" "$DEF" "$TD/title" "$TD/body" "$ADOWI"); then echo "deliver: the Azure DevOps pull request for $B was not opened (above) — the branch is pushed; approve to retry the deliver phase (it re-pushes $B and opens or adopts the pull request)"; exit 1; fi
+  echo "$OUT"
+  case "$OUT" in "deliver: ADO-PR-EXISTS "*) EXISTING=1;; esac
+  URL=$(printf '%s\n' "$OUT" | grep -Eo 'https://[^[:space:]]+/pullrequest/[0-9]+' | tail -1 || true)
+  [ -n "$URL" ] || { echo "deliver: Azure DevOps answered without a pull request URL for $B — refusing to report a delivery nothing can be pointed at"; exit 1; }
+  P=$(git rev-list --count "$D..origin/$B")
+  [ "$P" -ge 1 ] || { echo "deliver: $B is not ahead of $D on the remote after the push — refusing to report a delivery with no commits"; exit 1; }
+  if [ -n "${EXISTING:-}" ]; then echo "deliver: pull request $URL already exists for $B (an earlier attempt of this run opened it); the push updated it with $P commit(s) on top of $D — recorded as this run's delivery"; fi
+  else
+  if ! OUT=$(_gh pr create ${GHREPO:+--repo "$GHREPO"} --head "$B" --title "$TITLE" --body-file "$TD/body" 2>&1); then
+    echo "$OUT"
+    case "$OUT" in
+      *"git remotes configured for this repository"*"known GitHub host"*)
+        echo "deliver: gh does not resolve $FHOST, declared a GitHub host in forgeHosts, so no pull request was opened for $B (the branch is pushed). Sign gh in to it (gh auth login --hostname $FHOST), then approve to retry the deliver phase"; exit 1
+        P=$(git rev-list --count "$D..origin/$B")
+        [ "$P" -ge 1 ] || { echo "deliver: $B is not ahead of $D on the remote after the push — refusing to report a delivery with no commits"; exit 1; }
+        R=$(git remote get-url --push origin | sed -E "s#^([A-Za-z][A-Za-z0-9+.-]*://)[^@/]*@#\1#")
+        echo "deliver: pushed $B to origin ($R) with $P commit(s) on top of $D, and no pull request was opened because that remote is not a GitHub host gh can resolve. The branch IS the delivery — open the pull/merge request for $B on your forge; merge stays human.";
+        VERDICT=pushed; echo "deliver: PUSHED-NO-PR $B $R";
+        exit 0;;
+      *"for branch \"$B\""*"already exists"*) EXISTING=1;;
+      *) echo "deliver: gh pr create failed for $B — no PR was opened"; exit 1;;
+    esac
+  fi
+  if [ -z "${EXISTING:-}" ]; then echo "$OUT"; fi
+  URL=$(printf '%s\n' "$OUT" | grep -Eo 'https://[^[:space:]]+/pull/[0-9]+' | tail -1 || true)
+  [ -n "$URL" ] || { echo "deliver: gh pr create exited 0 but produced no PR URL for $B — refusing to report a delivery nothing can be pointed at"; exit 1; }
+  if [ -z "${EXISTING:-}" ] && [ -n "${WICKED_DELIVER_TEXT_OUT:-}" ]; then { printf '%s\n\n' "$TITLE"; cat "$TD/body"; } > "$WICKED_DELIVER_TEXT_OUT" 2>/dev/null || true; fi
+  P=$(git rev-list --count "$D..origin/$B")
+  [ "$P" -ge 1 ] || { echo "deliver: $B is not ahead of $D on the remote after the push — refusing to report a delivery with no commits"; exit 1; }
+  if [ -n "${EXISTING:-}" ]; then
+    echo "deliver: pull request $URL already exists for $B (an earlier attempt of this run opened it); the push updated it with $P commit(s) on top of $D — recorded as this run's delivery"
+    EDITED=no
+    if [ -z "$FROMRUN" ]; then echo "deliver: the PR text is the launch-time fallback, not the run record — the description of $URL is left as it is"
+    elif EOUT=$(_gh pr edit "$URL" --title "$TITLE" --body-file "$TD/body" 2>&1); then EDITED=yes; echo "deliver: description of $URL rewritten from the run record"
+    else echo "$EOUT"; echo "deliver: could not rewrite the description of $URL — it keeps its earlier text, and the rules deferred to delivery are judged on that text (correct it on GitHub, then re-check the rules)"; fi
+    if [ "$EDITED" = no ]; then
+      if COUT=$(_gh pr comment "$URL" --body-file "$TD/body" 2>&1); then echo "deliver: run record commented on $URL"; else echo "$COUT"; echo "deliver: could not comment on $URL — the commits landed; the record is in the commit message"; fi
+    fi
+    if [ -n "${WICKED_DELIVER_TEXT_OUT:-}" ]; then
+      if _gh pr view "$URL" --json title,body -q '.title + "\n\n" + (.body // "")' > "$TD/prtext" 2>/dev/null && [ -s "$TD/prtext" ]; then cp "$TD/prtext" "$WICKED_DELIVER_TEXT_OUT" 2>/dev/null || true; else echo "deliver: could not read back the text of $URL — the steering rules deferred to delivery are held for you"; fi
+    fi
+  fi
+  fi
+fi
+if [ -z "$ADOGIT" ]; then
+  CHKNODE=$(command -v node || true); [ -n "$CHKNODE" ] || CHKNODE='<NODE>'
+  [ -x "$CHKNODE" ] || { VERDICT=checks_unknown; echo "deliver: no node binary to read the pull request's checks"; echo "deliver: PR CHECKS UNKNOWN — $URL: the checks could not be read; approve to re-check"; exit 1; }
+  cat > "$TD/checks.cjs" <<'WICKED_CREW_CHECKS_HELPER_EOF'
+const RULES_JSON = "[{\"id\":\"bearer\",\"source\":\"\\\\bBearer\\\\s+[A-Za-z0-9._~+/=-]{8,}\",\"flags\":\"g\"},{\"id\":\"basic-auth\",\"source\":\"\\\\bBasic\\\\s+[A-Za-z0-9+/=]{8,}\",\"flags\":\"g\"},{\"id\":\"jwt\",\"source\":\"\\\\beyJ[A-Za-z0-9_-]{8,}\\\\.[A-Za-z0-9_-]{4,}\\\\.[A-Za-z0-9_-]{4,}\\\\b\",\"flags\":\"g\"},{\"id\":\"aws-access-key\",\"source\":\"\\\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\\\b\",\"flags\":\"g\"},{\"id\":\"github-token\",\"source\":\"\\\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\\\\b\",\"flags\":\"g\"},{\"id\":\"github-pat\",\"source\":\"\\\\bgithub_pat_[A-Za-z0-9_]{20,}\\\\b\",\"flags\":\"g\"},{\"id\":\"openai-key\",\"source\":\"\\\\bsk-[A-Za-z0-9_-]{16,}\\\\b\",\"flags\":\"g\"},{\"id\":\"slack-token\",\"source\":\"\\\\bxox[abprs]-[A-Za-z0-9-]{10,}\\\\b\",\"flags\":\"g\"},{\"id\":\"kv-secret\",\"source\":\"\\\\b(token|secret|password|passwd|pwd|api[-_]?key|apikey|access[-_]?key|auth)=([^&\\\\s\\\"']{4,})\",\"flags\":\"gi\",\"keepTail\":\"=[REDACTED:kv]\"},{\"id\":\"private-key-block\",\"source\":\"-----BEGIN [A-Z ]*PRIVATE KEY-----[\\\\s\\\\S]*?-----END [A-Z ]*PRIVATE KEY-----\",\"flags\":\"g\"},{\"id\":\"log-secret\",\"source\":\"\\\\b([A-Za-z0-9_.-]*(?:(?<!page[-_]?)token|secret|passw(?:or)?d|api[-_]?key|private[-_]?key|access[-_]?key|credential)[A-Za-z0-9_.-]*[\\\"']?[ \\\\t]*=[ \\\\t]*)(?!\\\\[REDACTED)(?:\\\"[^\\\"\\\\n]*\\\"|'[^'\\\\n]*'|[^\\\\s\\\"']+)\",\"flags\":\"gi\",\"keepTail\":\"[REDACTED:log]\"},{\"id\":\"home\",\"source\":\"(?<![A-Za-z])[A-Za-z]:(?:\\\\\\\\\\\\\\\\|\\\\\\\\\\\\/|[\\\\\\\\/])Users(?:\\\\\\\\\\\\\\\\|\\\\\\\\\\\\/|[\\\\\\\\/])[^\\\\\\\\/\\\\s\\\"'),;:]+\",\"flags\":\"gi\",\"home\":true},{\"id\":\"home\",\"source\":\"(?<![\\\\w.\\\\\\\\-])(?:\\\\\\\\\\\\\\\\|\\\\\\\\\\\\/|[\\\\\\\\/])(?:Users|home)(?:\\\\\\\\\\\\\\\\|\\\\\\\\\\\\/|[\\\\\\\\/])[^\\\\\\\\/\\\\s\\\"'),;:]+\",\"flags\":\"gi\",\"home\":true}]";
+
+// (program text for another process: not a crew child spawn, so it is not one of the daemon's guarded sites)
+const { execFile: runGh } = require('node:child_process');
+const [, , url, timeoutArg, pollArg] = process.argv;
+const num = (v, d) => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : d; };
+const timeoutMs = num(timeoutArg, 2700) * 1000;
+const pollMs = Math.max(num(pollArg, 20), 0) * 1000;
+const LOG_CAP = 3000;
+const RULES = JSON.parse(RULES_JSON).map((r) => ({ ...r, re: new RegExp(r.source, r.flags) }));
+function redact(text) {
+  let out = String(text ?? '').replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');
+  for (const r of RULES) {
+    r.re.lastIndex = 0;
+    out = r.home ? out.replace(r.re, '~') : r.keepTail !== undefined ? out.replace(r.re, (_m, k) => k + r.keepTail) : out.replace(r.re, '[REDACTED:' + r.id + ']');
+  }
+  return out;
+}
+function gh(args) {
+  return new Promise((resolve) => {
+    runGh('gh', args, { timeout: 90000, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
+      resolve({ code: err ? (typeof err.code === 'number' ? err.code : -1) : 0, stdout: stdout || '', stderr: stderr || '', spawnError: err && typeof err.code !== 'number' ? String(err.code || err.message) : '' });
+    });
+  });
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// One read of the required checks (all PR checks in own mode): { rows } or { error }.
+async function read(own) {
+  const r = await gh(['pr', 'checks', url, ...(own ? [] : ['--required']), '--json', 'name,bucket,link,workflow']);
+  const text = r.stdout.trim();
+  if (text !== '') {
+    try {
+      const rows = JSON.parse(text);
+      if (Array.isArray(rows)) return { rows };
+    } catch {}
+  }
+  // gh answers a PR with no required checks on stderr (older versions, exit 1) or with an empty list.
+  if (/no required checks reported/i.test(r.stderr)) return { rows: [] };
+  if (own && /no checks reported/i.test(r.stderr)) return { rows: [] };
+  return { error: redact((r.spawnError || r.stderr || r.stdout || 'gh answered nothing') .trim().split('\n').slice(-3).join(' | ')).slice(0, 300) };
+}
+function planGated(r) {
+  if (r.code === 0) return false;
+  let body;
+  try { body = JSON.parse(r.stdout); } catch { return false; }
+  return body !== null && typeof body === 'object' && !Array.isArray(body)
+    && (body.status === '403' || body.status === 403) && typeof body.message === 'string'
+    && body.message.trim() === 'Upgrade to GitHub Pro or make this repository public to enable this feature.';
+}
+// The contexts the base branch requires: { names, own } or { error }. Only a plan-gated read declares no contexts.
+async function expected() {
+  const m = /^https:\/\/([^/]+)\/([^/]+\/[^/]+)\/pull\/\d+$/.exec(url);
+  const repo = m[2];
+  const host = m[1];
+  const base = await gh(['pr', 'view', url, '--json', 'baseRefName', '-q', '.baseRefName']);
+  const branch = base.stdout.trim();
+  if (base.code !== 0 || branch === '') return { error: redact((base.stderr || 'no base branch').trim().split('\n').slice(-1)[0]).slice(0, 200) };
+  const names = new Set();
+  const rules = await gh(['api', 'repos/' + repo + '/rules/branches/' + encodeURIComponent(branch).replace(/%2F/g, '/'), '--hostname', host]);
+  const rulesOwn = planGated(rules);
+  let parsed;
+  try { parsed = rulesOwn ? [] : JSON.parse(rules.stdout); } catch {}
+  if ((rules.code !== 0 && !rulesOwn) || !Array.isArray(parsed)) return { error: 'the base branch rules could not be read: ' + redact((rules.stderr || rules.stdout || 'empty').trim().split('\n').slice(-1)[0]).slice(0, 200) };
+  for (const rule of parsed) if (rule && rule.type === 'required_status_checks') for (const c of (rule.parameters && rule.parameters.required_status_checks) || []) if (c && c.context) names.add(c.context);
+  // Classic branch protection, from the branch itself (readable with repo read access; its own endpoint needs admin).
+  const classic = await gh(['api', 'repos/' + repo + '/branches/' + encodeURIComponent(branch).replace(/%2F/g, '/'), '--hostname', host]);
+  const classicOwn = planGated(classic);
+  if (classic.code !== 0 && !classicOwn) return { error: 'the base branch protection could not be read: ' + redact((classic.stderr || 'empty').trim().split('\n').slice(-1)[0]).slice(0, 200) };
+  // A branch answer that is not the branch object is unreadable, never "nothing required".
+  let branchInfo;
+  try { branchInfo = classicOwn ? {} : JSON.parse(classic.stdout); } catch {}
+  if (branchInfo === null || typeof branchInfo !== 'object' || Array.isArray(branchInfo)) return { error: 'the base branch protection could not be read: the answer is not a branch' };
+  // An unprotected branch has no protection key or a null required_status_checks; both mean none.
+  const rsc = branchInfo.protection && branchInfo.protection.required_status_checks;
+  for (const c of (rsc && rsc.contexts) || []) names.add(c);
+  for (const c of (rsc && rsc.checks) || []) if (c && c.context) names.add(c.context);
+  return { names: [...names], own: rulesOwn || classicOwn };
+}
+function label(row) { return (row.workflow ? row.workflow + ' / ' : '') + row.name; }
+async function failedLog(row) {
+  const m = /^https:\/\/([^/]+)\/([^/]+\/[^/]+)\/actions\/runs\/\d+\/job\/(\d+)/.exec(String(row.link || ''));
+  if (!m) return 'no job log available: ' + (row.link ? redact(row.link) : 'the check names no link') + ' (an external check)';
+  const r = await gh(['run', 'view', '--repo', m[1] + '/' + m[2], '--job', m[3], '--log-failed']);
+  const text = redact(r.stdout).trim();
+  if (text === '') return 'the failed job\'s log could not be read: ' + redact((r.stderr || 'empty').trim().split('\n').slice(-1)[0]).slice(0, 200);
+  return text.length > LOG_CAP ? '[… log cut …]\n' + text.slice(text.length - LOG_CAP) : text;
+}
+async function main() {
+  if (!/^https:\/\/[^\s]+\/pull\/\d+$/.test(url || '')) { process.stdout.write('deliver: PR checks: not a pull request URL\n'); process.exit(5); }
+  const start = Date.now();
+  let unreadable = 0;
+  let last = [];
+  let want = null;
+  for (;;) {
+    let got = want === null ? await expected() : want;
+    if (got.error === undefined) {
+      if (want === null && got.own) process.stdout.write("deliver: PR checks: branch rules are not available on this repository's plan; judged by the PR's own checks\n");
+      want = got;
+      got = await read(want.own);
+    }
+    const elapsed = Date.now() - start;
+    if (got.error !== undefined) {
+      unreadable += 1;
+      // A single hiccup is retried; three in a row is "cannot read".
+      if (unreadable >= 3 || elapsed >= timeoutMs) { process.stdout.write('deliver: PR checks: could not be read: ' + got.error + '\n'); process.exit(5); }
+    } else {
+      unreadable = 0;
+      last = got.rows;
+      const red = last.filter((r) => r.bucket === 'fail' || r.bucket === 'cancel');
+      if (red.length > 0) {
+        process.stdout.write('deliver: PR CHECKS DETAIL\n');
+        for (const row of red) process.stdout.write('--- ' + label(row) + ' (' + row.bucket + ')' + (row.link ? ' ' + redact(row.link) : '') + '\n' + (await failedLog(row)) + '\n');
+        process.stdout.write('deliver: failing required check(s): ' + red.map(label).join(', ') + '\n');
+        process.exit(3);
+      }
+      const reported = new Set(last.map((r) => r.name));
+      const late = want.names.filter((n) => !reported.has(n));
+      const pending = last.filter((r) => r.bucket !== 'pass' && r.bucket !== 'skipping').map(label).concat(late.map((n) => n + ' (not reported yet)'));
+      if (pending.length === 0) {
+        const pass = want.own ? (last.length === 0 ? 'the PR has no checks' : last.length + ' check(s) green') : (want.names.length === 0 && last.length === 0 ? 'the base branch requires no status check' : last.length + ' required check(s) green');
+        process.stdout.write('deliver: PR checks: ' + pass + '\n'); process.exit(0);
+      }
+      if (elapsed + pollMs >= timeoutMs) { process.stdout.write('deliver: PR checks: still pending after ' + Math.round(elapsed / 1000) + 's: ' + pending.join(', ') + '\n'); process.exit(4); }
+    }
+    await sleep(pollMs);
+  }
+}
+main().catch((e) => { process.stdout.write('deliver: PR checks: could not be read: ' + redact(e && e.message) + '\n'); process.exit(5); });
+
+WICKED_CREW_CHECKS_HELPER_EOF
+  echo "deliver: watching the required checks of $URL (up to ${WICKED_DELIVER_CHECKS_TIMEOUT_SECS:-2700}s)"
+  CHKRC=0; CHKOUT=$(if [ -n "${GHT:-}" ]; then GH_TOKEN="$GHT" GH_HOST=github.com "$CHKNODE" "$TD/checks.cjs" "$URL" "${WICKED_DELIVER_CHECKS_TIMEOUT_SECS:-2700}" "${WICKED_DELIVER_CHECKS_POLL_SECS:-20}"; else "$CHKNODE" "$TD/checks.cjs" "$URL" "${WICKED_DELIVER_CHECKS_TIMEOUT_SECS:-2700}" "${WICKED_DELIVER_CHECKS_POLL_SECS:-20}"; fi) || CHKRC=$?
+  echo "$CHKOUT"
+  case "$CHKRC" in
+    0) ;;
+    3) VERDICT=checks_failed; echo "deliver: PR CHECKS FAILING — $URL: $(printf '%s\n' "$CHKOUT" | grep '^deliver: failing required check' | tail -1 | sed 's/^deliver: //' | head -c 240); fix them on the run branch, or approve to re-check"; exit 1;;
+    *) VERDICT=checks_unknown; echo "deliver: PR CHECKS UNKNOWN — $URL: $(printf '%s\n' "$CHKOUT" | tail -1 | sed 's/^deliver: //' | head -c 240); the PR is open and its checks have no conclusion; approve to re-check"; exit 1;;
+  esac
+fi
+VERDICT=pr
+echo "$URL"
+----- card -----
+Pushes branch wicked/c2c2c2c2-0000-4000-8000-0000000c2c2c to o/r on ghe.example.test (declared a GitHub host in forgeHosts) and opens a pull request there with gh's sign-in for ghe.example.test; merge stays human. Push identity: none configured — pushes as whatever login gh holds (set the deliver identity in system settings, or this repository's push identity, to pin it). It refuses if gh's login and git's credential for the remote disagree.

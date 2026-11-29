@@ -44,10 +44,11 @@ import type { FastifyInstance } from 'fastify';
 import { registerProjectRoutes } from '../src/projects/routes.js';
 import { MembershipIndex } from '../src/projects/membership-index.js';
 import { ProjectSettingsStore } from '../src/projects/settings.js';
-import { repoLabel } from '../src/projects/graph-paths.js';
+import { projectGraphRoot, repoLabel } from '../src/projects/graph-paths.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import type { Project, ProjectGraphRefreshState, ProjectMember, RepoEntry } from '../src/core/types.js';
 import { armDeadline, projectGraphRefreshState, resetProjectGraphRefreshStates, resolveProjectGraphBinding } from '../src/projects/graph.js';
+import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
 
 // Every refresh here spawns the stub estate (a node process) several times per member. On a loaded host or CI runner
 // a three-refresh case passed the 30 s default, and its refresh, still running, was joined by the NEXT test's first
@@ -55,6 +56,9 @@ import { armDeadline, projectGraphRefreshState, resetProjectGraphRefreshStates, 
 // waits for a refresh a test left running before the next test starts.
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
 import { removeScratch } from './setup/scratch.js';
+
+/** The harness-armed state home, restored after each test that moves it (never left unset, crew#986). */
+const armedStateHome = crewStateHome();
 
 const POSIX = process.platform !== 'win32';
 const PROJECT_ID = 'proj_refresh';
@@ -380,11 +384,11 @@ const status = async (): Promise<StatusBody> =>
 
 beforeEach(() => {
   const work = mkdtempSync(join(tmpdir(), 'crew-graph-refresh-'));
-  const graphRoot = join(work, 'graphs');
+  setCrewStateHome(work); // the graphs follow the state home (crew#2013)
+  const graphRoot = projectGraphRoot();
   const exe = join(work, 'stub-estate');
   writeFileSync(exe, STUB);
   chmodSync(exe, 0o755);
-  process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'] = graphRoot;
   process.env['WICKED_ESTATE_BIN'] = exe;
   delete process.env['STUB_NO_REPO_FLAG'];
   delete process.env['STUB_DROPS_REPO'];
@@ -437,7 +441,7 @@ afterEach(async () => {
     await new Promise((r) => setTimeout(r, 100));
   }
   await fx.app?.close();
-  delete process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'];
+  setCrewStateHome(armedStateHome);
   delete process.env['WICKED_ESTATE_BIN'];
   delete process.env['STUB_NO_REPO_FLAG'];
   delete process.env['STUB_DROPS_REPO'];
@@ -1142,7 +1146,7 @@ describe.skipIf(!POSIX)('per-repo refresh outcomes and index stderr', () => {
     expect(st.dbPath).toBeNull();
     expect(st.detail).toMatch(/could not be prepared for its chats and runs/);
     // A chat of this project is told the graph is unavailable, and why; it is not bound to it.
-    const chat = await resolveProjectGraphBinding(fx.adapter!, PROJECT_ID, undefined, process.env, { subject: 'chat' });
+    const chat = await resolveProjectGraphBinding(fx.adapter!, PROJECT_ID, undefined, { subject: 'chat' });
     expect(chat.binding).toBeNull();
     expect(chat.reason).toMatch(/could not be prepared for its chats and runs .*database is locked/);
     // The next refresh that prepares it clears both.

@@ -22,7 +22,9 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CoreAdapter } from '../src/core/adapter.js';
 import { createServer } from '../src/api/server.js';
+import { RETIRED_ENV } from '../src/core/retired-env.js';
 import { resolveMemoryDbPath } from '../src/core/estate-mcp-client.js';
+import { projectGraphRoot } from '../src/projects/graph-paths.js';
 import { crewStateHome } from '../src/projects/state-home.js';
 import { resolveSkillsRoot } from '../src/skills/store.js';
 import { removeScratch } from './setup/scratch.js';
@@ -79,9 +81,16 @@ describe('hermetic env arming (tests/setup/hermetic-home.ts)', () => {
     expectArmed('WICKED_CREW_SYSTEM_SETTINGS', join(homedir(), '.config/wicked-core'));
   });
 
-  it('the audit log and project-graph root are armed away from the real ~/.wicked-crew', () => {
+  it('the audit log is armed away from the real ~/.wicked-crew (the project graphs follow the armed state home)', () => {
     expectArmed('WICKED_CREW_AUDIT_LOG', join(homedir(), '.wicked-crew'));
-    expectArmed('WICKED_CREW_PROJECT_GRAPH_ROOT', join(homedir(), '.wicked-crew'));
+    expect(projectGraphRoot()).toBe(join(crewStateHome(), 'project-graphs'));
+    expect(relative(join(homedir(), '.wicked-crew'), projectGraphRoot()).startsWith('..')).toBe(true);
+  });
+
+  it('no retired variable from the operator shell reaches a test, or a daemon a test spawns (crew#2017)', () => {
+    // Each spawned daemon spreads process.env; a retired variable there would make its boot act on the operator's
+    // real files (the retired store copy). The harness clears them all before any test file loads.
+    for (const name of RETIRED_ENV) expect(process.env[name], name).toBeUndefined();
   });
 
   it('the evals knowledge db is armed away from the real ~/.wicked-estate', () => {

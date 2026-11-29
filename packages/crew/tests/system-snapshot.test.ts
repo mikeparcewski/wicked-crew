@@ -28,6 +28,7 @@ import {
   probeVault,
   powerWaitOf,
   readWeek,
+  SYSTEM_STATS_RUN_CAP,
   runLiveness,
   settleWithin,
   skillsRow,
@@ -589,6 +590,157 @@ describe('governance cards over a fixture store', () => {
     expect(s['gates_answered']).toMatchObject({ state: 'unknown', value: null });
     expect(s['store']!.state).toBe('down');
     expect(s['steering_rules']!.state).toBe('unknown');
+  });
+});
+
+describe('crew#2039: a 7-day fold the run cap cut says its count is incomplete', () => {
+  // 201 runs in the window: the newest SYSTEM_STATS_RUN_CAP (200) carry no floor and no gate; the
+  // oldest, which the cap leaves unread, ran two floors and two judged gates (eventsA).
+  const newest = Array.from({ length: SYSTEM_STATS_RUN_CAP }, (_, i) =>
+    view(`run-new-${String(i).padStart(3, '0')}`, 'completed', [{ ord: 0, status: 'done', assigned_cli: 'claude' }], {
+      created_at: Math.floor(D(1, i * 1000) / 1000),
+      ended_at: Math.floor(D(1, i * 1000 + 500) / 1000),
+    }),
+  );
+  const oldest = view('run-oldest', 'completed', [{ ord: 0, status: 'done', assigned_cli: 'claude' }], {
+    created_at: Math.floor(D(6) / 1000),
+    ended_at: Math.floor(D(5) / 1000),
+  });
+  const cards = async (views: SessionView[], read: readonly string[] = ['run-oldest'], gatesByYou: number | null = 1) => {
+    const week = await readWeek(views, async (id) => (read.includes(id) ? eventsA : []), { days: 7, now: NOW });
+    const by = Object.fromEntries(
+      buildGovernance({ governance: null, skillsFindings: [], decisions: null, clis: [], judgeGapCount: 0, week, gatesByYou, steeringRules: 1 }).map((c) => [c.key, c]),
+    );
+    return { week: week!, by };
+  };
+
+  it('the floor, QE and gates cards never read "none ran" or ok when the cap cut the window', async () => {
+    const { week, by } = await cards([...newest, oldest]);
+    expect(week).toMatchObject({ truncated: true, runsRead: SYSTEM_STATS_RUN_CAP });
+    for (const key of ['floor_outcomes', 'qe_acceptance', 'gates_answered'] as const) {
+      expect(by[key]).toMatchObject({ state: 'unknown', value: null });
+      expect(by[key]!.reason).toMatch(/the 7-day count is incomplete/);
+      expect(by[key]!.reason).toContain(`more than ${SYSTEM_STATS_RUN_CAP} runs can touch the window (they ended in it or have not ended) and only the newest ${SYSTEM_STATS_RUN_CAP} were read`);
+    }
+    expect(by['floor_outcomes']!.reason).not.toMatch(/no repo-checks floor ran in the window/);
+    expect(by['qe_acceptance']!.reason).not.toMatch(/no QE acceptance unit was gated in the window/);
+    // No fold count is offered as a 7-day breakdown; the gates card keeps only the audit trail's own count.
+    expect(by['floor_outcomes']!.breakdown).toBeUndefined();
+    expect(by['qe_acceptance']!.breakdown).toBeUndefined();
+    expect(by['gates_answered']!.breakdown).toEqual({ byYou: 1 });
+  });
+
+  it('what the newest runs show is named as theirs, never as the window\'s (xreview r1 on #2040)', async () => {
+    // The newest run carries run-a's units and events: two floors (one passed), a QE unit whose last gate
+    // passed, two judged gates.
+    const newestA = { ...newest[SYSTEM_STATS_RUN_CAP - 1]!, units: runA.units } as SessionView;
+    const views = [...newest.slice(0, -1), newestA, oldest];
+    const { week, by } = await cards(views, [newestA.session.id, 'run-oldest']);
+    expect(week).toMatchObject({ truncated: true, floors: { passed: 1, failed: 1 }, qe: { passed: 1, failed: 0 }, judgedGates: 2 });
+    expect(by['floor_outcomes']).toMatchObject({ state: 'unknown', value: null });
+    expect(by['floor_outcomes']!.reason).toMatch(/incomplete: .* \(in them, 1 of 2 repo-checks floors passed\)$/);
+    expect(by['qe_acceptance']).toMatchObject({ state: 'unknown', value: null });
+    expect(by['qe_acceptance']!.reason).toMatch(/incomplete: .* \(in them, 1 of 1 QE acceptance gates passed \(the QE unit's last gate per run\)\)$/);
+    expect(by['gates_answered']).toMatchObject({ state: 'unknown', value: null, breakdown: { byYou: 1 } });
+    expect(by['gates_answered']!.reason).toMatch(/incomplete: .* \(in them, 2 ruled by a judge\); 1 answered by you$/);
+    for (const key of ['floor_outcomes', 'qe_acceptance'] as const) expect(by[key]!.breakdown).toBeUndefined();
+    // An unreadable audit trail on a capped window names both causes.
+    const { by: noAudit } = await cards(views, [newestA.session.id], null);
+    expect(noAudit['gates_answered']).toMatchObject({ state: 'unknown', value: null, breakdown: {} });
+    expect(noAudit['gates_answered']!.reason).toMatch(/^the 7-day count is incomplete: .*; the audit trail could not be read$/);
+  });
+
+  it('an empty window is a fact: no run touches it, none is read, and nothing ran (failure-mode pass)', async () => {
+    const reads: string[] = [];
+    const week = await readWeek([runOld], async (id) => { reads.push(id); return eventsA; }, { days: 7, now: NOW });
+    expect(reads).toEqual([]);
+    expect(week).toMatchObject({ runsRead: 0, truncated: false, floors: {}, judgedGates: 0 });
+    const by = Object.fromEntries(
+      buildGovernance({ governance: null, skillsFindings: [], decisions: null, clis: [], judgeGapCount: 0, week, gatesByYou: 0, steeringRules: 1 }).map((c) => [c.key, c]),
+    );
+    expect(by['floor_outcomes']).toMatchObject({ state: 'ok', value: 0, reason: 'no repo-checks floor ran in the window' });
+    expect(by['gates_answered']).toMatchObject({ state: 'ok', value: 0 });
+  });
+
+  it('two snapshots at once share one fold: a concurrent refresh never starts a second (failure-mode pass)', async () => {
+    let n = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const cache = new WeekFoldCache(1000, () => 0);
+    const compute = async () => { n += 1; await gate; return foldWeek([], { days: 7, now: NOW, truncated: false }); };
+    const a = cache.get(compute);
+    const b = cache.get(compute);
+    release();
+    expect(await a).toBe(await b);
+    expect(n).toBe(1);
+  });
+
+  it('a window under the cap still says what it read, as fact', async () => {
+    const { week, by } = await cards(newest);
+    expect(week.truncated).toBe(false);
+    expect(by['floor_outcomes']).toMatchObject({ state: 'ok', value: 0, reason: 'no repo-checks floor ran in the window' });
+    expect(by['qe_acceptance']).toMatchObject({ state: 'ok', value: null, reason: 'no QE acceptance unit was gated in the window' });
+    expect(by['gates_answered']).toMatchObject({ state: 'ok', value: 1 });
+  });
+});
+
+describe('crew#2044: a read log with lost records in the window says its count is incomplete', () => {
+  // The record wicked-core's writer puts in the log for lost records (core src/event_log.rs module docs: `session`,
+  // `reason: "writeFailed"`, `dropped`, and the `seq`/`ts` of the LAST lost record; the shape of its own test fixture).
+  const gap = (ts: number, seq: number, dropped = 1) => ev('eventLogGap', ts, { session: 'run-gap', reason: 'writeFailed', dropped }, seq);
+  const runGap = view('run-gap', 'completed', [{ ord: 0, status: 'done', phase_ref: 'build', assigned_cli: 'claude' }], {
+    created_at: Math.floor(D(10) / 1000),
+    ended_at: Math.floor(D(2) / 1000),
+  });
+  const cards = async (events: RecordedEvent[]) => {
+    const week = await readWeek([runGap], async () => events, { days: 7, now: NOW });
+    const by = Object.fromEntries(
+      buildGovernance({ governance: null, skillsFindings: [], decisions: null, clis: [], judgeGapCount: 0, week, gatesByYou: 1, steeringRules: 1 }).map((c) => [c.key, c]),
+    );
+    return { week: week!, by };
+  };
+
+  it('a gap in the window: the floor, QE and gates cards never read "none ran" or ok', async () => {
+    // The floor this run ran (seq 3) was lost; the log names the hole in place.
+    const { week, by } = await cards([
+      ev('unitDistributed', D(3), { ord: 0, cli: 'claude' }, 1),
+      ev('unitDispatched', D(3, 1000), { ord: 0, attempt: 0 }, 2),
+      gap(D(3, 62_500), 3),
+      ev('unitOutputCaptured', D(3, 70_000), { ord: 0, attempt: 0 }, 4),
+    ]);
+    expect(week.truncated).toBe(false);
+    for (const key of ['floor_outcomes', 'qe_acceptance', 'gates_answered'] as const) {
+      expect(by[key]).toMatchObject({ state: 'unknown', value: null });
+      expect(by[key]!.reason).toMatch(/^the 7-day count is incomplete: /);
+      expect(by[key]!.reason).toContain('the event log of 1 read run lost records (eventLogGap)');
+      expect(by[key]!.reason).not.toMatch(/runs can touch the window/);
+    }
+    expect(by['floor_outcomes']!.reason).not.toMatch(/no repo-checks floor ran in the window/);
+    expect(by['floor_outcomes']!.breakdown).toBeUndefined();
+  });
+
+  it('a gap DATED before the window still counts (xreview r2): after a clock step back the gap carries an older ts than a lost floor inside the window', async () => {
+    // The floor (in the window) and a later record were lost across a clock step back; the gap carries the LAST lost
+    // record's ts, which is before the window.
+    const { by } = await cards([
+      ev('unitDistributed', D(3), { ord: 0, cli: 'claude' }, 1),
+      ev('unitDispatched', D(3, 1000), { ord: 0, attempt: 0 }, 2),
+      gap(D(9), 4, 2),
+      ev('unitOutputCaptured', D(3, 70_000), { ord: 0, attempt: 0 }, 5),
+    ]);
+    for (const key of ['floor_outcomes', 'qe_acceptance', 'gates_answered'] as const) {
+      expect(by[key]).toMatchObject({ state: 'unknown', value: null });
+    }
+    expect(by['floor_outcomes']!.reason).not.toMatch(/no repo-checks floor ran in the window/);
+  });
+
+  it('a whole log keeps the cards\' answer', async () => {
+    const { by } = await cards([
+      ev('unitDistributed', D(3), { ord: 0, cli: 'claude' }, 1),
+      ev('unitDispatched', D(3, 1000), { ord: 0, attempt: 0 }, 2),
+      ev('repoChecksEvaluated', D(3, 62_500), { ord: 0, passed: true, outcome: 'passed' }, 3),
+    ]);
+    expect(by['floor_outcomes']).toMatchObject({ state: 'ok', value: 1, reason: '1 of 1 repo-checks floors passed' });
   });
 });
 

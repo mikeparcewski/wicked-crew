@@ -56,7 +56,7 @@ import { childEnvWithBootEstateDb } from '../core/governance-store.js';
 import { runTouchesWindow } from './seat-record.js';
 import { GARDEN_INSTALL_COMMAND, GARDEN_NOT_PUBLISHED, GARDEN_UPDATE_COMMAND } from '../skills/plugin-source.js';
 import { repoFolderMissing } from '../core/repoPaths.js';
-import { RunHistoryUnreadable } from '../core/run-history.js';
+import { RunHistoryUnreadable, lostFrom } from '../core/run-history.js';
 
 // ── Bounds ──────────────────────────────────────────────────────────────────
 
@@ -856,6 +856,8 @@ export interface WeekFold {
   until: number;
   runsRead: number;
   truncated: boolean;
+  /** (crew#2044) Read runs whose log marks lost records (`eventLogGap`): their counts may miss what was lost. */
+  gapped: number;
   clis: Map<string, SystemCliStats>;
   floors: Record<string, number>;
   qe: { passed: number; failed: number };
@@ -910,6 +912,7 @@ export async function foldWeek(
   const floors: Record<string, number> = {};
   const qe = { passed: 0, failed: 0 };
   let judgedGates = 0;
+  let gapped = 0;
 
   for (const { view, events } of runs) {
     const unitRow = new Map(view.units.map((u) => [u.ord, u]));
@@ -920,6 +923,10 @@ export async function foldWeek(
     const dispatchAt = new Map<string, { at: number; cli: string }>();
     const timed = new Set<string>();
     const qeLast = new Map<number, boolean>();
+    // crew#2044: a read run whose log lost records may have lost a floor or gate inside the window: its counts are
+    // incomplete, never "none ran". The whole log, not the window (xreview r2): the gap carries the LAST lost record's
+    // ts, not the latest, so after a clock step back a gap dated before the window can still hide a record inside it.
+    const lost = lostFrom(events).length > 0;
     const sorted = [...events].sort((a, b) => a.ts - b.ts || (num(a.seq) ?? 0) - (num(b.seq) ?? 0));
     let seen = 0;
     for (const raw of sorted) {
@@ -1022,6 +1029,7 @@ export async function foldWeek(
       if (passed) qe.passed += 1;
       else qe.failed += 1;
     }
+    if (lost) gapped += 1;
   }
   for (const [cli, s] of clis) {
     s.passPct = s.gated > 0 ? Math.round((s.firstPass / s.gated) * 100) : null;
@@ -1034,7 +1042,7 @@ export async function foldWeek(
     s.runsRead = runs.length;
     s.truncated = opts.truncated;
   }
-  return { since, until: opts.now, runsRead: runs.length, truncated: opts.truncated, clis, floors, qe, judgedGates };
+  return { since, until: opts.now, runsRead: runs.length, truncated: opts.truncated, gapped, clis, floors, qe, judgedGates };
 }
 
 /** Pick the runs that can touch the window (newest first, capped), read each log, fold. `null` when
@@ -1439,6 +1447,18 @@ export interface GovernanceInput {
   steeringNote?: string;
 }
 
+/** What a governance card says when the fold's count is not the window's; `null` when it is. crew#2039: the run cap cut
+ *  the window (`week.truncated`), so the fold read only the newest `runsRead` runs (the candidates are the runs
+ *  `runTouchesWindow` keeps: ended in the window, or not ended, not runs known to have acted in it). crew#2044: a read
+ *  run's log marks lost records (`week.gapped`; any in its log, see foldWeek). */
+function incompleteWhy(week: WeekFold): string | null {
+  const why = [
+    ...(week.truncated ? [`more than ${week.runsRead} runs can touch the window (they ended in it or have not ended) and only the newest ${week.runsRead} were read`] : []),
+    ...(week.gapped > 0 ? [`the event log of ${week.gapped} read run${week.gapped === 1 ? '' : 's'} lost records (eventLogGap)`] : []),
+  ];
+  return why.length === 0 ? null : `the 7-day count is incomplete: ${why.join('; ')}`;
+}
+
 export function buildGovernance(g: GovernanceInput): SystemGovernanceCard[] {
   const cards: SystemGovernanceCard[] = [];
   const judges = g.clis.filter((c) => c.councilEligible).map((c) => c.cli);
@@ -1463,6 +1483,7 @@ export function buildGovernance(g: GovernanceInput): SystemGovernanceCard[] {
   });
   const week = g.week;
   const weekReason = g.weekNote ?? 'the run store has no event-log read binding on this engine';
+  const why = week === null ? null : incompleteWhy(week);
   if (week === null) {
     for (const [key, label] of [
       ['floor_outcomes', 'Floor outcomes (7 days)'],
@@ -1470,6 +1491,30 @@ export function buildGovernance(g: GovernanceInput): SystemGovernanceCard[] {
     ] as const) {
       cards.push({ key, label, state: 'unknown', value: null, reason: weekReason, remedy: null });
     }
+  } else if (why !== null) {
+    // crew#2039, crew#2044: the run cap cut the window, or a read log lost records in it. A floor or gate in an
+    // unread run or a lost record is not counted: the 7-day number is not known, and "none ran" would be a false fact.
+    const total = Object.values(week.floors).reduce((a, b) => a + b, 0);
+    const judged = week.qe.passed + week.qe.failed;
+    const cut = why;
+    cards.push({
+      key: 'floor_outcomes',
+      label: 'Floor outcomes (7 days)',
+      state: 'unknown',
+      value: null,
+      reason: `${cut} (in them, ${total === 0 ? 'no repo-checks floor ran' : `${week.floors['passed'] ?? 0} of ${total} repo-checks floors passed`})`,
+      remedy: null,
+      since: week.since,
+    });
+    cards.push({
+      key: 'qe_acceptance',
+      label: 'QE acceptance (7 days)',
+      state: 'unknown',
+      value: null,
+      reason: `${cut} (in them, ${judged === 0 ? 'no QE acceptance unit was gated' : `${week.qe.passed} of ${judged} QE acceptance gates passed (the QE unit's last gate per run)`})`,
+      remedy: null,
+      since: week.since,
+    });
   } else {
     const total = Object.values(week.floors).reduce((a, b) => a + b, 0);
     cards.push({
@@ -1495,16 +1540,20 @@ export function buildGovernance(g: GovernanceInput): SystemGovernanceCard[] {
     });
   }
   const byJudges = week?.judgedGates ?? null;
+  // crew#2039, crew#2044: an incomplete fold has an unknown judged-gate count too (see the floor card).
+  const gatesCut = why !== null && week !== null ? `${why} (in them, ${week.judgedGates} ruled by a judge)` : null;
   cards.push({
     key: 'gates_answered',
     label: 'Gates answered (7 days)',
-    state: g.gatesByYou === null || byJudges === null ? 'unknown' : 'ok',
-    value: g.gatesByYou === null || byJudges === null ? null : g.gatesByYou + byJudges,
-    breakdown: { ...(g.gatesByYou !== null ? { byYou: g.gatesByYou } : {}), ...(byJudges !== null ? { byJudges } : {}) },
+    state: gatesCut !== null || g.gatesByYou === null || byJudges === null ? 'unknown' : 'ok',
+    value: gatesCut !== null || g.gatesByYou === null || byJudges === null ? null : g.gatesByYou + byJudges,
+    breakdown: { ...(g.gatesByYou !== null ? { byYou: g.gatesByYou } : {}), ...(byJudges !== null && gatesCut === null ? { byJudges } : {}) },
     reason:
-      g.gatesByYou === null || byJudges === null
-        ? `${g.gatesByYou === null ? 'the audit trail could not be read' : weekReason}`
-        : `${g.gatesByYou} answered by you, ${byJudges} ruled by a judge`,
+      gatesCut !== null
+        ? `${gatesCut}; ${g.gatesByYou === null ? 'the audit trail could not be read' : `${g.gatesByYou} answered by you`}`
+        : g.gatesByYou === null || byJudges === null
+          ? `${g.gatesByYou === null ? 'the audit trail could not be read' : weekReason}`
+          : `${g.gatesByYou} answered by you, ${byJudges} ruled by a judge`,
     remedy: null,
     ...(week !== null ? { since: week.since } : {}),
   });

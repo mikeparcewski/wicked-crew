@@ -11,7 +11,7 @@
 process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 
 import { execFile, execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -44,8 +44,8 @@ describe('crew#2011 C1 provider table and code-half resolution (pure)', () => {
     expect(codeHalfOf('git@ssh.github.com:o/r.git')?.adapter).toBe('github');
     expect(codeHalfOf('https://dev.azure.com/org/proj/_git/repo')?.adapter).toBe('ado');
     expect(codeHalfOf('https://org.visualstudio.com/proj/_git/repo')?.adapter).toBe('ado');
-    // GitLab and Bitbucket have no code half until their adapters land (C2, C3): push-only, as before.
-    expect(codeHalfOf('https://gitlab.com/g/sub/p.git')).toBeNull();
+    // Bitbucket has no code half until its adapter lands (C3): push-only, as before. GitLab's landed with C2.
+    expect(codeHalfOf('https://gitlab.com/g/sub/p.git')?.adapter).toBe('gitlab');
     expect(codeHalfOf('https://bitbucket.org/w/r.git')).toBeNull();
     expect(codeHalfOf('/srv/git/r.git')).toBeNull();
     expect(codeHalfOf(null)).toBeNull();
@@ -62,9 +62,9 @@ describe('crew#2011 C1 provider table and code-half resolution (pure)', () => {
     const by = Object.fromEntries(PROVIDERS.map((p) => [p.id, { code: p.code, pm: p.pm }]));
     expect(by['github']).toEqual({ code: 'github', pm: 'github' });
     expect(by['ado']).toEqual({ code: 'ado', pm: 'ado' });
-    expect(by['gitlab']).toEqual({ code: null, pm: 'gitlab' });
+    expect(by['gitlab']).toEqual({ code: 'gitlab', pm: 'gitlab' });
     expect(by['jira']).toEqual({ code: null, pm: 'jira' });
-    expect(declarableKinds()).toEqual(['github']);
+    expect(declarableKinds()).toEqual(['github', 'gitlab']);
   });
 
   it('forgeHosts: one validator; hosts are lowercased; a built-in host, a duplicate, a kind with no adapter and a URL are refused', () => {
@@ -79,7 +79,7 @@ describe('crew#2011 C1 provider table and code-half resolution (pure)', () => {
     expect(refused([{ host: 'github.com', kind: 'github' }])).toMatch(/built in/);
     expect(refused([{ host: 'x.visualstudio.com', kind: 'github' }])).toMatch(/built in \(ado\)/);
     expect(refused([{ host: GHES, kind: 'github' }, { host: GHES.toUpperCase(), kind: 'github' }])).toMatch(/twice/);
-    expect(refused([{ host: 'git.example.test', kind: 'gitlab' }])).toMatch(/kind must be one of: github/);
+    expect(refused([{ host: 'git.example.test', kind: 'bitbucket' }])).toMatch(/kind must be one of: github, gitlab/);
     for (const host of [`https://${GHES}`, `${GHES}:8443`, `${GHES}/o`, `u@${GHES}`, '', '-bad.test', 'a..b']) {
       expect(refused([{ host, kind: 'github' }])).toMatch(/host name/);
     }
@@ -419,11 +419,146 @@ describe('crew#2011 C1 forgeHosts setting: PUT/GET /settings and the settings.js
 
     it('keeps a valid list, normalised; drops the whole value the API would refuse, never half of it', async () => {
       expect((await read([{ host: 'GHE.Example.Test', kind: 'github' }])).forgeHosts).toEqual(DECLARED);
-      for (const bad of [[{ host: GHES, kind: 'github' }, { host: 'github.com', kind: 'github' }], [{ host: GHES, kind: 'gitlab' }], { host: GHES, kind: 'github' }, 'ghe.example.test']) {
+      for (const bad of [[{ host: GHES, kind: 'github' }, { host: 'github.com', kind: 'github' }], [{ host: GHES, kind: 'bitbucket' }], { host: GHES, kind: 'github' }, 'ghe.example.test']) {
         const got = await read(bad);
         expect(Object.hasOwn(got, 'forgeHosts'), JSON.stringify(bad)).toBe(false);
         expect(got.graphNodeLimit).toBe(150);
       }
+    });
+  });
+});
+
+// crew#2032: when the daemon cannot establish its declared forge hosts (settings.json unreadable or unparseable, or a
+// forgeHosts value the validator refuses), a delivery whose origin is on a host the built-in table does not name
+// REFUSES ("settings unreadable, declared hosts unknown") instead of composing as if nothing were declared. Fail
+// closed, no fallback. A built-in host and a local path are unaffected, byte for byte.
+const UNKNOWN = null;
+const UNREADABLE = /settings unreadable, declared hosts unknown/;
+
+describe('crew#2032 declared forge hosts unknown: a delivery to a host that is not built in refuses', () => {
+  it('the deliver script refuses before anything is staged, and no gh call opens a pull request', async () => {
+    const fx = fixture();
+    stubGh(fx);
+    const r = await runDeliver(fx, { forgeHosts: UNKNOWN });
+    expect(r.status, r.output).not.toBe(0);
+    expect(r.outcome, r.output).not.toBe('pr');
+    expect(r.outcome, r.output).not.toBe('pushed');
+    expect(r.output).toMatch(UNREADABLE);
+    expect(r.output).toContain(GHES);
+    expect(r.ghCalls).toEqual([]);
+    expectNothingStaged(fx);
+  });
+
+  it('a revision on that host refuses the same way, before its pull request is read or pushed onto', async () => {
+    const fx = fixture();
+    stubGh(fx);
+    git(fx.bare, 'branch', 'feat/x', 'main');
+    const r = await runDeliver(fx, { forgeHosts: UNKNOWN, revisesPr: { number: 4, headRef: 'feat/x', url: `https://${GHES}/o/r/pull/4` } });
+    expect(r.status, r.output).not.toBe(0);
+    expect(r.output).toMatch(UNREADABLE);
+    expect(r.ghCalls).toEqual([]);
+    expect(git(fx.bare, 'rev-parse', 'feat/x')).toBe(git(fx.bare, 'rev-parse', 'main'));
+  });
+
+  it('a built-in host, an Azure DevOps origin and a local path compose byte for byte as with nothing declared', () => {
+    for (const originUrl of ['https://github.com/o/r.git', 'git@github.com:o/r.git', 'https://dev.azure.com/org/proj/_git/repo', '/srv/git/r.git']) {
+      const opts = { runId: RUN_ID, nonce: NONCE, originUrl };
+      expect(deliverPrScript('feat: x', { ...opts, forgeHosts: UNKNOWN }), originUrl).toBe(deliverPrScript('feat: x', opts));
+      expect(deliverTargetView(originUrl, UNKNOWN), originUrl).toEqual(deliverTargetView(originUrl, []));
+    }
+  });
+
+  it('the card says so up front, naming the host', () => {
+    const s = deliverTargetView(ORIGIN, UNKNOWN).sentence;
+    expect(s).toMatch(UNREADABLE);
+    expect(s).toContain(GHES);
+    expect(s).not.toMatch(/opens a pull request/);
+  });
+
+  it('the revision read refuses without asking gh', async () => {
+    const fx = fixture();
+    const calls: string[][] = [];
+    const exec: GhExec = async (args) => {
+      calls.push(args);
+      return { stdout: '{}', stderr: '', code: 0 };
+    };
+    const r = await resolvePullRequest(fx.workdir, 9, exec, undefined, UNKNOWN);
+    expect(r.ok).toBe(false);
+    expect(r.ok ? '' : r.error).toMatch(UNREADABLE);
+    expect(calls).toEqual([]);
+  });
+
+  for (const [what, declaredForgeHosts] of [
+    ['answers unknown', async () => null],
+    ['throws', async () => Promise.reject(new Error('settings.json: EACCES'))],
+  ] as const) {
+    it(`GET /repos/:id/deliver-target: a forge-host read that ${what} leaves the hosts unknown, never "none declared"`, async () => {
+      const fx = fixture();
+      const adapter = {
+        listRepos: async () => [{ id: 'r', name: 'r', root_path: fx.workdir }],
+        getSettings: async () => {
+          throw new Error('settings.json: Unexpected token');
+        },
+        declaredForgeHosts,
+      } as unknown as CoreAdapter;
+      const app = Fastify({ logger: false });
+      try {
+        registerRoutes(app, adapter, new GateCache(), new ElicitationCache());
+        const res = await app.inject({ method: 'GET', url: '/api/v1/repos/r/deliver-target' });
+        expect(res.statusCode, res.body).toBe(200);
+        expect(res.json().sentence).toMatch(UNREADABLE);
+      } finally {
+        await app.close();
+      }
+    });
+  }
+
+  describe('CoreAdapter.declaredForgeHosts', () => {
+    const saved = process.env['WICKED_CREW_SYSTEM_SETTINGS'];
+    let home: string;
+    beforeEach(() => {
+      home = mkdtempSync(join(tmpdir(), 'crew-2032-settings-'));
+      roots.push(home);
+      process.env['WICKED_CREW_SYSTEM_SETTINGS'] = join(home, 'settings.json');
+    });
+    afterEach(() => {
+      if (saved === undefined) delete process.env['WICKED_CREW_SYSTEM_SETTINGS'];
+      else process.env['WICKED_CREW_SYSTEM_SETTINGS'] = saved;
+    });
+    const declared = async (body: string | null): Promise<ForgeHost[] | null> => {
+      if (body !== null) writeFileSync(settingsFilePath(), body);
+      return (Object.create(CoreAdapter.prototype) as CoreAdapter).declaredForgeHosts();
+    };
+
+    it('a readable file answers its list; no file at all is a known "none declared"', async () => {
+      expect(await declared(JSON.stringify({ forgeHosts: [{ host: GHES, kind: 'github' }] }))).toEqual(DECLARED);
+      expect(await declared(JSON.stringify({ graphNodeLimit: 150 }))).toEqual([]);
+    });
+
+    it('no settings file: none declared', async () => {
+      expect(await declared(null)).toEqual([]);
+    });
+
+    it('a file that does not parse, or a forgeHosts value the validator refuses: unknown (null), never []', async () => {
+      expect(await declared('{"forgeHosts": [')).toBeNull();
+      expect(await declared(JSON.stringify({ forgeHosts: [{ host: 'github.com', kind: 'github' }] }))).toBeNull();
+    });
+
+    it('a settings link whose target is gone is unreadable (null), not "no settings file"', async () => {
+      symlinkSync(join(home, 'gone.json'), settingsFilePath());
+      expect(await declared(null)).toBeNull();
+    });
+
+    it('an unrelated settings save keeps a refused forgeHosts value: the hosts stay unknown until it is fixed', async () => {
+      const refused = [{ host: 'github.com', kind: 'github' }];
+      writeFileSync(settingsFilePath(), JSON.stringify({ graphNodeLimit: 150, forgeHosts: refused }));
+      const adapter = Object.create(CoreAdapter.prototype) as CoreAdapter;
+      await adapter.updateSettings({ graphNodeLimit: 200 });
+      expect(JSON.parse(readFileSync(settingsFilePath(), 'utf8'))).toMatchObject({ graphNodeLimit: 200, forgeHosts: refused });
+      expect(await adapter.declaredForgeHosts()).toBeNull();
+      // Replacing it is the fix: the write wins over the kept value.
+      await adapter.updateSettings({ forgeHosts: DECLARED });
+      expect(await adapter.declaredForgeHosts()).toEqual(DECLARED);
     });
   });
 });

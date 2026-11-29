@@ -4,8 +4,8 @@
  * one exception is the picker's gate-mediated io (`picker`), a person's own reads of the profile's named tools.
  *
  * The gate enforces; a profile only names. Adding a system is adding a profile to `PROFILES` (./index.ts), with no
- * gate edit, and a system that publishes adds `publish` (crew#2011 P3), with no product-publish edit. A later part of
- * crew#2011 adds references and PR links (P4) to this shape.
+ * gate edit, and a system that publishes adds `publish` (crew#2011 P3), with no product-publish edit; one whose issues a
+ * PR names adds `link` (P4), with no deliver-text edit.
  */
 
 import type { PmSystem, TrackerStructure } from '../../registry/entry.js';
@@ -84,6 +84,28 @@ export type PmTenantProof =
       /** The vendor's own server origins (https), the only ones that run each call against the tenant crew set. */
       vendorOrigins: readonly string[];
     };
+
+/**
+ * How a PR names this system's issues (crew#2011 P4, DES-2011 §3.3, §6 IDENTITY REUSE): read by the deliver text, which
+ * writes the run's addressed issues (its `addresses` record) into the PR title and body. The closing verbs are the
+ * forge's, never a profile's. Absent: the system's refs are written nowhere beyond the intent's own words.
+ */
+export interface PmLink {
+  /**
+   * How an intent names an issue: by a project key (`KEY-N`: Jira) or by a path (`owner/repo#N`: GitHub). Every key-family
+   * system reads the same `KEY-N`, so two of them never link one key to one project (409 `tracker_key_ambiguous`), and
+   * a launch reads a key across all of them (two = `ambiguous`).
+   */
+  family: 'key' | 'path';
+  /** Whether a recorded ref is this system's issue as the deliver text may write it (`PROJA-12`, `owner/repo#12`). */
+  isRef(ref: string): boolean;
+  /** Lead the PR title (and so the commit subject) with the ref: Jira links a pull request whose title names its key. */
+  titleKey: boolean;
+  /** The body line naming the refs the PR tracks (Jira's `Tracks: PROJA-1 (Jira)`), or `null` for none. */
+  trackLine: ((refs: readonly string[]) => string) | null;
+  /** A bare `#N` the launch resolved through the run repo's tracker is written as that recorded ref (GitHub). */
+  bareAs: boolean;
+}
 
 /** A publish target as a person names it: one tracker key on one tenant, through the source named (`null`: any). */
 export interface PublishSel {
@@ -285,6 +307,8 @@ export interface PmProfile {
   };
   /** How crew publishes a composed plan here; absent: the system is no publish target. */
   publish?: PmPublish;
+  /** How a PR names this system's issues (crew#2011 P4); absent: none is written. */
+  link?: PmLink;
   /** The vendor-specific advice an error answer may carry (the generic words are the gate's). */
   errors: PmErrorWords;
 }

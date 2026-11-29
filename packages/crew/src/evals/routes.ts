@@ -29,7 +29,7 @@ import { steeringCasesFrom } from './steering.js';
 import type { DefaultEvalStore } from './store.js';
 import { syntheticSuites } from './synthetic.js';
 import { SUITE_IDS, type DefaultEvalReport, type EvalCase, type SuiteId } from './types.js';
-import { readRunHistory, RunHistoryUnreadable } from '../core/run-history.js';
+import { lostFrom, readRunHistory, RunHistoryUnreadable } from '../core/run-history.js';
 
 const V = API_PREFIX;
 
@@ -57,14 +57,24 @@ const RunBody = z.strictObject({
 
 /** The cases this daemon's own store yields right now (and the baseline, when asked for). */
 export async function gatherCases(deps: DefaultEvalDeps, opts: { baseline: boolean }): Promise<EvalCase[]> {
-  const runs = await deps.runs();
+  const all = await deps.runs();
+  const runs: RunLike[] = [];
   const events = new Map<string, EventLike[]>();
   const qeVerdicts: QeVerdictLike[] = [];
-  for (const run of runs) {
+  for (const run of all) {
     const id = typeof run.session['id'] === 'string' ? run.session['id'] : null;
-    if (id === null) continue;
+    if (id === null) {
+      runs.push(run);
+      continue;
+    }
     // crew#2024: a log the engine cannot vouch for stops the gather (no report is scored or kept from a part of it).
-    events.set(id, (await readRunHistory(id, deps.events)) ?? []);
+    const read = (await readRunHistory(id, deps.events)) ?? [];
+    // crew#2044: a run whose log lost records takes no part in the capture (no case from it, its QE verdicts unpaired):
+    // a case from a part could be mislabeled, and an empty log would read as "nothing happened". It never fails the eval
+    // (the loss is permanent, unlike a rejection).
+    if (lostFrom(read).length > 0) continue;
+    runs.push(run);
+    events.set(id, read);
     const root = runQeLedgerRoot(run.session, null);
     if (root === null) continue;
     try {

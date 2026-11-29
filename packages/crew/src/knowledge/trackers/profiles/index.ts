@@ -65,6 +65,11 @@ export function checkProfiles(list: readonly PmProfile[]): void {
     if (types !== undefined && (typeof types.tool !== 'string' || types.tool === '')) throw new Error(`PM profiles: ${p.system} reads publish types with no tool`);
     if (types !== undefined && writes.has(types.tool)) throw new Error(`PM profiles: ${p.system}'s publish types tool ${types.tool} is a write tool`);
     if (p.publish !== undefined && p.publish.write.prove && !p.publish.write.needsRead) throw new Error(`PM profiles: ${p.system} proves a create by a read it does not check`);
+    // (crew#2011 P4) How a PR names its issues: a known family, a ref test, and a title flag, a track line and a bare flag.
+    const link = p.link;
+    if (link !== undefined && (!['key', 'path'].includes(link.family) || typeof link.isRef !== 'function' || typeof link.titleKey !== 'boolean' || typeof link.bareAs !== 'boolean' || (link.trackLine !== null && typeof link.trackLine !== 'function'))) {
+      throw new Error(`PM profiles: ${p.system}'s link is not a valid one`);
+    }
     // The picker reads: named tools, each once, none of them a write verb's.
     const picks = p.picker?.tools;
     if (!Array.isArray(picks) || picks.length === 0 || picks.some((t) => typeof t !== 'string' || t === '') || new Set(picks).size !== picks.length) throw new Error(`PM profiles: ${p.system}'s picker tools are not a list of distinct tool names`);

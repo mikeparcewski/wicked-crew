@@ -47,6 +47,7 @@
  */
 
 import type { GovernanceClaim, RecordedEvent } from '../core/types.js';
+import { lostFrom } from '../core/run-history.js';
 import {
   seatGovernanceMode,
   type GovernanceModeKind,
@@ -270,6 +271,18 @@ export function resolveEnforcement(events: RecordedEvent[] | null, ctx?: Enforce
       units: [],
       reason:
         'run event log unavailable — enforcement cannot be verified (unknown is never guardrailed)',
+    };
+  }
+  // crew#2044: records the log lost may be an unenforced unit or a mutated worktree: a clean fold of the rest is no
+  // verification.
+  const lost = lostFrom(events);
+  if (lost.length > 0) {
+    return {
+      status: 'unverifiable',
+      unenforced: [],
+      armedUnits: [],
+      units: [],
+      reason: `run event log lost ${lost.reduce((a, g) => a + (g.dropped ?? 0), 0) || 'some'} record(s) (eventLogGap) — enforcement cannot be verified (unknown is never guardrailed)`,
     };
   }
 

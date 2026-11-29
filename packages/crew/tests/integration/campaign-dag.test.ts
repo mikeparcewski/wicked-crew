@@ -29,6 +29,9 @@ import type { Campaign } from '../../src/core/types.js';
 import { removeScratch } from '../setup/scratch.js';
 import { baseSkillOff } from '../setup/base-skill-off.js';
 import { quiesceCampaign } from '../setup/quiesce.js';
+import { crewStateHome, setCrewStateHome } from '../../src/projects/state-home.js';
+
+const armedStateHome = crewStateHome();
 
 // Presence-gated at COLLECTION time (describe.skipIf needs the answer before beforeAll): napi
 // class methods live on the prototype, so the check needs no spawned engine.
@@ -58,12 +61,13 @@ beforeAll(async () => {
 
   // Lane isolation: keep the engine's side-channels (apps emit store, minted repo graphs) inside
   // the scratch dir — never the developer's real ~/.wicked-estate / ~/.something-wicked state.
-  for (const key of ['WICKED_ESTATE_DB', 'WICKED_ESTATE_REPO_GRAPH_ROOT', 'WICKED_CREW_PROJECT_GRAPH_ROOT']) {
+  for (const key of ['WICKED_ESTATE_DB', 'WICKED_ESTATE_REPO_GRAPH_ROOT']) {
     savedEnv[key] = process.env[key];
   }
   process.env['WICKED_ESTATE_DB'] = join(scratch, 'estate-emit.db');
   process.env['WICKED_ESTATE_REPO_GRAPH_ROOT'] = join(scratch, 'repo-graphs');
-  process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'] = join(scratch, 'project-graphs');
+  // The project graphs follow the state home (crew#2013): keep them in scratch too.
+  setCrewStateHome(scratch);
 
   adapter = new CoreAdapter({ dbPath: join(scratch, 'core.db'), stub: true });
   baseSkillOff(); // run mechanics, not grounding — no published generation here (see tests/setup/base-skill-off.ts)
@@ -145,6 +149,7 @@ writeFileSync(out, JSON.stringify({ scenario: 'c', workflows: ids.length }));
 
 afterAll(async () => {
   if (!supported) return;
+  setCrewStateHome(armedStateHome);
   try {
     ws.close();
   } catch {
