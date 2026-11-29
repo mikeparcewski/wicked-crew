@@ -20,7 +20,8 @@ import { LOCAL_ACTOR } from '../src/api/auth.js';
 import { registerMcpRoutes } from '../src/api/mcp.js';
 import type { McpPreviewResponse, McpServer, McpServersResponse } from '../src/core/types.js';
 import type { McpPolicies } from '../src/mcp/policies.js';
-import { probeMcpServer } from '../src/mcp/probe.js';
+import { mcpSubject } from '../src/mcp/classify.js';
+import { probeMcpServer, type Prober } from '../src/mcp/probe.js';
 import { McpRegistry } from '../src/mcp/registry.js';
 import { McpRegistryStore } from '../src/mcp/registry-store.js';
 import type { SecretStore } from '../src/mcp/secrets.js';
@@ -62,6 +63,12 @@ let secrets: MemorySecretStore;
 let clock: number;
 /** Every approval withdrawal the save route asked for, by server name. */
 let withdrawn: string[];
+let registry: McpRegistry;
+/** Run once, inside the next probe (a save landing while a preview's probe is in flight). */
+let duringProbe: (() => Promise<void>) | null;
+
+/** The config as the route hands it to the registry (`toConfig`): what a direct registry call needs. */
+const normalized = (extra: Record<string, unknown> = {}): never => ({ ...config(), url: null, auth: null, ...extra }) as never;
 
 const config = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({ name: 'fx', kind: 'mcp-stdio', command: process.execPath, args: [FIXTURE_SERVER, join(base, 'spec.json')], ...extra });
 
@@ -75,8 +82,8 @@ async function preview(body: Record<string, unknown>): Promise<string> {
   return (res.json() as McpPreviewResponse).previewHash;
 }
 
-async function save(previewHash: string) {
-  clock += 1000; // each save lands at its own instant, as two people's saves do
+async function save(previewHash: string, advance = true) {
+  if (advance) clock += 1000; // each save lands at its own instant, as two people's saves usually do
   return call('POST', '/mcp/servers', { previewHash });
 }
 
@@ -93,7 +100,14 @@ beforeEach(async () => {
   secrets = new MemorySecretStore();
   clock = Date.parse('2026-11-29T12:00:00Z');
   withdrawn = [];
-  const registry = new McpRegistry({ store: new McpRegistryStore(join(base, 'state', 'mcp')), secrets, probe: probeMcpServer, discover: () => [], now: () => clock });
+  duringProbe = null;
+  const probe: Prober = async (c, secret) => {
+    const hook = duringProbe;
+    duringProbe = null;
+    if (hook !== null) await hook();
+    return probeMcpServer(c, secret);
+  };
+  registry = new McpRegistry({ store: new McpRegistryStore(join(base, 'state', 'mcp')), secrets, probe, discover: () => [], now: () => clock });
   // The approvals' stand-in (the save route's and the remove route's calls): every save of a server withdraws one approval of it, so a refused save that withdrew shows.
   const policies = {
     exclusive: <T>(_name: string, fn: () => Promise<T>): Promise<T> => fn(),
@@ -129,11 +143,45 @@ describe('crew#2047 the previewHash binds the staged secret', () => {
     expect(await preview(config({ auth: AUTH, secret: SECRET_A }))).toBe(await preview(config({ auth: AUTH, secret: SECRET_A })));
   });
 
-  it('the hash is no plain digest of the secret: one daemon\'s hash for a secret is not another\'s', async () => {
-    const here = await preview(config({ auth: AUTH, secret: SECRET_A }));
+  it('the hash is no plain digest of the secret: one daemon\'s hash for the SAME config and secret is not another\'s', async () => {
+    const cfg = normalized({ auth: AUTH });
+    const here = (await registry.preview(cfg, SECRET_A)).previewHash;
+    expect((await registry.preview(cfg, SECRET_A)).previewHash, 'stable on one daemon').toBe(here);
     const other = new McpRegistry({ store: new McpRegistryStore(join(base, 'state', 'other')), secrets: new MemorySecretStore(), probe: probeMcpServer, discover: () => [], now: () => clock });
-    const there = (await other.preview(config({ auth: AUTH }) as never, SECRET_A)).previewHash;
-    expect(there).not.toBe(here);
+    expect((await other.preview(cfg, SECRET_A)).previewHash).not.toBe(here);
+    // ...and with no secret staged, the two daemons agree: only the keyed secret digest differs.
+    expect((await other.preview(normalized(), null)).previewHash).toBe((await registry.preview(normalized(), null)).previewHash);
+  });
+
+  it('the hash binds what a save commits beyond the tools: a source description that changed is another preview', async () => {
+    // One daemon (one key), three probes: the source's description changes between the first and the second, then back.
+    let table = 'a';
+    const probe: Prober = async () => ({ ok: true, serverInfo: null, tools: [], source: { catalog: { tables: [{ name: table, columns: [] }] } as never } });
+    const one = new McpRegistry({ store: new McpRegistryStore(join(base, 'state', 'src')), secrets, probe, discover: () => [], now: () => clock });
+    const cfg = normalized();
+    const a = (await one.preview(cfg, null)).previewHash;
+    table = 'b';
+    const b = (await one.preview(cfg, null)).previewHash;
+    table = 'a';
+    const a2 = (await one.preview(cfg, null)).previewHash;
+    expect(a).toBe(a2);
+    expect(b).not.toBe(a);
+  });
+});
+
+describe('crew#2047 a daemon restart', () => {
+  it('a hash from before a restart (its key and its held preview both gone) is refused cleanly as an expired preview', async () => {
+    const before = await preview(config({ auth: AUTH, secret: SECRET_A }));
+    // The restarted daemon: a new registry over the same store, with a new in-memory key and no held previews.
+    const restarted = new McpRegistry({ store: new McpRegistryStore(join(base, 'state', 'mcp')), secrets, probe: probeMcpServer, discover: () => [], now: () => clock });
+    await expect(restarted.save(before)).rejects.toMatchObject({ status: 409, code: 'preview_stale' });
+    await expect(restarted.checkBase(before)).rejects.toMatchObject({ status: 409, code: 'preview_stale' });
+    expect(secrets.writes).toEqual([]);
+    // Previewed again on the restarted daemon, it saves with the secret it staged.
+    const again = (await restarted.preview(normalized({ auth: AUTH }), SECRET_A)).previewHash;
+    expect(again).not.toBe(before);
+    await restarted.save(again);
+    expect(secrets.values.get('fx')).toBe(SECRET_A);
   });
 });
 
@@ -179,6 +227,94 @@ describe('crew#2047 a save refuses when the saved server moved since its preview
     expect(res.statusCode, res.body).toBe(409);
     expect(res.json()).toMatchObject({ code: 'server_changed' });
     expect((await listed()).map((x) => x.name)).toEqual([]);
+  });
+
+  it('two saves in the same millisecond still move the revision: the older preview is refused', async () => {
+    expect((await save(await preview(config()))).statusCode).toBe(201);
+    const mine = await preview(config({ args: [FIXTURE_SERVER, join(base, 'spec.json'), '--mode=mine'] }));
+    expect((await save(await preview(config({ args: [FIXTURE_SERVER, join(base, 'spec.json'), '--mode=theirs'] })), false)).statusCode).toBe(201);
+    const res = await save(mine, false);
+    expect(res.statusCode, res.body).toBe(409);
+    expect(res.json()).toMatchObject({ code: 'server_changed' });
+  });
+
+  it('every operator edit between preview and save is refused: enable, tool patch, rename into the name, re-key, restore', async () => {
+    const edits: Array<[string, () => Promise<unknown>]> = [
+      ['enable', () => registry.setServerEnabled('fx', false)],
+      ['tool patch', () => registry.patchTool(mcpSubject('fx', 'wt_echo'), { enabled: false })],
+      ['re-key', () => registry.setSecret('fx', SECRET_B)],
+    ];
+    for (const [what, edit] of edits) {
+      expect((await save(await preview(config({ auth: AUTH, secret: SECRET_A })))).statusCode, what).toBe(201);
+      const mine = await preview(config({ auth: AUTH, args: [FIXTURE_SERVER, join(base, 'spec.json'), `--mode=${what.replace(' ', '-')}`] }));
+      await edit();
+      const writes = secrets.writes.length;
+      const before = withdrawn.length;
+      const res = await save(mine, false);
+      expect(res.statusCode, `${what}: ${res.body}`).toBe(409);
+      expect(res.json(), what).toMatchObject({ code: 'server_changed' });
+      expect(withdrawn.length, what).toBe(before);
+      expect(secrets.writes.length, what).toBe(writes);
+    }
+    // A name another entry is renamed INTO since the preview: a rename drops the held previews of both names (crew#1514),
+    // so the save is refused as a spent preview and lands nothing.
+    expect((await save(await preview({ ...config(), name: 'fy' }))).statusCode).toBe(201);
+    expect((await call('DELETE', '/mcp/servers/fx')).statusCode).toBeLessThan(300);
+    const fresh = await preview(config({ args: [FIXTURE_SERVER, join(base, 'spec.json'), '--mode=fresh'] }));
+    await registry.rename('fy', 'fx');
+    const renamed = await save(fresh, false);
+    expect(renamed.statusCode, renamed.body).toBe(409);
+    expect(renamed.json()).toMatchObject({ code: 'preview_stale' });
+    expect((await saved()).args?.at(-1)).not.toBe('--mode=fresh');
+  });
+
+  it('a restore back to the very generation a preview was taken against still refuses it (a restore is a fresh revision)', async () => {
+    expect((await save(await preview(config()))).statusCode).toBe(201);
+    const generation = (await registry.generations()).current;
+    const mine = await preview(config({ args: [FIXTURE_SERVER, join(base, 'spec.json'), '--mode=mine'] }));
+    expect((await save(await preview(config({ args: [FIXTURE_SERVER, join(base, 'spec.json'), '--mode=theirs'] })))).statusCode).toBe(201);
+    await registry.restore(await registry.planRestore(generation));
+    const res = await save(mine, false);
+    expect(res.statusCode, res.body).toBe(409);
+    expect(res.json()).toMatchObject({ code: 'server_changed' });
+  });
+
+  it('a save that lands while a preview\'s probe runs is not adopted as that preview\'s base: the preview is refused', async () => {
+    expect((await save(await preview(config()))).statusCode).toBe(201);
+    duringProbe = async () => {
+      clock += 1000;
+      await registry.setServerEnabled('fx', false);
+    };
+    const res = await call('POST', '/mcp/servers/preview', config({ args: [FIXTURE_SERVER, join(base, 'spec.json'), '--mode=mine'] }));
+    expect(res.statusCode, res.body).toBe(409);
+    expect(res.json()).toMatchObject({ code: 'server_changed' });
+  });
+
+  it('a spent or unknown hash is preview_stale at checkBase, before any approval is withdrawn; a rename away still lands nothing', async () => {
+    expect((await save(await preview(config()))).statusCode).toBe(201);
+    await expect(registry.checkBase('f'.repeat(64))).rejects.toMatchObject({ status: 409, code: 'preview_stale' });
+    const spent = await preview(config({ args: [FIXTURE_SERVER, join(base, 'spec.json'), '--mode=spent'] }));
+    expect((await save(spent)).statusCode).toBe(201);
+    await expect(registry.checkBase(spent)).rejects.toMatchObject({ status: 409, code: 'preview_stale' });
+    const mine = await preview(config({ args: [FIXTURE_SERVER, join(base, 'spec.json'), '--mode=mine'] }));
+    await registry.rename('fx', 'fz');
+    const before = withdrawn.length;
+    const res = await save(mine, false);
+    expect(res.statusCode, res.body).toBe(409);
+    expect(res.json()).toMatchObject({ code: 'preview_stale' });
+    expect(withdrawn.length).toBe(before);
+    expect((await listed()).map((x) => x.name)).toEqual(['fz']);
+  });
+
+  it('two saves of one server racing with no approvals lock: one lands, the other is refused, and the keychain holds the winner\'s secret', async () => {
+    expect((await save(await preview(config({ auth: AUTH, secret: SECRET_A })))).statusCode).toBe(201);
+    const third = 'fixture-value-c-0003'; // ggignore: a made-up test value
+    const one = await preview(config({ auth: AUTH, secret: SECRET_B }));
+    const two = await preview(config({ auth: AUTH, secret: third }));
+    clock += 1000;
+    const [r1, r2] = await Promise.all([registry.save(one).then(() => 'ok', (e: { code?: string }) => e.code), registry.save(two).then(() => 'ok', (e: { code?: string }) => e.code)]);
+    expect([r1, r2].sort()).toEqual(['ok', 'server_changed']);
+    expect(secrets.values.get('fx')).toBe(r1 === 'ok' ? SECRET_B : third);
   });
 
   it('a save with nothing in between still lands, and a health test in between does not move the revision', async () => {
