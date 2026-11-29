@@ -714,6 +714,7 @@ export function registerProductPublishRoutes(app: FastifyInstance, deps: Product
     // today), or, when crew can no longer read through that tracker, the first card's. A profile that names a site builds
     // each page from the tracker alone (Jira's `https://<host>/browse/<key>`), so with a reader every page is addressed on
     // that tracker now: the pages and the site agree at the source, whatever a journal line or a fresh read-back recorded.
+    // With no reader, both come from the journal: the confirmed card's site and each create-time page (DES-1999-RG).
     const site = reader !== null ? x.p.publish.card(reader.t).site : card.site;
     const onSite = site !== undefined && reader !== null ? reader.t : null;
     const items: PublicationItemState[] = [];
@@ -727,8 +728,9 @@ export function registerProductPublishRoutes(app: FastifyInstance, deps: Product
         const parent = it.parentKey === null ? null : (refs.get(it.parentKey) ?? null);
         const got = await readBackOf(f.first!.publication, x.p, reader, it, id, parent, reads);
         readBack = got.readBack;
+        // A site-naming profile with no reader keeps the journal's create-time page, from the same source as its site.
         if (onSite !== null) url = x.p.publish.readBack.url(onSite, id, null);
-        else if (got.url !== null) url = got.url;
+        else if (site === undefined && got.url !== null) url = got.url;
       }
       items.push({ key: it.key, kind: it.kind, title: it.title, state, number: s?.number ?? null, url, readBack, ...(s?.why != null ? { why: s.why } : {}), ...(s?.ref !== undefined ? { ref: s.ref } : {}) });
     }
