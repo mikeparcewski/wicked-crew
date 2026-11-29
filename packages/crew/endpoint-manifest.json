@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "apiTypesVersion": "0.236.0",
+  "apiTypesVersion": "0.237.0",
   "endpoints": [
     {
       "method": "GET",
