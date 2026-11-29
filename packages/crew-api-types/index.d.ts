@@ -3403,6 +3403,8 @@ export type WorkerStallEscalatedFrame = {
   benched?: string[];
 };
 
+/** One record of a run's event history (`runEvents`). Lost records show as an {@link EventLogGapEntry} in place
+ *  (api-types next, crew#2024). */
 export interface RecordedEvent extends CoreEvent {
   /** Capture time, epoch millis — when core emitted the frame, not when it was read. */
   ts: number;
@@ -3428,6 +3430,26 @@ export interface RecordedEvent extends CoreEvent {
    * be absent for that reason.
    */
   daemonRestarted?: true;
+}
+
+/**
+ * (api-types next, crew#2024) The record wicked-core's event-log writer puts in a run's history in place of records
+ * it failed to write (core src/event_log.rs `gap_record`, core#2051): written right before the next record that
+ * lands, with the `seq` and `ts` of the LAST lost record (the clock can step back, so its `ts` bounds nothing; its
+ * position in the history does). A gap is permanent: reading the history again never fills it. A loss not marked
+ * yet is a rejected read, never a resolved history.
+ *
+ * {@link RecordedEvent} stays loose (`type: string`), so `type === 'eventLogGap'` does not narrow on its own: check
+ * the type, then cast (crew's `isEventLogGap` does both).
+ */
+export interface EventLogGapEntry extends RecordedEvent {
+  type: 'eventLogGap';
+  /** The run whose log lost the records. */
+  session: string;
+  /** Why: the only cause core writes today. */
+  reason: 'writeFailed';
+  /** How many records were lost here, this gap's records only. */
+  dropped: number;
 }
 
 /**
@@ -13100,6 +13122,14 @@ export interface SystemCliStats {
   /** Runs read for the fold, and whether the run cap cut the window. */
   runsRead: number;
   truncated: boolean;
+  /**
+   * (api-types next, crew#2050) Of `runsRead`, the runs whose event log lost records (`eventLogGap`, see
+   * {@link EventLogGapEntry}). Above 0, the stats are over what the logs hold: a count, token total or cost may miss
+   * what was lost, and `passPct` / `medianUnitMs` may be off either way. Fold-wide, like `truncated`: a lost record can
+   * be the hand-over that says which seat ran a unit, so every seat carries the fold's count, an idle one included.
+   * Always sent (0 on whole logs); absent only from a daemon before the field.
+   */
+  gapped?: number;
 }
 
 // ── runs[] ──
