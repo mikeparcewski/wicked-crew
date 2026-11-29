@@ -15406,7 +15406,19 @@ export interface McpAuthConfig {
   env?: string;
   header?: string;
   prefix?: string;
+  /**
+   * (wicked-crew#2011, DES-2011 §4.2) `mcp-stdio` and `mcp-http` only (a 400 elsewhere): how crew shapes the
+   * stored value before it injects it. Absent = as stored. `basic-user` = base64 of `crew:<value>`, the
+   * `<user>:<token>` pair a Basic-style reader expects: the Azure DevOps MCP server's `-a pat` mode reads
+   * `PERSONAL_ACCESS_TOKEN` that way, so the operator pastes the raw PAT. An `mcp-http` header still gets `prefix`
+   * first (`Basic ` for a Basic header). Answers are scrubbed of the value as sent and of the stored value inside it; a change to `encode` changes the
+   * source's descriptor, so the Apps queries, caches and action grants bound to it are refused until reviewed again.
+   */
+  encode?: McpAuthEncoding;
 }
+
+/** (wicked-crew#2011) `McpAuthConfig.encode`: `basic-user` = base64 of `crew:<value>`. */
+export type McpAuthEncoding = 'basic-user';
 
 /**
  * (api-types 0.174.0, DES-APPS-001 §5.2) The ranges the person confirmed for one server's (or

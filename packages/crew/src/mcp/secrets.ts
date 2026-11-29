@@ -17,6 +17,7 @@ import { execFile, spawn } from 'node:child_process';
 import { isGitHubLogin, parseGhAuthStatusLogins } from '../core/deliver.js';
 import { ghChildEnv } from '../core/deliver-credentials.js';
 import { childEnvWithBootEstateDb } from '../core/governance-store.js';
+import { storedFormOf } from './inject.js';
 
 export const KEYCHAIN_SERVICE = 'wicked-mcp';
 const KEYCHAIN_PREFIX = `keychain:${KEYCHAIN_SERVICE}/`;
@@ -157,7 +158,12 @@ export async function secretIsSet(ref: string, store: SecretStore, env: NodeJS.P
  * secret that contains another is never left half-exposed.
  */
 export function scrubSecrets<T>(value: T, secrets: ReadonlyArray<string>): T {
-  const live = [...new Set(secrets.filter((s) => s.length > 0))].sort((a, b) => b.length - a.length);
+  // Each secret is taken out as written and JSON-escaped (a value with a quote or backslash, echoed inside JSON text,
+  // is otherwise left whole), and (crew#2011) a value sent as `encode: 'basic-user'` also takes out the stored value
+  // inside it, in both forms: an upstream that decodes the pair can echo it.
+  const forms = (s: string): string[] => [s, JSON.stringify(s).slice(1, -1)];
+  const inner = secrets.map(storedFormOf).filter((s): s is string => s !== null);
+  const live = [...new Set([...secrets, ...inner].flatMap(forms).filter((s) => s.length > 0))].sort((a, b) => b.length - a.length);
   if (live.length === 0) return value;
   const scrubText = (text: string): string => live.reduce((acc, s) => acc.split(s).join(SECRET_REDACTION), text);
   const walk = (v: unknown): unknown => {

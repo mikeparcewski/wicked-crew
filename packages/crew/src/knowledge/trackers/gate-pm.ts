@@ -35,6 +35,7 @@ import type { McpRegistryStore, McpToolRecord } from '../../mcp/registry-store.j
 import { agentMay, neededFor } from '../gate/access.js';
 import type { GateListedTool, GateUnitResult, GateUnitScope } from '../gate/gate.js';
 import type { SourceAgentQueryEntry, SourceReadLog } from '../gate/record.js';
+import { injectedSecret } from '../../mcp/inject.js';
 import { ghCliErrorOf } from '../../mcp/secrets.js';
 import { GateBusyError, type GateSchedulers, DEFAULT_LIMITS } from '../gate/scheduler.js';
 import { effectiveDisclosure } from '../registry/entry.js';
@@ -433,9 +434,11 @@ export class PmGate {
       const beforeCall = beforeDispatch === undefined ? undefined : async (): Promise<void> => {
         if ((await beforeDispatch()) === null) throw new DispatchRevokedError();
       };
-      const result = await this.invoke(config, secret, tool, args, this.deps.deadlineMs ?? MCP_CALL_TIMEOUT_MS, null, undefined, beforeCall);
+      // (crew#2011) The value as it is sent (`auth.encode`); the credential's hash above stays the stored value's.
+      const sent = secret === null ? null : injectedSecret(config.auth, secret);
+      const result = await this.invoke(config, sent, tool, args, this.deps.deadlineMs ?? MCP_CALL_TIMEOUT_MS, null, undefined, beforeCall);
       lease.done({ outcome: 'ok' });
-      return { ok: true, result: scrubDecoded(result, secret), credential };
+      return { ok: true, result: scrubDecoded(result, sent), credential };
     } catch (err) {
       lease.done({ outcome: 'error' });
       if (err instanceof DispatchRevokedError || (err instanceof Error && err.message.includes(DispatchRevokedError.MARK))) {
