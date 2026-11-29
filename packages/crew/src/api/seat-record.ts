@@ -30,6 +30,7 @@ import type {
   SessionView,
 } from '../core/types.js';
 import { isPricedCost, unitOwners } from '../insights/run-facts.js';
+import { wholeFrom } from '../core/run-history.js';
 
 export const SEAT_RECORD_DEFAULT_DAYS = 7;
 export const SEAT_RECORD_MAX_DAYS = 90;
@@ -207,6 +208,9 @@ export async function seatRecord(
   for (const v of read) {
     const events = await readEvents(v.session.id);
     if (events === null) return null;
+    // crew#2044: records lost inside the window may be a seat's units: the week is "cannot tell" (its route answers 503,
+    // as for a log the engine cannot vouch for), never a tally without them. A gap before the window lost nothing in it.
+    wholeFrom(v.session.id, events, since);
     foldRunIntoSeats(seats, v, events, since);
   }
   return {

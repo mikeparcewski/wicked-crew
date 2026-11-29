@@ -21,6 +21,7 @@ import type { RunAddress } from '../knowledge/trackers/addresses.js';
 import { MCP_SERVER_NAME_RE } from '../mcp/classify.js';
 import { type ComposeFacts, readComposeFacts } from './compose-facts.js';
 import { factsFromEvents } from '../core/run-log-facts.js';
+import { lostFrom } from '../core/run-history.js';
 
 /** The run statuses that are terminal (`SessionStatus`): the only runs `ended_at` may date. */
 const TERMINAL_STATUSES: ReadonlySet<string> = new Set(['completed', 'cancelled', 'failed']);
@@ -512,7 +513,9 @@ export class RunTimingIndex {
   ): Promise<void> {
     await this.backfillEnded(views, async (view) => {
       const events = await runEvents(view.session.id);
-      return events === null ? undefined : factsFromEvents(events).endedAt;
+      if (events === null) return undefined;
+      // crew#2044: a log that lost records may have lost the first terminal frame: undated, as with none.
+      return lostFrom(events).length > 0 ? null : factsFromEvents(events).endedAt;
     });
   }
 

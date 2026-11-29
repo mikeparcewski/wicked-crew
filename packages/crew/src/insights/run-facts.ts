@@ -5,6 +5,7 @@
  */
 
 import type { SessionView } from 'wicked-crew-api-types';
+import { lostFrom } from '../core/run-history.js';
 
 /** A recorded event as `runEvents` returns it: the frame plus `ts` (epoch ms). Read loosely, field by field. */
 export type LooseEvent = { type: string; ts?: number; ord?: number } & Record<string, unknown>;
@@ -184,6 +185,8 @@ export interface RunUsageCost {
 
 /** Fold a run's events into {@link RunUsageCost}; `null` when the log has no usage frame at all (nothing to say). */
 export function runUsageCost(view: SessionView, events: readonly LooseEvent[]): RunUsageCost | null {
+  // crew#2044: records the log lost may be usage frames: nothing to say (the fields stay absent), never an undercount.
+  if (lostFrom(events).length > 0) return null;
   const owners = unitOwners(view);
   const ordered = [...events].sort((a, b) => (num(a.ts) - num(b.ts)) || (num(a['seq']) - num(b['seq'])));
   let cost = 0;

@@ -18,6 +18,7 @@ import type { Core as CoreHandle, LaunchOptions, Subscription } from 'wicked-cor
 import type { GateAction, MaintenanceState, PowerPauseRequest, PowerState, Rigor } from 'wicked-crew-api-types';
 import { AskError, AskUnsupportedError, type AskRequest, type AskTicket, type AskUnit } from './types.js';
 import { factsFromEvents, runFingerprint, RunFactsFile, type KeptFacts, type LogFacts } from './run-log-facts.js';
+import { lostFrom } from './run-history.js';
 import type {
   EditorGrantsResponse,
   CoreEvent,
@@ -3017,13 +3018,16 @@ export class CoreAdapter {
   /** One read of a run's log, shared by concurrent callers. `null` = no event-log binding; a failed read throws. */
   private readRunFacts(view: SessionView): Promise<(LogFacts & { final: boolean }) | null> {
     const id = view.session.id;
-    const final = TERMINAL_RUN_STATUSES.has(view.session.status);
-    const key = `${final ? 'T' : 'L'}:${id}`;
+    const terminal = TERMINAL_RUN_STATUSES.has(view.session.status);
+    const key = `${terminal ? 'T' : 'L'}:${id}`;
     const inFlight = this.runFactsReads.get(key);
     if (inFlight !== undefined) return inFlight;
     const read = (async () => {
       const events = await this.runEvents(id);
       if (events === null) return null;
+      // crew#2044: a log that lost records may have lost the first launch or terminal frame: its facts never settle
+      // (not kept final, not written beside the store); they are read as a live run's are.
+      const final = terminal && lostFrom(events).length === 0;
       const facts = { ...factsFromEvents(events), final };
       if (final) {
         this.runFactsMemo.set(id, facts);

@@ -29,7 +29,7 @@ import { steeringCasesFrom } from './steering.js';
 import type { DefaultEvalStore } from './store.js';
 import { syntheticSuites } from './synthetic.js';
 import { SUITE_IDS, type DefaultEvalReport, type EvalCase, type SuiteId } from './types.js';
-import { readRunHistory, RunHistoryUnreadable } from '../core/run-history.js';
+import { lostFrom, readRunHistory, RunHistoryUnreadable } from '../core/run-history.js';
 
 const V = API_PREFIX;
 
@@ -64,7 +64,10 @@ export async function gatherCases(deps: DefaultEvalDeps, opts: { baseline: boole
     const id = typeof run.session['id'] === 'string' ? run.session['id'] : null;
     if (id === null) continue;
     // crew#2024: a log the engine cannot vouch for stops the gather (no report is scored or kept from a part of it).
-    events.set(id, (await readRunHistory(id, deps.events)) ?? []);
+    const read = (await readRunHistory(id, deps.events)) ?? [];
+    // crew#2044: a log that lost records gives no case (a case from a part could be mislabeled), as an unreadable
+    // ledger gives none of its QE cases; it never fails the eval (the loss is permanent, unlike a rejection).
+    events.set(id, lostFrom(read).length > 0 ? [] : read);
     const root = runQeLedgerRoot(run.session, null);
     if (root === null) continue;
     try {

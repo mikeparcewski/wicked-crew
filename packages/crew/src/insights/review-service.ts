@@ -25,6 +25,7 @@ import type { InsightsStore, Recommendation, Review } from './store.js';
 import { REVIEW_WORKFLOW } from './workflow.js';
 import { rosterWithout, seatKey as cliOf } from '../interactive/review-events.js';
 import { noStandInsWhy } from '../core/stand-in.js';
+import { lostFrom, lostRecordsMessage } from '../core/run-history.js';
 
 export const HANDOFF_FILE = 'handoff.json';
 /** The seat's ONLY write root inside its review directory: the snapshot and the numbers beside it stay out of reach. */
@@ -469,7 +470,11 @@ export async function collectRunFacts(
     try {
       const read = await adapter.runEvents(String(s['id']));
       if (read === null) unreadable = true;
-      else events = read;
+      else if (lostFrom(read).length > 0) {
+        // crew#2044: a log that lost records is counted from the run's record only, as an unreadable one.
+        unreadable = true;
+        log(`[review] ${lostRecordsMessage(String(s['id']), lostFrom(read))} Counted from its record only.`);
+      } else events = read;
     } catch (err) {
       unreadable = true;
       log(`[review] events of ${String(s['id'])} unreadable, counted from its record only: ${err instanceof Error ? err.message : String(err)}`);

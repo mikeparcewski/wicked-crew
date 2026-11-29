@@ -22,6 +22,7 @@ import type { RecordedEvent, SessionView } from '../src/core/types.js';
 import { noUnitDispatchedAfterDeliver } from '../src/api/delivery-index.js';
 import { runCostFromEvents } from '../src/api/chat-proposals.js';
 import { runUsageCost } from '../src/insights/run-facts.js';
+import { foldRunCost } from '../src/api/needs.js';
 import { gatherCases } from '../src/evals/routes.js';
 import { collectRunFacts } from '../src/insights/review-service.js';
 import { makeDiscoverySource } from '../src/api/discovery-source.js';
@@ -196,9 +197,14 @@ describe('D8: a cost from a gapped log is unknown, never an undercount', () => {
   const view = { session: { id: 'r', status: 'completed' }, units: [{ id: 'r:u1', ord: 1, status: 'done', assigned_cli: 'claude' }] } as unknown as SessionView;
   const priced = [ev('unitDispatched', 'r', 1, 1, { ord: 1, attempt: 0 }), ev('cliUsage', 'r', 2, 2, { ord: 1, attempt: 0, costUsd: 0.5, cli: 'claude' })];
 
-  it('runCostFromEvents (proposal cards, detect, the needs fold): null', () => {
+  it('runCostFromEvents (proposal cards, detect): null', () => {
     expect(runCostFromEvents(view, priced as unknown as Array<Record<string, unknown>>)).toBe(0.5);
     expect(runCostFromEvents(view, [...priced, gap('r', 3, 3)] as unknown as Array<Record<string, unknown>>)).toBeNull();
+  });
+
+  it('foldRunCost (the needs fold\'s run costs): unknown cost and tokens', () => {
+    expect(foldRunCost(priced as never)).toMatchObject({ costUsd: 0.5 });
+    expect(foldRunCost([...priced, gap('r', 3, 3)] as never)).toEqual({ costUsd: null, tokens: null });
   });
 
   it('runUsageCost (GET /runs/:id cost fields): null, so the fields stay absent', () => {

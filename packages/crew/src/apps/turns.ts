@@ -29,6 +29,7 @@ import { type KnowledgeSummaryDeps, projectKnowledge } from '../knowledge/summar
 import type { AppFiles } from './check.js';
 import { APPS_SELF_CHECK_MAX, type AppsCheckUnit } from './self-check.js';
 import type { AppStore, AppTurnLauncher, AppTurnSettlement } from './store.js';
+import { wholeFrom } from '../core/run-history.js';
 
 export { packageJson, type KnowledgePackage };
 
@@ -778,7 +779,8 @@ export class AppTurnService implements AppTurnLauncher {
   private async eventsIfParked(v: SessionView): Promise<Array<Record<string, unknown>> | null> {
     if ((v.session.status !== 'awaiting_human' && v.session.status !== 'cancelled') || this.deps.engine.runEvents === undefined) return null;
     const got = await this.deps.engine.runEvents(v.session.id);
-    return got === null ? null : got.filter((e): e is Record<string, unknown> => typeof e === 'object' && e !== null);
+    // crew#2044: a log that lost records may have lost the hold or the answer a refusal is read from: not known (throws).
+    return got === null ? null : wholeFrom(v.session.id, got).filter((e): e is Record<string, unknown> => typeof e === 'object' && e !== null);
   }
 
   async isActive(runId: string): Promise<boolean> {
