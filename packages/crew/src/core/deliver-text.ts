@@ -1690,7 +1690,7 @@ export function factsFromWorkflow(input: {
  * trailers are kept; anything else is dropped rather than breaking the commit's trailer block.
  */
 export const DELIVER_TRAILERS_ENV = 'WICKED_CREW_DELIVER_TRAILERS';
-const TRAILER_LINE = /^[A-Za-z][A-Za-z0-9-]*: \S.*$/;
+export const TRAILER_LINE = /^[A-Za-z][A-Za-z0-9-]*: \S.*$/;
 
 /** The configured trailers, validated; `[]` when none. */
 export function configuredTrailers(env: NodeJS.ProcessEnv = process.env): string[] {
@@ -1727,10 +1727,19 @@ export function urlPathSegment(s: string): string {
   );
 }
 
-/** Is `host` (as `URL.hostname` spells it) the local machine — `127.0.0.0/8`, `::1`, `localhost`? */
-function isLoopbackHost(host: string): boolean {
-  const h = host.replace(/^\[|\]$/g, '').toLowerCase();
-  return h === 'localhost' || h === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+/** Is `host` (as `URL.hostname` spells it) the local machine — `127.0.0.0/8`, `::1`, `::`, `0.0.0.0`, `localhost` and its subdomains? */
+export function isLoopbackHost(host: string): boolean {
+  // A trailing dot is the absolute spelling of the same name (`localhost.`); `*.localhost` resolves to
+  // loopback too (RFC 6761 §6.3), and 0.0.0.0 / :: reach this machine when dialled.
+  const h = host.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+  return (
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h === '::1' ||
+    h === '::' ||
+    h === '0.0.0.0' ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)
+  );
 }
 
 /**
