@@ -5,7 +5,8 @@
  */
 
 import { isObj, type LinkedTracker, listOf, outlineOf, payloadOf, PICKER_PAGE, pickerCursor, type PickerIo, type PmItem, PM_COMMENTS_MAX, PM_PAGE_MAX, type PmToolBinding, readPayloadWith, refuse, str, trackerLabel, unknownShape, vendorText } from '../binding-kit.js';
-import type { PickerFound, PickerPage, PmProfile, PmTrackerRef } from './types.js';
+import { normal, sha256Hex } from '../publish-kit.js';
+import type { PickerFound, PickerPage, PmProfile, PmPublish, PmTrackerRef, PublishRead, PublishRef } from './types.js';
 
 export const GITHUB_TENANT = 'github.com';
 const REPO_PART = /^[A-Za-z0-9_.-]{1,100}$/;
@@ -223,6 +224,110 @@ async function githubLookup(io: PickerIo, tenant: string, key: string): Promise<
   return { ok: true, key: hit.key, label: hit.label, tenantLabel: null };
 }
 
+// ── Product publish (crew#372; a profile's `publish` since crew#2011 P3) ─────────────────────────────────────────────
+
+/** What the GitHub projector keeps of a body (`PM_TEXT_MAX`): a body is budgeted whole against it. */
+const PUBLISH_BODY_MAX = 6_000;
+/** A parent reference at its widest: `#` and ten digits. */
+const PARENT_REF_MAX = '#9999999999';
+const PARENT = '{{parent}}';
+
+/** The footer every body ends with: a visible line and a marker naming the run and the item. */
+function publishFooter(runId: string, key: string): string {
+  return `\n\n---\nPublished by wicked-crew from run ${runId}\n<!-- wicked-publish run=${runId} key=${key} -->`;
+}
+
+/**
+ * Why a title would not read back as written, or `null`, beyond an invisible character (publish checks that first, for
+ * every profile). The server's `sanitize.PlainText` drops HTML tags and code-fence info from a title, decodes character
+ * references, and escapes `&`, `<` and `>` (crew reads those back decoded).
+ */
+function titleRefusal(t: string): string | null {
+  if (/<[A-Za-z/!?]/.test(t)) return 'has text GitHub reads as an HTML tag (a "<" before a letter)';
+  // PlainText decodes an entity before it escapes the text again, so `&lt;` (or `&#60`, `&amp`) would come back as
+  // another character. Every entity name has at least two characters, so `Q&A` and `R&D` stay as written.
+  if (/&(#|[A-Za-z]{2})/.test(t)) return 'has "&" right before "#" or a word, which GitHub reads as an HTML character reference';
+  // The projector keeps 400 characters of the title as the server answers it, escaped.
+  if (t.replace(/&/g, '&amp;').replace(/[<>]/g, '&lt;').length > 400) return 'is too long once GitHub escapes its "&", "<" and ">"';
+  if (/^\s*```/.test(t)) return 'starts with a code fence';
+  if (t.includes(PARENT)) return `has the text ${PARENT}, which crew uses for the parent issue`;
+  return null;
+}
+
+/** The server's title escaping, read back (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`, `&#34;`, `&#x27;`), once. */
+const decodeTitle = (s: string): string =>
+  s.replace(/&(amp|lt|gt|quot|#39|#34|#x27);/g, (_, e: string) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", '#34': '"', '#x27': "'" })[e] ?? `&${e};`);
+
+/** A body with its parent reference resolved. */
+const bodyWith = (body: string, parent: PublishRef | null): string => (parent === null ? body : body.split(PARENT).join(`#${parent}`));
+
+/** An issue reads back as approved: its title, and its body as the projector keeps it, the parent's number in it. */
+const readsAs = (read: PublishRead, it: { title: string; body: string }, parent: PublishRef | null): boolean => read.title === it.title && read.body === normal(bodyWith(it.body, parent));
+
+const GITHUB_ISSUE_URL = /^https:\/\/github\.com\/[^/]+\/[^/]+\/issues\/[1-9][0-9]{0,9}$/;
+
+/** (crew#372) A plan becomes GitHub issues in one repository: `owner/repo`, issues named by number. */
+const githubPublish: PmPublish = {
+  ref: 'number',
+  named: false,
+  words: { vendor: 'GitHub', noun: 'GitHub repository', hint: 'owner/repo, or <source>:owner/repo', refHint: () => 'its number', fields: 'title or body' },
+  target: {
+    parse(raw) {
+      const m = /^(?:([^\s:/]{1,100}):)?([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})$/.exec(raw.trim());
+      return m === null ? null : { source: m[1] ?? null, key: `${m[2]}/${m[3]}`.toLowerCase(), tenant: GITHUB_TENANT };
+    },
+    name: (key) => key.toLowerCase(),
+    reaches: (t) => t.tenant === GITHUB_TENANT,
+    matches: (t, sel) => t.key.toLowerCase() === sel.key,
+    listed: () => ({}),
+  },
+  text: {
+    box: '- [ ] ',
+    invisible: "GitHub's server removes",
+    title: titleRefusal,
+    line: (t) => (t.includes(PARENT) ? `has the text ${PARENT}, which crew uses for the parent issue` : null),
+    body(lines, runId, key, parentKey) {
+      const body = `${lines.join('\n')}${parentKey !== null ? `\n\nPart of ${PARENT}` : ''}${publishFooter(runId, key)}`;
+      return body.split(PARENT).join(PARENT_REF_MAX).length > PUBLISH_BODY_MAX ? null : body;
+    },
+  },
+  write: {
+    tool: 'issue_write',
+    shape: () => ({ ok: true, w: null }),
+    needsRead: false,
+    args: (t, it, parent) => ({ method: 'create', ...ownerRepo(t), title: it.title, body: bodyWith(it.body, parent) }),
+    created(result, who, t) {
+      const a = readPayloadWith(result, who, {});
+      const p = a.ok && isObj(a.payload) ? a.payload : null;
+      const url = p === null ? null : p['url'];
+      const id = githubUrlIdentity(url);
+      if (id !== null && GITHUB_ISSUE_URL.test(String(url)) && id.repo === t.key.toLowerCase()) return { ok: true, ref: id.number, url: url as string };
+      return {
+        ok: false,
+        why: !a.ok && a.code === 'vendor_error' ? `GitHub answered an error, which it also does after it created an issue (${a.reason})` : "GitHub answered in a shape crew could not read as this repository's new issue",
+      };
+    },
+    prove: false,
+  },
+  identity(payload) {
+    const m = isObj(payload) ? payload : null;
+    const login = m !== null && typeof m['login'] === 'string' && m['login'] !== '' ? m['login'] : null;
+    return login === null ? null : { identity: login, principal: String(m!['id'] ?? login) };
+  },
+  card: () => ({}),
+  read: {
+    number: (ref) => (typeof ref === 'number' ? ref : null),
+    view: (v) => (typeof v['title'] === 'string' && typeof v['url'] === 'string' ? { title: decodeTitle(v['title']), body: typeof v['body'] === 'string' ? v['body'] : '', url: v['url'], type: null, parent: null } : null),
+    show: (ref) => `#${ref}`,
+  },
+  readBack: {
+    expect: (it, parent) => sha256Hex(`${it.title}\u0000${normal(bodyWith(it.body, parent))}`),
+    judge: readsAs,
+    isItem: (read, _runId, it, parent) => readsAs(read, it, parent),
+    url: (_t, _ref, read) => read?.url ?? null,
+  },
+};
+
 export const githubProfile: PmProfile = {
   system: 'github',
   version: 1,
@@ -266,5 +371,6 @@ export const githubProfile: PmProfile = {
       return { issueTypes: types, states: [{ name: 'open', category: 'todo' }, { name: 'closed', category: 'done' }], fields: [] };
     },
   },
+  publish: githubPublish,
   errors: {},
 };

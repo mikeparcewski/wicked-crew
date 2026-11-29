@@ -161,9 +161,10 @@ describe('crew#2011 P2: no agent context can obtain a picker io (person-only inv
         from: m[3] ?? m[4] ?? m[5] ?? '',
       }));
       expect(found.length).toBeGreaterThan(0);
-      // Siblings and the leaf kit by value; the registry's types only (a value import of it is a module cycle).
+      // Siblings and the leaf kits by value (crew#2011 P3: publish's text rules); the registry's types only (a value
+      // import of it is a module cycle).
       const allowed = (i: { kind: string; typeOnly: boolean; from: string }): boolean =>
-        (i.kind === 'import' || i.kind === 'export') && (/^\.\/[a-z]+\.js$/.test(i.from) || i.from === '../binding-kit.js' || (i.typeOnly && i.from === '../../registry/entry.js'));
+        (i.kind === 'import' || i.kind === 'export') && (/^\.\/[a-z]+\.js$/.test(i.from) || i.from === '../binding-kit.js' || i.from === '../publish-kit.js' || (i.typeOnly && i.from === '../../registry/entry.js'));
       expect(found.filter((i) => !allowed(i)).map((i) => `${f}: ${i.kind}${i.typeOnly ? ' type' : ''} ${i.from}`)).toEqual([]);
     }
   });
