@@ -160,8 +160,16 @@ export async function secretIsSet(ref: string, store: SecretStore, env: NodeJS.P
 export function scrubSecrets<T>(value: T, secrets: ReadonlyArray<string>): T {
   // Each secret is taken out as written and JSON-escaped (a value with a quote or backslash, echoed inside JSON text,
   // is otherwise left whole), and (crew#2011) a value sent as `encode: 'basic-user'` also takes out the stored value
-  // inside it, in both forms: an upstream that decodes the pair can echo it.
-  const forms = (s: string): string[] => [s, JSON.stringify(s).slice(1, -1)];
+  // inside it, in every form: an upstream that decodes the pair can echo it. crew#2033: an ASCII-only JSON encoder
+  // (Python's default json.dumps) writes each UTF-16 unit outside space..tilde as \uXXXX, in either hex case.
+  const forms = (s: string): string[] => {
+    const escaped = JSON.stringify(s).slice(1, -1);
+    const ascii = (upper: boolean): string => escaped.replace(/[^\x20-\x7e]/g, (c) => {
+      const hex = c.charCodeAt(0).toString(16).padStart(4, '0');
+      return `\\u${upper ? hex.toUpperCase() : hex}`;
+    });
+    return [s, escaped, ascii(false), ascii(true)];
+  };
   const inner = secrets.map(storedFormOf).filter((s): s is string => s !== null);
   const live = [...new Set([...secrets, ...inner].flatMap(forms).filter((s) => s.length > 0))].sort((a, b) => b.length - a.length);
   if (live.length === 0) return value;
