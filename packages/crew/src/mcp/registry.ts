@@ -63,6 +63,7 @@ import { type AddressPolicy, classifyAddress, exactRangesFor, NO_CONFIRMATION } 
 import { CREW_SOURCE, type SourceDescription, sourceDescriptorHash, sqlFromToolboxEntry, toolboxEntryFromSql } from '../sources/kinds.js';
 import { SourceCatalogStore, type StoredDescription } from '../sources/store.js';
 import { ghAccountState } from '../core/deliver-credentials.js';
+import { injectedSecret } from './inject.js';
 import { ghCliErrorOf, type GhRunner, KEYCHAIN_SERVICE, keychainRef, parseSecretRef, resolveSecret, secretIsSet, type SecretStore } from './secrets.js';
 
 /** How long a preview can be saved. */
@@ -1067,7 +1068,8 @@ export class McpRegistry {
   async callSecret(config: McpUpstreamConfig): Promise<{ secret: string | null; missing: boolean }> {
     if (config.auth === null) return { secret: null, missing: false };
     const secret = await this.resolve(config.auth.ref);
-    return { secret, missing: secret === null };
+    // (crew#2011) The value as it is sent (`auth.encode`): the caller injects it and scrubs it, one value for both.
+    return { secret: secret === null ? null : injectedSecret(config.auth, secret), missing: secret === null };
   }
 
   // ── Apps data sources (DES-APPS-001 §5, §7.4) ─────────────────────────────────────────────
@@ -1468,7 +1470,8 @@ export class McpRegistry {
     if (secret === null) {
       return { ok: false, error: `auth.ref ${config.auth.ref} resolves to no secret: set it, then try again`, missingSecret: true };
     }
-    return prober(config, secret);
+    // (crew#2011) Probed with the value as it is sent, which the prober also scrubs.
+    return prober(config, injectedSecret(config.auth, secret));
   }
 
   private async authState(auth: McpAuthConfig | null): Promise<McpAuthState> {

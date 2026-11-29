@@ -128,6 +128,8 @@ const AuthSchema = z.strictObject({
   env: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/).optional(),
   header: z.string().regex(/^[A-Za-z0-9-]{1,64}$/).optional(),
   prefix: z.string().max(32).optional(),
+  /** (crew#2011) `mcp-stdio` / `mcp-http` only: inject base64(`crew:` + value), as the Azure DevOps MCP server reads it. */
+  encode: z.enum(['basic-user']).optional(),
 });
 
 /** (DES-APPS-001 §5.2) A source's address confirmation: CIDRs inside loopback/private ranges only. */
@@ -216,6 +218,7 @@ export const McpServerConfigSchema = z.strictObject({
         return false;
       }
     };
+    if (c.auth?.encode !== undefined && c.kind !== 'mcp-stdio' && c.kind !== 'mcp-http') issue('auth', 'auth.encode is for an mcp-stdio or mcp-http server');
     if (c.auth != null && c.auth.ref.startsWith('gh-cli:') && c.pm?.system !== 'github') issue('auth', 'a gh-cli credential is for a GitHub project-management source only (pm.system github)');
     if (c.kind !== 'rest' && (c.openapiUrl !== undefined || c.openapi !== undefined || c.operations !== undefined)) {
       issue('openapi', 'openapiUrl, openapi and operations are for a rest server');
@@ -500,6 +503,7 @@ function toConfig(body: z.infer<typeof McpServerConfigSchema>): McpUpstreamConfi
             ...(body.auth.env !== undefined ? { env: body.auth.env } : {}),
             ...(body.auth.header !== undefined ? { header: body.auth.header } : {}),
             ...(body.auth.prefix !== undefined ? { prefix: body.auth.prefix } : {}),
+            ...(body.auth.encode !== undefined ? { encode: body.auth.encode } : {}),
           },
   };
 }

@@ -32,4 +32,10 @@ describe('the image registry', () => {
     const bare = new ImageRegistry({ api: src('api') }, [{ name: 'api', env: 'APPS_SRC_API_TOKEN' }], {});
     expect(await bare.callSecret({ ...src('api').config, auth: { ref: 'keychain:wicked-mcp/api' } })).toEqual({ secret: null, missing: true });
   });
+
+  it('crew#2011: a published source with auth.encode is called with base64 of crew:<value>, as crew calls it', async () => {
+    const r = new ImageRegistry({ api: src('api') }, [{ name: 'api', env: 'APPS_SRC_API_TOKEN' }], { APPS_SRC_API_TOKEN: 't0k' });
+    const auth = { ref: 'keychain:wicked-mcp/api', header: 'Authorization', prefix: 'Basic ', encode: 'basic-user' as const };
+    expect(await r.callSecret({ ...src('api').config, auth })).toEqual({ secret: Buffer.from('crew:t0k', 'utf8').toString('base64'), missing: false });
+  });
 });

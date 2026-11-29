@@ -100,6 +100,11 @@ describe('crew#2011 P1: the profile registry', () => {
     expect(() => checkProfiles([typed('note')])).toThrow(/publish types tool note is a write tool/);
     expect(() => checkProfiles([p({ publish: { named: true, write: { tool: 'create', prove: true, needsRead: false } } })])).toThrow(/proves a create by a read it does not check/);
     expect(() => checkProfiles([p({ publish: { named: true, write: { tool: 'create', prove: true, needsRead: true } } })])).not.toThrow();
+    // crew#2011 P4: a link names a known family and its parts are what the deliver text calls.
+    const link = (over: Record<string, unknown>) => p({ link: { family: 'key', isRef: () => true, titleKey: true, trackLine: null, bareAs: false, ...over } });
+    expect(() => checkProfiles([link({})])).not.toThrow();
+    expect(() => checkProfiles([link({ trackLine: () => 'x' })])).not.toThrow();
+    for (const over of [{ family: 'id' }, { isRef: /x/ }, { titleKey: 'yes' }, { bareAs: undefined }, { trackLine: 'Tracks' }]) expect(() => checkProfiles([link(over)])).toThrow(/link is not a valid one/);
   });
 
   it("each real profile's picker and reads name no write tool, and every verb names a tool", () => {
