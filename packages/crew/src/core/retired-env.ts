@@ -1,11 +1,11 @@
 // Retired environment variables (crew#2013, DES-2013 §7): each was a second path for one concern,
 // or a hatch that contradicted a guard, and none is read any more. A host that still sets one is
 // told at boot, by name, with what replaced it. This is a notice, not a fallback: no store, root or
-// binary is resolved from the value. The one use is the boot copy below, which carries a store file or the
-// project graphs the value named into the state home once. The engine runs in this process, so its retired names are here too.
+// binary is resolved from the value. The one use is the boot copy below, which carries a store file the
+// value named into the state home once. The engine runs in this process, so its retired names are here too.
 
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { defaultInteractiveRoot } from '../interactive/bridge-root.js';
 import { crewStateHome } from '../projects/state-home.js';
 
@@ -53,27 +53,16 @@ const moved = (name: string, what: string, file: string): Retired => ({
 });
 
 /**
- * The project graphs' root (crew#2017): the graphs live under `<state home>/project-graphs` and follow `--db`. At
- * boot, before the reader sweep or any refresh, the directory the variable named is COPIED there once, when nothing
- * is there yet, so project chats stay grounded without a rebuild. A directory already there is kept: the graphs are
- * a rebuildable index (Build on a project's code graph page), never state a person wrote, so nothing is set aside.
+ * The project graphs' root (crew#2017): the graphs live under `<state home>/project-graphs` and follow `--db`.
+ * Nothing is copied (round 2): the graphs are a rebuildable index, never something a person wrote, and the variable
+ * was an undocumented hatch. A copy at boot would have to handle linked roots, aliased or nested paths and partial
+ * copies, each able to leave a wrong-kind entry that refuses launches; Build rebuilds a graph in one step.
  */
 const graphRoot: Retired = {
   name: 'WICKED_CREW_PROJECT_GRAPH_ROOT',
-  instead: (v, home) => {
-    const dest = join(home, 'project-graphs');
-    if (existsSync(dest)) {
-      return `the project graphs live in ${dest}, which already exists and is used; ${v} is not read (a project whose graph is missing there rebuilds it with Build on its code graph page)`;
-    }
-    if (!existsSync(v)) return `the project graphs live in ${dest}; ${v} does not exist, so there was nothing to copy`;
-    const from = resolve(v);
-    if (resolve(dest).startsWith(from + sep)) {
-      return `the project graphs live in ${dest}, inside ${v}, so nothing was copied; Build on each project's code graph page rebuilds them`;
-    }
-    mkdirSync(home, { recursive: true });
-    cpSync(from, dest, { recursive: true, errorOnExist: true, force: false });
-    return `copied the project graphs in ${v} to ${dest}, where they live from now on; ${v} is left as it was and is no longer read`;
-  },
+  instead: (v, home) =>
+    `the project graphs live in ${join(home, 'project-graphs')} now and ${v} is not read; Build on a project's code ` +
+    `graph page rebuilds its graph there (so does its next automatic refresh), after which ${v} can be deleted`,
 };
 
 const RETIRED: Retired[] = [

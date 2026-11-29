@@ -146,10 +146,10 @@ describe('crew#1497: the owner migrates a graph before read-only seats read it',
 
   it('a boot preparation that fails is a visible refresh failure for that project, with the reason (coord, #1597)', async () => {
     const stateDir = mkdtempSync(join(tmpdir(), 'pg-bootfail-'));
-    setCrewStateHome(stateDir); // the graphs follow the state home (crew#2013)
-    const root = projectGraphRoot();
-    mkdirSync(root);
     try {
+      setCrewStateHome(stateDir); // the graphs follow the state home (crew#2013)
+      const root = projectGraphRoot();
+      mkdirSync(root);
       const env = { WICKED_ESTATE_BIN: 'estate-x' };
       mkdirSync(join(root, 'p-fail'));
       writeFileSync(join(root, 'p-fail', 'code-graph.db'), '');
@@ -168,10 +168,10 @@ describe('crew#1497: the owner migrates a graph before read-only seats read it',
 
   it("puts a project graph back in DELETE mode after crew's own CLI read, and leaves any other graph alone", async () => {
     const stateDir = mkdtempSync(join(tmpdir(), 'pg-read-'));
-    setCrewStateHome(stateDir); // the graphs follow the state home (crew#2013)
-    const root = projectGraphRoot();
-    mkdirSync(root);
     try {
+      setCrewStateHome(stateDir); // the graphs follow the state home (crew#2013)
+      const root = projectGraphRoot();
+      mkdirSync(root);
       const env = {};
       mkdirSync(join(root, 'p1'));
       const db = join(root, 'p1', 'code-graph.db');

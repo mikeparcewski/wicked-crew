@@ -11,9 +11,6 @@ import { defaultInteractiveRoot } from '../src/interactive/bridge-root.js';
 import { RETIRED_ENV, RETIRED_ENV_PREFIX, retireEnv, scrubRetiredEngineEnv } from '../src/core/retired-env.js';
 import { surveyStateHome } from '../src/projects/state-home-preflight.js';
 import { ScheduleStore } from '../src/schedules/store.js';
-import { type Manifest, readManifest, writeManifest } from '../src/projects/graph.js';
-import { projectGraphDb, projectGraphRoot } from '../src/projects/graph-paths.js';
-import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
 import { removeScratch } from './setup/scratch.js';
 
 let scratch: string;
@@ -22,11 +19,7 @@ beforeEach(() => {
   scratch = mkdtempSync(join(tmpdir(), 'retired-env-'));
   HOME = join(scratch, 'state');
 });
-const armedStateHome = crewStateHome();
-afterEach(() => {
-  setCrewStateHome(armedStateHome);
-  removeScratch(scratch);
-});
+afterEach(() => removeScratch(scratch));
 
 /** Each retired variable, a value (relative to scratch for the stores), and what its notice must say. */
 const CASES: Array<[string, string, RegExp[]]> = [
@@ -37,7 +30,7 @@ const CASES: Array<[string, string, RegExp[]]> = [
   ['WICKED_CREW_SCHEDULES', 'missing.json', [/daemon-schedules\.json/, /does not exist/]],
   ['WICKED_CREW_LEARN_SCHEDULES', 'missing.json', [/learn-schedules\.json/, /does not exist/]],
   ['WICKED_CREW_SKILL_USAGE', 'missing.json', [/daemon-skill-usage\.json/, /does not exist/]],
-  ['WICKED_CREW_PROJECT_GRAPH_ROOT', 'missing-graphs', [/project-graphs/, /does not exist, so there was nothing to copy/]],
+  ['WICKED_CREW_PROJECT_GRAPH_ROOT', 'old-graphs', [/project-graphs now and .* is not read/, /Build on a project's code graph page/]],
 ];
 const valueOf = (name: string, v: string): string => (name.startsWith('WICKED_CREW_') ? join(scratch, v) : v);
 
@@ -160,47 +153,17 @@ describe('retireEnv (crew#2013)', () => {
     expect(fixture.entries.find((e) => e.prefix === 'daemon-')?.kind).toBe('file');
   });
 
-  // crew#2017: the project graphs follow the state home. The graphs the variable held are copied there once, so
-  // project chats stay grounded without a rebuild; the fixture is written by the product's own writeManifest.
-  it('copies the project graphs the variable held into the state home, readable by the graph code there', async () => {
-    const oldHome = join(scratch, 'old-home');
-    setCrewStateHome(oldHome);
-    const manifest: Manifest = {
-      version: 1,
-      projectId: 'proj_1',
-      repos: [{ repoId: 'repo_a', label: 'a', rootPath: join(scratch, 'a'), head: 'abc123', indexedAt: 1 }],
-    };
-    await writeManifest('proj_1', manifest);
-    writeFileSync(projectGraphDb('proj_1'), 'graph-bytes');
-    const oldRoot = projectGraphRoot();
-
-    setCrewStateHome(HOME);
-    const [note] = retireEnv({ WICKED_CREW_PROJECT_GRAPH_ROOT: oldRoot }, HOME);
-    expect(note).toContain(`copied the project graphs in ${oldRoot} to ${join(HOME, 'project-graphs')}`);
-    expect(await readManifest('proj_1')).toEqual(manifest);
-    expect(readFileSync(projectGraphDb('proj_1'), 'utf8')).toBe('graph-bytes');
-    expect(existsSync(join(oldRoot, 'proj_1', 'code-graph.db'))).toBe(true); // left as it was
-    expect(surveyStateHome(HOME)).toEqual([]);
-  });
-
-  it('keeps project graphs already under the state home, and names Build for one that is missing', () => {
+  // crew#2017 round 2: the graphs are a rebuildable index, so nothing is copied; the notice names Build.
+  it('copies no project graphs, touches neither side, and the state home stays clean for the launch preflight', () => {
     const oldRoot = join(scratch, 'old-graphs');
     mkdirSync(join(oldRoot, 'proj_1'), { recursive: true });
     writeFileSync(join(oldRoot, 'proj_1', 'code-graph.db'), 'old');
-    mkdirSync(join(HOME, 'project-graphs', 'proj_2'), { recursive: true });
+    mkdirSync(HOME, { recursive: true });
     const [note] = retireEnv({ WICKED_CREW_PROJECT_GRAPH_ROOT: oldRoot }, HOME);
-    expect(note).toContain('which already exists and is used');
-    expect(note).toContain('Build');
-    expect(existsSync(join(HOME, 'project-graphs', 'proj_1'))).toBe(false);
-  });
-
-  it('copies nothing when the state home sits inside the directory the variable named', () => {
-    const outer = join(scratch, 'outer');
-    mkdirSync(outer, { recursive: true });
-    const home = join(outer, 'state');
-    const [note] = retireEnv({ WICKED_CREW_PROJECT_GRAPH_ROOT: outer }, home);
-    expect(note).toContain('so nothing was copied');
-    expect(existsSync(join(home, 'project-graphs'))).toBe(false);
+    expect(note).toContain(`the project graphs live in ${join(HOME, 'project-graphs')} now and ${oldRoot} is not read`);
+    expect(existsSync(join(HOME, 'project-graphs'))).toBe(false);
+    expect(readFileSync(join(oldRoot, 'proj_1', 'code-graph.db'), 'utf8')).toBe('old');
+    expect(surveyStateHome(HOME)).toEqual([]);
   });
 
   it('the interactive notice names the default docs root', () => {
