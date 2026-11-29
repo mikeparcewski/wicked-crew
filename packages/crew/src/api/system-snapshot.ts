@@ -1439,6 +1439,13 @@ export interface GovernanceInput {
   steeringNote?: string;
 }
 
+/** crew#2039: what a governance card says when the run cap cut the 7-day window (`week.truncated`):
+ *  the fold read only the newest `runsRead` runs, so a count from it is not the window's. The candidates are the runs
+ *  `runTouchesWindow` keeps (ended in the window, or not ended), not runs known to have acted in it. */
+function capCut(week: WeekFold): string {
+  return `the 7-day count is incomplete: more than ${week.runsRead} runs can touch the window (they ended in it or have not ended) and only the newest ${week.runsRead} were read`;
+}
+
 export function buildGovernance(g: GovernanceInput): SystemGovernanceCard[] {
   const cards: SystemGovernanceCard[] = [];
   const judges = g.clis.filter((c) => c.councilEligible).map((c) => c.cli);
@@ -1470,6 +1477,30 @@ export function buildGovernance(g: GovernanceInput): SystemGovernanceCard[] {
     ] as const) {
       cards.push({ key, label, state: 'unknown', value: null, reason: weekReason, remedy: null });
     }
+  } else if (week.truncated) {
+    // crew#2039: the run cap cut the window, so the fold read only its newest runs. A floor or gate in
+    // an unread run is not counted: the 7-day number is not known, and "none ran" would be a false fact.
+    const total = Object.values(week.floors).reduce((a, b) => a + b, 0);
+    const judged = week.qe.passed + week.qe.failed;
+    const cut = capCut(week);
+    cards.push({
+      key: 'floor_outcomes',
+      label: 'Floor outcomes (7 days)',
+      state: 'unknown',
+      value: null,
+      reason: `${cut} (in them, ${total === 0 ? 'no repo-checks floor ran' : `${week.floors['passed'] ?? 0} of ${total} repo-checks floors passed`})`,
+      remedy: null,
+      since: week.since,
+    });
+    cards.push({
+      key: 'qe_acceptance',
+      label: 'QE acceptance (7 days)',
+      state: 'unknown',
+      value: null,
+      reason: `${cut} (in them, ${judged === 0 ? 'no QE acceptance unit was gated' : `${week.qe.passed} of ${judged} QE acceptance gates passed (the QE unit's last gate per run)`})`,
+      remedy: null,
+      since: week.since,
+    });
   } else {
     const total = Object.values(week.floors).reduce((a, b) => a + b, 0);
     cards.push({
@@ -1495,16 +1526,20 @@ export function buildGovernance(g: GovernanceInput): SystemGovernanceCard[] {
     });
   }
   const byJudges = week?.judgedGates ?? null;
+  // crew#2039: a fold the run cap cut has an unknown judged-gate count too (see the floor card).
+  const gatesCut = week?.truncated === true ? `${capCut(week)} (in them, ${week.judgedGates} ruled by a judge)` : null;
   cards.push({
     key: 'gates_answered',
     label: 'Gates answered (7 days)',
-    state: g.gatesByYou === null || byJudges === null ? 'unknown' : 'ok',
-    value: g.gatesByYou === null || byJudges === null ? null : g.gatesByYou + byJudges,
-    breakdown: { ...(g.gatesByYou !== null ? { byYou: g.gatesByYou } : {}), ...(byJudges !== null ? { byJudges } : {}) },
+    state: gatesCut !== null || g.gatesByYou === null || byJudges === null ? 'unknown' : 'ok',
+    value: gatesCut !== null || g.gatesByYou === null || byJudges === null ? null : g.gatesByYou + byJudges,
+    breakdown: { ...(g.gatesByYou !== null ? { byYou: g.gatesByYou } : {}), ...(byJudges !== null && gatesCut === null ? { byJudges } : {}) },
     reason:
-      g.gatesByYou === null || byJudges === null
-        ? `${g.gatesByYou === null ? 'the audit trail could not be read' : weekReason}`
-        : `${g.gatesByYou} answered by you, ${byJudges} ruled by a judge`,
+      gatesCut !== null
+        ? `${gatesCut}; ${g.gatesByYou === null ? 'the audit trail could not be read' : `${g.gatesByYou} answered by you`}`
+        : g.gatesByYou === null || byJudges === null
+          ? `${g.gatesByYou === null ? 'the audit trail could not be read' : weekReason}`
+          : `${g.gatesByYou} answered by you, ${byJudges} ruled by a judge`,
     remedy: null,
     ...(week !== null ? { since: week.since } : {}),
   });
