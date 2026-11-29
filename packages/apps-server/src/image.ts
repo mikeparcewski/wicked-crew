@@ -10,7 +10,7 @@
  *   server had at publish, and each secret read from the environment name the manifest lists for it.
  */
 
-import { type Actor, AppExecError, type AppFiles, type AppFilesSource, type AppReceipt, type AppSourceRegistry, type ImageSource, McpRegistryError, type McpToolRecord, type McpUpstreamConfig, type StoredDescription, sourceDescriptorHash } from './crew.js';
+import { type Actor, AppExecError, type AppFiles, type AppFilesSource, type AppReceipt, type AppSourceRegistry, type ImageSource, McpRegistryError, type McpToolRecord, type McpUpstreamConfig, type StoredDescription, injectedSecret, sourceDescriptorHash } from './crew.js';
 import type { Site } from './site.js';
 
 const PUBLISHER: Actor = Object.freeze({ id: 'wicked-apps-publish', kind: 'human', trust: 'operator' }) as Actor;
@@ -144,13 +144,15 @@ export class ImageRegistry implements AppSourceRegistry {
 
   /**
    * The secret a call is made with, read from the environment NOW (never cached). `missing` = the source
-   * names a secret and its environment variable is unset or empty: the call is not made without it.
+   * names a secret and its environment variable is unset or empty: the call is not made without it. The value is
+   * answered as it is sent (`auth.encode`, crew#2011), the same as crew's own registry, so the caller injects and
+   * scrubs that one value.
    */
   async callSecret(config: McpUpstreamConfig): Promise<{ secret: string | null; missing: boolean }> {
     if (config.auth === null) return { secret: null, missing: false };
     const name = this.envOf.get(config.name) ?? null;
     const value = name === null ? undefined : this.env[name];
     if (value === undefined || value === '') return { secret: null, missing: true };
-    return { secret: value, missing: false };
+    return { secret: injectedSecret(config.auth, value), missing: false };
   }
 }
