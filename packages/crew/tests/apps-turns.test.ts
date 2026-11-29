@@ -849,6 +849,34 @@ describe('apps turns: a review held on steering rules waits for the person (F22)
     expect(d.turns![0]).toMatchObject({ state: 'refused', code: 'review_refused', reason: expect.stringContaining('learn-accessible') });
   });
 
+  it('crew#2044 (D13): a log that lost records where the hold was keeps the turn (not known), never a refusal', async () => {
+    const s = setup();
+    const runId = await startTurn(s);
+    // The unit record names no denial; the frame that held it (gateEscalated rules_unchecked) was lost: core's
+    // eventLogGap record stands in its place, with the lost record's seq and ts.
+    s.set(runId, 'awaiting_human', { review: { status: 'rejected', denial_reason: HOLD } });
+    const [dispatched, , awaiting] = holdFrames(runId);
+    s.events.set(runId, [dispatched!, { type: 'eventLogGap', session: runId, reason: 'writeFailed', dropped: 1, seq: 2, ts: 2 }, awaiting!]);
+    expect((await s.call('GET', '/apps/escalations')).body.app.turn).toMatchObject({ runId });
+    expect(s.cancelled).toEqual([]);
+  });
+
+  it('crew#2044 (xreview r1): a Stop on a gapped parked turn releases the app (the loss is permanent; read as no log)', async () => {
+    const s = setup();
+    const runId = await startTurn(s);
+    s.set(runId, 'awaiting_human', { review: { status: 'rejected', denial_reason: HOLD } });
+    const [dispatched, , awaiting] = holdFrames(runId);
+    s.events.set(runId, [dispatched!, { type: 'eventLogGap', session: runId, reason: 'writeFailed', dropped: 1, seq: 2, ts: 2 }, awaiting!]);
+    expect((await s.call('GET', '/apps/escalations')).body.app.turn).toMatchObject({ runId });
+    // The person pressed Stop (the engine cancelled the run).
+    s.set(runId, 'cancelled');
+    s.emit({ type: 'runCancelled', session: runId });
+    await s.settled(runId);
+    const d = (await s.call('GET', '/apps/escalations')).body.app;
+    expect(d.turn).toBeNull();
+    expect(d.head.version).toBe(2);
+  });
+
   it('an engine with no event log keeps a hold the unit record names (it is never taken for a refusal)', async () => {
     const s = setup();
     const runId = await startTurn(s);

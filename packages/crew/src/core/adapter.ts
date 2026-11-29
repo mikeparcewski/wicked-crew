@@ -18,6 +18,7 @@ import type { Core as CoreHandle, LaunchOptions, Subscription } from 'wicked-cor
 import type { GateAction, MaintenanceState, PowerPauseRequest, PowerState, Rigor } from 'wicked-crew-api-types';
 import { AskError, AskUnsupportedError, type AskRequest, type AskTicket, type AskUnit } from './types.js';
 import { factsFromEvents, runFingerprint, RunFactsFile, type KeptFacts, type LogFacts } from './run-log-facts.js';
+import { lostFrom } from './run-history.js';
 import type {
   EditorGrantsResponse,
   CoreEvent,
@@ -3024,14 +3025,19 @@ export class CoreAdapter {
   /** One read of a run's log, shared by concurrent callers. `null` = no event-log binding; a failed read throws. */
   private readRunFacts(view: SessionView): Promise<(LogFacts & { final: boolean }) | null> {
     const id = view.session.id;
-    const final = TERMINAL_RUN_STATUSES.has(view.session.status);
-    const key = `${final ? 'T' : 'L'}:${id}`;
+    const terminal = TERMINAL_RUN_STATUSES.has(view.session.status);
+    const key = `${terminal ? 'T' : 'L'}:${id}`;
     const inFlight = this.runFactsReads.get(key);
     if (inFlight !== undefined) return inFlight;
     const read = (async () => {
       const events = await this.runEvents(id);
       if (events === null) return null;
-      const facts = { ...factsFromEvents(events), final };
+      // crew#2044: `factsFromEvents` leaves a fact unknown when lost records could hide an earlier frame of its kind. A
+      // terminal log that lost records settles only when both facts are still known (positive facts, each with no gap
+      // ahead of it); otherwise its facts are not kept final nor written beside the store, and are read as a live run's.
+      const found = factsFromEvents(events);
+      const final = terminal && (lostFrom(events).length === 0 || (found.launched !== undefined && found.endedAt !== null));
+      const facts = { ...found, final };
       if (final) {
         this.runFactsMemo.set(id, facts);
         this.runFactsFile?.put(id, runFingerprint(view.session.problem, view.session.finished_at), facts);

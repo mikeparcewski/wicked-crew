@@ -222,7 +222,7 @@ describe('GET /runs/:id/gate serves the offered choices (issue #969)', () => {
   beforeAll(async () => {
     gateCache.ingest(disputeFrame('run-live'));
     gateCache.ingest(disputeFrame('run-plain', { choices: undefined, recommended: undefined }));
-    const ids = ['run-live', 'run-plain', 'run-durable', 'run-durable-nolog', 'run-durable-throws', 'run-durable-other-ord'];
+    const ids = ['run-live', 'run-plain', 'run-durable', 'run-durable-nolog', 'run-durable-throws', 'run-durable-other-ord', 'run-durable-gapped'];
     const mockAdapter = {
       sessionsDetail: vi.fn().mockResolvedValue(ids.map(awaitingView)),
       listRepos: vi.fn().mockResolvedValue([]),
@@ -234,6 +234,9 @@ describe('GET /runs/:id/gate serves the offered choices (issue #969)', () => {
         if (id === 'run-durable-nolog') return null;
         if (id === 'run-durable-throws') throw new Error('binding failed');
         if (id === 'run-durable-other-ord') return [disputeFrame(id, { ord: 2 })];
+        // crew#2044 (D5): records were lost after the newest frame for the ord (core's eventLogGap shape): a newer
+        // opening, with other answers, may be among them.
+        if (id === 'run-durable-gapped') return [disputeFrame(id, {}, 1), { type: 'eventLogGap', session: id, reason: 'writeFailed', dropped: 1, seq: 2, ts: 2 }, { type: 'cliUsage', session: id, ord: 3, seq: 3, ts: 3 }];
         if (id === 'run-durable') {
           // An older gate on the same ord offered different answers; the NEWEST one is served.
           return [
@@ -281,7 +284,7 @@ describe('GET /runs/:id/gate serves the offered choices (issue #969)', () => {
     expect(body).toMatchObject({ ord: 3, gateKind: 'team_dispute', choices: DISPUTE, recommended: 1 });
   });
 
-  it.each(['run-durable-nolog', 'run-durable-throws', 'run-durable-other-ord'])(
+  it.each(['run-durable-nolog', 'run-durable-throws', 'run-durable-other-ord', 'run-durable-gapped'])(
     'a durable-row gate whose log has no readable matching frame (%s) is still 200 with gateKind, without them',
     async (id) => {
       const { status, body } = await gate(id);

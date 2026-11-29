@@ -512,6 +512,7 @@ export class RunTimingIndex {
   ): Promise<void> {
     await this.backfillEnded(views, async (view) => {
       const events = await runEvents(view.session.id);
+      // crew#2044: `factsFromEvents` leaves the end unknown (undated) when records lost ahead of it could hide an earlier one.
       return events === null ? undefined : factsFromEvents(events).endedAt;
     });
   }

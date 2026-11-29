@@ -41,6 +41,7 @@ import type {
 } from '../core/types.js';
 import { gatewayNotReadyFix, NO_ENGINE, type EngineSpot } from './cluster-status.js';
 import { HOST_FLOOR_BENCH_COPY, HOST_FLOOR_UNKNOWN_COPY, isHostFloorBenchCopy } from './seat-standing.js';
+import { lostFrom } from '../core/run-history.js';
 
 const DAY_MS = 86_400_000;
 /** A failed run launched longer ago than this is history to resolve, not a need. */
@@ -802,6 +803,8 @@ export function needsLevel(attention: readonly SystemAttentionItem[], unresolved
 
 /** Fold one run's event log into what it cost (`cliUsage` frames). `null` fields when none carried it. */
 export function foldRunCost(events: ReadonlyArray<{ type?: unknown; [k: string]: unknown }>): RunCost {
+  // crew#2044: records the log lost may be usage frames: unknown (null), never an undercount.
+  if (lostFrom(events).length > 0) return { costUsd: null, tokens: null };
   let input = 0;
   let output = 0;
   let tokens = false;
