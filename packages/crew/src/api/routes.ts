@@ -1972,6 +1972,11 @@ function gateHistoryUnreadableBody(err: RunHistoryUnreadable): { code: 'gate_his
   return { code: 'gate_history_unreadable', error: `Gate history is unavailable now: ${err.message}` };
 }
 
+/** crew#2024: whether a gate-of-record refusal is "the log cannot be read now" (a 503 every reader passes on). */
+function isGateHistoryRefusal(held: { refusal: { code: number; body: unknown } } | object): held is { refusal: { code: 503; body: { code: 'gate_history_unreadable'; error: string } } } {
+  return 'refusal' in held && (held.refusal as { body?: { code?: unknown } }).body?.code === 'gate_history_unreadable';
+}
+
 /** B8: the editor-conformance browser runtime crew provisions when a host has none (one per process). */
 const editorConformanceRuntime = conformanceProvisioner(() => conformanceRuntimeRoot());
 
@@ -5156,13 +5161,15 @@ export function registerRoutes(
   // is the run's open gate. Read-only.
   app.get(
     `${V}/governance/steering/author/:runId/draft`,
-    { config: { manifest: { responseType: 'SteeringDraftResponse', statusCodes: [200, 404, 500] } } },
+    { config: { manifest: { responseType: 'SteeringDraftResponse', statusCodes: [200, 404, 500, 503] } } },
     async (req, reply) => {
       const { runId } = req.params as { runId: string };
       const run = await adapter.runView(runId);
       if (!run) return reply.code(404).send({ error: 'Run not found' });
       if (!isSteeringAuthorRun(run)) return reply.code(404).send({ error: `run ${runId} is not a steering-author run`, code: 'not_steering_author' });
       const open = run.session.status === 'awaiting_human' ? await gateOfRecord(run, undefined) : null;
+      // crew#2024: whether the run waits at its propose gate cannot be told now: 503, never `ready: false`.
+      if (open !== null && isGateHistoryRefusal(open)) return reply.code(503).send(open.refusal.body);
       const prompt = open !== null && !('refusal' in open) ? open.prompt : undefined;
       const draft = await draftedSteeringRules(adapter, run, prompt);
       if (draft !== null && 'unreadable' in draft) return reply.code(500).send({ error: draft.unreadable });
@@ -6246,6 +6253,8 @@ export function registerRoutes(
     if (run === undefined) return { refusal: { code: 404, body: { error: 'Run not found' } } };
     if (run.session.status !== 'awaiting_human') return after('is not waiting at its plan');
     const held = await gateOfRecord(run, undefined);
+    // crew#2024: the run's log cannot be read now, so whether it waits at its plan is not known: 503, not "after work".
+    if (isGateHistoryRefusal(held)) return { refusal: held.refusal };
     if ('refusal' in held || held.gateKind !== 'plan_approval' || held.gated === undefined) return after('is not waiting at its plan');
     const rows = await busRows(adapter.busDbPath, runId);
     if (workPlanAccepted(rows)) return after('is past its first plan approval');
@@ -6382,6 +6391,8 @@ export function registerRoutes(
       if (['completed', 'failed', 'cancelled'].includes(String(run.session.status))) return { state: 'ended' };
       if (run.session.status !== 'awaiting_human') return { state: 'running' };
       const held = await gateOfRecord(run, undefined);
+      // crew#2024: not known now, so neither "held" nor "running" is said: the readers take a throw as no answer.
+      if (isGateHistoryRefusal(held)) throw new Error(held.refusal.body.error);
       if ('refusal' in held || held.gateKind !== 'plan_approval' || held.gated === undefined) return { state: 'running' };
       const rows = await busRows(adapter.busDbPath, runId);
       const planRev = openPlanGateRev(rows);

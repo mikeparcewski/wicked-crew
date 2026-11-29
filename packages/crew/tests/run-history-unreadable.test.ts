@@ -13,6 +13,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { registerRoutes } from '../src/api/routes.js';
+import { readWeek, WeekFoldCache } from '../src/api/system-snapshot.js';
+import { RunHistoryUnreadable } from '../src/core/run-history.js';
 import { GateCache } from '../src/api/gate-cache.js';
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
 import { CoreAdapter } from '../src/core/adapter.js';
@@ -39,9 +41,9 @@ afterEach(async () => {
 type Run = { session: Record<string, unknown>; units: Array<Record<string, unknown>> };
 
 /** A route set over a fake adapter whose `runEvents` rejects the way the binding does, until `heal()`. */
-function harness(opts: { status?: string; rows?: unknown[] } = {}) {
+function harness(opts: { status?: string; rows?: unknown[]; workflow?: string } = {}) {
   const run: Run = {
-    session: { id: 'r', status: opts.status ?? 'awaiting_human', unit_ix: 0, clis: ['claude'], workflow_id: 'bug', created_at: Math.floor(Date.now() / 1000) - 60 },
+    session: { id: 'r', status: opts.status ?? 'awaiting_human', unit_ix: 0, clis: ['claude'], workflow_id: opts.workflow ?? 'bug', created_at: Math.floor(Date.now() / 1000) - 60 },
     units: [{ id: 'r:u4', ord: 4, phase_ref: 'build', status: 'pending', assigned_cli: 'claude' }],
   };
   let failure: string | null = NOT_DRAINED;
@@ -68,12 +70,13 @@ function harness(opts: { status?: string; rows?: unknown[] } = {}) {
   };
   const app = Fastify({ logger: false });
   apps.push(app);
-  registerRoutes(app, adapter as unknown as CoreAdapter, new GateCache(), new ElicitationCache(), undefined, {
+  const registered = registerRoutes(app, adapter as unknown as CoreAdapter, new GateCache(), new ElicitationCache(), undefined, {
     audit: { record: vi.fn() } as unknown as AuditLog,
     authMode: 'off',
   });
   return {
     app,
+    registered,
     adapter,
     run,
     fail: (why: string) => {
@@ -237,5 +240,51 @@ describe('reads that fold many runs fail whole and keep nothing', () => {
     } finally {
       removeScratch(dir);
     }
+  });
+});
+
+describe('the readers of the gate of record pass "cannot tell" on (xreview r1)', () => {
+  it('GET /governance/steering/author/:runId/draft: 503 gate_history_unreadable, never `ready: false`', async () => {
+    const h = harness({ workflow: 'steering-author' });
+    const res = await h.app.inject({ method: 'GET', url: '/api/v1/governance/steering/author/r/draft' });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({ code: 'gate_history_unreadable' });
+    h.heal();
+    const ok = await h.app.inject({ method: 'GET', url: '/api/v1/governance/steering/author/r/draft' });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({ ready: false });
+  });
+
+  it('a chat job\'s held plan is neither "held" nor "running" and a reshape is refused 503, not "after work"', async () => {
+    const h = harness();
+    const deps = (h.registered.chatProposals as unknown as {
+      deps: {
+        heldPlan: (runId: string) => Promise<unknown>;
+        reshapeReject: (runId: string, actor: unknown, pid: string) => Promise<{ code: number; body: Record<string, unknown> } | null>;
+      };
+    }).deps;
+    await expect(deps.heldPlan('r')).rejects.toThrow(NOT_DRAINED);
+    const refused = await deps.reshapeReject('r', { id: 'human-1', kind: 'human', trust: 'operator' }, 'p1');
+    expect(refused).toMatchObject({ code: 503, body: { code: 'gate_history_unreadable' } });
+    h.heal();
+    await expect(deps.heldPlan('r')).resolves.toEqual({ state: 'running' });
+  });
+});
+
+describe('the system snapshot\'s 7-day fold (xreview r1)', () => {
+  const view = (id: string) => ({ session: { id, status: 'completed', created_at: Math.floor(Date.now() / 1000) - 3600 }, units: [] }) as never;
+  it('fails whole on a log the engine cannot vouch for, and the cache keeps nothing', async () => {
+    let failure: string | null = NOT_DRAINED;
+    const read = async (id: string): Promise<RecordedEvent[]> => {
+      if (id === 'bad' && failure !== null) throw new Error(failure);
+      return [];
+    };
+    const compute = () => readWeek([view('ok'), view('bad')], read, { days: 7, now: Date.now() });
+    await expect(compute()).rejects.toBeInstanceOf(RunHistoryUnreadable);
+    const cache = new WeekFoldCache();
+    await expect(cache.get(compute)).rejects.toThrow(/run bad/);
+    failure = null;
+    const fold = await cache.get(compute);
+    expect(fold).toMatchObject({ runsRead: 2, truncated: false });
   });
 });
