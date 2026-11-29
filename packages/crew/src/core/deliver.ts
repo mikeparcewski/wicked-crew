@@ -828,7 +828,7 @@ export function declaredGithubPreflightLines(fHost: string): string[] {
   if (fHost === '') return [];
   return [
     'unset GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN',
-    '[ -n "$FREPO" ] || { echo "deliver: origin on $FHOST (declared a GitHub host in forgeHosts) names no owner/repository there; nothing was staged, committed or pushed. Point origin at <owner>/<repo> on $FHOST, then approve to retry the deliver phase"; exit 1; }',
+    '[ -n "$FREPO" ] || { echo "deliver: origin on $FHOST (declared a GitHub host in forgeHosts) names no owner/repository there; nothing was staged, committed or pushed. The repository is fixed when the delivery is composed, so a retry refuses the same way: reject, point origin at <owner>/<repo> on $FHOST, and relaunch"; exit 1; }',
     `command -v gh >/dev/null 2>&1 || _credmissing "github $FHOST" "GitHub credentials not configured: gh is not installed, so no pull request can be opened on $FHOST (declared a GitHub host in forgeHosts). Install gh and run gh auth login --hostname $FHOST on this machine."`,
     `gh auth status --hostname "$FHOST" >/dev/null 2>&1 || _credmissing "github $FHOST" "GitHub credentials not configured: gh is not signed in to $FHOST (declared a GitHub host in forgeHosts). Run gh auth login --hostname $FHOST on this machine."`,
     'export GH_REPO="$FHOST/$FREPO" GH_HOST="$FHOST"',
@@ -2154,7 +2154,7 @@ export function newPrTargetSentence(originUrl: string | null | undefined, runId?
     const repo = githubRepoOn(originUrl, half.host);
     return repo !== null
       ? `Pushes ${branch} to ${repo} on ${half.host} (declared a GitHub host in forgeHosts) and opens a pull request there with gh's sign-in for ${half.host}; merge stays human.`
-      : `Pushes ${branch} to origin on ${half.host} (declared a GitHub host in forgeHosts), but its URL names no owner/repository there, so the deliver phase refuses before staging anything. Point origin at <owner>/<repo> on ${half.host}.`;
+      : `Pushes ${branch} to origin on ${half.host} (declared a GitHub host in forgeHosts), but its URL names no owner/repository there, so the deliver phase refuses before staging anything. Point origin at <owner>/<repo> on ${half.host} and relaunch: a retry of this delivery refuses the same way.`;
   }
   if (kind === 'github') {
     // R1: name the GitHub repository the pull request opens on, read off the origin URL (never

@@ -326,6 +326,19 @@ describe('crew#2011 C1 the deliver script on a declared host, driven for real', 
     });
   }
 
+  it('an origin on the declared host that names no owner/repository: refused before staging, and told to relaunch (a retry refuses the same way)', async () => {
+    const fx = fixture();
+    stubGh(fx);
+    const bad = `git@${GHES}:r.git`;
+    git(fx.workdir, 'remote', 'set-url', 'origin', bad);
+    expect(deliverTargetView(bad, DECLARED).sentence).toMatch(/relaunch/);
+    const r = await runDeliver(fx, { forgeHosts: DECLARED, originUrl: bad });
+    expect(r.outcome, r.output).toBe('failed');
+    expect(r.output).toContain('names no owner/repository there');
+    expect(r.output).toMatch(/reject, point origin at <owner>\/<repo> on ghe\.example\.test, and relaunch/);
+    expectNothingStaged(fx);
+  });
+
   it('REVISION on the declared host: pushes onto the PR branch, and reads and comments on that PR in the consented repository', async () => {
     const fx = fixture();
     stubGh(fx);
