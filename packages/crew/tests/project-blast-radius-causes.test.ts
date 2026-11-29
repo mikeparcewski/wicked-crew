@@ -18,7 +18,7 @@ function fakeEstate(body: Record<string, unknown>): NodeJS.ProcessEnv {
   const exe = join(dir, `estate-${Math.random().toString(36).slice(2)}.mjs`);
   writeFileSync(exe, `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(JSON.stringify(body))});\n`);
   chmodSync(exe, 0o755);
-  return { ...process.env, WICKED_ESTATE_EXE: exe };
+  return { ...process.env, WICKED_ESTATE_BIN: exe };
 }
 
 const q = {

@@ -5,11 +5,26 @@
  * argument object, refusal and answer is pinned by tests/pm-bindings-golden.test.ts.
  */
 
-import { adfText, isObj, type LinkedTracker, payloadOf, type PmItem, PM_COMMENTS_MAX, PM_PAGE_MAX, type PmToolBinding, type Prepared, refuse, str, tenantProves, unknownShape, vendorText } from '../binding-kit.js';
-import type { PmProfile } from './types.js';
+import { adfText, isObj, type LinkedTracker, listOf, payloadOf, PICKER_PAGE, pickerCursor, type PickerIo, type PmErrorWords, type PmItem, PM_COMMENTS_MAX, PM_PAGE_MAX, type PmToolBinding, type Prepared, readPayloadWith, refuse, str, tenantProves, trackerLabel, unknownShape, vendorText } from '../binding-kit.js';
+import { publishWords, sha256Hex } from '../publish-kit.js';
+import type { PickerFound, PickerPage, PickerRow, PmProfile, PmPublish, PmTrackerRef, PublishDraft, PublishRead, PublishRef } from './types.js';
 
 /** The Atlassian vendor server's origin: the only one whose answers may prove a site by the `cloudId` crew bound. */
 export const ATLASSIAN_MCP_ORIGIN = 'https://mcp.atlassian.com';
+
+/**
+ * Atlassian's advice for an error answer. `noSites`: its fixed words when it cannot resolve the sites an API token
+ * reaches (atlassian-mcp-server#285), read so only on an in-band 401 (a 429 or 500 with the same words is not a scope
+ * problem). Its v2 server resolves them for every site-scoped call under token sign-in, whatever `cloudId` says, and a
+ * scoped token needs `read:account` for it (Atlassian's answer on #285).
+ */
+const JIRA_ERRORS: PmErrorWords = {
+  noSites: {
+    pattern: /^Failed to fetch accessible products\b/i,
+    advice: ': Atlassian could not find the sites this API token reaches, which it checks on every site call. A scoped API token needs the read:account scope for that, beside its Jira scopes: create the token again with read:account and enter it again (if it has read:account, check that your organization allows API-token sign-in to its MCP server)',
+  },
+  refused401: ": Atlassian refused this call for the credential, although the sign-in reached its server (check the token's scopes: a scoped API token needs read:account and its Jira scopes; that the token belongs to the account email; and that your organization allows API-token sign-in to its MCP server)",
+};
 
 /** A Jira issue key: project key (letters, digits, `_`; Jira keys have no hyphen) and a number. */
 export const JIRA_ISSUE_KEY = /^([A-Z][A-Z0-9_]{0,19})-([1-9][0-9]{0,9})$/;
@@ -195,7 +210,7 @@ const jiraGetIssue: PmToolBinding = {
     return { ok: true, args: out, tenant: k.tenant, trackers: linked.filter((x) => x.tenant === k.tenant && x.key === k.project) };
   },
   project(result, prepared, opts) {
-    const p = payloadOf(result, 'jira');
+    const p = payloadOf(result, JIRA_ERRORS);
     if (!p.ok) return p;
     if (!isObj(p.payload) || str(p.payload['key']) === null) return unknownShape('the tracker', 'the issue', p.payload);
     const a = jiraAdmit(p.payload, prepared.tenant, prepared.trackers, tenantProves(opts, prepared.tenant));
@@ -244,7 +259,7 @@ const jiraSearch: PmToolBinding = {
     return { ok: true, args: out, tenant: t.tenant, trackers };
   },
   project(result, prepared, opts) {
-    const p = payloadOf(result, 'jira');
+    const p = payloadOf(result, JIRA_ERRORS);
     if (!p.ok) return p;
     const list = jiraIssueList(p.payload);
     if (list === null) return unknownShape('the tracker', 'its search', p.payload);
@@ -287,7 +302,7 @@ const jiraComments: PmToolBinding = {
     return { ok: true, args: out, tenant: k.tenant, trackers: linked.filter((x) => x.tenant === k.tenant && x.key === k.project) };
   },
   project(result, prepared, opts) {
-    const p = payloadOf(result, 'jira');
+    const p = payloadOf(result, JIRA_ERRORS);
     if (!p.ok) return p;
     const list = Array.isArray(p.payload) ? p.payload : isObj(p.payload) && Array.isArray(p.payload['comments']) ? (p.payload['comments'] as unknown[]) : null;
     if (list === null) return unknownShape('the tracker', 'the comments', p.payload);
@@ -349,7 +364,7 @@ const jiraAccount: PmToolBinding = {
     return { ok: true, args: {}, tenant: tenants[0]!, trackers: [...linked] };
   },
   project(result, prepared) {
-    const p = payloadOf(result, 'jira');
+    const p = payloadOf(result, JIRA_ERRORS);
     if (!p.ok) return p;
     const id = isObj(p.payload) ? str(p.payload['accountId']) ?? str(p.payload['account_id']) : null;
     if (id === null || id.length > 128) return unknownShape('the tracker', 'its account', p.payload);
@@ -442,7 +457,7 @@ const jiraSites: PmToolBinding = {
     return { ok: true, args: {}, tenant: tenants[0]!, trackers: [...linked] };
   },
   project(result, prepared) {
-    const p = payloadOf(result, 'jira');
+    const p = payloadOf(result, JIRA_ERRORS);
     if (!p.ok) return p;
     const sites = jiraSitesOf(p.payload);
     if (sites === null) return unknownShape('the tracker', 'its sites', p.payload);
@@ -460,9 +475,371 @@ const jiraSites: PmToolBinding = {
   },
 };
 
+const jiraKey = (n: number, t: PmTrackerRef): string => `${t.key}-${n}`;
+
+/** A Jira tracker is one project key, such as `PROJA`. */
+const validJiraKey = (key: string): boolean => /^[A-Z][A-Z0-9_]{0,19}$/.test(key);
+
+type Fail = { ok: false; code: string; reason: string };
+
+/** Jira sites the credential reaches (`getAccessibleAtlassianResources`): v2 `{resources: [{cloudId, url, products}]}`. */
+async function pickerSites(io: PickerIo): Promise<{ ok: true; sites: Array<{ id: string; label: string; host: string | null }> } | Fail> {
+  const r = await io.call('getAccessibleAtlassianResources', {});
+  if (!r.ok) return r;
+  const p = readPayloadWith(r.result, `${io.source} (getAccessibleAtlassianResources)`, JIRA_ERRORS);
+  if (!p.ok) return p;
+  const sites = jiraSitesOf(p.payload);
+  if (sites === null) return unknownShape(io.source, 'its sites', p.payload);
+  return { ok: true, sites: sites.map((s) => ({ ...s, label: trackerLabel(s.label, s.id) })) };
+}
+
+/** One page of a Jira site's projects (`listJiraProjects`). */
+async function pickerProjects(io: PickerIo, cloudId: string, q: string, startAt: number): Promise<{ ok: true; rows: Array<{ key: string; label: string }>; more: boolean } | Fail> {
+  // A non-primary operation on the Atlassian v2 server: by name, or through its executeRead meta-tool.
+  const r = await io.op('listJiraProjects', cloudId, { ...(q !== '' ? { searchString: q } : {}), startAt, maxResults: PICKER_PAGE });
+  if (!r.ok) return r;
+  const pr = readPayloadWith(r.result, `${io.source} (listJiraProjects)`, JIRA_ERRORS);
+  if (!pr.ok) return pr;
+  const p = pr.payload;
+  const list = Array.isArray(p) ? p : isObj(p) && Array.isArray(p['values']) ? (p['values'] as unknown[]) : isObj(p) && Array.isArray(p['projects']) ? (p['projects'] as unknown[]) : null;
+  if (list === null) return unknownShape(io.source, 'its projects', p);
+  const rows = list.filter(isObj).filter((x) => typeof x['key'] === 'string' && validJiraKey(x['key'])).map((x) => ({ key: x['key'] as string, label: trackerLabel(x['name'], x['key'] as string) }));
+  const more = isObj(p) && p['isLast'] === false ? true : isObj(p) && typeof p['total'] === 'number' ? startAt + list.length < p['total'] : list.length >= PICKER_PAGE;
+  return { ok: true, rows, more };
+}
+
+/** One page of the projects a Jira source lists now, site by site (`t`: the site, `s`: the offset in it). */
+async function pickerList(io: PickerIo, q: string, cursor: Readonly<Record<string, unknown>>, onlyTenant: string | null): Promise<PickerPage> {
+  const sites = await pickerSites(io);
+  if (!sites.ok) return sites;
+  const pool = onlyTenant === null ? sites.sites : sites.sites.filter((s) => s.id === onlyTenant);
+  let t = typeof cursor['t'] === 'number' ? Math.trunc(cursor['t']) : 0;
+  let s = typeof cursor['s'] === 'number' ? Math.trunc(cursor['s']) : 0;
+  const rows: PickerRow[] = [];
+  while (t < pool.length && rows.length === 0) {
+    const site = pool[t]!;
+    const r = await pickerProjects(io, site.id, q.trim(), s);
+    if (!r.ok) return r;
+    rows.push(...r.rows.map((x) => ({ tenant: site.id, tenantLabel: site.label, key: x.key, label: x.label })));
+    if (r.more) {
+      s += PICKER_PAGE;
+      return { ok: true, rows, next: pickerCursor({ t, s }) };
+    }
+    t += 1;
+    s = 0;
+  }
+  return { ok: true, rows, next: t < pool.length ? pickerCursor({ t, s: 0 }) : null };
+}
+
+async function pickerLookup(io: PickerIo, tenant: string, key: string): Promise<PickerFound> {
+  if (!validJiraKey(key)) return { ok: false, status: 422, code: 'tracker_unknown', reason: 'a Jira tracker is one project key, such as PROJA' };
+  const sites = await pickerSites(io);
+  if (!sites.ok) return { ...sites, status: 503, code: 'source_unavailable', cause: sites.code };
+  const site = sites.sites.find((s) => s.id === tenant);
+  if (site === undefined) return { ok: false, status: 422, code: 'tracker_unknown', reason: `${io.source}'s credential reaches no Jira site ${tenant}` };
+  // Every page of the key's search, until the exact key is found or the site says it was the last page.
+  for (let page = 0; page < 20; page++) {
+    const r = await pickerProjects(io, tenant, key, page * PICKER_PAGE);
+    if (!r.ok) return { ...r, status: 503, code: 'source_unavailable', cause: r.code };
+    const hit = r.rows.find((x) => x.key === key);
+    if (hit !== undefined) return { ok: true, key: hit.key, label: hit.label, tenantLabel: site.label, siteHost: site.host };
+    if (!r.more) return { ok: false, status: 422, code: 'tracker_unknown', reason: `${site.label} has no project ${key}` };
+  }
+  // Pages left that were not read: not a "no such project", which this could not tell.
+  return { ok: false, status: 503, code: 'source_unavailable', reason: `${site.label} answered more projects matching ${key} than crew reads at once; try again with the exact key` };
+}
+
+/** A best-effort answer's payload (a refusal or a failed call is `null`: that part of the structure stays empty). */
+const answered = (r: Awaited<ReturnType<PickerIo['op']>> | null): unknown => {
+  if (r === null || !r.ok) return null;
+  const p = payloadOf(r.result);
+  return p.ok ? p.payload : null;
+};
+
+// ── Product publish (crew#1901, DES-1901; a profile's `publish` since crew#2011 P3) ─────────────────────────────────
+
+/** (crew#1901) What a Jira summary holds. */
+const JIRA_SUMMARY_MAX = 255;
+/**
+ * (crew#1901) A Jira description's budget: under what the read-back keeps of it (`PM_TEXT_MAX`), with room for the
+ * escapes and markup the server's conversion to and from ADF may add.
+ */
+const JIRA_BODY_MAX = 5_000;
+
+/**
+ * (crew#1901) The footer a Jira description ends with: one visible line naming the run and the item, and a check word
+ * (hex of sha256 over the exact run id and key) that survives the word comparison: words alone would make runs `r-1`
+ * and `r.1` one footer (codex on #1997). No HTML comment (ADF has no form for one) and no rule: the read-back finds it
+ * by its words (`publishWords`).
+ */
+export function jiraFooter(runId: string, key: string): string {
+  const check = sha256Hex(`${runId}\u0000${key}`).slice(0, 20);
+  return `\n\nPublished by wicked-crew from run ${runId} (item ${key}, check ${check})`;
+}
+
+/** (crew#1901) Whether a Jira issue is THIS item: its summary, and a description that ends with the item's footer words. */
+function jiraIsItem(read: PublishRead, runId: string, it: PublishDraft): boolean {
+  const tail = publishWords(jiraFooter(runId, it.key));
+  const w = publishWords(read.body);
+  return read.title === it.title && (w === tail || w.endsWith(` ${tail}`));
+}
+
+/**
+ * (crew#1901) Whether a Jira issue reads back as approved: summary, the description's words, and, when the answer is
+ * Jira's full view, the issue type and the parent. Every Jira issue has a type, so an answer that names none is the
+ * Atlassian v2 primary tool's compact view, which leaves out `issuetype` and `parent` whatever `fields` asks for
+ * (atlassian-mcp-server#256; the R-B check on #1997): there the type and the parent are not judged, never read as wrong.
+ */
+function jiraReadsAs(read: PublishRead, it: PublishDraft, parent: PublishRef | null): boolean {
+  const full = read.type !== null;
+  return read.title === it.title && publishWords(read.body) === publishWords(it.body) && (!full || (read.type === (it.issueType ?? null) && read.parent === parent));
+}
+
+/**
+ * (crew#1901) The key a `createJiraIssue` answer names, when crew can take it as a key of the tracker's project: one
+ * JSON answer (bare or in the v2 server's `{data: …}`), a `key` of the linked project, and an address, when it carries
+ * one, that names the site crew called. This proves only what the answer SAYS: the read-back proves it is the item.
+ * `vendorError`: the closed-set words of an error the vendor answered (its status and vetted scopes, never its text).
+ */
+export function jiraCreatedKey(result: Record<string, unknown>, who: string, t: { key: string; tenant: string; siteHost: string | null }): { ok: true; key: string } | { ok: false; vendorError: string | null } {
+  const a = readPayloadWith(result, who, JIRA_ERRORS);
+  if (!a.ok) return { ok: false, vendorError: a.code === 'vendor_error' ? a.reason : null };
+  const p = typeof a.payload === 'object' && a.payload !== null && !Array.isArray(a.payload) ? (a.payload as Record<string, unknown>) : null;
+  const m = p !== null && typeof p['key'] === 'string' ? JIRA_ISSUE_KEY.exec(p['key']) : null;
+  if (m === null || m[1] !== t.key || jiraProof(p!, t.tenant, t.siteHost) === 'contradicted') return { ok: false, vendorError: null };
+  return { ok: true, key: m[0] };
+}
+
+const validHost = (h: string | null): h is string => h !== null && /^[a-z0-9.-]{1,253}$/i.test(h);
+
+/**
+ * (crew#1901) How a card names a Jira site: the host link time confirmed, or its cloudId; never the site's label, which
+ * is the vendor's text (codex on #1997).
+ */
+const jiraSiteOf = (t: { siteHost: string | null; tenant: string }): string => (validHost(t.siteHost) ? t.siteHost : t.tenant);
+
+/** (crew#1901) A Jira issue's address, built by crew from the site's host confirmed at link time (never the answer's). */
+const jiraUrl = (t: { siteHost: string | null }, key: string): string | null => (validHost(t.siteHost) ? `https://${t.siteHost}/browse/${key}` : null);
+
+/** (crew#1901) The issue types of a Jira project, as `listJiraProjectIssueTypesMetadata` answers them. */
+type JiraType = { name: string; level: number | null; subtask: boolean | null };
+
+/** The issue types of an answer (`{issueTypes: […]}` or `{values: […]}`), or `null` for a shape crew does not know. */
+function jiraTypesOf(payload: unknown): JiraType[] | null {
+  const o = typeof payload === 'object' && payload !== null && !Array.isArray(payload) ? (payload as Record<string, unknown>) : null;
+  const list = o === null ? null : Array.isArray(o['issueTypes']) ? o['issueTypes'] : Array.isArray(o['values']) ? o['values'] : null;
+  if (list === null) return null;
+  const out: JiraType[] = [];
+  for (const x of list as unknown[]) {
+    if (typeof x !== 'object' || x === null) continue;
+    const r = x as Record<string, unknown>;
+    // Only Jira's standard names are ever taken ({@link jiraTypeFor}); any other is not read at all.
+    if (typeof r['name'] !== 'string' || !/^(?:epic|story|task|sub-task|subtask)$/i.test(r['name'])) continue;
+    const level = typeof r['hierarchyLevel'] === 'number' && Number.isInteger(r['hierarchyLevel']) ? r['hierarchyLevel'] : null;
+    out.push({ name: r['name'], level, subtask: typeof r['subtask'] === 'boolean' ? r['subtask'] : null });
+  }
+  return out;
+}
+
+/**
+ * (crew#1901, DES-1901) The Jira type each level of the plan is created as: an epic the project's Epic type, a feature a
+ * standard type under it (Story, else Task), a story the project's subtask type under its feature. Only Jira's standard
+ * names are taken (a closed set: a type's name goes on the card and into the journal, so no other vendor text does;
+ * codex on #1997), at the hierarchy level Jira says (1, 0, -1) or, when it says none, by the subtask flag. `null`: the
+ * project has no such type.
+ */
+function jiraTypeFor(types: readonly JiraType[], kind: PublishDraft['kind']): string | null {
+  const named = (list: readonly JiraType[], ...names: string[]): string | null => {
+    for (const n of names) {
+      const hit = list.find((t) => t.name.toLowerCase() === n);
+      if (hit !== undefined) return hit.name;
+    }
+    return null;
+  };
+  if (kind === 'epic') return named(types.filter((t) => t.level === 1 || (t.level === null && t.subtask !== true)), 'epic');
+  if (kind === 'feature') return named(types.filter((t) => t.level === 0 || (t.level === null && t.subtask !== true)), 'story', 'task');
+  return named(types.filter((t) => t.level === -1 || (t.level === null && t.subtask === true)), 'sub-task', 'subtask');
+}
+
+/** (crew#1901) The names the saved `createJiraIssue` takes for what publishing sends: from its stored input schema. */
+const JIRA_WRITE_BASE = ['cloudId', 'projectKey', 'summary', 'description'] as const;
+const jiraWriteOf: PmPublish['write']['shape'] = (tool, needParent) => {
+  const props = tool.inputSchema !== null && typeof tool.inputSchema['properties'] === 'object' && tool.inputSchema['properties'] !== null ? Object.keys(tool.inputSchema['properties'] as Record<string, unknown>) : [];
+  const has = (n: string): boolean => props.includes(n);
+  const missing: string[] = JIRA_WRITE_BASE.filter((n) => !has(n));
+  const issueType = has('issueTypeName') ? 'issueTypeName' : has('issueType') ? 'issueType' : null;
+  if (issueType === null) missing.push('issueTypeName');
+  if (needParent && !has('parent')) missing.push('parent');
+  return missing.length > 0 || issueType === null ? { ok: false, missing } : { ok: true, w: { issueType, parent: has('parent') ? 'parent' : null, schemaHash: tool.schemaHash } };
+};
+
+/**
+ * (crew#1901, DES-1901) A plan becomes Jira issues in one project on one site (`KEY@<cloudId>`): each item through the
+ * source's saved `createJiraIssue` (its argument names from the saved schema, the `cloudId` crew's own), an epic as the
+ * project's Epic type, a feature as a standard type under it (Story, else Task), a story as the project's subtask type
+ * under its feature, each linked by Jira's `parent` field. An item is created only once reading the answered key back
+ * shows THIS item; the read-back compares the summary, the type, the parent and the description's words.
+ */
+const jiraPublish: PmPublish = {
+  ref: 'key',
+  named: true,
+  words: {
+    vendor: 'Jira',
+    noun: 'Jira project',
+    hint: 'a Jira project as KEY@<cloudId>, or <source>:KEY@<cloudId>',
+    refHint: (sel) => `its key (${sel.key}-12)`,
+    fields: 'summary or description',
+  },
+  target: {
+    parse(raw) {
+      const m = /^(?:([^\s:/@]{1,100}):)?([A-Z][A-Z0-9_]{0,19})@([A-Za-z0-9-]{1,64})$/.exec(raw.trim());
+      return m === null ? null : { source: m[1] ?? null, key: m[2]!, tenant: m[3]! };
+    },
+    name: (key, tenant) => `${key}@${tenant}`,
+    reaches: () => true,
+    matches: (t, sel) => t.key === sel.key && t.tenant === sel.tenant,
+    // Named by the host link time confirmed, or the cloudId: never the site's label, which is the vendor's text.
+    listed: (t) => ({ system: 'jira', label: `${t.key} on ${validHost(t.siteHost) ? t.siteHost : `site ${t.tenant}`}` }),
+  },
+  text: {
+    // A plain list item: Jira's conversion owns the task form.
+    box: '- ',
+    invisible: 'crew cannot read back from Jira',
+    title: (t) => (t.length > JIRA_SUMMARY_MAX ? `is longer than the ${JIRA_SUMMARY_MAX} characters a Jira summary holds` : null),
+    line: () => null,
+    // The parent is Jira's own field, never a line of the description.
+    body(lines, runId, key) {
+      const body = `${lines.join('\n')}${jiraFooter(runId, key)}`;
+      return body.length > JIRA_BODY_MAX ? null : body;
+    },
+  },
+  write: {
+    tool: 'createJiraIssue',
+    shape: jiraWriteOf,
+    needsRead: true,
+    args(t, it, parent, w) {
+      const issueType = String(w!['issueType']);
+      const args: Record<string, unknown> = { cloudId: t.tenant, projectKey: t.key, summary: it.title, description: it.body, [issueType]: it.issueType };
+      if (typeof parent === 'string' && typeof w!['parent'] === 'string') args[w!['parent']] = parent;
+      return args;
+    },
+    created(result, who, t) {
+      const a = jiraCreatedKey(result, who, t);
+      if (a.ok) return { ok: true, ref: a.key, url: jiraUrl(t, a.key) };
+      return { ok: false, why: a.vendorError !== null ? `Jira answered an error, which it may also do after it created an issue (${a.vendorError})` : `Jira answered in a shape crew could not read as ${t.key}'s new issue` };
+    },
+    prove: true,
+  },
+  types: {
+    tool: 'listJiraProjectIssueTypesMetadata',
+    args: (t) => ({ projectIdOrKey: t.key }),
+    of: jiraTypesOf,
+    pick: (types, kind) => jiraTypeFor(types as JiraType[], kind),
+    missing(kind, key) {
+      const level = kind === 'epic' ? 'an Epic type' : kind === 'feature' ? 'a Story or Task type' : 'a subtask type, Sub-task or Subtask';
+      return `${key} has no issue type for the plan's ${kind}s (${level}, by Jira's standard name); a Jira admin adds one, or compose without that level`;
+    },
+  },
+  identity(payload) {
+    const m = isObj(payload) ? payload : null;
+    // The Atlassian account id only: a display name is the vendor's text, never shown on the card.
+    const acct = m === null ? null : (m['accountId'] ?? m['account_id']);
+    return typeof acct === 'string' && /^[A-Za-z0-9:_-]{1,128}$/.test(acct) ? { identity: acct, principal: acct } : null;
+  },
+  card: (t) => ({ site: jiraSiteOf(t) }),
+  read: {
+    number(ref, t) {
+      const m = typeof ref === 'string' ? JIRA_ISSUE_KEY.exec(ref) : null;
+      return m !== null && m[1] === t.key ? Number(m[2]) : null;
+    },
+    view: (v, ref) =>
+      v['key'] !== ref || typeof v['summary'] !== 'string'
+        ? null
+        : {
+            title: v['summary'],
+            body: typeof v['description'] === 'string' ? v['description'] : '',
+            url: null,
+            type: typeof v['issuetype'] === 'string' ? v['issuetype'] : null,
+            parent: typeof v['parent'] === 'string' ? v['parent'] : null,
+          },
+    show: (ref) => String(ref),
+  },
+  readBack: {
+    expect: (it, parent) => JSON.stringify({ jira: 1, title: it.title, type: it.issueType ?? null, parent, words: publishWords(it.body) }),
+    judge: jiraReadsAs,
+    isItem: (read, runId, it) => jiraIsItem(read, runId, it),
+    url: (t, ref) => (t === null ? null : jiraUrl(t, String(ref))),
+  },
+};
+
 export const jiraProfile: PmProfile = {
   system: 'jira',
   version: 1,
   tenant: { proof: 'arg', arg: 'cloudId', vendorOrigins: [ATLASSIAN_MCP_ORIGIN] },
   bindings: [jiraGetIssue, jiraSearch, jiraComments, jiraAccount, jiraSites],
+  tools: {
+    read: { tool: 'getJiraIssue' },
+    search: { tool: 'searchJiraIssuesUsingJql' },
+    account: { tool: 'atlassianUserInfo' },
+    comment: { tool: 'addOrEditJiraIssueComment' },
+    transition: { tool: 'transitionJiraIssue' },
+    transitions: { tool: 'listJiraIssueTransitions', via: 'op' },
+  },
+  issue: {
+    key: jiraKey,
+    readArgs: (n, t) => ({ cloudId: t.tenant, issueIdOrKey: jiraKey(n, t) }),
+    searchArgs: (text, t) => ({ cloudId: t.tenant, jql: `${text !== '' ? `text ~ "${text}" ` : ''}ORDER BY updated DESC`, maxResults: 20 }),
+    view: (v) => ({ title: v['summary'], state: typeof v['status'] === 'string' ? v['status'] : null, category: (v['statusCategory'] as 'todo' | 'doing' | 'done' | null) ?? null, body: v['description'] }),
+  },
+  actions: {
+    commentArgs: (n, t, body) => ({ cloudId: t.tenant, issueIdOrKey: jiraKey(n, t), commentBody: body }),
+    transitionArgs: (n, t, id) => ({ cloudId: t.tenant, issueIdOrKey: jiraKey(n, t), transition: { id } }),
+    transitionsArgs: (n, t) => ({ issueIdOrKey: jiraKey(n, t) }),
+    pickTransition(want, listed, words) {
+      const list = isObj(listed) && Array.isArray(listed['transitions']) ? (listed['transitions'] as unknown[]).filter(isObj) : null;
+      if (list === null) return { ok: false, status: 503, code: 'source_unavailable', error: `${words.source} could not list ${words.issue}'s transitions now` };
+      const lower = want.toLowerCase();
+      const hit = list.find((x) => (isObj(x['to']) && String(x['to']['name'] ?? '').toLowerCase() === lower) || String(x['name'] ?? '').toLowerCase() === lower);
+      if (hit === undefined) {
+        const names = list.map((x) => (isObj(x['to']) ? String(x['to']['name'] ?? '') : String(x['name'] ?? ''))).filter((n) => n !== '');
+        return { ok: false, status: 409, code: 'transition_unavailable', error: `${words.issue} cannot move to ${want} now; it can move to ${names.join(', ') || 'nothing'}` };
+      }
+      const to = isObj(hit['to']) ? hit['to'] : {};
+      const id = String(hit['id'] ?? '');
+      if (id === '') return { ok: false, status: 503, code: 'source_unavailable', error: `${words.source} answered a transition with no id` };
+      return { ok: true, to: String(to['name'] ?? hit['name'] ?? want), category: jiraCategory(to['statusCategory']), id };
+    },
+  },
+  picker: {
+    tools: ['getAccessibleAtlassianResources', 'listJiraProjects', 'listJiraProjectIssueTypesMetadata', 'listJiraStatuses', 'getJiraIssueTypeMetaWithFields'],
+    validKey: validJiraKey,
+    list: pickerList,
+    lookup: pickerLookup,
+    async structure(io, tenant, key) {
+      const t = await io.op('listJiraProjectIssueTypesMetadata', tenant, { projectIdOrKey: key }).catch(() => null);
+      const st = await io.op('listJiraStatuses', tenant, { projectIdOrKey: key }).catch(() => null);
+      const types = t !== null && t.ok ? listOf(answered(t), 'issueTypes', 'values') : [];
+      // The fields of the first issue type: identifiers, names and value types only (never a value or a default).
+      const first = types.find((x) => typeof x['id'] === 'string');
+      const f = first === undefined ? null : await io.op('getJiraIssueTypeMetaWithFields', tenant, { projectIdOrKey: key, issueTypeId: first['id'] }).catch(() => null);
+      return {
+        issueTypes: types.map((x) => trackerLabel(x['name'], '?')),
+        states: st !== null && st.ok ? listOf(answered(st), 'values', 'statuses').map((x) => ({ name: trackerLabel(x['name'], '?'), category: jiraCategory(x['statusCategory']) })) : [],
+        fields:
+          f !== null && f.ok
+            ? listOf(answered(f), 'fields', 'values').map((x) => ({ id: trackerLabel(x['fieldId'] ?? x['key'] ?? x['id'], '?'), name: trackerLabel(x['name'], '?'), type: isObj(x['schema']) ? trackerLabel(x['schema']['type'], '?') : null }))
+            : [],
+      };
+    },
+  },
+  publish: jiraPublish,
+  // A Jira key leads the PR title (Jira links a pull request whose title names the key) and rides a `Tracks:` line.
+  link: {
+    family: 'key',
+    isRef: (ref) => /^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]{0,9}$/.test(ref),
+    titleKey: true,
+    trackLine: (refs) => `Tracks: ${refs.join(', ')} (Jira)`,
+    bareAs: false,
+  },
+  errors: JIRA_ERRORS,
 };

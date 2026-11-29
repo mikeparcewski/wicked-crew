@@ -26,7 +26,7 @@ fs.appendFileSync(${JSON.stringify(join(dir, 'calls'))}, JSON.stringify(argv) + 
 process.stdout.write(argv.includes('--help') ? ${JSON.stringify(support ? '  wicked-estate link --project <id> [--status]' : 'old estate')} : JSON.stringify(${JSON.stringify(reply)}));
 `);
   chmodSync(exe, 0o755);
-  return { ...process.env, WICKED_ESTATE_EXE: exe };
+  return { ...process.env, WICKED_ESTATE_BIN: exe };
 }
 
 const end = (label: string, name: string) => ({ symbol: `sym-${name}`, name, kind: 'Function', file: `${label}/src/${name}.ts`, line: 0, line_1based: 7 });
@@ -90,7 +90,7 @@ describe.skipIf(process.platform === 'win32')('project path (crew#1476)', () => 
 
   it('routes valid paths through the queryable gate', async () => {
     vi.spyOn(graph, 'queryable').mockResolvedValue(q);
-    vi.stubEnv('WICKED_ESTATE_EXE', estate(pathReply())['WICKED_ESTATE_EXE']!);
+    vi.stubEnv('WICKED_ESTATE_BIN', estate(pathReply())['WICKED_ESTATE_BIN']!);
     const res = await app.inject('/api/v1/projects/p1/graph/path?from=a&to=b&maxDepth=6');
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ found: true, hops: [{ source: { repo: 'api' } }] });
@@ -139,7 +139,7 @@ describe.skipIf(process.platform === 'win32')('project boundaries (crew#1477)', 
 
   it('serves boundaries over HTTP', async () => {
     vi.spyOn(graph, 'queryable').mockResolvedValue(q);
-    vi.stubEnv('WICKED_ESTATE_EXE', estate(statusReply())['WICKED_ESTATE_EXE']!);
+    vi.stubEnv('WICKED_ESTATE_BIN', estate(statusReply())['WICKED_ESTATE_BIN']!);
     const res = await app.inject('/api/v1/projects/p1/graph/boundaries');
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ linked: true, possible: [{ repo: 'api' }, { repo: 'web' }, { repo: 'web' }] });

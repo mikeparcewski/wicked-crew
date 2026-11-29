@@ -69,8 +69,9 @@ export interface Review {
   error: string | null;
 }
 
-export function defaultInsightsPath(env: NodeJS.ProcessEnv = process.env): string {
-  return env['WICKED_CREW_INSIGHTS'] ?? join(crewStateHome(), INSIGHTS_FILENAME);
+/** The insights file, under the state home (crew#2013 retired the `WICKED_CREW_INSIGHTS` override, which had no user). */
+export function defaultInsightsPath(): string {
+  return join(crewStateHome(), INSIGHTS_FILENAME);
 }
 
 export class InsightsStore {

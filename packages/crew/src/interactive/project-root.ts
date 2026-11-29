@@ -26,7 +26,6 @@ import { ensureProjectInteractiveRoot } from './bridge-root.js';
  *  `stateHome` places it (and the partitions under it); `home` only expands `~` in an explicit
  *  `interactiveRoot` setting. */
 export interface ProjectRootOptions {
-  env?: NodeJS.ProcessEnv;
   /** The daemon state home the default docs root resolves under; default `crewStateHome()`. */
   stateHome?: string;
   /** The HOME a leading `~` in an EXPLICIT setting expands against; default `homedir()`. */
@@ -59,5 +58,5 @@ export async function projectDocsRoot(
       partition = DEFAULT_PROJECT_ID;
     }
   }
-  return ensureProjectInteractiveRoot(partition, settings.get(projectId), opts.env ?? process.env, opts.stateHome, opts.home);
+  return ensureProjectInteractiveRoot(partition, settings.get(projectId), opts.stateHome, opts.home);
 }

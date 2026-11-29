@@ -27,7 +27,7 @@ import { issueRefs } from './deliver-text.js';
 import { adoRepoOf, ADO_PAT_ENV, ADO_SP_ENV, type AdoRepo } from './deliver-credentials.js';
 import { defaultAdoHelperExec, defaultGhExec, readDeliverOriginUrl, type AdoHelperExec, type GhExec } from './deliver.js';
 import type { RunAddress } from '../knowledge/trackers/addresses.js';
-import { githubRef, jiraRefs, type PmIssueRead, type PmRef } from '../knowledge/trackers/issues.js';
+import { githubRef, jiraRefs, titleKeyed, type PmIssueRead, type PmRef } from '../knowledge/trackers/issues.js';
 
 export const LINKED_ISSUES_OPEN = '<!-- wicked-crew:linked-issues -->';
 export const LINKED_ISSUES_CLOSE = '<!-- /wicked-crew:linked-issues -->';
@@ -81,7 +81,7 @@ export interface LinkedIssuesResult {
 export interface PmLinkedIssueReader {
   /** The systems a PM source is registered for. */
   systems: ReadonlySet<string>;
-  /** Every key a registered Jira tracker has: only these are Jira references (so `UTF-8` is not one). */
+  /** Every key a registered key-family tracker (Jira's) has: only these are key references (so `UTF-8` is not one). */
   jiraKeys: ReadonlySet<string>;
   read(refs: readonly PmRef[]): Promise<PmIssueRead[]>;
 }
@@ -321,8 +321,9 @@ export async function resolveLinkedIssues(
   ];
   const fixes = tidy(fixesAsWritten);
   const refs = tidy(refsAsWritten).filter((r) => !fixes.includes(r));
-  // (DES-PM-001) Jira references exist only once a Jira source is registered, and only for its trackers' keys.
-  const jira = pm !== undefined && pm.systems.has('jira') ? jiraRefs(intent, pm.jiraKeys) : [];
+  // (DES-PM-001) Key references (`PROJ-12`) exist only for the keys of a registered key-family tracker (Jira's, or any
+  // profile whose `link.family` is `key`, crew#2011 P4): with none registered, `jiraKeys` is empty and none is read.
+  const jira = pm !== undefined ? jiraRefs(intent, pm.jiraKeys) : [];
   const named = [...fixes, ...refs, ...jira.map((r) => r.ref)];
   if (named.length === 0) return { issues: [], block: null };
   // (crew#1838) Where the run's repository lives decides who reads what: on Azure DevOps an `AB#<id>` is read through
@@ -361,7 +362,7 @@ export async function resolveLinkedIssues(
     }),
   );
   const addresses: RunAddress[] = [];
-  for (const r of read) if (r.address !== undefined) addresses.push({ ...r.address, closing: r.address.system === 'jira' || fixes.includes(r.issue.ref) });
+  for (const r of read) if (r.address !== undefined) addresses.push({ ...r.address, closing: titleKeyed(r.address.system) || fixes.includes(r.issue.ref) });
   const skipped: LinkedIssue[] = all.slice(MAX_LINKED_ISSUES).map((ref) => ({
     ref,
     resolved: false,
