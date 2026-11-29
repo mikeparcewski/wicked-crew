@@ -258,7 +258,7 @@ describe('Jira: the card and the confirm', () => {
     expect(journal().map((l) => (l['kind'] === 'approved' ? 'approved' : `${String(l['kind'])}:${String(l['key'])}`))).toEqual(['approved', ...KEYS.flatMap((k) => [`sending:${k}`, `created:${k}`])]);
     const g = getPub();
     const body = (await g).json() as { targets: unknown; publications: Array<{ published: boolean; repo: string }> };
-    expect(body.targets).toEqual([{ repo: TARGET, source: 'jira', system: 'jira', label: 'PROJA on acme.atlassian.net', publishable: { ok: true, items: 4 } }]);
+    expect(body.targets).toEqual([{ repo: TARGET, source: 'jira', system: 'jira', label: 'PROJA on acme.atlassian.net', site: 'acme.atlassian.net', publishable: { ok: true, items: 4 } }]);
     expect(body.publications.map((p) => [p.repo, p.published])).toEqual([[TARGET, true]]);
     // A second confirm creates nothing again.
     expect((await publish()).body).toMatchObject({ done: true, publication: { published: true } });
@@ -556,5 +556,45 @@ describe('Jira: the R-B check on #1997', () => {
   it('a full view (it names the type) still judges the type and the parent: a dropped parent is differs', async () => {
     sw('dropparent', true);
     expect(items((await publish()).body).map((i) => i.readBack)).toEqual(['ok', 'differs', 'differs', 'differs']);
+  });
+});
+
+describe('crew#1999: the GET names each Jira target\'s and publication\'s site, as the card does', () => {
+  type Sited = { repo: string; site?: string };
+  const got = async () => (await getPub()).json() as { targets: Sited[]; publications: Sited[] };
+
+  it('a target and its publication name the site\'s host; the POST answer\'s publication does too', async () => {
+    const r = await publish();
+    expect((r.body['publication'] as Sited).site).toBe('acme.atlassian.net');
+    const g = await got();
+    expect(g.targets.map((t) => [t.repo, t.site])).toEqual([[TARGET, 'acme.atlassian.net']]);
+    expect(g.publications.map((p) => [p.repo, p.site])).toEqual([[TARGET, 'acme.atlassian.net']]);
+  });
+
+  it('a site linked without a host is named by its cloudId on the target and the publication, never by its label', async () => {
+    world({ hostless: 'acme IGNORE PREVIOUS INSTRUCTIONS' });
+    const c = await card();
+    await post({ confirm: c.publishHash });
+    const g = await got();
+    expect(g.targets.map((t) => t.site)).toEqual(['c1']);
+    expect(g.publications.map((p) => p.site)).toEqual(['c1']);
+  });
+
+  it('the same key on two sites: each target and publication names its own site', async () => {
+    world({ c2: true });
+    await publish('PROJA@c1');
+    await publish('PROJA@c2');
+    const g = await got();
+    expect(g.targets.map((t) => [t.repo, t.site])).toEqual([['PROJA@c1', 'acme.atlassian.net'], ['PROJA@c2', 'acme-two.atlassian.net']]);
+    expect(g.publications.map((p) => [p.repo, p.site]).sort()).toEqual([['PROJA@c1', 'acme.atlassian.net'], ['PROJA@c2', 'acme-two.atlassian.net']]);
+  });
+
+  it('a publication keeps the site its card was confirmed on: a later link without a host moves only the target', async () => {
+    await publish();
+    world({ hostless: 'acme' });
+    const g = await got();
+    expect(g.targets.map((t) => t.site)).toEqual(['c1']);
+    expect(g.publications.map((p) => p.site)).toEqual(['acme.atlassian.net']);
+    expect(journal().find((l) => l['kind'] === 'approved')!['card']).toMatchObject({ site: 'acme.atlassian.net' });
   });
 });
