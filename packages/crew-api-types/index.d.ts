@@ -3091,6 +3091,12 @@ export interface CoreEvent {
    *  (`runEvents` / `GET /runs/:id/events`); live `/ws` frames are not stamped, because for those
    *  the arrival IS the time. */
   ts?: number;
+  /** (api-types next, wicked-studio#1522) On a live `/ws` frame, the daemon's relay time, epoch
+   *  millis: read once per frame and handed to its stall watchdog too, so it is on the same clock as
+   *  a `/system` run's `lastEventAt`. Compare a live frame with crew's evidence on this server time,
+   *  never on a browser's arrival time. Absent on a replayed entry, which has `ts` (the engine's
+   *  capture time for the same frame, a few ms before the relay). */
+  relayAt?: number;
   /** `terminalOutput`: raw PTY bytes, base64-encoded (decode → send to the owning socket). */
   bytesB64?: string;
   /** `terminalOpened`: the working directory the PTY was opened in. */
@@ -3403,6 +3409,8 @@ export type WorkerStallEscalatedFrame = {
   benched?: string[];
 };
 
+/** One record of a run's event history (`runEvents`). Lost records show as an {@link EventLogGapEntry} in place
+ *  (api-types next, crew#2024). */
 export interface RecordedEvent extends CoreEvent {
   /** Capture time, epoch millis — when core emitted the frame, not when it was read. */
   ts: number;
@@ -3428,6 +3436,33 @@ export interface RecordedEvent extends CoreEvent {
    * be absent for that reason.
    */
   daemonRestarted?: true;
+}
+
+/**
+ * (api-types next, crew#2024) The record wicked-core's event-log writer puts in a run's history in place of records
+ * it failed to write (core src/event_log.rs `gap_record`, core#2051): written right before the next record that
+ * lands, with the `seq` and `ts` of the LAST lost record (the clock can step back, so its `ts` bounds nothing; its
+ * position in the history does). A gap is permanent: reading the history again never fills it. While the engine
+ * that lost records is running, a loss not marked yet is a rejected read, never a resolved history.
+ *
+ * Limits core discloses (src/event_log.rs module docs, "A gap says so"):
+ * - losses still pending when the engine process exits go with it, so a crash between a lost record and the run's
+ *   next good write leaves that hole unmarked (the next life's first record still carries `daemonRestarted: true`);
+ * - `dropped` can over-count: a gap write that fails after its JSON landed is counted again by the next gap, and a
+ *   record whose write failed after all but its final newline landed is both in the history and counted (the two
+ *   share a `seq`).
+ *
+ * {@link RecordedEvent} stays loose (`type: string`), so `type === 'eventLogGap'` does not narrow on its own: check
+ * the type, then cast (crew's `isEventLogGap` does both).
+ */
+export interface EventLogGapEntry extends RecordedEvent {
+  type: 'eventLogGap';
+  /** The run whose log lost the records. */
+  session: string;
+  /** Why: the only cause core writes today. */
+  reason: 'writeFailed';
+  /** How many records this gap stands for, as core counted them: it can over-count (see the limits above). */
+  dropped: number;
 }
 
 /**
@@ -13100,6 +13135,15 @@ export interface SystemCliStats {
   /** Runs read for the fold, and whether the run cap cut the window. */
   runsRead: number;
   truncated: boolean;
+  /**
+   * (api-types next, crew#2050) Of `runsRead`, the runs whose event log marks lost records (`eventLogGap`, see
+   * {@link EventLogGapEntry}; a hole an engine crash left unmarked is not counted). Above 0, the stats are over what
+   * the logs hold: a count, token total or cost may miss what was lost, and `passPct` / `medianUnitMs` may be off
+   * either way. Fold-wide, like `truncated`: a lost record can be the hand-over that says which seat ran a unit, so
+   * every seat carries the fold's count, an idle one included. Always sent (0 on whole logs); absent only from a
+   * daemon before the field.
+   */
+  gapped?: number;
 }
 
 // ── runs[] ──
@@ -13134,7 +13178,9 @@ export interface SystemRun {
   /** The seat on the cursor unit; `null` when none. */
   seat: string | null;
   /** ISO-8601 of the newest evidence of life (an event or a busy process); `null` when none is on
-   *  record. */
+   *  record. (api-types next, wicked-studio#1522) When a relayed frame is the evidence, this is
+   *  exactly that live frame's `relayAt`. Before the first frame of a run reaches the daemon, a
+   *  `relay` value is when the daemon started the run's clock. */
   lastEventAt: string | null;
   /** Where `lastEventAt` came from: the durable event log, the live relay, or a busy process. */
   evidence: 'event_log' | 'relay' | 'process' | null;

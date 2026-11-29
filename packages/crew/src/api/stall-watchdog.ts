@@ -373,8 +373,10 @@ export class WorkerStallWatchdog {
     this.log = deps.log ?? ((): void => undefined);
   }
 
-  /** Fold one relay frame: any event for a run is proof of life — stamp its clock and RE-ARM. */
-  ingest(event: CoreEvent): void {
+  /** Fold one relay frame: any event for a run is proof of life — stamp its clock and RE-ARM.
+   *  studio#1522: `relayAt` is the relay time the daemon stamped on the frame it sends to `/ws` (its `relayAt`),
+   *  so this run's evidence and the browser's frame carry one server instant. Absent, the watchdog reads its own clock. */
+  ingest(event: CoreEvent, relayAt?: number): void {
     const session =
       typeof event.session === 'string' && event.session.length > 0 ? event.session : undefined;
     if (session === undefined) return;
@@ -387,15 +389,16 @@ export class WorkerStallWatchdog {
       if (noise !== null) {
         if (noise.open !== undefined) this.reconnectOpen.set(session, noise.open);
         else this.reconnectOpen.delete(session);
-        const since = this.reconnectingRuns.get(session)?.since ?? this.now();
+        const since = this.reconnectingRuns.get(session)?.since ?? relayAt ?? this.now();
         this.reconnectingRuns.set(session, { since, line: noise.line });
         return;
       }
     }
     this.reconnectOpen.delete(session);
     this.reconnectingRuns.delete(session);
-    this.lastEventAt.set(session, this.now());
-    this.evidenceAt.set(session, { at: this.now(), source: 'relay' });
+    const at = relayAt ?? this.now();
+    this.lastEventAt.set(session, at);
+    this.evidenceAt.set(session, { at, source: 'relay' });
     if (typeof event.ord === 'number') this.lastOrd.set(session, event.ord);
     this.quietPeriods.delete(session);
     if (event.type === 'unitDispatched' || event.type === 'unitReassigned') {
