@@ -83,8 +83,14 @@ const GITHUB: CodeAdapter = {
     if (half.declared && repo === null) {
       return Promise.resolve({ stdout: '', stderr: `the origin names no owner/repository on ${half.host}`, code: 1 });
     }
-    const pin = repo === null ? [] : ['--repo', `${half.host}/${repo}`];
-    return execs.gh(['pr', 'view', String(n), ...pin, '--json', 'headRefName,state,isCrossRepository,url'], { cwd: repoRoot, timeoutMs: 5000 });
+    if (repo === null) return execs.gh(['pr', 'view', String(n), '--json', 'headRefName,state,isCrossRepository,url'], { cwd: repoRoot, timeoutMs: 5000 });
+    // gh's own sign-in for the declared host alone, as in the deliver script: an exported enterprise token is blanked for
+    // this call (gh reads an empty one as unset), so it can never ride a read to any host.
+    return execs.gh(['pr', 'view', String(n), '--repo', `${half.host}/${repo}`, '--json', 'headRefName,state,isCrossRepository,url'], {
+      cwd: repoRoot,
+      timeoutMs: 5000,
+      env: { GH_ENTERPRISE_TOKEN: '', GITHUB_ENTERPRISE_TOKEN: '', GH_HOST: half.host },
+    });
   },
 };
 

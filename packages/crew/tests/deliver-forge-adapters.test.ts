@@ -126,13 +126,17 @@ describe('crew#2011 C1 a declared host routes to its adapter: preflight, card, r
     execFileSync('git', ['init', '-q', root]);
     execFileSync('git', ['remote', 'add', 'origin', ORIGIN], { cwd: root });
     const calls: string[][] = [];
-    const gh: GhExec = async (args) => {
+    const envs: Array<Readonly<Record<string, string>> | undefined> = [];
+    const gh: GhExec = async (args, opts) => {
       calls.push(args);
+      envs.push(opts.env);
       return { stdout: JSON.stringify({ headRefName: 'feat/x', state: 'OPEN', isCrossRepository: false, url: `https://${GHES}/o/r/pull/4` }), stderr: '', code: 0 };
     };
     const r = await resolvePullRequest(root, 4, gh, undefined, DECLARED);
     expect(r).toEqual({ ok: true, pr: { number: 4, headRef: 'feat/x', state: 'OPEN', url: `https://${GHES}/o/r/pull/4` } });
     expect(calls[0]).toEqual(['pr', 'view', '4', '--repo', `${GHES}/o/r`, '--json', 'headRefName,state,isCrossRepository,url']);
+    // gh's own sign-in for the host alone: an exported enterprise token never rides the read (to any host).
+    expect(envs[0]).toEqual({ GH_ENTERPRISE_TOKEN: '', GITHUB_ENTERPRISE_TOKEN: '', GH_HOST: GHES });
   });
 });
 
