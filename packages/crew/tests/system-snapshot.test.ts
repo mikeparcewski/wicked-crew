@@ -28,6 +28,7 @@ import {
   probeVault,
   powerWaitOf,
   readWeek,
+  SYSTEM_STATS_RUN_CAP,
   runLiveness,
   settleWithin,
   skillsRow,
@@ -589,6 +590,48 @@ describe('governance cards over a fixture store', () => {
     expect(s['gates_answered']).toMatchObject({ state: 'unknown', value: null });
     expect(s['store']!.state).toBe('down');
     expect(s['steering_rules']!.state).toBe('unknown');
+  });
+});
+
+describe('crew#2039: a 7-day fold the run cap cut says its count is incomplete', () => {
+  // 201 runs in the window: the newest SYSTEM_STATS_RUN_CAP (200) carry no floor and no gate; the
+  // oldest, which the cap leaves unread, ran two floors and two judged gates (eventsA).
+  const newest = Array.from({ length: SYSTEM_STATS_RUN_CAP }, (_, i) =>
+    view(`run-new-${String(i).padStart(3, '0')}`, 'completed', [{ ord: 0, status: 'done', assigned_cli: 'claude' }], {
+      created_at: Math.floor(D(1, i * 1000) / 1000),
+      ended_at: Math.floor(D(1, i * 1000 + 500) / 1000),
+    }),
+  );
+  const oldest = view('run-oldest', 'completed', [{ ord: 0, status: 'done', assigned_cli: 'claude' }], {
+    created_at: Math.floor(D(6) / 1000),
+    ended_at: Math.floor(D(5) / 1000),
+  });
+  const cards = async (views: SessionView[]) => {
+    const week = await readWeek(views, async (id) => (id === 'run-oldest' ? eventsA : []), { days: 7, now: NOW });
+    const by = Object.fromEntries(
+      buildGovernance({ governance: null, skillsFindings: [], decisions: null, clis: [], judgeGapCount: 0, week, gatesByYou: 1, steeringRules: 1 }).map((c) => [c.key, c]),
+    );
+    return { week: week!, by };
+  };
+
+  it('the floor, QE and gates cards never read "none ran" or ok when the cap cut the window', async () => {
+    const { week, by } = await cards([...newest, oldest]);
+    expect(week).toMatchObject({ truncated: true, runsRead: SYSTEM_STATS_RUN_CAP });
+    for (const key of ['floor_outcomes', 'qe_acceptance', 'gates_answered'] as const) {
+      expect(by[key]).toMatchObject({ state: 'unknown', value: null });
+      expect(by[key]!.reason).toMatch(/the 7-day count is incomplete/);
+      expect(by[key]!.reason).toContain(`only the newest ${SYSTEM_STATS_RUN_CAP} were read`);
+    }
+    expect(by['floor_outcomes']!.reason).not.toMatch(/no repo-checks floor ran in the window/);
+    expect(by['qe_acceptance']!.reason).not.toMatch(/no QE acceptance unit was gated in the window/);
+  });
+
+  it('a window under the cap still says what it read, as fact', async () => {
+    const { week, by } = await cards(newest);
+    expect(week.truncated).toBe(false);
+    expect(by['floor_outcomes']).toMatchObject({ state: 'ok', value: 0, reason: 'no repo-checks floor ran in the window' });
+    expect(by['qe_acceptance']).toMatchObject({ state: 'ok', value: null, reason: 'no QE acceptance unit was gated in the window' });
+    expect(by['gates_answered']).toMatchObject({ state: 'ok', value: 1 });
   });
 });
 
