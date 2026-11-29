@@ -25,7 +25,7 @@ export function registerInspectRoutes(app: FastifyInstance, deps: InspectRoutesD
 
   app.post(
     `${V}/runs/:id/units/:ord/inspect`,
-    { config: { manifest: { responseType: 'UnitInspectionResponse', statusCodes: [202, 400, 403, 404, 409] } } },
+    { config: { manifest: { responseType: 'UnitInspectionResponse', statusCodes: [202, 400, 403, 404, 409, 503] } } },
     async (req, reply) => {
       const { id, ord: rawOrd } = req.params as { id: string; ord: string };
       const actor = actorOf(req);
