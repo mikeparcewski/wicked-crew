@@ -1,0 +1,34 @@
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":\"eyJpZCI6IjMwMDEifQ\"},\"nodes\":[{\"id\":5002,\"fullPath\":\"acme-group/unlinked\",\"name\":\"unlinked\",\"webUrl\":\"https://gitlab.com/acme-group/unlinked\",\"visibility\":\"private\",\"archived\":false},{\"id\":5001,\"fullPath\":\"acme-group/sub/tracker\",\"name\":\"tracker\",\"webUrl\":\"https://gitlab.com/acme-group/sub/tracker\",\"visibility\":\"private\",\"archived\":false}],\"subgroupsIncluded\":true}"
+    }
+  ],
+  "structuredContent": {
+    "pageInfo": {
+      "hasNextPage": false,
+      "endCursor": "eyJpZCI6IjMwMDEifQ"
+    },
+    "nodes": [
+      {
+        "id": 5002,
+        "fullPath": "acme-group/unlinked",
+        "name": "unlinked",
+        "webUrl": "https://gitlab.com/acme-group/unlinked",
+        "visibility": "private",
+        "archived": false
+      },
+      {
+        "id": 5001,
+        "fullPath": "acme-group/sub/tracker",
+        "name": "tracker",
+        "webUrl": "https://gitlab.com/acme-group/sub/tracker",
+        "visibility": "private",
+        "archived": false
+      }
+    ],
+    "subgroupsIncluded": true
+  },
+  "isError": false
+}

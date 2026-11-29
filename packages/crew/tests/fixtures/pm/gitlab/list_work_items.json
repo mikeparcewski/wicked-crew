@@ -1,0 +1,31 @@
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "{\"work_items\":[{\"id\":\"gid://gitlab/WorkItem/1001\",\"iid\":\"1\",\"title\":\"Sample issue for delivery tests\",\"state\":\"OPEN\",\"webUrl\":\"https://gitlab.com/acme-group/sub/tracker/-/work_items/1\",\"reference\":\"acme-group/sub/tracker#1\",\"createdAt\":\"2026-11-29T03:04:23Z\",\"updatedAt\":\"2026-11-29T03:04:23Z\",\"workItemType\":{\"id\":\"gid://gitlab/WorkItems::Type/1\",\"name\":\"Issue\"}}],\"pageInfo\":{\"endCursor\":\"eyJjcmVhdGVkX2F0IjoiMjAyNi0xMS0yOSAwMzowNDoyMy42Nzc5MTYwMDAgKzAwMDAiLCJpZCI6IjMwMDMifQ\",\"hasNextPage\":false}}"
+    }
+  ],
+  "structuredContent": {
+    "work_items": [
+      {
+        "id": "gid://gitlab/WorkItem/1001",
+        "iid": "1",
+        "title": "Sample issue for delivery tests",
+        "state": "OPEN",
+        "webUrl": "https://gitlab.com/acme-group/sub/tracker/-/work_items/1",
+        "reference": "acme-group/sub/tracker#1",
+        "createdAt": "2026-11-29T03:04:23Z",
+        "updatedAt": "2026-11-29T03:04:23Z",
+        "workItemType": {
+          "id": "gid://gitlab/WorkItems::Type/1",
+          "name": "Issue"
+        }
+      }
+    ],
+    "pageInfo": {
+      "endCursor": "eyJjcmVhdGVkX2F0IjoiMjAyNi0xMS0yOSAwMzowNDoyMy42Nzc5MTYwMDAgKzAwMDAiLCJpZCI6IjMwMDMifQ",
+      "hasNextPage": false
+    }
+  },
+  "isError": false
+}

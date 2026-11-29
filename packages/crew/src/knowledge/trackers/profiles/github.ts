@@ -331,7 +331,7 @@ const githubPublish: PmPublish = {
 export const githubProfile: PmProfile = {
   system: 'github',
   version: 1,
-  tenant: { proof: 'origin' },
+  tenant: { proof: 'origin', host: GITHUB_TENANT },
   bindings: [githubIssueRead, githubSearchIssues],
   tools: {
     read: { tool: 'issue_read' },

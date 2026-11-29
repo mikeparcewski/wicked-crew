@@ -355,3 +355,88 @@ describe('crew#1891: a store copied over the live file in place never serves ano
     }
   });
 });
+
+describe('crew#2051: a line crew 0.22.0 kept from a log that lost records is not served after the upgrade', () => {
+  // crew 0.22.0 (core-ts ^0.18.0, the first writer of `eventLogGap` records, published 2026-11-29) skipped gap
+  // records, so a fact it kept could be a later frame's when records were lost ahead of the first one. From crew#2044
+  // on such a fact is unknown. Only a run that finished after gap records existed can be affected, so only its
+  // unstamped line is checked against its log, once; every other kept line still answers with no log read.
+  const T1 = Date.parse('2026-11-29T12:00:00Z');
+  const gap = (session: string, ts: number, seq: number): Record<string, unknown> =>
+    ({ type: 'eventLogGap', session, reason: 'writeFailed', dropped: 1, seq, ts });
+  const ended = (id: string, status: string, finishedAt?: number): { session: Record<string, unknown>; units: unknown[] } => {
+    const v = run(id, status);
+    return finishedAt === undefined ? v : { ...v, session: { ...v.session, finished_at: finishedAt } };
+  };
+  /** A run-facts file as crew 0.22.0 wrote it: its header (run-log-facts.ts:185 at v0.22.0, `bind`) and one line per
+   *  run (:135, `put`: `{ v, run, fp, launched?, endedAt? }`, no stamp), bound to the store file now at `dbPath`. */
+  const keptBy0220 = async (rows: Array<{ run: string; finishedAt?: number; launched?: string | null; endedAt?: number }>): Promise<void> => {
+    const { statSync } = await import('node:fs');
+    const { runFingerprint } = await import('../src/core/run-log-facts.js');
+    const s = statSync(dbPath);
+    const lines = [JSON.stringify({ v: 2, store: { dev: s.dev, ino: s.ino, birth: Math.round(s.birthtimeMs) } })];
+    for (const r of rows) {
+      const kept: Record<string, unknown> = { fp: runFingerprint(`problem ${r.run}`, r.finishedAt) };
+      if (r.launched !== undefined) kept['launched'] = r.launched;
+      if (r.endedAt !== undefined) kept['endedAt'] = r.endedAt;
+      lines.push(JSON.stringify({ v: 2, run: r.run, ...kept }));
+    }
+    writeFileSync(factsPath(), lines.join('\n') + '\n');
+  };
+
+  it('R1: a kept launch name and end from a gapped log are not served (identity, ended_at, run fence)', async () => {
+    store = [ended('early', 'completed', T1 + 300_000), ended('late', 'completed', T1 + 400_000)];
+    logs = new Map([
+      // Lost ahead of the launch frame: the first launch (and so the first end) cannot be told.
+      ['early', [gap('early', T1, 0), { type: 'sessionStarted', session: 'early', workflowId: 'bugfix', ts: T1 + 1, seq: 1 }, { type: 'sessionCompleted', session: 'early', ts: T1 + 200_000, seq: 2 }]],
+      // Lost after the launch frame and ahead of the terminal frame: the launch is known, the end is not.
+      ['late', [{ type: 'sessionStarted', session: 'late', workflowId: 'feature', ts: T1, seq: 0 }, gap('late', T1 + 1, 1), { type: 'sessionCompleted', session: 'late', ts: T1 + 250_000, seq: 2 }]],
+    ]);
+    // What 0.22.0 kept from those logs (it skipped the gap records).
+    await keptBy0220([
+      { run: 'early', finishedAt: T1 + 300_000, launched: 'bugfix', endedAt: T1 + 200_000 },
+      { run: 'late', finishedAt: T1 + 400_000, launched: 'feature', endedAt: T1 + 250_000 },
+    ]);
+    const a = newAdapter();
+    const runs = await list(a);
+    // The same answers a fresh derivation gives (crew#2044): no launch name, no end; the known launch still answers.
+    expect(byId(runs, 'early')['workflow_id']).toBe('wf-early');
+    expect(byId(runs, 'early')['ended_at']).toBeUndefined();
+    expect(byId(runs, 'late')['workflow_id']).toBe('feature');
+    expect(byId(runs, 'late')['ended_at']).toBeUndefined();
+    // The run fence's fallback is not answered from the kept line either.
+    expect(await a.launchedWorkflowOfRun('early')).toBeUndefined();
+  });
+
+  it('R2: a kept line from a clean log is checked once, kept stamped, and never read again', async () => {
+    store = [ended('clean', 'completed', T1 + 300_000)];
+    logs = new Map([['clean', [{ type: 'sessionStarted', session: 'clean', workflowId: 'feature', ts: T1, seq: 0 }, { type: 'sessionCompleted', session: 'clean', ts: T1 + 60_000, seq: 1 }]]]);
+    await keptBy0220([{ run: 'clean', finishedAt: T1 + 300_000, launched: 'feature', endedAt: T1 + 60_000 }]);
+    const runs = await list(newAdapter());
+    expect(Object.fromEntries(reads)).toEqual({ clean: 1 });
+    expect(byId(runs, 'clean')).toMatchObject({ workflow_id: 'feature', ended_at: (T1 + 60_000) / 1000 });
+    const rows = readFileSync(factsPath(), 'utf8').split('\n').filter((l) => l !== '').slice(1).map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(rows.at(-1)).toMatchObject({ v: 2, run: 'clean', launched: 'feature', endedAt: T1 + 60_000, g: 1 });
+    reads.clear();
+    const again = await list(newAdapter());
+    expect(totalReads()).toBe(0);
+    expect(byId(again, 'clean')).toMatchObject({ workflow_id: 'feature', ended_at: (T1 + 60_000) / 1000 });
+  });
+
+  it('B1: a kept line for a run that finished before gap records existed (or with no finished_at) is served with no read', async () => {
+    const before = Date.parse('2026-11-27T12:00:00Z');
+    store = [ended('old', 'completed', before), ended('older', 'failed')];
+    logs = new Map([
+      ['old', log('old', 'feature', before - 1_000)],
+      ['older', log('older', 'bugfix', T0 + 5_000, 'sessionFailed')],
+    ]);
+    await keptBy0220([
+      { run: 'old', finishedAt: before, launched: 'feature', endedAt: before - 1_000 },
+      { run: 'older', launched: 'bugfix', endedAt: T0 + 5_000 },
+    ]);
+    const runs = await list(newAdapter());
+    expect(totalReads()).toBe(0);
+    expect(byId(runs, 'old')).toMatchObject({ workflow_id: 'feature', ended_at: (before - 1_000) / 1000 });
+    expect(byId(runs, 'older')).toMatchObject({ workflow_id: 'bugfix', ended_at: (T0 + 5_000) / 1000 });
+  });
+});
