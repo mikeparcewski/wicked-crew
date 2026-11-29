@@ -24,7 +24,7 @@
  * generation it replaces; {@link McpRegistry.restore} brings one back and fails closed.
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 
@@ -158,7 +158,30 @@ interface HeldPreview {
   egress: McpRestEgress | null;
   /** (DES-APPS-001 §5.1) A `sql`/`graphql` preview's describe; `null` otherwise. */
   source: SourceDescription | null;
+  /**
+   * (crew#2047) The saved entry this preview was taken against: its immutable `id` and its `updatedAt` (which every
+   * operator edit moves; a health test does not), or `null` when nothing was saved under the name. A save refuses
+   * (409 `server_changed`) once the entry differs, so a replayed config never lands over a newer save.
+   */
+  base: SavedRevision | null;
 }
+
+/** (crew#2047) The revision of a saved entry a preview was taken against. */
+interface SavedRevision {
+  id: string;
+  updatedAt: string;
+}
+
+const revisionOf = (s: McpServerRecord | undefined): SavedRevision | null => (s === undefined ? null : { id: entryId(s), updatedAt: s.updatedAt });
+
+/** (crew#2047) Whether the entry saved under `held`'s name is still the one its preview was taken against. */
+function movedSince(held: HeldPreview, servers: readonly McpServerRecord[]): boolean {
+  const now = revisionOf(servers.find((s) => s.name === held.config.name));
+  return now === null || held.base === null ? now !== held.base : now.id !== held.base.id || now.updatedAt !== held.base.updatedAt;
+}
+
+const serverChanged = (name: string): McpRegistryError =>
+  new McpRegistryError(409, 'server_changed', `${name} was saved, added or removed since this preview: preview it again, then save`);
 
 export interface McpRegistryDeps {
   store: McpRegistryStore;
@@ -182,6 +205,11 @@ export interface McpRegistryDeps {
 
 export class McpRegistry {
   private readonly previews = new Map<string, HeldPreview>();
+  /**
+   * (crew#2047) The key a staged secret is digested under for its preview's hash. It lives in memory only, so the
+   * public `previewHash` binds the secret without carrying a digest anyone could test a guessed secret against.
+   */
+  private readonly stagedKey = randomBytes(32);
   private readonly now: () => number;
   private readonly env: NodeJS.ProcessEnv;
   readonly catalogs: SourceCatalogStore;
@@ -298,9 +326,14 @@ export class McpRegistry {
       throw new McpRegistryError(502, 'probe_failed', `${what}: ${result.error}`, human);
     }
     const tools = result.tools.map((t) => ({ ...t, schemaHash: hashOf(config, t) }));
-    const previewHash = sha256Hex(canonicalJson({ config, tools: tools.map((t) => [t.name, t.schemaHash]) }));
-    const expiresAt = this.now() + PREVIEW_TTL_MS;
     const existing = (await this.readFile()).servers.find((s) => s.name === config.name);
+    // (crew#2047) The hash binds everything the save commits: the config, the tool schemas, the staged secret (keyed
+    // digest) and the saved entry it was taken against. Two previews that differ in any of them are two previews, so
+    // `hold` only ever replaces an identical one; an identical preview keeps its hash.
+    const base = revisionOf(existing);
+    const secret = stagedSecret === null ? null : createHmac('sha256', this.stagedKey).update(stagedSecret).digest('hex');
+    const previewHash = sha256Hex(canonicalJson({ config, tools: tools.map((t) => [t.name, t.schemaHash]), secret, base }));
+    const expiresAt = this.now() + PREVIEW_TTL_MS;
     // (G2) A mismatch with the spec's `servers`, or a private address, needs the operator to name
     // the origin at save, unless an earlier save of this server already confirmed that origin.
     const egress: McpRestEgress | null =
@@ -308,7 +341,7 @@ export class McpRegistry {
     if (config.kind === 'rest' && egress === null) throw new McpRegistryError(502, 'probe_failed', 'the rest probe did not report where its calls go');
     const source = result.source ?? null;
     if ((config.kind === 'sql' || config.kind === 'graphql') && source === null) throw new McpRegistryError(502, 'probe_failed', 'the source probe did not describe the source');
-    this.hold(previewHash, { config, tools, expiresAt, secret: stagedSecret, egress, source });
+    this.hold(previewHash, { config, tools, expiresAt, secret: stagedSecret, egress, source, base });
     const was = (name: string): McpToolRecord | undefined => existing?.tools.find((p) => p.name === name);
     // The override a save keeps: only while the tool's schema is unchanged (as `save` decides).
     const survivingOverride = (t: { name: string; schemaHash: string }): McpToolClass | null => {
@@ -397,6 +430,8 @@ export class McpRegistry {
     // (DES-PM-001 §3) A save that would drop or change a PM source's marker is refused BEFORE any credential is
     // written (the mutation refuses it again, under the store's chain, for a marker set meanwhile).
     const current = (await this.readFile()).servers;
+    // (crew#2047) Refused before any credential is written; the mutation refuses it again under the store's chain.
+    if (movedSince(held, current)) throw serverChanged(held.config.name);
     const existing = current.find((s) => s.name === held.config.name);
     // (crew#1514) Judged BEFORE any credential is written: a preview held across a rename can't save over the retired
     // name, nor write the keychain account the renamed entry still uses.
@@ -414,6 +449,7 @@ export class McpRegistry {
     let viewsChanged = false;
     const saved = await this.restoreSecretOnFailure(account, held.secret !== null, prior, () => this.mutate(async (file) => {
       const prior = file.servers.find((s) => s.name === held.config.name);
+      if (movedSince(held, file.servers)) throw serverChanged(held.config.name);
       const retiredNow = retiredBy(file.servers, held.config.name);
       if (retiredNow !== undefined) throw retiredName(held.config.name, retiredNow);
       // (DES-PM-001 §3) A PM entry stays the PM system it was registered as: a re-save that drops the marker, or
@@ -570,6 +606,18 @@ export class McpRegistry {
       }
       throw err;
     }
+  }
+
+  /**
+   * (crew#2047) Refuse (409 `server_changed`) a save whose preview was taken against another revision of the saved
+   * entry: saved again, added or removed since. The route calls this inside the server's lock, before it withdraws any
+   * approval, so a refused save changes nothing; `save` checks again before the keychain write and inside the write.
+   * An unknown or expired preview is left for `save` to refuse.
+   */
+  async checkBase(previewHash: string): Promise<void> {
+    const held = this.previews.get(previewHash);
+    if (held === undefined || held.expiresAt <= this.now()) return;
+    if (movedSince(held, (await this.readFile()).servers)) throw serverChanged(held.config.name);
   }
 
   /**
