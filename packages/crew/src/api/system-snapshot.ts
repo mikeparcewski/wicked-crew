@@ -1440,9 +1440,10 @@ export interface GovernanceInput {
 }
 
 /** crew#2039: what a governance card says when the run cap cut the 7-day window (`week.truncated`):
- *  the fold read only the newest `runsRead` runs, so a count from it is not the window's. */
+ *  the fold read only the newest `runsRead` runs, so a count from it is not the window's. The candidates are the runs
+ *  `runTouchesWindow` keeps (ended in the window, or not ended), not runs known to have acted in it. */
 function capCut(week: WeekFold): string {
-  return `the 7-day count is incomplete: the window holds more than ${week.runsRead} runs and only the newest ${week.runsRead} were read`;
+  return `the 7-day count is incomplete: more than ${week.runsRead} runs can touch the window (they ended in it or have not ended) and only the newest ${week.runsRead} were read`;
 }
 
 export function buildGovernance(g: GovernanceInput): SystemGovernanceCard[] {

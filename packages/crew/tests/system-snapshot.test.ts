@@ -620,7 +620,7 @@ describe('crew#2039: a 7-day fold the run cap cut says its count is incomplete',
     for (const key of ['floor_outcomes', 'qe_acceptance', 'gates_answered'] as const) {
       expect(by[key]).toMatchObject({ state: 'unknown', value: null });
       expect(by[key]!.reason).toMatch(/the 7-day count is incomplete/);
-      expect(by[key]!.reason).toContain(`only the newest ${SYSTEM_STATS_RUN_CAP} were read`);
+      expect(by[key]!.reason).toContain(`more than ${SYSTEM_STATS_RUN_CAP} runs can touch the window (they ended in it or have not ended) and only the newest ${SYSTEM_STATS_RUN_CAP} were read`);
     }
     expect(by['floor_outcomes']!.reason).not.toMatch(/no repo-checks floor ran in the window/);
     expect(by['qe_acceptance']!.reason).not.toMatch(/no QE acceptance unit was gated in the window/);
@@ -648,6 +648,31 @@ describe('crew#2039: a 7-day fold the run cap cut says its count is incomplete',
     const { by: noAudit } = await cards(views, [newestA.session.id], null);
     expect(noAudit['gates_answered']).toMatchObject({ state: 'unknown', value: null, breakdown: {} });
     expect(noAudit['gates_answered']!.reason).toMatch(/^the 7-day count is incomplete: .*; the audit trail could not be read$/);
+  });
+
+  it('an empty window is a fact: no run touches it, none is read, and nothing ran (failure-mode pass)', async () => {
+    const reads: string[] = [];
+    const week = await readWeek([runOld], async (id) => { reads.push(id); return eventsA; }, { days: 7, now: NOW });
+    expect(reads).toEqual([]);
+    expect(week).toMatchObject({ runsRead: 0, truncated: false, floors: {}, judgedGates: 0 });
+    const by = Object.fromEntries(
+      buildGovernance({ governance: null, skillsFindings: [], decisions: null, clis: [], judgeGapCount: 0, week, gatesByYou: 0, steeringRules: 1 }).map((c) => [c.key, c]),
+    );
+    expect(by['floor_outcomes']).toMatchObject({ state: 'ok', value: 0, reason: 'no repo-checks floor ran in the window' });
+    expect(by['gates_answered']).toMatchObject({ state: 'ok', value: 0 });
+  });
+
+  it('two snapshots at once share one fold: a concurrent refresh never starts a second (failure-mode pass)', async () => {
+    let n = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const cache = new WeekFoldCache(1000, () => 0);
+    const compute = async () => { n += 1; await gate; return foldWeek([], { days: 7, now: NOW, truncated: false }); };
+    const a = cache.get(compute);
+    const b = cache.get(compute);
+    release();
+    expect(await a).toBe(await b);
+    expect(n).toBe(1);
   });
 
   it('a window under the cap still says what it read, as fact', async () => {
