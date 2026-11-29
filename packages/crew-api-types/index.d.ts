@@ -18055,9 +18055,10 @@ export interface ProductPublishCard {
   /**
    * (api-types 0.237.0, wicked-crew#1901) `jira` for a Jira project: `repo` is then `KEY@<cloudId>`, `site` the site's host
    * (`acme.atlassian.net`, or its cloudId when it was linked without one) and `identity` the Atlassian account id it
-   * posts as. Absent for GitHub.
+   * posts as. Absent for GitHub. (api-types next, wicked-crew#2011) The system of any publish target whose profile names
+   * it (every one but GitHub); `site` is Jira's.
    */
-  system?: 'jira';
+  system?: Exclude<PmSystem, 'github'>;
   site?: string;
 }
 
@@ -18094,8 +18095,11 @@ export interface PublicationItemState {
 
 /** One run published to one repository. `published`: every item `created` and read back `ok`. */
 export interface PublicationState {
-  /** (api-types 0.237.0, wicked-crew#1901) `jira` for a Jira project (`repo` is `KEY@<cloudId>`); absent for GitHub. */
-  system?: 'jira';
+  /**
+   * (api-types 0.237.0, wicked-crew#1901) `jira` for a Jira project (`repo` is `KEY@<cloudId>`); absent for GitHub.
+   * (api-types next, wicked-crew#2011) The card's `system`, for any target whose profile names it.
+   */
+  system?: Exclude<PmSystem, 'github'>;
   repo: string;
   source: string;
   publishHash: string;
@@ -18119,9 +18123,10 @@ export interface ProductPublicationsResponse {
   /**
    * (api-types 0.237.0, wicked-crew#1901) A Jira project has `system: 'jira'`, a `label` to show (`PROJA on
    * acme.atlassian.net`) and its own `publishable`: the plan judged by Jira's text rules (a summary of at most 255
-   * characters, for one). The top-level `publishable` is GitHub's, as before.
+   * characters, for one). The top-level `publishable` is GitHub's, as before. (api-types next, wicked-crew#2011) Any
+   * target whose profile names its system lists as a Jira project does, after the GitHub repositories.
    */
-  targets: Array<{ repo: string; source: string; system?: 'jira'; label?: string; publishable?: { ok: true; items: number } | { ok: false; code: string; error: string } }>;
+  targets: Array<{ repo: string; source: string; system?: Exclude<PmSystem, 'github'>; label?: string; publishable?: { ok: true; items: number } | { ok: false; code: string; error: string } }>;
   publications: PublicationState[];
 }
 
