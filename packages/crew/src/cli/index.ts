@@ -42,6 +42,7 @@ import { versionLines } from '../core/versions.js';
 import { DAEMON_PORT_ENV, DEFAULT_DAEMON_PORT, daemonPortSource, resolveDaemonPort } from './port.js';
 import { INTERACTIVE_DEFAULT_RANGE, INTERACTIVE_SPEC_ENV, resolveInteractiveSpec } from '../interactive/bridge-pool.js';
 import { defaultInteractiveRoot, legacyHomeDocsNotice, recorderBrowsersPath } from '../interactive/bridge-root.js';
+import { retireEnv, scrubRetiredEngineEnv } from '../core/retired-env.js';
 import {
   INSTALL_SERVICE_FLAG,
   UNINSTALL_SERVICE_FLAG,
@@ -301,8 +302,8 @@ async function bootstrap(opts: BootstrapOpts, bootStartedAt: number = performanc
   // project graphs, crew#353 for the project settings): a daemon isolated with
   // `--db $SCRATCH/core.db` must not write 40+ MB graphs — or the operator's project settings —
   // into the developer's real ~/.wicked-crew. Without --db the resolved parent IS ~/.wicked-crew,
-  // so the default daemon is byte-identical; the explicit per-store env overrides
-  // (WICKED_CREW_PROJECT_GRAPH_ROOT, WICKED_CREW_PROJECT_SETTINGS) still outrank this.
+  // so the default daemon is byte-identical; the explicit settings-store override
+  // (WICKED_CREW_PROJECT_SETTINGS) still outranks this (crew#2013 retired the graph-root one).
   setCrewStateHome(stateHomeOfDb(opts.dbPath));
   // wicked-core#411 / crew#497 (F-RC1-011): refuse to boot with a `WICKED_*` root variable pointed
   // inside that state home — BEFORE the engine spawns and before any seam seeds anything there
@@ -363,6 +364,10 @@ async function bootstrap(opts: BootstrapOpts, bootStartedAt: number = performanc
   console.error(`[crew] interactive default docs root: ${defaultInteractiveRoot()} · recorder browsers: ${recorderBrowsersPath()}`);
   const legacyDocs = legacyHomeDocsNotice();
   if (legacyDocs !== null) console.warn(`[crew] interactive: ${legacyDocs}`);
+  // crew#2013: a retired variable the host still sets is named once, with what replaced it (it is not read).
+  // Before createServer: a moved store file is copied to the state home before any store loads.
+  for (const note of retireEnv()) console.warn(`[crew] ${note}`);
+  scrubRetiredEngineEnv();
   const crewVersion = crewPackageVersion();
   applyEmitOrigin(emitOrigin({ version: crewVersion, pid: process.pid, coreDbPath: opts.dbPath }));
   const legacyOutbox = await probeLegacyOutbox(legacyHomeOutboxPath(), governanceStore.coreDbPath);

@@ -29,9 +29,9 @@
  */
 
 import type { PmSystem, ToolBinding } from '../registry/entry.js';
-import type { PmToolBinding } from './binding-kit.js';
+import { type PayloadRead, type PmToolBinding, readPayloadWith } from './binding-kit.js';
 import { PROFILES } from './profiles/index.js';
-import type { PmProfile } from './profiles/types.js';
+import type { PmProfile, ToolUse } from './profiles/types.js';
 
 export * from './binding-kit.js';
 
@@ -53,6 +53,26 @@ export function vendorBindsTenant(config: { kind: string; url?: string | null },
   } catch {
     return false;
   }
+}
+
+/**
+ * The ONE payload of a tool answer (binding-kit's `readPayloadWith`), with the advice `system`'s profile gives an error
+ * answer; `null`: the vendor-neutral words only.
+ */
+export function readPayload(result: Record<string, unknown>, who = 'the tracker', system: PmSystem | null = null): PayloadRead {
+  return readPayloadWith(result, who, system === null ? null : (profileFor(system)?.errors ?? null));
+}
+
+/**
+ * The arguments crew sends for a verb: the profile's built object with the tool's `fixed` arguments set last. A built
+ * object that names a fixed argument with another value is refused (`pm_arg_fixed`), never overwritten in silence.
+ */
+export function toolArgs(use: ToolUse, built: Record<string, unknown>): { ok: true; args: Record<string, unknown> } | { ok: false; code: 'pm_arg_fixed'; reason: string } {
+  const fixed = use.fixed ?? {};
+  for (const [k, v] of Object.entries(fixed)) {
+    if (k in built && JSON.stringify(built[k]) !== JSON.stringify(v)) return { ok: false, code: 'pm_arg_fixed', reason: `${use.tool}'s ${k} is fixed by its profile` };
+  }
+  return { ok: true, args: { ...built, ...fixed } };
 }
 
 /** The profile of a PM system, or `null`: a system with no profile is no PM system. */

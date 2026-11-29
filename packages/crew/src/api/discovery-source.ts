@@ -27,6 +27,7 @@ import { readLedgerAcceptanceState, runQeLedgerRoot } from '../qe/ledger.js';
 import { parseSeal } from '../qe/walkthrough-acceptance.js';
 import type { DiscoveryRun, DiscoverySnapshot } from '../watch/types.js';
 import { coreUnitId } from './evidence.js';
+import { lostFrom } from '../core/run-history.js';
 
 /** A `wicked.team.plan.*` bus row as discovery reads it. */
 export type PlanRow = Pick<BusEvent, 'event_id' | 'event_type' | 'payload'>;
@@ -144,6 +145,8 @@ export function makeDiscoverySource(deps: DiscoverySourceDeps): (projectId: stri
       let events: RecordedEvent[] | null;
       try {
         events = await deps.runEvents(id);
+        // crew#2044: a log that lost records may have lost what the run did: the run is unknown, as an unreadable one.
+        if (lostFrom(events).length > 0) events = null;
       } catch {
         events = null;
       }

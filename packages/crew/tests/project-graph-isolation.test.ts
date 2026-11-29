@@ -13,11 +13,12 @@
  *
  * The CLI bootstrap threads the RESOLVED state home — `stateHomeOfDb(dbPath)`, the `--db` parent —
  * into the shared state-home seam via `setCrewStateHome` (state-home.ts — generalized from this module's private seam when crew#353 found the settings store making the same escape), and `projectGraphRoot` prefers it over the
- * homedir fallback. Precedence, most-specific first:
+ * homedir fallback. Precedence:
  *
- *   1. `WICKED_CREW_PROJECT_GRAPH_ROOT` (explicit env override — the pre-existing escape hatch)
- *   2. the configured state home + `/project-graphs` (NEW — what `--db` implies)
- *   3. `~/.wicked-crew/project-graphs` (the default, identical to pre-fix behaviour)
+ *   1. the configured state home + `/project-graphs` (what `--db` implies)
+ *   2. `~/.wicked-crew/project-graphs` (the default, identical to pre-fix behaviour)
+ *
+ * (crew#2013 retired the `WICKED_CREW_PROJECT_GRAPH_ROOT` env override that used to outrank both.)
  *
  * The end-to-end case drives the REAL refresh route (fake adapter, stub estate binary — the same
  * seams project-graph-refresh.test.ts uses) with a tmp state home configured and NO env override,
@@ -52,7 +53,6 @@ const POSIX = process.platform !== 'win32';
  *  daemon's graphs on a developer machine. */
 const PROJECT_ID = 'proj_330_isolation_regress';
 
-const NO_ENV = {} as NodeJS.ProcessEnv;
 
 const armedStateHome = crewStateHome();
 afterEach(() => {
@@ -65,31 +65,25 @@ describe('projectGraphRoot precedence (crew#330)', () => {
   useUnconfiguredTempHome(); // crew#986: the unconfigured default is asserted under a temp HOME
   it('a configured state home moves the root — the --db parent owns the graphs', () => {
     setCrewStateHome(join(sep, 'scratch', 'daemon-a'));
-    expect(projectGraphRoot(NO_ENV)).toBe(join(sep, 'scratch', 'daemon-a', 'project-graphs'));
+    expect(projectGraphRoot()).toBe(join(sep, 'scratch', 'daemon-a', 'project-graphs'));
     // And the db/manifest hang off it — the paths the refresh path actually writes.
-    expect(projectGraphDb(PROJECT_ID, NO_ENV)).toBe(
+    expect(projectGraphDb(PROJECT_ID)).toBe(
       join(sep, 'scratch', 'daemon-a', 'project-graphs', PROJECT_ID, 'code-graph.db'),
     );
-    expect(projectGraphManifest(PROJECT_ID, NO_ENV)).toBe(
+    expect(projectGraphManifest(PROJECT_ID)).toBe(
       join(sep, 'scratch', 'daemon-a', 'project-graphs', PROJECT_ID, 'manifest.json'),
     );
   });
 
-  it('WICKED_CREW_PROJECT_GRAPH_ROOT still outranks the configured state home', () => {
-    setCrewStateHome(join(sep, 'scratch', 'daemon-a'));
-    const env = { WICKED_CREW_PROJECT_GRAPH_ROOT: join(sep, 'ci', 'pg') } as NodeJS.ProcessEnv;
-    expect(projectGraphRoot(env)).toBe(join(sep, 'ci', 'pg'));
-  });
-
   it('no configured state home ⇒ the historical homedir default (library/unit consumers)', () => {
     setCrewStateHome(undefined);
-    expect(projectGraphRoot(NO_ENV)).toBe(join(homedir(), '.wicked-crew', 'project-graphs'));
+    expect(projectGraphRoot()).toBe(join(homedir(), '.wicked-crew', 'project-graphs'));
   });
 
   it('the default daemon (no --db) resolves byte-identically to the pre-fix path', () => {
     // What cli/index.ts does when --db is absent: dbPath = ~/.wicked-crew/core.db.
     setCrewStateHome(stateHomeOfDb(join(homedir(), '.wicked-crew', 'core.db')));
-    expect(projectGraphRoot(NO_ENV)).toBe(join(homedir(), '.wicked-crew', 'project-graphs'));
+    expect(projectGraphRoot()).toBe(join(homedir(), '.wicked-crew', 'project-graphs'));
   });
 
   it('stateHomeOfDb is the --db parent, absolutized so a relative --db cannot drift', () => {
@@ -144,7 +138,6 @@ describe.skipIf(!POSIX)('POST /graph/refresh under an isolated state home (crew#
   let stateHome: string;
   const repos = new Map<string, RepoEntry>();
   let members: string[] = [];
-  let savedEnvRoot: string | undefined;
 
   function git(args: string[], cwd: string): void {
     execFileSync('git', args, { cwd, stdio: 'ignore' });
@@ -170,10 +163,8 @@ describe.skipIf(!POSIX)('POST /graph/refresh under an isolated state home (crew#
     const exe = join(work, 'stub-estate');
     writeFileSync(exe, STUB);
     chmodSync(exe, 0o755);
-    process.env['WICKED_ESTATE_EXE'] = exe;
-    // The point of the test: NO env override. The configured state home must carry alone.
-    savedEnvRoot = process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'];
-    delete process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'];
+    process.env['WICKED_ESTATE_BIN'] = exe;
+    // The point of the test: the configured state home carries the graphs alone.
     setCrewStateHome(stateHomeOfDb(join(stateHome, 'core.db')));
 
     repos.clear();
@@ -211,9 +202,7 @@ describe.skipIf(!POSIX)('POST /graph/refresh under an isolated state home (crew#
 
   afterEach(async () => {
     await app?.close();
-    delete process.env['WICKED_ESTATE_EXE'];
-    if (savedEnvRoot === undefined) delete process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'];
-    else process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'] = savedEnvRoot;
+    delete process.env['WICKED_ESTATE_BIN'];
     setCrewStateHome(armedStateHome);
     removeScratch(work);
   });

@@ -18,6 +18,7 @@ import type { Core as CoreHandle, LaunchOptions, Subscription } from 'wicked-cor
 import type { GateAction, MaintenanceState, PowerPauseRequest, PowerState, Rigor } from 'wicked-crew-api-types';
 import { AskError, AskUnsupportedError, type AskRequest, type AskTicket, type AskUnit } from './types.js';
 import { factsFromEvents, runFingerprint, RunFactsFile, type KeptFacts, type LogFacts } from './run-log-facts.js';
+import { lostFrom } from './run-history.js';
 import type {
   EditorGrantsResponse,
   CoreEvent,
@@ -62,6 +63,7 @@ import { composeDeliverWorkflow, DELIVER_PHASE_ID, deliverPresetStep, deliverIde
 import { engineCampaignDef, engineRosterJson } from './engine-roster.js';
 import { composeDeliverableFloor } from './deliverable-floor.js';
 import { deliverCredentialsProbe, type DeliverCredentials } from './deliver-credentials.js';
+import { forgeHostsFrom, type ForgeHost } from './providers.js';
 import {
   isSyntheticWorkflowId,
   resolveRunIdentity,
@@ -877,7 +879,7 @@ interface CoreConstructor {
   supportsPowerMode?(): boolean;
   /** core#920 (wicked-core-ts ≥ the release carrying it): the engine's worktree bench as a pure
    *  predicate — the `BenchedSeat` JSON array a run BOUND to one repository benches before routing
-   *  (every codex seat unless the host sets `WICKED_CODEX_WORKTREE_OK`). Optional: the pinned addon
+   *  (every codex seat; wicked-core#2050 retired the `WICKED_CODEX_WORKTREE_OK` hatch). Optional: the pinned addon
    *  may predate it, and then the roster says nothing about that bench rather than restate it.
    *  wicked-core#976: on the interim host floor the array also carries the HOST-FLOOR bench (bound
    *  or not) — every seat that keeps no per-call check there, entries marked `governed_only: true`
@@ -2083,7 +2085,7 @@ export class CoreAdapter {
    */
   private async resolveDeliverIdentity(
     repoRef: string | null | undefined,
-  ): Promise<{ login: string; source: 'repo' | 'setting'; authorNoreply: boolean }> {
+  ): Promise<{ login: string; source: 'repo' | 'setting'; authorNoreply: boolean; forgeHosts: ForgeHost[] | null }> {
     let login = '';
     let authorNoreply = false;
     let source: 'repo' | 'setting' = 'setting';
@@ -2096,7 +2098,10 @@ export class CoreAdapter {
       // failing the launch — the deliver script still cross-checks gh against git's credential.
       login = '';
     }
-    return { login, source, authorNoreply };
+    // (crew#2011) The declared forge hosts decide the origin's adapter. (crew#2032) A read that cannot establish them
+    // answers `null` (unknown), never "none declared": a delivery to a host that is not built in then refuses.
+    const forgeHosts = await this.declaredForgeHosts();
+    return { login, source, authorNoreply, forgeHosts };
   }
 
   /**
@@ -2156,7 +2161,7 @@ export class CoreAdapter {
     /** (F2) The origin this launch resolved — launch-local, never adapter state. */
     originUrl: string | null,
     /** (crew#737) The identity this launch resolved — launch-local, never adapter state. */
-    identity: { login: string; source: 'repo' | 'setting'; authorNoreply: boolean },
+    identity: { login: string; source: 'repo' | 'setting'; authorNoreply: boolean; forgeHosts: ForgeHost[] | null },
     /** (crew#720) The provider credential preflight this launch read. */
     credentials: DeliverCredentials | null,
     commitIdents: { author: GitIdent; committer: GitIdent } | null | undefined,
@@ -2174,6 +2179,7 @@ export class CoreAdapter {
       deliverIdentitySource: identity.source,
       credentials,
       ...(commitIdents !== undefined ? { commitIdents } : {}),
+      forgeHosts: identity.forgeHosts,
     });
   }
 
@@ -2187,7 +2193,7 @@ export class CoreAdapter {
     const deliverOriginUrl = input.deliver === 'pr' ? await this.resolveDeliverOrigin(input.repoRef) : null;
     const deliverCommitIdents = input.deliver === 'pr' ? await this.resolveDeliverCommitIdents(input.repoRef) : undefined;
     // (crew#720) And whether the provider credential is there — presence only, read once.
-    const deliverCredentials = input.deliver === 'pr' ? await deliverCredentialsProbe(deliverOriginUrl, process.env, undefined, pushIdentityOf(deliverIdentity.login)) : null;
+    const deliverCredentials = input.deliver === 'pr' ? await deliverCredentialsProbe(deliverOriginUrl, process.env, undefined, pushIdentityOf(deliverIdentity.login), deliverIdentity.forgeHosts) : null;
     const opts: LaunchOptions = {
       problem: input.problem,
       sessionId: input.sessionId,
@@ -2510,6 +2516,8 @@ export class CoreAdapter {
             deliverIdentitySource: deliverIdentity.source,
             // crew#720 — the provider credential preflight, said on the card before approval.
             credentials: deliverCredentials,
+            // crew#2011 — the declared forge hosts: the origin's adapter is resolved from them.
+            forgeHosts: deliverIdentity.forgeHosts,
           });
         }
       }
@@ -3017,14 +3025,19 @@ export class CoreAdapter {
   /** One read of a run's log, shared by concurrent callers. `null` = no event-log binding; a failed read throws. */
   private readRunFacts(view: SessionView): Promise<(LogFacts & { final: boolean }) | null> {
     const id = view.session.id;
-    const final = TERMINAL_RUN_STATUSES.has(view.session.status);
-    const key = `${final ? 'T' : 'L'}:${id}`;
+    const terminal = TERMINAL_RUN_STATUSES.has(view.session.status);
+    const key = `${terminal ? 'T' : 'L'}:${id}`;
     const inFlight = this.runFactsReads.get(key);
     if (inFlight !== undefined) return inFlight;
     const read = (async () => {
       const events = await this.runEvents(id);
       if (events === null) return null;
-      const facts = { ...factsFromEvents(events), final };
+      // crew#2044: `factsFromEvents` leaves a fact unknown when lost records could hide an earlier frame of its kind. A
+      // terminal log that lost records settles only when both facts are still known (positive facts, each with no gap
+      // ahead of it); otherwise its facts are not kept final nor written beside the store, and are read as a live run's.
+      const found = factsFromEvents(events);
+      const final = terminal && (lostFrom(events).length === 0 || (found.launched !== undefined && found.endedAt !== null));
+      const facts = { ...found, final };
       if (final) {
         this.runFactsMemo.set(id, facts);
         this.runFactsFile?.put(id, runFingerprint(view.session.problem, view.session.finished_at), facts);
@@ -3365,7 +3378,7 @@ export class CoreAdapter {
     const previewOriginUrl = opts.deliver === true ? await this.resolveDeliverOrigin(opts.repoRef) : null;
     const previewCommitIdents = opts.deliver === true ? await this.resolveDeliverCommitIdents(opts.repoRef) : undefined;
     const previewIdentity = await this.resolveDeliverIdentity(opts.repoRef);
-    const previewCredentials = opts.deliver === true ? await deliverCredentialsProbe(previewOriginUrl, process.env, undefined, pushIdentityOf(previewIdentity.login)) : null;
+    const previewCredentials = opts.deliver === true ? await deliverCredentialsProbe(previewOriginUrl, process.env, undefined, pushIdentityOf(previewIdentity.login), previewIdentity.forgeHosts) : null;
     const deliverStep =
       opts.deliver === true
         ? JSON.stringify(
@@ -4563,9 +4576,24 @@ export class CoreAdapter {
     }
   }
 
+  /**
+   * (crew#2032) The operator-declared forge hosts (`forgeHosts`), or `null` when they cannot be established: settings.json
+   * could not be read or parsed, or holds a `forgeHosts` value the validator refuses. No settings file at all is a known
+   * "none declared" (`[]`). A delivery to a host the built-in table does not name refuses on `null` (providers.ts
+   * `unknownForgeHostOf`).
+   */
+  async declaredForgeHosts(): Promise<ForgeHost[] | null> {
+    const read = await this.readSettings();
+    if (!read.ok) return read.absent === true ? [] : null;
+    return read.forgeHostsRefused === true ? null : (read.settings.forgeHosts ?? []);
+  }
+
   /** The settings as read, and whether the read succeeded: a file that could not be read, parsed or
-   *  validated serves the defaults (`ok: false`), which the engine's QE mirror reads as a failure. */
-  private async readSettings(): Promise<{ settings: CrewSystemSettings; ok: boolean; kept?: Partial<CrewSystemSettings> }> {
+   *  validated serves the defaults (`ok: false`), which the engine's QE mirror reads as a failure.
+   *  (crew#2032) `absent`: the read failed only because there is no settings file. `forgeHostsRefused`: a `forgeHosts`
+   *  value was dropped by its validator. */
+  private async readSettings(): Promise<{ settings: CrewSystemSettings; ok: boolean; kept?: Partial<CrewSystemSettings>; absent?: true; forgeHostsRefused?: true }> {
+    let forgeHostsRefused = false;
     try {
       await seedStateHomeSettings(settingsFilePath());
       const raw = await readFile(settingsFilePath(), 'utf8');
@@ -4600,6 +4628,19 @@ export class CoreAdapter {
             if (typeof login === 'string' && login.trim() !== '' && isGitHubLogin(login.trim())) kept[repo] = login.trim();
           }
           parsed.deliverIdentityByRepo = kept;
+        }
+      }
+      // forgeHosts (crew#2011): the same validator PUT /settings answers with; a hand-edited value it refuses is left out
+      // of the settings served, never half-kept. (crew#2032) The declared hosts are then UNKNOWN, and the raw value is
+      // KEPT for the next write, as newWorkSeats is: an unrelated save that erased it would turn "unknown" into "none".
+      let refusedForgeHosts: unknown;
+      if ('forgeHosts' in parsed) {
+        const hosts = forgeHostsFrom(parsed.forgeHosts);
+        if (hosts.ok) parsed.forgeHosts = hosts.value;
+        else {
+          refusedForgeHosts = parsed.forgeHosts;
+          delete parsed.forgeHosts;
+          forgeHostsRefused = true;
         }
       }
       // workerStallMinutes (crew#287): positive minutes; a hand-edited zero/negative/NaN would
@@ -4688,9 +4729,9 @@ export class CoreAdapter {
       // newWorkSeats (F1/F2): a list of seat keys, or null. An invalid value is left out of the settings served (they
       // keep the API's type) but KEPT for the next write (`kept`): new work reads it strictly (`readNewWorkSeats`) and
       // refuses it, and an unrelated write that erased it would quietly widen the pool to every seat.
-      let kept: Partial<CrewSystemSettings> | undefined;
+      let kept: Partial<CrewSystemSettings> | undefined = forgeHostsRefused ? ({ forgeHosts: refusedForgeHosts } as Partial<CrewSystemSettings>) : undefined;
       if ('newWorkSeats' in parsed && parsed.newWorkSeats !== null && !isSeatKeyList(parsed.newWorkSeats)) {
-        kept = { newWorkSeats: parsed.newWorkSeats };
+        kept = { ...kept, newWorkSeats: parsed.newWorkSeats };
         delete parsed.newWorkSeats;
       }
       // onboardingAutoCapture (crew#552): a boolean only; anything else reads as the shipped default.
@@ -4751,9 +4792,11 @@ export class CoreAdapter {
           );
         }
       }
-      return { settings: { ...DEFAULT_SETTINGS, ...parsed }, ok: true, ...(kept !== undefined ? { kept } : {}) };
-    } catch {
-      return { settings: { ...DEFAULT_SETTINGS }, ok: false };
+      return { settings: { ...DEFAULT_SETTINGS, ...parsed }, ok: true, ...(kept !== undefined ? { kept } : {}), ...(forgeHostsRefused ? { forgeHostsRefused: true as const } : {}) };
+    } catch (err) {
+      // (crew#2032) Absent only when no entry is there at all: a settings link whose target is gone can't be read.
+      const absent = (err as NodeJS.ErrnoException | null)?.code === 'ENOENT' && !(await lstat(settingsFilePath()).then(() => true, () => false));
+      return { settings: { ...DEFAULT_SETTINGS }, ok: false, ...(absent ? { absent: true as const } : {}) };
     }
   }
 
@@ -4797,7 +4840,7 @@ export class CoreAdapter {
     const derived = derive ? derive(current) : {};
     const next = { ...current, ...patch, ...derived };
     try {
-      // An invalid value the read left out is written back unless this write replaces it (`kept`, newWorkSeats).
+      // An invalid value the read left out is written back unless this write replaces it (`kept`: newWorkSeats, forgeHosts).
       await publishSettingsFile(path, JSON.stringify({ ...current, ...kept, ...patch, ...derived }, null, 2), true);
     } finally {
       // The file as it now stands (this write; writes are queued, so no later one has landed).

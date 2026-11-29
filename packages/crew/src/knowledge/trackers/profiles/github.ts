@@ -4,8 +4,9 @@
  * pinned by tests/pm-bindings-golden.test.ts.
  */
 
-import { isObj, type LinkedTracker, payloadOf, type PmItem, PM_COMMENTS_MAX, PM_PAGE_MAX, type PmToolBinding, refuse, str, unknownShape, vendorText } from '../binding-kit.js';
-import type { PmProfile } from './types.js';
+import { isObj, type LinkedTracker, listOf, outlineOf, payloadOf, PICKER_PAGE, pickerCursor, type PickerIo, type PmItem, PM_COMMENTS_MAX, PM_PAGE_MAX, type PmToolBinding, readPayloadWith, refuse, str, trackerLabel, unknownShape, vendorText } from '../binding-kit.js';
+import { normal, sha256Hex } from '../publish-kit.js';
+import type { PickerFound, PickerPage, PmProfile, PmPublish, PmTrackerRef, PublishRead, PublishRef } from './types.js';
 
 export const GITHUB_TENANT = 'github.com';
 const REPO_PART = /^[A-Za-z0-9_.-]{1,100}$/;
@@ -86,7 +87,7 @@ const githubIssueRead: PmToolBinding = {
     return { ok: true, args: out, tenant: GITHUB_TENANT, trackers: [r.tracker] };
   },
   project(result, prepared) {
-    const p = payloadOf(result, 'github');
+    const p = payloadOf(result, null);
     if (!p.ok) return p;
     const repo = prepared.trackers[0]!.key.toLowerCase();
     const number = prepared.args['issue_number'] as number;
@@ -155,7 +156,7 @@ const githubSearchIssues: PmToolBinding = {
     return { ok: true, args: out, tenant: GITHUB_TENANT, trackers: repos };
   },
   project(result, prepared) {
-    const p = payloadOf(result, 'github');
+    const p = payloadOf(result, null);
     if (!p.ok) return p;
     if (!isObj(p.payload) || !Array.isArray(p.payload['items'])) return unknownShape('the tracker', 'its search', p.payload);
     const items: PmItem[] = [];
@@ -169,9 +170,210 @@ const githubSearchIssues: PmToolBinding = {
 
 // `list_issues` is NOT bound: the server's GraphQL path answers issues without `html_url` (its MinimalIssue leaves it
 // empty), so no item could prove its repository; `search_issues` (repo: qualifiers, `html_url`) serves listing.
+const ownerRepo = (t: PmTrackerRef): { owner: string | undefined; repo: string | undefined } => {
+  const [owner, repo] = t.key.split('/');
+  return { owner, repo };
+};
+
+/** A GitHub tracker is one `owner/repo`. */
+const validGithubKey = (key: string): boolean => /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(key);
+
+type Fail = { ok: false; code: string; reason: string };
+
+/** One page of GitHub repositories (`search_repositories`). */
+async function githubRepos(io: PickerIo, query: string, page: number): Promise<{ ok: true; rows: Array<{ key: string; label: string }>; more: boolean } | Fail> {
+  const r = await io.call('search_repositories', { query, page, perPage: PICKER_PAGE });
+  if (!r.ok) return r;
+  const pr = readPayloadWith(r.result, `${io.source} (search_repositories)`, null);
+  if (!pr.ok) return pr;
+  const p = pr.payload;
+  if (!isObj(p) || !Array.isArray(p['items'])) return unknownShape(io.source, 'its repositories', p);
+  const rows = (p['items'] as unknown[]).filter(isObj).filter((x) => typeof x['full_name'] === 'string' && validGithubKey(x['full_name'])).map((x) => ({ key: x['full_name'] as string, label: trackerLabel(x['full_name'], x['full_name'] as string) }));
+  const total = typeof p['total_count'] === 'number' ? p['total_count'] : 0;
+  return { ok: true, rows, more: page * PICKER_PAGE < Math.min(total, 1000) };
+}
+
+/** One page of the repositories a GitHub source lists now: the person's own with no search text. */
+async function githubList(io: PickerIo, q: string, cursor: Readonly<Record<string, unknown>>): Promise<PickerPage> {
+  const page = typeof cursor['p'] === 'number' && cursor['p'] >= 1 ? Math.trunc(cursor['p']) : 1;
+  let query = q.trim();
+  if (query === '') {
+    const me = await io.call('get_me', {});
+    if (!me.ok) return me;
+    const pr = readPayloadWith(me.result, `${io.source} (get_me)`, null);
+    if (!pr.ok) return pr;
+    const p = pr.payload;
+    const login = isObj(p) && typeof p['login'] === 'string' ? p['login'] : null;
+    if (login === null) return refuse('unknown_shape', `${io.source} did not say whose credential it holds (get_me answered ${outlineOf(p)})`);
+    query = `user:${login}`;
+  } else {
+    query = `${query.replace(/[^\w./ -]/g, ' ')} in:name`;
+  }
+  const r = await githubRepos(io, `${query} fork:true`, page);
+  if (!r.ok) return r;
+  return { ok: true, rows: r.rows.map((x) => ({ tenant: GITHUB_TENANT, key: x.key, label: x.label })), next: r.more ? pickerCursor({ p: page + 1 }) : null };
+}
+
+async function githubLookup(io: PickerIo, tenant: string, key: string): Promise<PickerFound> {
+  if (!validGithubKey(key)) return { ok: false, status: 422, code: 'tracker_unknown', reason: 'a GitHub tracker is one owner/repo' };
+  if (tenant !== GITHUB_TENANT) return { ok: false, status: 422, code: 'tracker_unknown', reason: `a GitHub source's tenant is ${GITHUB_TENANT}` };
+  const r = await githubRepos(io, `repo:${key}`, 1);
+  if (!r.ok) return { ...r, status: 503, code: 'source_unavailable', cause: r.code };
+  const hit = r.rows.find((x) => x.key.toLowerCase() === key.toLowerCase());
+  if (hit === undefined) return { ok: false, status: 422, code: 'tracker_unknown', reason: `${io.source} finds no repository ${key}` };
+  return { ok: true, key: hit.key, label: hit.label, tenantLabel: null };
+}
+
+// ── Product publish (crew#372; a profile's `publish` since crew#2011 P3) ─────────────────────────────────────────────
+
+/** What the GitHub projector keeps of a body (`PM_TEXT_MAX`): a body is budgeted whole against it. */
+const PUBLISH_BODY_MAX = 6_000;
+/** A parent reference at its widest: `#` and ten digits. */
+const PARENT_REF_MAX = '#9999999999';
+const PARENT = '{{parent}}';
+
+/** The footer every body ends with: a visible line and a marker naming the run and the item. */
+function publishFooter(runId: string, key: string): string {
+  return `\n\n---\nPublished by wicked-crew from run ${runId}\n<!-- wicked-publish run=${runId} key=${key} -->`;
+}
+
+/**
+ * Why a title would not read back as written, or `null`, beyond an invisible character (publish checks that first, for
+ * every profile). The server's `sanitize.PlainText` drops HTML tags and code-fence info from a title, decodes character
+ * references, and escapes `&`, `<` and `>` (crew reads those back decoded).
+ */
+function titleRefusal(t: string): string | null {
+  if (/<[A-Za-z/!?]/.test(t)) return 'has text GitHub reads as an HTML tag (a "<" before a letter)';
+  // PlainText decodes an entity before it escapes the text again, so `&lt;` (or `&#60`, `&amp`) would come back as
+  // another character. Every entity name has at least two characters, so `Q&A` and `R&D` stay as written.
+  if (/&(#|[A-Za-z]{2})/.test(t)) return 'has "&" right before "#" or a word, which GitHub reads as an HTML character reference';
+  // The projector keeps 400 characters of the title as the server answers it, escaped.
+  if (t.replace(/&/g, '&amp;').replace(/[<>]/g, '&lt;').length > 400) return 'is too long once GitHub escapes its "&", "<" and ">"';
+  if (/^\s*```/.test(t)) return 'starts with a code fence';
+  if (t.includes(PARENT)) return `has the text ${PARENT}, which crew uses for the parent issue`;
+  return null;
+}
+
+/** The server's title escaping, read back (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`, `&#34;`, `&#x27;`), once. */
+const decodeTitle = (s: string): string =>
+  s.replace(/&(amp|lt|gt|quot|#39|#34|#x27);/g, (_, e: string) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", '#34': '"', '#x27': "'" })[e] ?? `&${e};`);
+
+/** A body with its parent reference resolved. */
+const bodyWith = (body: string, parent: PublishRef | null): string => (parent === null ? body : body.split(PARENT).join(`#${parent}`));
+
+/** An issue reads back as approved: its title, and its body as the projector keeps it, the parent's number in it. */
+const readsAs = (read: PublishRead, it: { title: string; body: string }, parent: PublishRef | null): boolean => read.title === it.title && read.body === normal(bodyWith(it.body, parent));
+
+const GITHUB_ISSUE_URL = /^https:\/\/github\.com\/[^/]+\/[^/]+\/issues\/[1-9][0-9]{0,9}$/;
+
+/** (crew#372) A plan becomes GitHub issues in one repository: `owner/repo`, issues named by number. */
+const githubPublish: PmPublish = {
+  ref: 'number',
+  named: false,
+  words: { vendor: 'GitHub', noun: 'GitHub repository', hint: 'owner/repo, or <source>:owner/repo', refHint: () => 'its number', fields: 'title or body' },
+  target: {
+    parse(raw) {
+      const m = /^(?:([^\s:/]{1,100}):)?([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})$/.exec(raw.trim());
+      return m === null ? null : { source: m[1] ?? null, key: `${m[2]}/${m[3]}`.toLowerCase(), tenant: GITHUB_TENANT };
+    },
+    name: (key) => key.toLowerCase(),
+    reaches: (t) => t.tenant === GITHUB_TENANT,
+    matches: (t, sel) => t.key.toLowerCase() === sel.key,
+    listed: () => ({}),
+  },
+  text: {
+    box: '- [ ] ',
+    invisible: "GitHub's server removes",
+    title: titleRefusal,
+    line: (t) => (t.includes(PARENT) ? `has the text ${PARENT}, which crew uses for the parent issue` : null),
+    body(lines, runId, key, parentKey) {
+      const body = `${lines.join('\n')}${parentKey !== null ? `\n\nPart of ${PARENT}` : ''}${publishFooter(runId, key)}`;
+      return body.split(PARENT).join(PARENT_REF_MAX).length > PUBLISH_BODY_MAX ? null : body;
+    },
+  },
+  write: {
+    tool: 'issue_write',
+    shape: () => ({ ok: true, w: null }),
+    needsRead: false,
+    args: (t, it, parent) => ({ method: 'create', ...ownerRepo(t), title: it.title, body: bodyWith(it.body, parent) }),
+    created(result, who, t) {
+      const a = readPayloadWith(result, who, {});
+      const p = a.ok && isObj(a.payload) ? a.payload : null;
+      const url = p === null ? null : p['url'];
+      const id = githubUrlIdentity(url);
+      if (id !== null && GITHUB_ISSUE_URL.test(String(url)) && id.repo === t.key.toLowerCase()) return { ok: true, ref: id.number, url: url as string };
+      return {
+        ok: false,
+        why: !a.ok && a.code === 'vendor_error' ? `GitHub answered an error, which it also does after it created an issue (${a.reason})` : "GitHub answered in a shape crew could not read as this repository's new issue",
+      };
+    },
+    prove: false,
+  },
+  identity(payload) {
+    const m = isObj(payload) ? payload : null;
+    const login = m !== null && typeof m['login'] === 'string' && m['login'] !== '' ? m['login'] : null;
+    return login === null ? null : { identity: login, principal: String(m!['id'] ?? login) };
+  },
+  card: () => ({}),
+  read: {
+    number: (ref) => (typeof ref === 'number' ? ref : null),
+    view: (v) => (typeof v['title'] === 'string' && typeof v['url'] === 'string' ? { title: decodeTitle(v['title']), body: typeof v['body'] === 'string' ? v['body'] : '', url: v['url'], type: null, parent: null } : null),
+    show: (ref) => `#${ref}`,
+  },
+  readBack: {
+    expect: (it, parent) => sha256Hex(`${it.title}\u0000${normal(bodyWith(it.body, parent))}`),
+    judge: readsAs,
+    isItem: (read, _runId, it, parent) => readsAs(read, it, parent),
+    url: (_t, _ref, read) => read?.url ?? null,
+  },
+};
+
 export const githubProfile: PmProfile = {
   system: 'github',
   version: 1,
   tenant: { proof: 'origin' },
   bindings: [githubIssueRead, githubSearchIssues],
+  tools: {
+    read: { tool: 'issue_read' },
+    search: { tool: 'search_issues' },
+    account: { tool: 'get_me' },
+    comment: { tool: 'add_issue_comment' },
+    transition: { tool: 'issue_write' },
+  },
+  issue: {
+    key: (n, t) => `${t.key}#${n}`,
+    readArgs: (n, t) => ({ method: 'get', ...ownerRepo(t), issue_number: n }),
+    searchArgs: (text, t) => ({ query: `${text} is:issue is:open`.trim(), ...ownerRepo(t), perPage: 20 }),
+    view(v) {
+      const state = typeof v['state'] === 'string' ? v['state'] : null;
+      return { title: v['title'], state, category: state === 'closed' ? 'done' : state === 'open' ? 'todo' : null, body: v['body'] };
+    },
+  },
+  actions: {
+    commentArgs: (n, t, body) => ({ ...ownerRepo(t), issue_number: n, body }),
+    transitionArgs: (n, t, id) => ({ method: 'update', ...ownerRepo(t), issue_number: n, state: id }),
+    pickTransition(want) {
+      const to = want.toLowerCase();
+      if (to !== 'closed' && to !== 'open') return { ok: false, status: 409, code: 'transition_unavailable', error: 'a GitHub issue moves to closed or open' };
+      return { ok: true, to, category: to === 'closed' ? 'done' : 'todo', id: to };
+    },
+  },
+  picker: {
+    tools: ['get_me', 'search_repositories', 'list_issue_types'],
+    validKey: validGithubKey,
+    list: (io, q, cursor) => githubList(io, q, cursor),
+    lookup: githubLookup,
+    async structure(io, _tenant, key) {
+      const [owner] = key.split('/');
+      const r = await io.call('list_issue_types', { owner }).catch(() => null);
+      const p = r !== null && r.ok ? payloadOf(r.result) : null;
+      const types = p !== null && p.ok ? listOf(p.payload, 'issue_types', 'types').map((x) => trackerLabel(x['name'], '?')) : [];
+      return { issueTypes: types, states: [{ name: 'open', category: 'todo' }, { name: 'closed', category: 'done' }], fields: [] };
+    },
+  },
+  publish: githubPublish,
+  // `Fixes #N` / `Refs:` are the intent's own words; a bare `#N` the launch resolved through the run repo's tracker is
+  // written as that tracker's `owner/repo#N`, so a tracker in another repository is named, never guessed.
+  link: { family: 'path', isRef: (ref) => /^[\w.-]+\/[\w.-]+#\d+$/.test(ref), titleKey: false, trackLine: null, bareAs: true },
+  errors: {},
 };

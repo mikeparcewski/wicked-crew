@@ -15,7 +15,7 @@
  *
  * # Why a stub binary rather than the real estate
  *
- * `WICKED_ESTATE_EXE` is the seam the module already publishes, and the properties under test are
+ * `WICKED_ESTATE_BIN` is the seam the module already publishes, and the properties under test are
  * properties of the CALL crew makes and of what it does with the answer — which repos it indexes,
  * under which labels, in which order, and what it refuses. A stub can also be a wicked-estate that
  * ACCEPTS `--repo` AND IGNORES IT (0.14.4's actual behaviour), which is the failure the probe and
@@ -44,10 +44,11 @@ import type { FastifyInstance } from 'fastify';
 import { registerProjectRoutes } from '../src/projects/routes.js';
 import { MembershipIndex } from '../src/projects/membership-index.js';
 import { ProjectSettingsStore } from '../src/projects/settings.js';
-import { repoLabel } from '../src/projects/graph-paths.js';
+import { projectGraphRoot, repoLabel } from '../src/projects/graph-paths.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import type { Project, ProjectGraphRefreshState, ProjectMember, RepoEntry } from '../src/core/types.js';
 import { armDeadline, projectGraphRefreshState, resetProjectGraphRefreshStates, resolveProjectGraphBinding } from '../src/projects/graph.js';
+import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
 
 // Every refresh here spawns the stub estate (a node process) several times per member. On a loaded host or CI runner
 // a three-refresh case passed the 30 s default, and its refresh, still running, was joined by the NEXT test's first
@@ -55,6 +56,9 @@ import { armDeadline, projectGraphRefreshState, resetProjectGraphRefreshStates, 
 // waits for a refresh a test left running before the next test starts.
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
 import { removeScratch } from './setup/scratch.js';
+
+/** The harness-armed state home, restored after each test that moves it (never left unset, crew#986). */
+const armedStateHome = crewStateHome();
 
 const POSIX = process.platform !== 'win32';
 const PROJECT_ID = 'proj_refresh';
@@ -380,12 +384,12 @@ const status = async (): Promise<StatusBody> =>
 
 beforeEach(() => {
   const work = mkdtempSync(join(tmpdir(), 'crew-graph-refresh-'));
-  const graphRoot = join(work, 'graphs');
+  setCrewStateHome(work); // the graphs follow the state home (crew#2013)
+  const graphRoot = projectGraphRoot();
   const exe = join(work, 'stub-estate');
   writeFileSync(exe, STUB);
   chmodSync(exe, 0o755);
-  process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'] = graphRoot;
-  process.env['WICKED_ESTATE_EXE'] = exe;
+  process.env['WICKED_ESTATE_BIN'] = exe;
   delete process.env['STUB_NO_REPO_FLAG'];
   delete process.env['STUB_DROPS_REPO'];
   delete process.env['STUB_INDEX_DELAY_MS'];
@@ -437,8 +441,8 @@ afterEach(async () => {
     await new Promise((r) => setTimeout(r, 100));
   }
   await fx.app?.close();
-  delete process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'];
-  delete process.env['WICKED_ESTATE_EXE'];
+  setCrewStateHome(armedStateHome);
+  delete process.env['WICKED_ESTATE_BIN'];
   delete process.env['STUB_NO_REPO_FLAG'];
   delete process.env['STUB_DROPS_REPO'];
   delete process.env['STUB_INDEX_DELAY_MS'];
@@ -704,7 +708,7 @@ describe.skipIf(!POSIX)('a member repo re-registered at a new path', () => {
  * it a one-time initiation: once any run had written labels, no later run looked at the database
  * again. But the thing it guards is a property of the BINARY, not of the graph. Swap in one that
  * advertises `--repo` and drops it — a downgrade, a vendored build, a re-pointed
- * `WICKED_ESTATE_EXE` — and it clears the help-text probe, indexes over the labelled rows, and the
+ * `WICKED_ESTATE_BIN` — and it clears the help-text probe, indexes over the labelled rows, and the
  * refresh answers 200 / `indexed: [...]` / `failed: []` while `GET /graph` still reads `ready`,
  * `missingRepos: []`, and every query returns `[]` at 200. Reproduced end to end against the real
  * wicked-estate 0.14.4 wearing a newer usage banner.
@@ -1030,7 +1034,7 @@ describe.skipIf(!POSIX)('POST /graph/refresh with { force: true }', () => {
       };
 
       // ── Seed: the OLD binary builds the project graph, exactly as a pre-upgrade crew did ────
-      process.env['WICKED_ESTATE_EXE'] = CLOSURE_BIN_OLD;
+      process.env['WICKED_ESTATE_BIN'] = CLOSURE_BIN_OLD;
       const seeded = await refresh();
       expect(seeded.code).toBe(200);
       expect(seeded.body['indexed']).toEqual(['alpha']);
@@ -1041,7 +1045,7 @@ describe.skipIf(!POSIX)('POST /graph/refresh with { force: true }', () => {
       expect(idScheme()).toBeUndefined(); // pre-scheme binaries never stamp the key
 
       // ── Upgrade the binary. From here on, every call crew makes runs the integrated estate ──
-      process.env['WICKED_ESTATE_EXE'] = CLOSURE_BIN;
+      process.env['WICKED_ESTATE_BIN'] = CLOSURE_BIN;
 
       // ── CONTROL — the impact finding: a plain refresh CANNOT migrate an unchanged repo ──────
       // The clean-HEAD skip fires on git evidence alone, so crew never spawns the binary and
@@ -1142,7 +1146,7 @@ describe.skipIf(!POSIX)('per-repo refresh outcomes and index stderr', () => {
     expect(st.dbPath).toBeNull();
     expect(st.detail).toMatch(/could not be prepared for its chats and runs/);
     // A chat of this project is told the graph is unavailable, and why; it is not bound to it.
-    const chat = await resolveProjectGraphBinding(fx.adapter!, PROJECT_ID, undefined, process.env, { subject: 'chat' });
+    const chat = await resolveProjectGraphBinding(fx.adapter!, PROJECT_ID, undefined, { subject: 'chat' });
     expect(chat.binding).toBeNull();
     expect(chat.reason).toMatch(/could not be prepared for its chats and runs .*database is locked/);
     // The next refresh that prepares it clears both.

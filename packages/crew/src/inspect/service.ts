@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url';
 
 import type { LaunchRunInput, WorkflowDef } from '../core/types.js';
 import { wickedHomeDir } from '../core/wicked-home.js';
+import { HISTORY_UNREADABLE, historyUnreadableMessage, lostAfter, lostRecordsMessage } from '../core/run-history.js';
 import { readUnit, timeline, type InspectAction, type InspectVerdict, type UnitReading } from './reading.js';
 
 export const INSPECT_WORKFLOW = 'inspect-unit';
@@ -331,7 +332,18 @@ export class InspectService {
       throw new InspectError(409, 'not_working', `Step ${ord} is not working now, so there is nothing to check.`);
     }
     const now = this.now();
-    const events = ((await this.deps.adapter.runEvents(runId)) ?? []) as Record<string, unknown>[];
+    let read: unknown[] | null;
+    try {
+      read = await this.deps.adapter.runEvents(runId);
+    } catch (err) {
+      // crew#2024: crew's reading of a step needs its record; a log the engine cannot vouch for is "cannot tell now".
+      throw new InspectError(503, HISTORY_UNREADABLE, historyUnreadableMessage(runId, err));
+    }
+    const events = (read ?? []) as Record<string, unknown>[];
+    // crew#2044: records lost after the step's first dispatch may be its newest attempt or a finished call: a reading
+    // of the rest could call it stuck or wasteful on a guess. "Cannot tell", as for an unreadable log.
+    const lost = lostAfter(events, events.findIndex((e) => e['type'] === 'unitDispatched' && e['ord'] === ord));
+    if (lost.length > 0) throw new InspectError(503, HISTORY_UNREADABLE, lostRecordsMessage(runId, lost));
     const reading = readUnit(events, ord, now);
     const workerSeat = unit.assigned_cli ?? null;
     const rec: InspectionRecord = {

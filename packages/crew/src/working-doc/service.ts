@@ -38,6 +38,7 @@ import {
   sectionsOf, writtenText, type SectionId,
 } from './sections.js';
 import { CONTEXT_SEEN_MAX, type ContextRecipient, type ContextRecord, type DocAuthor, type SteerRecord, type TrailEntry, type WorkingDocRecord, type WorkingDocStore } from './store.js';
+import { lostFrom } from '../core/run-history.js';
 import {
   LEGACY_GENERATED_DECISION, LINE_EVENTS, PHASE_REPORT_AUTHOR, docLines, foldLines, isGenerated, planApproach, planSettled, reconcileSection, type PersonNote,
 } from './event-lines.js';
@@ -679,7 +680,8 @@ export class WorkingDocService {
       }
     }
     const lines = docLines(model, notes);
-    const approach = await this.planText(runId, model);
+    // crew#2044: a log that lost records may have lost a newer plan gate: no Approach is written as approved from it.
+    const approach = lostFrom(events).length > 0 ? null : await this.planText(runId, model);
     return this.exclusive(runId, async () => {
       if (this.d.store.get(runId) === undefined) return null;
       await this.reconcile(runId);
@@ -785,7 +787,8 @@ export class WorkingDocService {
     // The plan the unit list shows must be the one the events settled: a revision (and its new plan gate) landing
     // between the two reads would be written as approved (xreview r3). The event that changed it brings its own sync.
     const again = this.d.events !== undefined ? await this.d.events(runId) : null;
-    if (again === null) return null;
+    // crew#2044 (xreview r2): records lost since the first read may be the revision's own plan gate.
+    if (again === null || lostFrom(again).length > 0) return null;
     const now = foldLines(again);
     const settledNow = planSettled(now);
     if (settledNow === null || `${settledNow.approvedAt}|${settledNow.authorOrd}|${now.started.join(',')}|${now.gates.length}|${now.planned}` !== key) return null;

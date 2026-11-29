@@ -124,6 +124,7 @@ import { catalogDigest, detect, detectable } from '../workflow-catalog/detect.js
 import { OnboardBlock, resolveOnboard, type OnboardBlockBody, type OnboardResolveDeps } from './proposal-onboard.js';
 import { CUT_BLOCKING, CutBlock, cutInterruptedWords, resolveCut, type CutBlockBody, type CutResolveDeps } from './proposal-cut.js';
 import { STAND_IN_CARD_ASK, STAND_IN_CHOICE_ASK } from '../core/stand-in.js';
+import { lostFrom } from '../core/run-history.js';
 
 // ── the block ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -594,6 +595,8 @@ export class RecordingStubDispatcher implements ProposalDispatcher {
  * seat that reports nothing), makes the run's cost unknown.
  */
 export function runCostFromEvents(view: SessionView, events: ReadonlyArray<Record<string, unknown>>): number | null {
+  // crew#2044: records the log lost may be a dispatch or a usage frame: the cost is unknown, never an undercount.
+  if (lostFrom(events).length > 0) return null;
   const agentOrds = view.units
     .filter((u) => (u as unknown as { routing?: { method?: string } | null }).routing?.method !== 'tool' && u.assigned_cli !== null)
     .map((u) => u.ord);

@@ -6,16 +6,15 @@
  * project's BRIDGE — spawning one `wicked-interactive serve` per project root (≈60 s cold start) —
  * so a skin that fans it out over every project on mount pays a cold start per project. This
  * listing reads what the bridge itself reads, straight from disk: every project's docs root
- * (bridge-root.ts precedence — the project's own `interactiveRoot`, else `WICKED_INTERACTIVE_ROOT`,
- * else the default root / its `projects/<id>` partition), each slug-named child carrying a
+ * (bridge-root.ts precedence — the project's own `interactiveRoot`, else the default root / its
+ * `projects/<id>` partition), each slug-named child carrying a
  * `versions.json` (the bridge's `listDocs` rule, restated from wicked-interactive `src/service/
  * server.js`: `kind` defaults to `doc`, `updated_at` is the last version's `created_at`, a retired
  * manifest lists only on request, a malformed manifest is skipped) — plus what only the DAEMON
  * knows: the seams that answered the document and the governed runs they launched (the handoff
  * ledgers, via `DocRunIndex`).
  *
- * A root shared by several projects (an explicit `interactiveRoot` binding, or `WICKED_INTERACTIVE_ROOT`
- * applying to all) is listed ONCE, under the first project that resolved to it. A root that does not
+ * A root shared by several projects (the same explicit `interactiveRoot` binding on each) is listed ONCE, under the first project that resolved to it. A root that does not
  * exist yet is an empty project, not a failure; a root that cannot be read, or a partition the
  * containment walk refuses, is reported in `unreachable` with the reason — never silently dropped.
  */
@@ -82,7 +81,6 @@ export interface ListInteractiveDocsDeps {
   docRuns: Pick<DocRunIndex, 'kindsOf' | 'runsOf'>;
   /** crew#896: the sidecar store the per-project list reads grounding from. */
   groundingStore?: Pick<DocGroundingStore, 'get'>;
-  env?: Record<string, string | undefined>;
   /** The daemon state home the DEFAULT root hangs off (crew ≥ 0.7.35; tests point it at a scratch dir). */
   stateHome?: string;
   /** The HOME a leading `~` in an EXPLICIT `interactiveRoot` expands against. */
@@ -153,7 +151,6 @@ function rowsOfRoot(
 }
 
 export async function listInteractiveDocs(deps: ListInteractiveDocsDeps): Promise<InteractiveDocsListing> {
-  const env = deps.env ?? process.env;
   const docs: InteractiveDocIndexRow[] = [];
   const unreachable: InteractiveDocsUnreachable[] = [];
   const seenRoots = new Set<string>();
@@ -163,7 +160,6 @@ export async function listInteractiveDocs(deps: ListInteractiveDocsDeps): Promis
       root = resolveProjectInteractiveRoot(
         projectId === DEFAULT_PROJECT_ID ? undefined : projectId,
         deps.settings.get(projectId),
-        env,
         deps.stateHome,
         deps.home,
       );

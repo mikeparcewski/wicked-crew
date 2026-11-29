@@ -17,10 +17,12 @@ import { execFile } from 'node:child_process';
 import type { McpGhCliState } from './types.js';
 import { originRemoteHost, parseGhActiveLogin, parseGhAuthStatusLogins } from './deliver.js';
 import { childEnvWithBootEstateDb } from './governance-store.js';
+import { deliverAdapterFor, githubEnterpriseCredentials, gitlabCredentials, type GlabSignInProbe } from './deliver-adapters.js';
+import type { ForgeHost } from './providers.js';
 
-/** The forge a delivery goes to. `null` from {@link deliverProviderOf} = neither (a local path,
- *  GitLab, Gitea, …): the push-only path, which needs no provider credential of crew's. */
-export type DeliverProvider = 'github' | 'azure_devops';
+/** The forge a delivery goes to. `null` from {@link deliverProviderOf} = none (a local path, Gitea, an undeclared
+ *  host, …): the push-only path, which needs no provider credential of crew's. */
+export type DeliverProvider = 'github' | 'azure_devops' | 'gitlab';
 
 /** api-types `DeliverCredentials` (crew#720) — the one preflight shape every provider shares. */
 export interface DeliverCredentials {
@@ -28,7 +30,7 @@ export interface DeliverCredentials {
   /** `unknown` = the probe could not answer (gh timed out); never read as `missing`. */
   status: 'configured' | 'missing' | 'unknown';
   /** Where the credential comes from when configured; `null` otherwise. */
-  source: 'gh_token' | 'gh_login' | 'service_principal' | 'pat' | null;
+  source: 'gh_token' | 'gh_login' | 'glab_login' | 'service_principal' | 'pat' | null;
   /** What to set when `missing`, in the order the phase tries them (env var names, commands). */
   missing: string[];
   /** One sentence for the gate card and the run record. */
@@ -202,26 +204,45 @@ export function adoRepoOf(url: string | null | undefined): AdoRepo | null {
   };
 }
 
-/** The provider a delivery to `originUrl` uses, or `null` (push-only / local / unknown). */
-export function deliverProviderOf(originUrl: string | null | undefined): DeliverProvider | null {
-  const host = originRemoteHost((originUrl ?? '').trim());
-  if (host === null) return null;
-  if (host === 'github.com' || host === 'ssh.github.com') return 'github';
-  if (adoRepoOf(originUrl) !== null) return 'azure_devops';
-  return null;
+/** The provider a delivery to `originUrl` uses, or `null` (push-only / local / unknown). (crew#2011) Resolved through
+ *  the code half of the origin (providers.ts): the built-in host table, then the operator's `forgeHosts`. */
+export function deliverProviderOf(originUrl: string | null | undefined, forgeHosts: readonly ForgeHost[] = []): DeliverProvider | null {
+  return deliverAdapterFor(originUrl, forgeHosts)?.adapter.provider ?? null;
 }
 
-/** The credential preflight a deliver card shows for an origin; `null` when no provider applies. */
+/** The credential preflight a deliver card shows for an origin; `null` when no provider applies. `ghLogins` is gh's
+ *  answer for the origin's own host (github.com, or the declared GitHub Enterprise host). */
 export function deliverCredentialsFor(
   originUrl: string | null | undefined,
   env: NodeJS.ProcessEnv,
   ghLogins: readonly string[] | 'absent' | null,
   account: string | null = null,
+  forgeHosts: readonly ForgeHost[] = [],
 ): DeliverCredentials | null {
-  const provider = deliverProviderOf(originUrl);
-  if (provider === 'azure_devops') return adoCredentials(env);
-  if (provider === 'github') return githubCredentials(env, ghLogins, account);
-  return null;
+  const found = deliverAdapterFor(originUrl, forgeHosts);
+  if (found === null) return null;
+  if (found.adapter.provider === 'azure_devops') return adoCredentials(env);
+  // (crew#2011 C2) glab is not asked here (no probe answer to pass): the reading is unknown, never configured.
+  if (found.adapter.provider === 'gitlab') return gitlabCredentials(null, found.half.host);
+  if (found.half.declared) return githubEnterpriseCredentials(env, ghLogins, found.half.host);
+  return githubCredentials(env, ghLogins, account);
+}
+
+/** (crew#2011) `deliver: CREDENTIALS-MISSING github <host>` (a declared GitHub host's refusal) or (C2)
+ *  `CREDENTIALS-MISSING gitlab <host>` → the canonical `missing` reading for THAT host; any other refusal line →
+ *  {@link missingCredentials} for its provider; none → `null`. The LAST such line decides, as in
+ *  {@link credentialsMissingIn}. */
+export function missingCredentialsIn(text: string): DeliverCredentials | null {
+  const provider = credentialsMissingIn(text);
+  if (provider === null) return null;
+  // The host comes from the same line that names the provider (the last such line), never from an earlier one.
+  let host: string | null = null;
+  for (const line of text.split('\n')) {
+    const m = /^deliver: CREDENTIALS-MISSING (github|azure_devops|gitlab)\b(?: ([a-z0-9.-]+)(?=;|\s|$))?/.exec(line.trim());
+    if (m !== null) host = m[1] === 'azure_devops' ? null : (m[2] ?? null);
+  }
+  if (provider === 'gitlab') return gitlabCredentials(/glab is not installed/.test(text) ? 'absent' : false, host ?? 'gitlab.com');
+  return host !== null ? githubEnterpriseCredentials({}, [], host) : missingCredentials(provider);
 }
 
 /** `deliver: CREDENTIALS-MISSING <provider>` in a deliver transcript → that provider, else `null`.
@@ -229,7 +250,7 @@ export function deliverCredentialsFor(
 export function credentialsMissingIn(text: string): DeliverProvider | null {
   let found: DeliverProvider | null = null;
   for (const line of text.split('\n')) {
-    const m = /^deliver: CREDENTIALS-MISSING (github|azure_devops)\b/.exec(line.trim());
+    const m = /^deliver: CREDENTIALS-MISSING (github|azure_devops|gitlab)\b/.exec(line.trim());
     if (m !== null) found = m[1] as DeliverProvider;
   }
   return found;
@@ -243,51 +264,92 @@ export function credentialsMissingIn(text: string): DeliverProvider | null {
 export async function deliverCredentialsProbe(
   originUrl: string | null | undefined,
   env: NodeJS.ProcessEnv,
-  probe: () => Promise<string[] | 'absent' | null> = ghLoginsOrAbsent,
+  /** gh's sign-ins for a host (github.com, or a declared GitHub Enterprise host). */
+  probe: (host?: string) => Promise<readonly string[] | 'absent' | null> = ghLoginsOrAbsent,
   /** (crew#940) The configured push identity (setting / repo pin / `GH_ACCOUNT`), `null` = none. */
   account: string | null = null,
+  /** (crew#2011) The operator-declared forge hosts (`forgeHosts` setting). (crew#2032) `null` = unknown: a host that is
+   *  not built in then has no adapter to ask, and the card and the script say why the delivery refuses. */
+  forgeHosts: readonly ForgeHost[] | null = [],
+  /** (crew#2011 C2) glab's sign-in for a GitLab host. */
+  glabProbe: GlabSignInProbe = glabSignedIn,
 ): Promise<DeliverCredentials | null> {
-  const provider = deliverProviderOf(originUrl);
-  if (provider === null) return null;
-  if (provider === 'azure_devops' || present(env, 'GH_TOKEN')) return deliverCredentialsFor(originUrl, env, null, account);
-  const logins = await probe().catch(() => null);
-  return deliverCredentialsFor(originUrl, env, logins, account);
+  const found = deliverAdapterFor(originUrl, forgeHosts ?? []);
+  if (found === null) return null;
+  return found.adapter.credentials(found.half, env, (host) => probe(host), account, glabProbe);
 }
 
-/** `gh auth status --hostname github.com` → the logins, `'absent'` when gh is not installed (spawn
- *  ENOENT), `null` when it could not answer. Bounded to 4 s; one answer serves 30 s. */
+/** (crew#2011 C2) The environment every glab child of crew's runs in: a forge token in the daemon's environment
+ *  (GITLAB_TOKEN, GITLAB_ACCESS_TOKEN, OAUTH_TOKEN, CI_JOB_TOKEN), which glab would read before its own sign-in, is
+ *  dropped, so glab's sign-in for the host is the one credential, as the deliver script reads it (it unsets them).
+ *  `base` is the crew child env the CALL SITE builds with `childEnvWithBootEstateDb(process.env)`. Returns a copy. */
+export const GLAB_ENV_TOKENS = ['GITLAB_TOKEN', 'GITLAB_ACCESS_TOKEN', 'OAUTH_TOKEN', 'CI_JOB_TOKEN'] as const;
+export function glabChildEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const n of GLAB_ENV_TOKENS) delete env[n];
+  return env;
+}
+
+const glabMemo = new Map<string, { at: number; value: Promise<boolean | 'absent' | null> }>();
+
+/** `glab auth status --hostname <host>` → signed in (`true`), not (`false`), `'absent'` when glab is not installed,
+ *  `null` when it could not answer. Exit status only: nothing glab prints is read. Bounded to 4 s; one answer serves 30
+ *  s, per host. */
+export function glabSignedIn(host: string): Promise<boolean | 'absent' | null> {
+  const now = Date.now();
+  const hit = glabMemo.get(host);
+  if (hit !== undefined && now - hit.at < GH_MEMO_MS) return hit.value;
+  const value = new Promise<boolean | 'absent' | null>((resolve) => {
+    execFile('glab', ['auth', 'status', '--hostname', host], { timeout: 4_000, encoding: 'utf8', env: glabChildEnv(childEnvWithBootEstateDb(process.env)) }, (err) => {
+      const code = (err as { code?: unknown } | null)?.code;
+      if (code === 'ENOENT') return resolve('absent');
+      if (err === null) return resolve(true);
+      resolve(typeof code === 'number' ? false : null);
+    });
+  });
+  glabMemo.set(host, { at: now, value });
+  return value;
+}
+
+/** `gh auth status --hostname <host>` → the logins, `'absent'` when gh is not installed (spawn
+ *  ENOENT), `null` when it could not answer. Bounded to 4 s; one answer serves 30 s, per host. */
 type GhStatus = { logins: string[]; active: string | null } | 'absent' | null;
-let ghMemo: { at: number; value: Promise<GhStatus> } | null = null;
+const ghMemo = new Map<string, { at: number; value: Promise<GhStatus> }>();
 /** How long one gh answer serves the launch composer and the gate card (a sign-in is rare). */
 const GH_MEMO_MS = 30_000;
 
 /** The environment every gh child of crew's credential reads runs in: an exported GH_TOKEN / GITHUB_TOKEN is dropped, so
  *  the listing and the resolver see the same signed-in identities (an env-token account is never offered then refused).
+ *  (crew#2011) So are GH_ENTERPRISE_TOKEN / GITHUB_ENTERPRISE_TOKEN: a declared GitHub Enterprise host is answered from
+ *  gh's own sign-in alone, as the deliver script reads it (it unsets both before anything runs).
  *  `base` is the crew child env the CALL SITE builds with `childEnvWithBootEstateDb(process.env)`, named there so the
  *  static spawn-site guard (tests/governance-child-env.test.ts, crew#495) sees it at every gh call. Returns a copy. */
 export function ghChildEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   delete env['GH_TOKEN'];
   delete env['GITHUB_TOKEN'];
+  delete env['GH_ENTERPRISE_TOKEN'];
+  delete env['GITHUB_ENTERPRISE_TOKEN'];
   return env;
 }
 
-function ghStatusMemo(): Promise<GhStatus> {
+function ghStatusMemo(host = 'github.com'): Promise<GhStatus> {
   const now = Date.now();
-  if (ghMemo !== null && now - ghMemo.at < GH_MEMO_MS) return ghMemo.value;
-  const value = ghStatusUncached();
-  ghMemo = { at: now, value };
+  const hit = ghMemo.get(host);
+  if (hit !== undefined && now - hit.at < GH_MEMO_MS) return hit.value;
+  const value = ghStatusUncached(host);
+  ghMemo.set(host, { at: now, value });
   return value;
 }
 
-export async function ghLoginsOrAbsent(): Promise<string[] | 'absent' | null> {
-  const st = await ghStatusMemo();
+export async function ghLoginsOrAbsent(host = 'github.com'): Promise<string[] | 'absent' | null> {
+  const st = await ghStatusMemo(host);
   return st === null || st === 'absent' ? st : st.logins;
 }
 
-function ghStatusUncached(): Promise<GhStatus> {
+function ghStatusUncached(host: string): Promise<GhStatus> {
   return new Promise((resolve) => {
-    execFile('gh', ['auth', 'status', '--hostname', 'github.com'], { timeout: 4_000, encoding: 'utf8', env: ghChildEnv(childEnvWithBootEstateDb(process.env)) }, (err, stdout, stderr) => {
+    execFile('gh', ['auth', 'status', '--hostname', host], { timeout: 4_000, encoding: 'utf8', env: ghChildEnv(childEnvWithBootEstateDb(process.env)) }, (err, stdout, stderr) => {
       const code = (err as { code?: unknown } | null)?.code;
       if (code === 'ENOENT') return resolve('absent');
       // A non-numeric code (a timeout kill, another spawn failure) is no answer at all.
@@ -309,5 +371,6 @@ export async function ghAccountState(): Promise<McpGhCliState> {
 /** The canonical `missing` reading for a provider — what the run record says after the deliver
  *  phase refused for want of the credential (the phase read the environment it ran in). */
 export function missingCredentials(provider: DeliverProvider): DeliverCredentials {
+  if (provider === 'gitlab') return gitlabCredentials(false, 'gitlab.com');
   return provider === 'azure_devops' ? adoCredentials({}) : githubCredentials({}, []);
 }

@@ -17,8 +17,8 @@
  *    `~/wicked-interactive/docs`: crew ALWAYS passes `--root`, so the bridge's default matters
  *    only to a standalone `serve`. Documents an earlier daemon left under the old HOME default are
  *    NOT moved — the boot names them once (`legacyHomeDocsNotice`) and they stay reachable through
- *    `WICKED_INTERACTIVE_ROOT` or a project's `interactiveRoot`, which may now point anywhere,
- *    inside the state home included;
+ *    a project's `interactiveRoot`, which may point anywhere, inside the state home included
+ *    (crew#2013 retired the env-wide `WICKED_INTERACTIVE_ROOT` binding);
  *  - every other project without an explicit root gets its own partition UNDER that root,
  *    `<default root>/projects/<projectId>`. Nested there on purpose: the legacy bridge's
  *    `listDocs` only lists slug-named children carrying a `versions.json`, so `projects/` is
@@ -42,12 +42,6 @@ export interface InteractiveRootSetting {
   /** Absolute or `~`-relative docs root; null/absent ⇒ the project's default root. */
   interactiveRoot?: string | null | undefined;
 }
-
-/** Env override for the SHARED DEFAULT only (never for an explicit per-project setting).
- *  Exists so a test harness or an e2e run can point "the default root" at a scratch dir. It is
- *  an explicit shared binding: while set, EVERY unbound project — `default` included — resolves
- *  to it, exactly as before partitioning existed. */
-export const ROOT_ENV = 'WICKED_INTERACTIVE_ROOT';
 
 /** The directory under the default root that holds the per-project partitions (crew#472). */
 export const PROJECTS_DIR = 'projects';
@@ -125,17 +119,11 @@ function countDocDirs(dir: string): number {
 /**
  * The ONE boot notice the root move owes an operator (BC-49): documents left under the old
  * `~/wicked-interactive/docs` default (its top level and its `projects/<id>` partitions) while
- * nothing explicit names that directory. Null when there is nothing to say — the variable is set
- * (an explicit shared root says where docs live), the two defaults coincide, or no doc is there.
- * Pure over its inputs so the CLI prints it once and the tests exercise it on a scratch HOME.
+ * nothing explicit names that directory. Null when there is nothing to say — the two defaults
+ * coincide, or no doc is there. Pure over its inputs so the CLI prints it once and the tests
+ * exercise it on a scratch HOME.
  */
-export function legacyHomeDocsNotice(
-  env: Record<string, string | undefined> = process.env,
-  home: string = homedir(),
-  stateHome: string = crewStateHome(),
-): string | null {
-  const shared = env[ROOT_ENV];
-  if (typeof shared === 'string' && shared.trim() !== '') return null;
+export function legacyHomeDocsNotice(home: string = homedir(), stateHome: string = crewStateHome()): string | null {
   const legacy = legacyHomeDocsRoot(home);
   const current = defaultInteractiveRoot(stateHome);
   if (resolve(legacy) === resolve(current)) return null;
@@ -151,7 +139,7 @@ export function legacyHomeDocsNotice(
   return (
     `${count} interactive document${count === 1 ? '' : 's'} found under ${legacy} — the pre-0.7.35 default docs root. ` +
     `The default is now ${current} (one per daemon state home) and existing documents are NOT moved. ` +
-    `To keep serving them, set ${ROOT_ENV}=${legacy} or bind a project's interactiveRoot to that directory.`
+    `To keep serving them, stop the daemon and move them into ${current} (Unfiled), or bind a project's interactiveRoot to that directory.`
   );
 }
 
@@ -319,26 +307,18 @@ function canonicalize(value: string, home: string): string {
 }
 
 /**
- * The EXPLICIT half of the precedence — the project's own `interactiveRoot`, else the
- * `WICKED_INTERACTIVE_ROOT` shared binding — or null when neither is set. A blank/whitespace
- * setting is treated as null, not as "the cwd".
+ * The EXPLICIT half of the precedence — the project's own `interactiveRoot` — or null when it is
+ * not set. A blank/whitespace setting is treated as null, not as "the cwd".
  */
-function explicitInteractiveRoot(
-  setting: InteractiveRootSetting | null | undefined,
-  env: Record<string, string | undefined>,
-  home: string,
-): string | null {
+function explicitInteractiveRoot(setting: InteractiveRootSetting | null | undefined, home: string): string | null {
   const own = setting?.interactiveRoot;
   if (typeof own === 'string' && own.trim() !== '') return canonicalize(own.trim(), home);
-  const shared = env[ROOT_ENV];
-  if (typeof shared === 'string' && shared.trim() !== '') return canonicalize(shared.trim(), home);
   return null;
 }
 
 /**
  * The resolved, canonical docs root for a setting WITHOUT a project identity — and therefore its
- * bridge pool key. Precedence: the own `interactiveRoot` › `WICKED_INTERACTIVE_ROOT` › the
- * shared default. This is the `default` project's resolution; callers that know which project
+ * bridge pool key. Precedence: the own `interactiveRoot` › the shared default. This is the `default` project's resolution; callers that know which project
  * they are resolving for use `resolveProjectInteractiveRoot` so other projects partition.
  *
  * Two injectable homes, deliberately distinct: `stateHome` places the DEFAULT (and the
@@ -346,16 +326,15 @@ function explicitInteractiveRoot(
  */
 export function resolveInteractiveRoot(
   setting: InteractiveRootSetting | null | undefined,
-  env: Record<string, string | undefined> = process.env,
   stateHome: string = crewStateHome(),
   home: string = homedir(),
 ): string {
-  return explicitInteractiveRoot(setting, env, home) ?? defaultInteractiveRoot(stateHome);
+  return explicitInteractiveRoot(setting, home) ?? defaultInteractiveRoot(stateHome);
 }
 
 /**
  * The resolved, canonical docs root for a PROJECT (crew#472). Precedence: the project's own
- * `interactiveRoot` › `WICKED_INTERACTIVE_ROOT` › the project's default — the legacy shared root
+ * `interactiveRoot` › the project's default — the legacy shared root
  * for `default` (and for an unknown project identity, `undefined`: an event that carries no
  * `project_id` belongs to Unfiled), the `projects/<projectId>` partition for everything else.
  *
@@ -370,11 +349,10 @@ export function resolveInteractiveRoot(
 export function resolveProjectInteractiveRoot(
   projectId: string | undefined,
   setting: InteractiveRootSetting | null | undefined,
-  env: Record<string, string | undefined> = process.env,
   stateHome: string = crewStateHome(),
   home: string = homedir(),
 ): string {
-  return resolveProjectRootWith(checkPartitionedInteractiveRoot, projectId, setting, env, stateHome, home);
+  return resolveProjectRootWith(checkPartitionedInteractiveRoot, projectId, setting, stateHome, home);
 }
 
 /**
@@ -388,11 +366,10 @@ export function resolveProjectInteractiveRoot(
 export function ensureProjectInteractiveRoot(
   projectId: string | undefined,
   setting: InteractiveRootSetting | null | undefined,
-  env: Record<string, string | undefined> = process.env,
   stateHome: string = crewStateHome(),
   home: string = homedir(),
 ): string {
-  return resolveProjectRootWith(preparePartitionedInteractiveRoot, projectId, setting, env, stateHome, home);
+  return resolveProjectRootWith(preparePartitionedInteractiveRoot, projectId, setting, stateHome, home);
 }
 
 /** The one precedence rule, parameterized by how a partition is produced (spelled vs. prepared). */
@@ -400,11 +377,10 @@ function resolveProjectRootWith(
   partition: (projectId: string, stateHome: string) => string,
   projectId: string | undefined,
   setting: InteractiveRootSetting | null | undefined,
-  env: Record<string, string | undefined>,
   stateHome: string,
   home: string,
 ): string {
-  const explicit = explicitInteractiveRoot(setting, env, home);
+  const explicit = explicitInteractiveRoot(setting, home);
   if (explicit !== null) return explicit;
   if (projectId === undefined || projectId === DEFAULT_PROJECT_ID) return defaultInteractiveRoot(stateHome);
   return partition(projectId, stateHome);

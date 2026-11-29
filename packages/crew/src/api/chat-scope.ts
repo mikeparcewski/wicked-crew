@@ -244,7 +244,7 @@ export function chatScopeDeps(adapter: CoreAdapter): ChatScopeDeps {
     // A CHAT is asking (F-2R2-008): the degraded sentence says what a chat falls back to — it keeps
     // reading the scoped roots — never "this repo-less run gets no code graph".
     bindProjectGraph: (projectId, repoRef) =>
-      resolveProjectGraphBinding(adapter, projectId, repoRef, process.env, { subject: 'chat' }),
+      resolveProjectGraphBinding(adapter, projectId, repoRef, { subject: 'chat' }),
     entityCount: estateEntityCount,
   };
 }
