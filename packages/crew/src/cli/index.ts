@@ -302,8 +302,8 @@ async function bootstrap(opts: BootstrapOpts, bootStartedAt: number = performanc
   // project graphs, crew#353 for the project settings): a daemon isolated with
   // `--db $SCRATCH/core.db` must not write 40+ MB graphs — or the operator's project settings —
   // into the developer's real ~/.wicked-crew. Without --db the resolved parent IS ~/.wicked-crew,
-  // so the default daemon is byte-identical; the explicit per-store env overrides
-  // (WICKED_CREW_PROJECT_GRAPH_ROOT, WICKED_CREW_PROJECT_SETTINGS) still outrank this.
+  // so the default daemon is byte-identical; the explicit settings-store override
+  // (WICKED_CREW_PROJECT_SETTINGS) still outranks this (crew#2013 retired the graph-root one).
   setCrewStateHome(stateHomeOfDb(opts.dbPath));
   // wicked-core#411 / crew#497 (F-RC1-011): refuse to boot with a `WICKED_*` root variable pointed
   // inside that state home — BEFORE the engine spawns and before any seam seeds anything there

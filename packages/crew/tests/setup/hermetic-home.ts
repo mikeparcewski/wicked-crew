@@ -32,9 +32,6 @@
 //                                 (this one also stops boot from importing the operator's real
 //                                 `worker_config_root` into the armed env)
 //   WICKED_CREW_AUDIT_LOG         api/audit.ts `defaultAuditPath()`
-//   WICKED_CREW_PROJECT_GRAPH_ROOT projects/graph-paths.ts `projectGraphRoot()` (createServer-based
-//                                 tests never call `setProjectGraphStateHome`, so they'd fall
-//                                 through to `~/.wicked-crew/project-graphs`)
 //   WICKED_CREW_KNOWLEDGE_DB      core/adapter.ts `governanceKnowledgeDb()` — the estate knowledge
 //                                 db the evals seams hand the engine. Un-armed, the engine
 //                                 resolves `~/.wicked-estate/knowledge.db` (evals.rs
@@ -54,6 +51,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { RETIRED_ENV } from '../../src/core/retired-env.js';
 import { setCrewStateHome } from '../../src/projects/state-home.js';
 
 // One base dir and one exit listener per PROCESS, however many files the worker runs — the same
@@ -88,7 +86,6 @@ process.env['WICKED_WORKER_HOME'] = join(base, 'worker-home');
 process.env['WICKED_BUS_DATA_DIR'] = join(base, 'wicked-bus');
 process.env['WICKED_CREW_SYSTEM_SETTINGS'] = join(base, 'wicked-core-settings.json');
 process.env['WICKED_CREW_AUDIT_LOG'] = join(base, 'audit.log');
-process.env['WICKED_CREW_PROJECT_GRAPH_ROOT'] = join(base, 'project-graphs');
 process.env['WICKED_CREW_KNOWLEDGE_DB'] = join(base, 'knowledge.db');
 // WT-W1: every repo-bound launch mints an evidence root (`api/recording.ts` walkthroughRootDir) —
 // un-armed, a test launch would create `~/.wicked/walkthroughs/<runId>` in the operator's home.
@@ -102,6 +99,10 @@ process.env['WICKED_CREW_INSPECTIONS_DIR'] = join(base, 'inspections');
 // the actor waits on that download: `/health` (its chat-workflow read) timed out at 30 s in the v0.18.20 Release. The
 // lexical embedder is the engine's offline choice for a fresh store; no test reads semantic recall.
 process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
+// crew#2013 (crew#2017 round 2): a retired variable the operator's shell still exports must not reach a test or
+// a daemon a test spawns (each spreads process.env): its boot would act on the operator's real files. A test that
+// exercises a retired variable passes it explicitly.
+for (const name of RETIRED_ENV) delete process.env[name];
 // The daemon STATE HOME itself (crew#353's seam): every durable store without a per-store override
 // — and the skills root, which has NO override by design (skills keystone, codex round 5: the root
 // is `<state home>/skills`, full stop; `WICKED_CREW_SKILLS_ROOT` is retired) — resolves under

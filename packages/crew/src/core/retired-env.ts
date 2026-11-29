@@ -52,6 +52,21 @@ const moved = (name: string, what: string, file: string): Retired => ({
   },
 });
 
+/**
+ * The project graphs' root (crew#2017): the graphs live under `<state home>/project-graphs` and follow `--db`.
+ * Nothing is copied (round 2): the graphs are a rebuildable index, never something a person wrote, and the variable
+ * was an undocumented hatch. A copy at boot would have to handle linked roots, aliased or nested paths and partial
+ * copies, each able to leave a wrong-kind entry that refuses launches; Build rebuilds a graph in one step.
+ */
+const graphRoot: Retired = {
+  name: 'WICKED_CREW_PROJECT_GRAPH_ROOT',
+  // No claim about the old directory (R-B): the state home can sit inside it, or be it, so neither "not read" nor
+  // "can be deleted" holds for every layout.
+  instead: (_v, home) =>
+    `the project graphs live in ${join(home, 'project-graphs')}, whatever the variable names; Build on a project's ` +
+    `code graph page rebuilds a missing graph there (so does its next automatic refresh)`,
+};
+
 const RETIRED: Retired[] = [
   {
     name: 'WICKED_CODEX_WORKTREE_OK',
@@ -73,6 +88,7 @@ const RETIRED: Retired[] = [
   moved('WICKED_CREW_SCHEDULES', 'schedules', 'daemon-schedules.json'),
   moved('WICKED_CREW_LEARN_SCHEDULES', 'learn schedules', 'learn-schedules.json'),
   moved('WICKED_CREW_SKILL_USAGE', 'skill usage', 'daemon-skill-usage.json'),
+  graphRoot,
 ];
 
 /** The retired names, for tests and the boot scrub. */

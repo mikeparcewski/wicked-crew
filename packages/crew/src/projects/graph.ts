@@ -249,10 +249,10 @@ export interface Manifest {
 /** Open flags that never follow a link at the last step (`O_NOFOLLOW` is 0 where the platform has none). */
 const NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 
-export async function readManifest(projectId: string, env: NodeJS.ProcessEnv): Promise<Manifest | null> {
+export async function readManifest(projectId: string): Promise<Manifest | null> {
   try {
     // A link in place of the manifest is not crew's manifest: it reads as missing (re-index everything).
-    const fh = await open(projectGraphManifest(projectId, env), fsConstants.O_RDONLY | NOFOLLOW);
+    const fh = await open(projectGraphManifest(projectId), fsConstants.O_RDONLY | NOFOLLOW);
     let text: string;
     try {
       text = await fh.readFile('utf8');
@@ -271,8 +271,8 @@ export async function readManifest(projectId: string, env: NodeJS.ProcessEnv): P
   }
 }
 
-export async function writeManifest(projectId: string, manifest: Manifest, env: NodeJS.ProcessEnv): Promise<void> {
-  const path = projectGraphManifest(projectId, env);
+export async function writeManifest(projectId: string, manifest: Manifest): Promise<void> {
+  const path = projectGraphManifest(projectId);
   await mkdir(dirname(path), { recursive: true });
   // crew#1497: a fresh, unguessable temp name created exclusively (`O_EXCL` never follows or reuses whatever is at
   // the name, a link included), then renamed over the manifest (a rename replaces a link; it never writes through one).
@@ -336,9 +336,9 @@ export function graphReadersError(dbPath: string): string | null {
 }
 
 /** Whether `dbPath` is a project graph this daemon owns (`<project-graph root>/<id>/code-graph.db`). */
-function isProjectGraphDb(dbPath: string, env: NodeJS.ProcessEnv): boolean {
+function isProjectGraphDb(dbPath: string): boolean {
   const abs = resolvePath(dbPath);
-  return basename(abs) === PROJECT_GRAPH_DB_NAME && dirname(dirname(abs)) === resolvePath(projectGraphRoot(env));
+  return basename(abs) === PROJECT_GRAPH_DB_NAME && dirname(dirname(abs)) === resolvePath(projectGraphRoot());
 }
 const PROJECT_GRAPH_DB_NAME = 'code-graph.db';
 
@@ -352,7 +352,7 @@ export async function readProjectGraph<T>(dbPath: string, read: () => Promise<T>
   try {
     return await read();
   } finally {
-    if (isProjectGraphDb(dbPath, env) && existsSync(dbPath)) noteReaders(dbPath, await prepareOnce(dbPath, env, run));
+    if (isProjectGraphDb(dbPath) && existsSync(dbPath)) noteReaders(dbPath, await prepareOnce(dbPath, env, run));
   }
 }
 
@@ -363,7 +363,7 @@ export async function readProjectGraph<T>(dbPath: string, read: () => Promise<T>
 export async function prepareProjectGraphForReaders(projectId: string, env: NodeJS.ProcessEnv = process.env, run: typeof execCapped = execCapped): Promise<string | null> {
   const running = inFlight.get(projectId);
   if (running !== undefined) await running.promise.catch(() => undefined);
-  const why = await prepareGraphForReaders(projectGraphDb(projectId, env), env, run);
+  const why = await prepareGraphForReaders(projectGraphDb(projectId), env, run);
   // Said where a person sees a refresh fail (the project's refresh status), not only in the log (coord, crew#1597).
   if (why !== null) {
     const at = Date.now();
@@ -594,7 +594,6 @@ interface StatusInput {
   members: Members;
   manifest: Manifest | null;
   dbExists: boolean;
-  env: NodeJS.ProcessEnv;
 }
 
 function refreshField(projectId: string): { refresh?: ProjectGraphRefreshState } {
@@ -602,8 +601,8 @@ function refreshField(projectId: string): { refresh?: ProjectGraphRefreshState }
   return refresh === undefined ? {} : { refresh };
 }
 
-function buildStatus({ projectId, members, manifest, dbExists, env }: StatusInput): ProjectGraphStatus {
-  const dbPath = projectGraphDb(projectId, env);
+function buildStatus({ projectId, members, manifest, dbExists }: StatusInput): ProjectGraphStatus {
+  const dbPath = projectGraphDb(projectId);
   const indexedBy = new Map((manifest?.repos ?? []).map((r) => [r.label, r]));
 
   const repos: ProjectGraphRepo[] = [
@@ -803,11 +802,7 @@ function assertEngineFresh(repos: MemberRepo[]): void {
 }
 
 /** Read the project graph's standing without touching it. */
-export async function projectGraphStatus(
-  adapter: CoreAdapter,
-  projectId: string,
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<ProjectGraphStatus> {
+export async function projectGraphStatus(adapter: CoreAdapter, projectId: string): Promise<ProjectGraphStatus> {
   const members = await resolveMembers(adapter, projectId);
   try {
     assertEngineFresh(members.repos);
@@ -827,13 +822,13 @@ export async function projectGraphStatus(
       ...refreshField(projectId),
     };
   }
-  const dbPath = projectGraphDb(projectId, env);
+  const dbPath = projectGraphDb(projectId);
   const dbExists = existsSync(dbPath);
   // The manifest is read ONLY when the database exists. A manifest describing rows in a file
   // somebody deleted would make every repo look fresh and every refresh a no-op, leaving the
   // project permanently answering "nothing found" — indistinguishable from a project of empty repos.
-  const manifest = dbExists ? await readManifest(projectId, env) : null;
-  return buildStatus({ projectId, members, manifest, dbExists, env });
+  const manifest = dbExists ? await readManifest(projectId) : null;
+  return buildStatus({ projectId, members, manifest, dbExists });
 }
 
 // ── Refresh ───────────────────────────────────────────────────────────────────
@@ -950,7 +945,7 @@ async function doRefresh(
       lastFailure = { at: Date.now(), repoId: null, label: null, error: `the link step did not publish: ${linkFailed}`, timedOut: false, budgetMs: null };
     }
     // crew#1497 (codex r2 #1): a graph read-only seats cannot read is a failed refresh, said in its status and owed.
-    const readers = graphReadersError(projectGraphDb(projectId, env));
+    const readers = graphReadersError(projectGraphDb(projectId));
     if (failedRow === undefined && linkFailed === undefined && readers !== null) {
       lastFailure = { at: Date.now(), repoId: null, label: null, error: `the graph is not ready for read-only seats: ${readers}`, timedOut: false, budgetMs: null };
     }
@@ -990,7 +985,7 @@ async function refreshOnce(
   const members = await resolveMembers(adapter, projectId);
   assertEngineFresh(members.repos);
 
-  const dbPath = projectGraphDb(projectId, env);
+  const dbPath = projectGraphDb(projectId);
   const indexed: string[] = [];
   const skipped: string[] = [];
   const failed: ProjectGraphRefreshResult['failed'] = [];
@@ -999,7 +994,7 @@ async function refreshOnce(
   // No members and no graph: nothing to build and nothing to prune (crew#1476 prunes an existing one below).
   if (members.repos.length === 0 && !existsSync(dbPath)) {
     return {
-      status: buildStatus({ projectId, members, manifest: null, dbExists: false, env }),
+      status: buildStatus({ projectId, members, manifest: null, dbExists: false }),
       indexed,
       skipped,
       failed,
@@ -1030,7 +1025,7 @@ async function refreshOnce(
 
   await mkdir(dirname(dbPath), { recursive: true });
   let dbExisted = existsSync(dbPath);
-  const prior = dbExisted ? await readManifest(projectId, env) : null;
+  const prior = dbExisted ? await readManifest(projectId) : null;
   const currentLabels = new Set(members.repos.map((m) => m.label));
   const pruned = (prior?.repos ?? []).map((r) => r.label).filter((label) => !currentLabels.has(label));
   if (dbExisted && pruned.length > 0) {
@@ -1045,7 +1040,7 @@ async function refreshOnce(
     dbExisted = false;
     // The old manifest describes the database just deleted. Left in place, the first member to re-index
     // recreates the db and status reads every not-yet-rebuilt member as indexed (`ready` mid-rebuild).
-    await writeManifest(projectId, { version: 1, projectId, repos: [] }, env);
+    await writeManifest(projectId, { version: 1, projectId, repos: [] });
     log?.(`project graph ${projectId}: rebuild to prune removed labels ${pruned.join(', ')}`);
   }
   const priorByLabel = new Map((prior?.repos ?? []).map((r) => [r.label, r]));
@@ -1165,7 +1160,7 @@ async function refreshOnce(
       // database itself is left on disk, because the error names deleting it as the operator's
       // step and destroying data on the way out of an error path is not this function's call.
       if (err instanceof EstateDroppedRepoLabelError) {
-        await writeManifest(projectId, { version: 1, projectId, repos: [] }, env);
+        await writeManifest(projectId, { version: 1, projectId, repos: [] });
         throw err;
       }
       // Only the index itself can run past its budget; the label check's own stats query is not it (codex r2).
@@ -1193,7 +1188,7 @@ async function refreshOnce(
   }
 
   const manifest: Manifest = { version: 1, projectId, repos: rows };
-  await writeManifest(projectId, manifest, env);
+  await writeManifest(projectId, manifest);
   // X1: link LAST, over the current members, once every index of this refresh has finished.
   const link = await linkMembers(
     projectId,
@@ -1208,7 +1203,7 @@ async function refreshOnce(
     if (why !== null) log?.(`project graph ${projectId}: ${dbPath} is not ready for read-only seats (${why}); their estate refuses it, with this cause, until the next refresh`);
   }
   return {
-    status: buildStatus({ projectId, members, manifest, dbExists: existsSync(dbPath), env }),
+    status: buildStatus({ projectId, members, manifest, dbExists: existsSync(dbPath) }),
     indexed,
     skipped,
     failed,
@@ -1318,13 +1313,12 @@ export async function resolveProjectGraphBinding(
   adapter: CoreAdapter,
   projectId: string,
   repoRef: string | undefined,
-  env: NodeJS.ProcessEnv = process.env,
   opts: ResolveBindingOptions = {},
 ): Promise<ProjectGraphBindingDecision> {
   const subject: BindingSubject = opts.subject ?? 'run';
   let status: ProjectGraphStatus;
   try {
-    status = await projectGraphStatus(adapter, projectId, env);
+    status = await projectGraphStatus(adapter, projectId);
   } catch (err) {
     // A CURRENT engine that resolved no repo-graph root at all (wicked-core#406): there is no
     // per-repo graph to degrade to either — the engine will ship the worker no estate tools —
@@ -1434,12 +1428,8 @@ export type Queryable =
   | { ok: true; dbPath: string; status: ProjectGraphStatus; labels: Map<string, string> }
   | { ok: false; status: ProjectGraphStatus };
 
-export async function queryable(
-  adapter: CoreAdapter,
-  projectId: string,
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<Queryable> {
-  const status = await projectGraphStatus(adapter, projectId, env);
+export async function queryable(adapter: CoreAdapter, projectId: string): Promise<Queryable> {
+  const status = await projectGraphStatus(adapter, projectId);
   if (status.state !== 'ready' && status.state !== 'ready-single-repo') return { ok: false, status };
   const labels = new Map(status.repos.filter((r) => r.indexed).map((r) => [r.label, r.repoId]));
   return { ok: true, dbPath: status.dbPath as string, status, labels };
