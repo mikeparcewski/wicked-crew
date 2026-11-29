@@ -702,3 +702,60 @@ describe('crew#1999: the GET names each Jira target\'s and publication\'s site, 
     expect(g.publications[0]!.items.map((i) => i.url)).toEqual(pages('acme-new.atlassian.net', keys));
   });
 });
+
+// Rule E, the proof coord's delta check needs: with no reader, the whole GET answer is byte-equal to main's. The fixture
+// holds main's raw GET bodies for the same scenarios, recorded by running this file with RECORD_MAIN set against
+// origin/main's src/api/product-publish.ts and knowledge/trackers/set.ts (crew-1901 lane, see the fixture's `_note`).
+// The values are synthetic: the fake Jira, the fixture run, and a fixed made-up credential so the publishHash is stable.
+describe('crew#1999 rule E: with no reader, the GET answer is byte-equal to main\'s', () => {
+  const MAIN = join(HERE, 'fixtures', 'pm', 'publish-no-reader-main.json');
+  const recorded: Record<string, string> = {};
+  const record = process.env['RECORD_MAIN'] === '1';
+  afterAll(() => {
+    if (record) writeFileSync(MAIN, `${JSON.stringify({ _note: 'crew#1999 rule E: main\'s raw GET bodies for the no-reader scenarios in tests/product-publish-jira.test.ts, recorded against origin/main\'s product-publish.ts and set.ts; synthetic values; PUBLISH_HASH stands for the run\'s own publishHash', ...recorded }, null, 1)}\n`);
+  });
+  // The publishHash pins the source's execution descriptor, which holds this run's temp path (the fake's log dir), so it
+  // differs between any two runs. The fixture keeps it as PUBLISH_HASH; this run's value (its last approved line's, which
+  // crew answers) goes back in, and the rest of the body must match byte for byte.
+  const HASH = 'PUBLISH_HASH';
+  const same = async (name: string) => {
+    const body = (await getPub()).body;
+    const hash = String(journal().filter((l) => l['kind'] === 'approved').at(-1)!['publishHash']);
+    expect(body.split(`"publishHash":"${hash}"`)).toHaveLength(2);
+    if (record) recorded[name] = body.replace(hash, HASH);
+    else expect(body).toBe((JSON.parse(readFileSync(MAIN, 'utf8')) as Record<string, string>)[name]!.replace(HASH, hash));
+  };
+  const fixed = () => {
+    token = 'pub-fake-rule-e-0001'; // ggignore: a made-up test credential, fixed so the publishHash is the same on main
+  };
+
+  it('a plain unlinked publication', async () => {
+    fixed();
+    await publish();
+    world({ links: [] });
+    await same('unlinked');
+  });
+
+  it('the capped check on #2049: hostless publish, relinked with a host, read back, unlinked', async () => {
+    fixed();
+    world({ hostless: 'acme' });
+    await publish();
+    world({ host: 'acme-new.atlassian.net' });
+    nowMs += READ_BACK_FRESH_MS + 1;
+    await getPub();
+    world({ links: [] });
+    await same('hostless-relinked-unlinked');
+  });
+
+  it('the capped check on #1527: create fails, resolved absent, relinked, confirmed on the new host, unlinked', async () => {
+    fixed();
+    sw('createexit', true);
+    await publish();
+    sw('createexit', false);
+    await post({ resolve: { key: 'e1', issue: null } });
+    world({ host: 'acme-new.atlassian.net' });
+    await publish();
+    world({ links: [] });
+    await same('retry-relinked-unlinked');
+  });
+});
