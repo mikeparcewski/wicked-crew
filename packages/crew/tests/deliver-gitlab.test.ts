@@ -1,8 +1,9 @@
 // crew#2011 C2 (DES-2011 §7.2, ruling 3): the GitLab merge-request adapter, through `glab api` with glab's own sign-in
 // for the origin's host. gitlab.com is built in; a self-managed host is declared (`forgeHosts` kind 'gitlab').
 //
-// The script runs as core runs it (`bash -lc <script>`) in a run worktree. Origin is an ssh remote whose transport is a
-// stub ssh serving a local bare repository; glab is a stub (fixtures/glab-stub) answering in the shapes recorded from
+// The script runs as core runs it (`bash -lc <script>`) in a run worktree. Origin names the project (ssh by default);
+// the script fetches and pushes the project's canonical https URL, which a `git` shim hands to a local bare repository
+// after recording the credential git would present for it; glab is a stub (fixtures/glab-stub) answering in the shapes recorded from
 // GitLab.com, against a state file of merge requests; gh is a stub that only records, so a GitLab delivery that asks gh
 // anything shows up.
 
@@ -100,6 +101,37 @@ function fixture(origin = ORIGIN, mrs: Mr[] = []): Fx {
   writeFileSync(ssh, ['#!/bin/sh', 'for a; do last="$a"; done', 'cmd=${last%% *}', `exec $cmd '${bare}'`].join('\n'));
   chmodSync(ssh, 0o755);
   writeFileSync(join(bin, 'glab'), `#!/bin/sh\nexec '${process.execPath}' '${GLAB_STUB}' "$@"\n`);
+  // The push goes to the project's canonical https URL with glab's sign-in. This \`git\` shim hands a fetch, push or
+  // ls-remote naming an https URL to the bare fixture, first asking git, with the SAME \`-c\` options and environment the
+  // script passed, which password its credential helpers would present for that host and for another host (recorded in
+  // $GL_STUB_RECORD.gitcred as "<subcommand> <host> <password> other=<password> allow=<GIT_ALLOW_PROTOCOL>").
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  writeFileSync(
+    join(bin, 'git'),
+    [
+      '#!/bin/bash',
+      `REAL='${realGit}'`,
+      'args=("$@"); out=(); cfg=(); sub=""; i=0',
+      'while [ $i -lt ${#args[@]} ]; do a="${args[$i]}"',
+      '  if [ -z "$sub" ]; then',
+      '    if [ "$a" = -c ]; then cfg+=(-c "${args[$((i+1))]}"); out+=(-c "${args[$((i+1))]}"); i=$((i+2)); continue; fi',
+      '    case "$a" in -*) ;; *) sub="$a";; esac; out+=("$a")',
+      '  else',
+      '    case "$a" in https://*) case "$sub" in push|fetch|ls-remote)',
+      '      h=${a#https://}; h=${h%%/*}; p=${a#https://*/}',
+      '      P=$(printf "protocol=https\nhost=%s\npath=%s\n\n" "$h" "$p" | GIT_TERMINAL_PROMPT=0 "$REAL" "${cfg[@]}" credential fill 2>/dev/null | sed -n "s/^password=//p" | head -1)',
+      '      O=$(printf "protocol=https\nhost=other.example.test\npath=x.git\n\n" | GIT_TERMINAL_PROMPT=0 "$REAL" "${cfg[@]}" credential fill 2>/dev/null | sed -n "s/^password=//p" | head -1)',
+      '      printf "%s %s %s other=%s allow=%s\n" "$sub" "$h" "${P:-none}" "${O:-none}" "${GIT_ALLOW_PROTOCOL:-}" >> "$GL_STUB_RECORD.gitcred"',
+      '      if [ -n "${GL_HDR_LOG:-}" ]; then "$REAL" "${cfg[@]}" config --get-all http.extraheader >> "$GL_HDR_LOG" 2>/dev/null || true; fi',
+      `      a='${bare}'; unset GIT_ALLOW_PROTOCOL;; esac;; esac`,
+      '    out+=("$a")',
+      '  fi',
+      '  i=$((i+1))',
+      'done',
+      'exec "$REAL" "${out[@]}"',
+    ].join('\n'),
+  );
+  chmodSync(join(bin, 'git'), 0o755);
   chmodSync(join(bin, 'glab'), 0o755);
   // gh only records: a GitLab delivery must never ask it anything.
   writeFileSync(join(bin, 'gh'), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$GH_STUB_RECORD"\necho "gh: not expected here" >&2\nexit 2\n');
@@ -115,6 +147,8 @@ interface Run {
   outcome: string | null;
   glab: string[];
   gh: string[];
+  /** One line per network git call to an https URL: "<subcommand> <host> <password> other=<password> allow=<protocols>". */
+  gitCreds: string[];
 }
 
 async function runDeliver(fx: Fx, script: DeliverScriptOptions, env: Record<string, string> = {}, intent = 'feat: crew#2011 GitLab delivery'): Promise<Run> {
@@ -138,7 +172,7 @@ async function runDeliver(fx: Fx, script: DeliverScriptOptions, env: Record<stri
     );
   });
   const lines = (f: string): string[] => (existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(Boolean) : []);
-  return { status: res.status, output: res.out, outcome: trustedOutcomeIn(res.out, NONCE), glab: lines(glabRec), gh: lines(ghRec) };
+  return { status: res.status, output: res.out, outcome: trustedOutcomeIn(res.out, NONCE), glab: lines(glabRec), gh: lines(ghRec), gitCreds: lines(`${glabRec}.gitcred`) };
 }
 
 /** A daemon that answers the script's `POST /api/v1/deliver/text` with `text` framed, so the run record is the MR text. */
@@ -211,16 +245,11 @@ describe('crew#2011 C2 GitLab: provider table, setting, closing verbs, URLs (pur
     expect(missingCredentialsIn(mixed)).toMatchObject({ provider: 'github', missing: ['gh auth login', 'GH_TOKEN'] });
   });
 
-  it('an https GitLab origin never reaches the GitHub identity cross-check or its GH_TOKEN advice', () => {
-    // The stub transport is ssh: an https origin can only be served by rewriting the URL the drift check reads, so this pins the composed branch.
-    const script = deliverPrScript('feat: x', { runId: RUN_ID, nonce: NONCE, originUrl: `https://gitlab.com/${PROJECT}.git` });
-    expect(script).toContain("GLHOST='gitlab.com'");
-    const cross = script.indexOf('if [ -n "$GLHOST" ]; then echo "deliver: git pushes to $GLPROJ on $GLHOST with its own credential');
-    expect(cross).toBeGreaterThan(-1);
-    expect(script.indexOf('git credential fill')).toBeGreaterThan(cross);
-    // The cross-check's own GH wording stays in its else arm, behind GLHOST; the identity line itself is glab's.
-    expect(script).toContain("the GitHub push identity does not apply to this origin");
-    expect(script).not.toContain('pushing as an unknown login (gh not authenticated');
+  it('only a GitLab script carries the glab credential helper: no other origin\'s script names it', () => {
+    for (const originUrl of ['https://github.com/o/r.git', 'git@github.com:o/r.git', 'https://forge.example.test/o/r.git', 'https://dev.azure.com/org/proj/_git/repo']) {
+      expect(deliverPrScript('feat: x', { runId: RUN_ID, nonce: NONCE, originUrl }), originUrl).not.toMatch(/glab|GLGIT/);
+    }
+    expect(deliverPrScript('feat: x', { runId: RUN_ID, nonce: NONCE, originUrl: ORIGIN })).toContain('-c "credential.https://$GLHOST.helper=!glab auth git-credential"');
   });
 
   it('a merge request URL is a delivered URL', () => {
@@ -282,6 +311,45 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
     expect(r.glab.length).toBeGreaterThan(2);
     for (const c of r.glab) for (const n of TOKENS) expect(c, c).not.toContain(`[${n}]`);
     expect(readFileSync(hookLog, 'utf8').trim()).toBe('pre-push:');
+  });
+
+  it('git fetches and pushes the canonical https URL with glab\'s sign-in only: no inherited helper, GIT_CONFIG_PARAMETERS or header, and no other host gets it', async () => {
+    const fx = fixture();
+    // An ambient helper in the user's git config, and an inherited GIT_CONFIG_PARAMETERS carrying a helper for the host and
+    // an extra header (read after GIT_CONFIG_COUNT, so it would win over the reset unless it is cleared).
+    writeFileSync(join(fx.home, '.gitconfig'), '[credential]\n\thelper = "!f() { echo username=ambient; echo password=ambient; }; f"\n');
+    const inherited = "'credential.https://gitlab.com.helper'='!f() { echo username=inherited; echo password=inherited; }; f' 'http.extraheader'='X-Inherited: 1'";
+    const hdrLog = join(fx.root, 'hdr.log');
+    const r = await runDeliver(fx, {}, { GIT_CONFIG_PARAMETERS: inherited, GL_HDR_LOG: hdrLog });
+    expect(r.outcome, r.output).toBe('pr');
+    expect(r.output).toContain(`deliver: git fetches and pushes https://gitlab.com/${PROJECT} with glab's sign-in (git's configured credential helpers are not used)`);
+    const subs = r.gitCreds.map((l) => l.split(' ')[0]);
+    expect(subs).toContain('push');
+    expect(subs).toContain('fetch');
+    for (const l of r.gitCreds) expect(l).toMatch(/^(push|fetch|ls-remote) gitlab\.com glab-tok-gitlab\.com other=none allow=https$/);
+    expect(r.glab.filter((c) => c.startsWith('auth git-credential'))).not.toEqual([]);
+    expect(readFileSync(hdrLog, 'utf8').split('\n').filter(Boolean)).not.toContain('X-Inherited: 1');
+    expect(remoteHas(fx, `wicked/${RUN_ID}`)).toBe(true);
+  });
+
+  it('an https origin delivers with glab\'s sign-in whatever login git\'s own helper holds for the host: no GitHub identity cross-check', async () => {
+    const fx = fixture(`https://gitlab.com/${PROJECT}.git`);
+    writeFileSync(join(fx.home, '.gitconfig'), '[credential]\n\thelper = "!f() { echo username=someone-else; echo password=ambient; }; f"\n');
+    const r = await runDeliver(fx, {});
+    expect(r.outcome, r.output).toBe('pr');
+    expect(r.output).not.toMatch(/identity mismatch|GH_TOKEN|gh not authenticated/);
+    expect(r.gitCreds).not.toEqual([]);
+    for (const l of r.gitCreds) expect(l).toContain(' glab-tok-gitlab.com ');
+  });
+
+  it('a url.*.insteadOf rewriting the project\'s https URL is refused before anything is staged', async () => {
+    const fx = fixture();
+    git(fx.workdir, 'config', 'url.git@gitlab.com:.insteadOf', 'https://gitlab.com/');
+    const r = await runDeliver(fx, {});
+    expect(r.outcome).not.toBe('pr');
+    expect(r.output).toContain(`deliver: git config rewrites https://gitlab.com/ (a url.*.insteadOf), so the push would not go to https://gitlab.com/${PROJECT}.git with glab's sign-in; nothing was staged`);
+    expect(r.gitCreds).toEqual([]);
+    expect(creates(r)).toEqual([]);
   });
 
   it('create timed out after the push: the same attempt adopts the merge request it made, and a retry adopts it too, never a duplicate', async () => {

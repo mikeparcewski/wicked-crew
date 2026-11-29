@@ -28,6 +28,13 @@ if (args[0] === 'auth' && args[1] === 'status') {
   process.stdout.write(`${h}\n  ✓ Logged in to ${h} as tester (keyring)\n`);
   process.exit(0);
 }
+// `glab auth git-credential get`: git's credential helper protocol. It answers for whatever host git asks about (as a
+// helper scoped too widely would), so a test can see which hosts git asked it for.
+if (args[0] === 'auth' && args[1] === 'git-credential') {
+  const asked = Object.fromEntries(readFileSync(0, 'utf8').split('\n').filter((l) => l.includes('=')).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+  if (args[2] === 'get' && !process.env.GL_STUB_SIGNED_OUT) process.stdout.write(`protocol=https\nhost=${asked.host}\nusername=oauth2\npassword=glab-tok-${asked.host}\n`); // ggignore: a made-up test value, not a credential
+  process.exit(0);
+}
 if (args[0] !== 'api') {
   process.stderr.write(`glab stub: unexpected ${args.join(' ')}\n`);
   process.exit(2);

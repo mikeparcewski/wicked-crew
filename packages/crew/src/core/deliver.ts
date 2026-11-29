@@ -914,6 +914,12 @@ export function gitlabPreflightLines(glHost: string): string[] {
     '[ -x "$GLNODE" ] || { echo "deliver: no node binary to read GitLab\'s answers; nothing was staged, committed or pushed"; exit 1; }',
     `command -v glab >/dev/null 2>&1 || _credmissing "gitlab $GLHOST" "GitLab credentials not configured: glab is not installed, so no merge request can be opened on $GLHOST. Install glab and run glab auth login --hostname $GLHOST on this machine."`,
     `glab auth status --hostname "$GLHOST" >/dev/null 2>&1 || _credmissing "gitlab $GLHOST" "GitLab credentials not configured: glab is not signed in to $GLHOST. Run glab auth login --hostname $GLHOST on this machine."`,
+    // The push goes to the consented project's canonical https URL with glab's sign-in (`_gnet`), never through origin's
+    // configured URLs. A `url.*.insteadOf` that rewrites it would send it elsewhere: refused before staging (the GitHub rule).
+    'GLGIT="https://$GLHOST/$GLPROJ.git"; NETGIT="$GLGIT"',
+    'while IFS= read -r RW; do RWV=${RW#* }; [ -n "$RW" ] && [ -n "$RWV" ] || continue; case "$GLGIT" in "$RWV"*) echo "deliver: git config rewrites $RWV (a url.*.insteadOf), so the push would not go to $GLGIT with glab\'s sign-in; nothing was staged, committed or pushed. Remove the rewrite for this repository, then approve to retry the deliver phase"; exit 1;; esac; done <<GLRW_EOF',
+    "$(git config --get-regexp '^url\\..*\\.(push)?insteadof$' 2>/dev/null || true)",
+    'GLRW_EOF',
   ];
 }
 
@@ -1179,6 +1185,18 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
   const glHost = half !== null && half.adapter === 'gitlab' ? half.host : '';
   if (glHost !== '' && !/^[a-z0-9.-]+$/.test(glHost)) throw new Error(`gitlab: not a host name: ${JSON.stringify(glHost)}`);
   const glProj = glHost === '' ? '' : (gitlabProjectOn(opts.originUrl, glHost) ?? '');
+  // (crew#2011 C2, coord ruling) A GitLab delivery fetches from and pushes to the consented project's canonical https URL
+  // (GLGIT) with glab's sign-in as git's ONLY credential, the github.com arm's shape: every inherited helper reset first
+  // (an inherited GIT_CONFIG_PARAMETERS too), the helper scoped to that host, the extra headers reset, https only, no
+  // redirects, no prompt. Only a GitLab script carries these arms; every other script is byte-for-byte as before.
+  const glGnetArm =
+    glHost === ''
+      ? ''
+      : ' elif [ -n "$GLGIT" ]; then GIT_CONFIG_PARAMETERS= GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$GLGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2=http.followRedirects GIT_CONFIG_VALUE_2=false GIT_CONFIG_KEY_3="http.$GLGIT.followRedirects" GIT_CONFIG_VALUE_3=false GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c "credential.https://$GLHOST.helper=!glab auth git-credential" "$@";';
+  const glFetchArm =
+    glHost === ''
+      ? ''
+      : ` elif [ -n "$GLGIT" ]; then _gnet fetch -q "$GLGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: GitLab refused the fetch of https://$GLHOST/$GLPROJ with glab's sign-in (above) — check that the sign-in can read the project; nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; };`;
   // The revised merge request must be THIS project's, on THIS host; a merge request URL never revises anything else.
   if (revises !== null && (glHost !== '' || /\/-\/merge_requests\//.test(revises.url))) {
     if (glHost === '' || revises.url.toLowerCase() !== `https://${glHost}/${glProj}/-/merge_requests/${revises.number}`.toLowerCase()) {
@@ -1270,6 +1288,7 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
       : [
           `GLHOST='${glHost}'`,
           `GLPROJ='${glProj}'`,
+          "GLGIT=''",
           `GLAPI='projects/${encodeURIComponent(glProj)}'`,
           `GLNODE=$(command -v node || true); [ -n "$GLNODE" ] || GLNODE=${shellSingleQuote(process.execPath)}`,
           `GLJS=${shellSingleQuote(GITLAB_JSON_JS)}`,
@@ -1296,7 +1315,7 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // after an empty entry resets any ambient extra header; redirects are refused, hooks and
     // credential helpers are off. The header lives in an UNEXPORTED shell variable: no file, no
     // argv, no log, and no other child of this script inherits it.
-    `_gnet() { if [ -n "$ADOHDR" ]; then GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_2="Authorization: $ADOHDR" GIT_CONFIG_KEY_3=http.followRedirects GIT_CONFIG_VALUE_3=false GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL="$ADOPROTO" git -c core.hooksPath=/dev/null -c credential.helper= "$@"; elif [ -n "$GHGIT" ]; then GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$GHGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2=http.followRedirects GIT_CONFIG_VALUE_2=false GIT_CONFIG_KEY_3="http.$GHGIT.followRedirects" GIT_CONFIG_VALUE_3=false GIT_ALLOW_PROTOCOL=https GH_TOKEN="$GHT" GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.https://github.com.helper=!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f' "$@"; else git "$@"; fi; }`,
+    `_gnet() { if [ -n "$ADOHDR" ]; then GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_2="Authorization: $ADOHDR" GIT_CONFIG_KEY_3=http.followRedirects GIT_CONFIG_VALUE_3=false GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL="$ADOPROTO" git -c core.hooksPath=/dev/null -c credential.helper= "$@"; elif [ -n "$GHGIT" ]; then GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$GHGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2=http.followRedirects GIT_CONFIG_VALUE_2=false GIT_CONFIG_KEY_3="http.$GHGIT.followRedirects" GIT_CONFIG_VALUE_3=false GIT_ALLOW_PROTOCOL=https GH_TOKEN="$GHT" GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.https://github.com.helper=!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f' "$@";${glGnetArm} else git "$@"; fi; }`,
     'if [ -n "$ADOGIT" ]; then',
     '  echo "deliver: Azure DevOps origin — $ADOWEB (the push and the pull request use the daemon\'s Azure DevOps credential; gh is not used)"',
     `  if ! { [ -n "\${${ADO_PAT_ENV}:-}" ] || { ${ADO_SP_ENV.map((n) => `[ -n "\${${n}:-}" ]`).join(' && ')}; }; }; then _credmissing azure_devops "Azure DevOps credentials not configured: set ${ADO_SP_ENV.join(', ')} (a service principal) or ${ADO_PAT_ENV} in the daemon's environment and restart it."; fi`,
@@ -1350,7 +1369,9 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // (crew#2011) Not on a declared host: its own drift check pins origin to that host (a `corp-github.com` host would
     // match this loose glob and refuse a delivery the identity never applied to).
     ...(fHost === '' ? ['  case "$(git remote get-url --push --all origin 2>/dev/null | tr \'A-Z\' \'a-z\' || true)" in *github.com[:/]*) echo "deliver: origin is a github.com remote, but this delivery was composed without reading it, so the push identity $GH_ACCOUNT cannot be pinned; nothing was staged, committed or pushed. Approve to retry once the origin can be read, or reject and relaunch"; exit 1;; esac'] : []),
-    '  echo "deliver: the push identity $GH_ACCOUNT applies to github.com origins only; this origin is not one, so gh and git use their own credentials"',
+    glHost === ''
+      ? '  echo "deliver: the push identity $GH_ACCOUNT applies to github.com origins only; this origin is not one, so gh and git use their own credentials"'
+      : '  echo "deliver: the push identity $GH_ACCOUNT applies to github.com origins only; this origin is on $GLHOST, so glab\'s sign-in for it is used"',
     'fi',
     ...declaredGithubPreflightLines(fHost),
     ...gitlabPreflightLines(glHost),
@@ -1380,9 +1401,9 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // A pinned github.com delivery fetches from and pushes to GHGIT with the pinned token as git's
     // only credential, so git's configured helpers cannot hand it another account: the cross-check
     // below applies to every OTHER delivery, where git still picks its own credential.
-    // (crew#2011 C2) gh's login says nothing about a GitLab push: git pushes with its own credential for that host.
+    // (crew#2011 C2) A GitLab delivery fetches from and pushes to GLGIT with glab's sign-in as git's only credential.
     glHost !== ''
-      ? 'if [ -n "$GLHOST" ]; then echo "deliver: git pushes to $GLPROJ on $GLHOST with its own credential for that host (the GitHub identity cross-check does not apply)"'
+      ? 'if [ -n "$GLGIT" ]; then echo "deliver: git fetches and pushes https://$GLHOST/$GLPROJ with glab\'s sign-in (git\'s configured credential helpers are not used)"'
       : 'if [ -n "$GHGIT" ]; then echo "deliver: git fetches and pushes https://github.com/$GHREPO with the same token (git\'s configured credential helpers are not used)"',
     'else',
     // (crew#549 / F-RC1-010) THE CREDENTIAL CROSS-CHECK. `gh api user` says who gh is; it says
@@ -1488,7 +1509,7 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // default is trunk/develop/anything, not just main/master (Copilot on #303).
     // (crew#720) Azure DevOps: fetched from the validated canonical URL with the scoped header, into
     // origin's own tracking refs — never through origin's configured URLs (an ssh origin included).
-    `if [ -n "$ADOGIT" ]; then _gnet fetch -q "$ADOGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: Azure DevOps refused the fetch of $ADOWEB (above) — check that the credential can read the repository; nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; }; elif [ -n "$GHGIT" ]; then _gnet fetch -q "$GHGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: GitHub refused the fetch of https://github.com/$GHREPO as $L (above) — check that the credential can read the repository; nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; }; else git fetch origin; fi`,
+    `if [ -n "$ADOGIT" ]; then _gnet fetch -q "$ADOGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: Azure DevOps refused the fetch of $ADOWEB (above) — check that the credential can read the repository; nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; }; elif [ -n "$GHGIT" ]; then _gnet fetch -q "$GHGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: GitHub refused the fetch of https://github.com/$GHREPO as $L (above) — check that the credential can read the repository; nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; };${glFetchArm} else git fetch origin; fi`,
     // …the way the ENGINE derives it (wicked-core `deliver_lift.rs`, review F-527-003): origin/HEAD
     // when it resolves to a commit — a DANGLING origin/HEAD (the remote's default branch renamed or
     // deleted since the clone) is tolerated — else origin/main, else origin/master, else origin/main
@@ -2528,7 +2549,8 @@ export function deliverGateInstructions(opts: DeliverScriptOptions): string {
         : cred === null
           ? `Credential: glab's sign-in for ${gl.host} (glab auth login --hostname ${gl.host}); a GITLAB_TOKEN in the daemon environment is not used, and the phase refuses before staging anything without the sign-in. `
           : '';
-    return `${glTarget} ${credSentence}${how}git pushes with its own credential for ${gl.host}. It refuses if origin no longer points at that project.${commits}${noreply}`.replace(/\s+$/, '');
+    const push = project !== null ? `git fetches and pushes https://${gl.host}/${project} with glab's sign-in, not git's own credential helpers.` : `git pushes with glab's sign-in for ${gl.host}.`;
+    return `${glTarget} ${credSentence}${how}${push} It refuses if origin no longer points at that project.${commits}${noreply}`.replace(/\s+$/, '');
   }
   // Pinned, git pushes with the same token; otherwise the phase asks git which credential IT would
   // use for the remote's host and refuses when the two logins disagree (F-RC1-010).
