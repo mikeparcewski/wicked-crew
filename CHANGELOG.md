@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Fixed
+
+- **PM (GitLab)**: a GitLab work item whose labels came back empty now says they may be hidden (crew#2052). GitLab's MCP server can answer a work item's labels as an empty list while the item has labels, with no refusal and no documented permission that shows them, and `search_labels` answers an empty list too. crew can't tell that answer from an item with no labels. So `get_work_item` still gives `labels: []` and now adds a `labelsNote`: crew cannot tell no labels from hidden ones, so see the item in GitLab. A label GitLab does return still reads by title, with no note, and an item with no labels reads `[]` as before. `list_work_items` rows carry no labels or assignees at all, and both now read `null` (not read) instead of an empty list. Known limit: hidden labels still read `[]` (with the note). The label node shape is tested only on a node added by hand, since no capture has returned one.
+
 ## [0.23.0] — 2026-11-29
 
 Minor release on the train-21 cut 9f7460f0, carrying 20 PRs since 0.22.0: #2015, #2029, #2027, #2048, #2037, #2034, #2025, #2043, #2040, #2035, #2017, #2038, #2046, #2042, #2031, #2054, #2049, #2053, #2055 and #2056. The minor bump is for GitLab merge requests (#2042), the deliver adapter seam with declared forge hosts (#2027), GitLab issues as a PM profile (#2053) and the retired variables (#2015, #2017). Entries were written from each PR's changelog entry (from the PR description where it had none).
