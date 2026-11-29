@@ -18101,8 +18101,9 @@ export interface PublicationState {
    */
   system?: Exclude<PmSystem, 'github'>;
   /**
-   * (api-types next, wicked-crew#1999) The `site` of the card a person confirmed (Jira's: the site's host, or its cloudId
-   * when it was linked without one); a client binds each issue page to it. Absent for GitHub.
+   * (api-types next, wicked-crew#1999) The site a client binds each issue page to (Jira's: the site's host, or its cloudId
+   * when it is linked without one): the site a card built now names, or the confirmed card's when crew can no longer
+   * read through the publication's tracker. Absent for GitHub.
    */
   site?: string;
   repo: string;

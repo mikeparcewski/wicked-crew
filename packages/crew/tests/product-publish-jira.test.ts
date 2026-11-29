@@ -611,14 +611,15 @@ describe('crew#1999: the GET names each Jira target\'s and publication\'s site, 
     expect(journal().find((l) => l['kind'] === 'approved')!['card']).toMatchObject({ site: 'acme.atlassian.net' });
   });
 
-  it('linked again without a host: the publication names the cloud id, and no page', async () => {
+  it('linked again without a host: the publication names the cloud id, as a card built now does', async () => {
     await publish();
     world({ hostless: 'acme' });
     nowMs += READ_BACK_FRESH_MS + 1;
     const g = (await getPub()).json() as { targets: Sited[]; publications: Paged[] };
     expect(g.targets.map((t) => t.site)).toEqual(['c1']);
     expect(g.publications.map((p) => p.site)).toEqual(['c1']);
-    expect(g.publications[0]!.items.map((i) => i.url)).toEqual([null, null, null, null]);
+    // The pages crew recorded at create time stay in the answer; a client binds them to the site and links none here.
+    expect((await card()).card['site']).toBe('c1');
   });
 
   it('a publication crew can no longer read through its tracker names the site its card was confirmed on', async () => {

@@ -725,8 +725,10 @@ export function registerProductPublishRoutes(app: FastifyInstance, deps: Product
       }
       items.push({ key: it.key, kind: it.kind, title: it.title, state, number: s?.number ?? null, url, readBack, ...(s?.why != null ? { why: s.why } : {}), ...(s?.ref !== undefined ? { ref: s.ref } : {}) });
     }
-    // (crew#1999) The site of the first card, the one a person confirmed: a client binds the issue pages to it.
-    return { ...(card.system !== undefined ? { system: card.system } : {}), ...(card.site !== undefined ? { site: card.site } : {}), repo: card.repo, source: approved.card.source, publishHash: approved.publishHash, items, published: items.every((i) => i.state === 'created' && i.readBack === 'ok') };
+    // (crew#1999) The site a client binds the issue pages to: the one they are read back on now, the site a card built now
+    // names (its tracker as linked today), or, when crew can no longer read through that tracker, the first card's.
+    const site = reader !== null ? x.p.publish.card(reader.t).site : card.site;
+    return { ...(card.system !== undefined ? { system: card.system } : {}), ...(site !== undefined ? { site } : {}), repo: card.repo, source: approved.card.source, publishHash: approved.publishHash, items, published: items.every((i) => i.state === 'created' && i.readBack === 'ok') };
   }
 
   /** `w`: the argument names the saved create takes, when its profile reads them from the saved schema (Jira's). */
