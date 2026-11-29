@@ -211,6 +211,18 @@ describe('crew#2011 C2 GitLab: provider table, setting, closing verbs, URLs (pur
     expect(missingCredentialsIn(mixed)).toMatchObject({ provider: 'github', missing: ['gh auth login', 'GH_TOKEN'] });
   });
 
+  it('an https GitLab origin never reaches the GitHub identity cross-check or its GH_TOKEN advice', () => {
+    // The stub transport is ssh: an https origin can only be served by rewriting the URL the drift check reads, so this pins the composed branch.
+    const script = deliverPrScript('feat: x', { runId: RUN_ID, nonce: NONCE, originUrl: `https://gitlab.com/${PROJECT}.git` });
+    expect(script).toContain("GLHOST='gitlab.com'");
+    const cross = script.indexOf('if [ -n "$GLHOST" ]; then echo "deliver: git pushes to $GLPROJ on $GLHOST with its own credential');
+    expect(cross).toBeGreaterThan(-1);
+    expect(script.indexOf('git credential fill')).toBeGreaterThan(cross);
+    // The cross-check's own GH wording stays in its else arm, behind GLHOST; the identity line itself is glab's.
+    expect(script).toContain("the GitHub push identity does not apply to this origin");
+    expect(script).not.toContain('pushing as an unknown login (gh not authenticated');
+  });
+
   it('a merge request URL is a delivered URL', () => {
     expect(prUrlFrom(`deliver: opened\n${MR_URL(7)}\n`)).toBe(MR_URL(7));
   });
