@@ -197,8 +197,10 @@ beforeAll(async () => {
   app = Fastify({ logger: false });
   const adapter = stubAdapter(new Set(['p-a']));
   const settings = new ProjectSettingsStore(join(dir, 'project-settings.json'));
-  const env = { WICKED_INTERACTIVE_ROOT: sharedRoot };
-  registerInteractiveProxy(app, adapter, { settings, pool, env });
+  // p-a is bound to the docs root under test; the default root stays inside the temp dir.
+  settings.set('p-a', { interactiveRoot: sharedRoot });
+  const stateHome = join(dir, 'state');
+  registerInteractiveProxy(app, adapter, { settings, pool, stateHome });
   registerInteractiveDocDelete(app, adapter, {
     admitDocument: (_ref, fn) => fn(),
     settings,
@@ -206,7 +208,7 @@ beforeAll(async () => {
     audit,
     actorOf,
     dropDocLedgerRows: realSweep,
-    env,
+    stateHome,
   });
   await app.listen({ port: 0, host: '127.0.0.1' });
   const addr = app.server.address();
@@ -377,7 +379,7 @@ describe('partial failure is LOUD', () => {
         removed_keys: ['doc-live-2'],
         errors: [{ ledger: 'edit', error: 'EACCES: permission denied' }],
       }),
-      env: { WICKED_INTERACTIVE_ROOT: join(dir, 'shared-docs') },
+      stateHome: join(dir, 'state'),
     });
     const res = await failingApp.inject({
       method: 'DELETE',

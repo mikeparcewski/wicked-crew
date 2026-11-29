@@ -32,7 +32,7 @@ import { bindingInForce } from './bindings.js';
 import type { TrackerAddresses } from './addresses.js';
 import { type PmGate, projectOptsVia } from './gate-pm.js';
 import { candidatesFor, githubRef, jiraRefs, type PmRef } from './issues.js';
-import { jiraCategory, readPayload } from './bindings.js';
+import { profileFor, readPayload, toolArgs } from './bindings.js';
 import { linkedSetOf, type PmEntry, pmEntriesOf, type TrackerSetEntry, trackerSetOf, unitRepos } from './set.js';
 
 const V = API_PREFIX;
@@ -99,11 +99,6 @@ async function admit(
   return { ok: true, entries, set, t, e, ref, scope };
 }
 
-/** The vendor-side issue key a card names (`PROJA-1`, `owner/repo#42`). */
-function issueKey(ref: PmRef, t: TrackerSetEntry): string {
-  return ref.system === 'jira' ? `${ref.key}-${ref.number}` : `${t.key}#${ref.number}`;
-}
-
 /** Whether a stored tool can be called by the person now (saved, its schema the one last seen). */
 function registered(e: PmEntry, tool: string): boolean {
   const t = e.record.tools.find((x) => x.name === tool && x.present);
@@ -119,37 +114,40 @@ async function plan(deps: TrackerActionDeps, runId: string, body: z.infer<typeof
   if (!a.ok) return a;
   const pm = deps.pm!;
   const { e, t, ref } = a;
-  const key = issueKey(ref, t);
+  const profile = profileFor(e.system)!;
+  const key = profile.issue.key(ref.number, t);
   const linked = linkedSetOf(a.set, e.id);
   // The issue's title and state, through the bound read and its projector (the same reading an agent gets).
-  const readTool = e.system === 'jira' ? 'getJiraIssue' : 'issue_read';
+  const readTool = profile.tools.read.tool;
   const stored = e.record.tools.find((x) => x.name === readTool && x.present);
   const binding = stored === undefined ? null : bindingInForce(e.system, stored);
   let title: string | null = null;
   let state: string | null = null;
   let category: 'todo' | 'doing' | 'done' | null = null;
-  if (binding !== null) {
-    const [owner, repo] = t.key.split('/');
-    const prepared = binding.bindArgs(ref.system === 'jira' ? { cloudId: t.tenant, issueIdOrKey: key } : { method: 'get', owner, repo, issue_number: ref.number }, linked);
+  const readArgs = toolArgs(profile.tools.read, profile.issue.readArgs(ref.number, t));
+  if (binding !== null && readArgs.ok) {
+    const prepared = binding.bindArgs(readArgs.args, linked);
     if (prepared.ok) {
       const r = await pm.vendorRead(e, readTool, prepared.args, 'person');
       const p = r.ok ? binding.project(r.result, prepared, await projectOptsVia(pm, e, r.credential)) : null;
       const v = p !== null && p.ok && p.items.length === 1 ? p.items[0]!.value : null;
       if (v !== null) {
-        title = String((e.system === 'jira' ? v['summary'] : v['title']) ?? '') || null;
-        state = typeof (e.system === 'jira' ? v['status'] : v['state']) === 'string' ? String(e.system === 'jira' ? v['status'] : v['state']) : null;
-        category = e.system === 'jira' ? ((v['statusCategory'] as 'todo' | 'doing' | 'done' | null) ?? null) : state === 'closed' ? 'done' : state === 'open' ? 'todo' : null;
+        const shown = profile.issue.view(v);
+        title = String(shown.title ?? '') || null;
+        state = shown.state;
+        category = shown.category;
       }
     }
   }
   // Who the tracker will say did it.
-  const who = await pm.vendorRead(e, e.system === 'jira' ? 'atlassianUserInfo' : 'get_me', {}, 'person');
-  const me = who.ok ? payload(who.result) : null;
+  const whoArgs = toolArgs(profile.tools.account, {});
+  const who = whoArgs.ok ? await pm.vendorRead(e, profile.tools.account.tool, whoArgs.args, 'person') : null;
+  const me = who !== null && who.ok ? payload(who.result) : null;
   // GitHub `get_me`: {login}; Atlassian v2 `atlassianUserInfo`: {accountId} (the older shape: {account_id, name}).
   const identity = isObj(me) ? String(me['login'] ?? me['name'] ?? me['displayName'] ?? me['nickname'] ?? me['account_id'] ?? me['accountId'] ?? '') || null : null;
   const principal = isObj(me) ? String(me['account_id'] ?? me['accountId'] ?? me['id'] ?? me['login'] ?? '') || null : null;
   // The credential the posting account was read with: the write is sent only with the same one.
-  const credential = who.ok ? who.credential : null;
+  const credential = who !== null && who.ok ? who.credential : null;
   // A card is offered only when crew could read what it acts on and as whom: nothing is approved blind.
   if (title === null || identity === null || principal === null) {
     return { ok: false, status: 503, code: 'source_unavailable', error: `${e.name} could not be read now (the issue, or the account it posts as), so no card is offered` };
@@ -157,27 +155,18 @@ async function plan(deps: TrackerActionDeps, runId: string, body: z.infer<typeof
   let transition: TrackerActionCard['transition'];
   let transitionId: string | null = null;
   if (body.transition !== undefined) {
-    if (e.system === 'github') {
-      const to = body.transition.toLowerCase();
-      if (to !== 'closed' && to !== 'open') return { ok: false, status: 409, code: 'transition_unavailable', error: 'a GitHub issue moves to closed or open' };
-      transition = { from: state, to, mapped: { from: category, to: to === 'closed' ? 'done' : 'todo' } };
-      transitionId = to;
-    } else {
-      const r = await pm.personOp(e, 'listJiraIssueTransitions', t.tenant, { issueIdOrKey: key });
-      const p = r.ok ? payload(r.result) : null;
-      const list = isObj(p) && Array.isArray(p['transitions']) ? (p['transitions'] as unknown[]).filter(isObj) : null;
-      if (list === null) return { ok: false, status: 503, code: 'source_unavailable', error: `${e.name} could not list ${key}'s transitions now` };
-      const want = body.transition.toLowerCase();
-      const hit = list.find((x) => (isObj(x['to']) && String(x['to']['name'] ?? '').toLowerCase() === want) || String(x['name'] ?? '').toLowerCase() === want);
-      if (hit === undefined) {
-        const names = list.map((x) => (isObj(x['to']) ? String(x['to']['name'] ?? '') : String(x['name'] ?? ''))).filter((n) => n !== '');
-        return { ok: false, status: 409, code: 'transition_unavailable', error: `${key} cannot move to ${body.transition} now; it can move to ${names.join(', ') || 'nothing'}` };
-      }
-      const to = isObj(hit['to']) ? hit['to'] : {};
-      transition = { from: state, to: String(to['name'] ?? hit['name'] ?? body.transition), mapped: { from: category, to: jiraCategory(to['statusCategory']) } };
-      transitionId = String(hit['id'] ?? '');
-      if (transitionId === '') return { ok: false, status: 503, code: 'source_unavailable', error: `${e.name} answered a transition with no id` };
+    // The transitions the tracker allows now, when its profile lists them (Jira); else the profile's own (GitHub).
+    let listed: unknown;
+    const list = profile.tools.transitions;
+    if (list !== undefined && profile.actions.transitionsArgs !== undefined) {
+      const built = toolArgs(list, profile.actions.transitionsArgs(ref.number, t));
+      const r = !built.ok ? null : list.via === 'op' ? await pm.personOp(e, list.tool, t.tenant, built.args) : await pm.vendorRead(e, list.tool, built.args, 'person');
+      listed = r !== null && r.ok ? payload(r.result) : null;
     }
+    const pick = profile.actions.pickTransition(body.transition, listed, { issue: key, source: e.name });
+    if (!pick.ok) return { ok: false, status: pick.status, code: pick.code, error: pick.error };
+    transition = { from: state, to: pick.to, mapped: { from: category, to: pick.category } };
+    transitionId = pick.id;
   }
   const via = t.via.find((v) => v.kind === 'project') ?? t.via[0]!;
   const card: TrackerActionCard = {
@@ -211,15 +200,21 @@ async function act(deps: TrackerActionDeps, runId: string, issue: string, p: Pla
     if (pmDescriptorHash(configOf(again.e.record)) !== pmDescriptorHash(configOf(e.record)) || !registered(again.e, tool)) return null;
     return again.e;
   };
-  const key = issueKey(ref, t);
-  const [owner, repo] = t.key.split('/');
+  const profile = profileFor(e.system)!;
   const results: Array<{ part: 'comment' | 'transition'; ok: boolean; error?: string }> = [];
-  const send = async (part: 'comment' | 'transition', tool: string, args: Record<string, unknown>): Promise<void> => {
+  const send = async (part: 'comment' | 'transition', built: Record<string, unknown>): Promise<void> => {
+    const use = profile.tools[part];
+    const tool = use.tool;
     if (!registered(e, tool)) {
       results.push({ part, ok: false, error: `${e.name} has no saved, switched-on ${tool} tool: a person grants it on the source's sheet` });
       return;
     }
-    const r = await pm.vendorRead(e, tool, args, 'person', admittedFor(tool), p.credential ?? undefined);
+    const args = toolArgs(use, built);
+    if (!args.ok) {
+      results.push({ part, ok: false, error: args.reason });
+      return;
+    }
+    const r = await pm.vendorRead(e, tool, args.args, 'person', admittedFor(tool), p.credential ?? undefined);
     // Done only on an answer crew can read as one: an error answered as data (the Atlassian server's `{error: true,
     // statusCode}`, often without `isError`) is a refusal, and an answer crew cannot read leaves the outcome unknown;
     // either way, nothing after it is sent.
@@ -230,10 +225,10 @@ async function act(deps: TrackerActionDeps, runId: string, issue: string, p: Pla
     else results.push({ part, ok: false, error: `the tracker's answer to the ${part} could not be read, so crew cannot say whether it landed: check the issue` });
   };
   if (p.card.comment !== undefined) {
-    await send('comment', e.system === 'jira' ? 'addOrEditJiraIssueComment' : 'add_issue_comment', e.system === 'jira' ? { cloudId: t.tenant, issueIdOrKey: key, commentBody: p.card.comment } : { owner, repo, issue_number: ref.number, body: p.card.comment });
+    await send('comment', profile.actions.commentArgs(ref.number, t, p.card.comment));
   }
   if (p.card.transition !== undefined && results.every((x) => x.ok)) {
-    await send('transition', e.system === 'jira' ? 'transitionJiraIssue' : 'issue_write', e.system === 'jira' ? { cloudId: t.tenant, issueIdOrKey: key, transition: { id: p.transitionId } } : { method: 'update', owner, repo, issue_number: ref.number, state: p.transitionId });
+    await send('transition', profile.actions.transitionArgs(ref.number, t, p.transitionId ?? ''));
   }
   return { done: true, card: p.card, at: new Date((deps.now ?? Date.now)()).toISOString(), results };
 }

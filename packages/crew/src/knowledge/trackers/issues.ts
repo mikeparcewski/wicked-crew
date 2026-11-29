@@ -17,7 +17,7 @@
 import type { LinkedIssue, PmSystem } from '../../core/types.js';
 import { agentMay } from '../gate/access.js';
 import { configOf, pmDescriptorHash } from '../../mcp/registry.js';
-import { bindingInForce, GITHUB_TENANT, type PmItem } from './bindings.js';
+import { bindingInForce, GITHUB_TENANT, type PmItem, profileFor, toolArgs } from './bindings.js';
 import { liveTool, type PmGate, projectOptsVia } from './gate-pm.js';
 import { effectiveDisclosure } from '../registry/entry.js';
 import { linkedSetOf, type PmEntry, type TrackerScope, type TrackerSetEntry, trackerSetOf, unitRepos } from './set.js';
@@ -91,9 +91,10 @@ export function candidatesFor(r: PmRef, set: readonly TrackerSetEntry[], repoRef
 /** One issue rendered for the block (vendor text; the caller makes the whole block inert). */
 function render(ref: string, system: PmSystem, item: PmItem): { title: string; text: string } {
   const v = item.value;
-  const title = String((system === 'jira' ? v['summary'] : v['title']) ?? '').replace(/\s+/g, ' ').trim();
-  const state = system === 'jira' ? (typeof v['status'] === 'string' ? v['status'] : null) : typeof v['state'] === 'string' ? v['state'] : null;
-  const body = String((system === 'jira' ? v['description'] : v['body']) ?? '').trim();
+  const shown = profileFor(system)!.issue.view(v);
+  const title = String(shown.title ?? '').replace(/\s+/g, ' ').trim();
+  const state = shown.state;
+  const body = String(shown.body ?? '').trim();
   const lines = [`### ${ref}: ${title}${state !== null ? ` (${state})` : ''}`, '', body === '' ? '_(no description)_' : body];
   const comments = Array.isArray(v['comments']) ? (v['comments'] as Array<Record<string, unknown>>) : [];
   if (comments.length > 0) {
@@ -143,7 +144,8 @@ export async function readPmIssues(
       out.push(fail(r.ref, 'query_off', `${e.name}: "Agents can query this source" is off for this project, so issue text is not read`));
       continue;
     }
-    const tool = e.system === 'jira' ? 'getJiraIssue' : 'issue_read';
+    const profile = profileFor(e.system)!;
+    const tool = profile.tools.read.tool;
     const stored = e.record.tools.find((x) => x.name === tool && x.present);
     // The same tool a unit's read needs: saved as seen, switched on, a reviewed class, crew's binding in force.
     const binding = stored === undefined || !liveTool(stored) || effectiveDisclosure(stored) === null ? null : bindingInForce(e.system, stored);
@@ -152,9 +154,13 @@ export async function readPmIssues(
       continue;
     }
     const linked = linkedSetOf(set, e.id);
-    const [owner, repo] = t.key.split('/');
-    const args = r.system === 'jira' ? { cloudId: t.tenant, issueIdOrKey: `${r.key}-${r.number}` } : { method: 'get', owner, repo, issue_number: r.number };
-    const prepared = binding.bindArgs(args, linked);
+    const args = toolArgs(profile.tools.read, profile.issue.readArgs(r.number, t));
+    if (!args.ok) {
+      // The profile's own arguments disagree with its fixed ones: crew's fault, not the link's.
+      out.push(fail(r.ref, 'unavailable', args.reason));
+      continue;
+    }
+    const prepared = binding.bindArgs(args.args, linked);
     if (!prepared.ok) {
       out.push(fail(r.ref, 'not_linked', prepared.reason));
       continue;
@@ -190,7 +196,7 @@ export async function readPmIssues(
     const t = again.find((x) => x.trackerId === r.address!.trackerId);
     const e = t === undefined ? undefined : now.find((x) => x.id === t.sourceId);
     const was = entries.find((x) => x.id === t?.sourceId);
-    const tool = e?.system === 'jira' ? 'getJiraIssue' : 'issue_read';
+    const tool = e === undefined ? '' : (profileFor(e.system)?.tools.read.tool ?? '');
     const nt = e?.record.tools.find((x) => x.name === tool && x.present);
     // The same conditions the read was admitted under, read again: the link, the switch, the source's descriptor,
     // and the read tool saved as seen, switched on, reviewed and bound.

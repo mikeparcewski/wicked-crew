@@ -37,7 +37,7 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(base, { recursive: true, force: true });
   // The stub `wicked-estate` some tests point at lives under `base`, which has just been removed.
-  delete process.env['WICKED_ESTATE_EXE'];
+  delete process.env['WICKED_ESTATE_BIN'];
 });
 
 function repo(id: string, name: string, root: string, graph = join(base, `graph-${id}.db`)): RepoEntry {
@@ -749,7 +749,7 @@ describe('repo graph probe uncertainty (crew#1356)', () => {
     const stub = join(base, 'estate-probe.mjs');
     writeFileSync(stub, `#!/usr/bin/env node\n${body}\n`);
     chmodSync(stub, 0o755);
-    process.env['WICKED_ESTATE_EXE'] = stub;
+    process.env['WICKED_ESTATE_BIN'] = stub;
   };
 
   it('binds a non-empty graph when entityCount returns null, disclosing the uncertainty', async () => {
@@ -814,7 +814,7 @@ describe('resolveChatScope — crew#642 entityCount liveness gate', () => {
     const stub = join(base, 'estate-zero.mjs');
     writeFileSync(stub, "#!/usr/bin/env node\nconsole.log('nodes=0 edges=0 files=0');\n");
     chmodSync(stub, 0o755);
-    process.env['WICKED_ESTATE_EXE'] = stub;
+    process.env['WICKED_ESTATE_BIN'] = stub;
     const d = deps();
     delete (d as { entityCount?: unknown }).entityCount; // the dep a future constructor forgets
     const res = await resolveChatScope({ chatId: 'ec-default', repoRefs: ['r-gamma'] }, d);
@@ -832,7 +832,7 @@ describe('resolveChatScope — crew#642 entityCount liveness gate', () => {
     const stub = join(base, 'estate-full.mjs');
     writeFileSync(stub, "#!/usr/bin/env node\nconsole.log('nodes=5 edges=4 files=2');\n");
     chmodSync(stub, 0o755);
-    process.env['WICKED_ESTATE_EXE'] = stub;
+    process.env['WICKED_ESTATE_BIN'] = stub;
     const d = deps();
     delete (d as { entityCount?: unknown }).entityCount;
     const res = await resolveChatScope({ chatId: 'ec-default-full', repoRefs: ['r-gamma'] }, d);

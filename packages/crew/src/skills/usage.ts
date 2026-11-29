@@ -409,8 +409,9 @@ export interface SkillUsageReport {
   scripts: Array<{ script: string; owners: string[]; d30: number; d90: number; lastAt: number | null }>;
 }
 
-export function defaultSkillUsagePath(env: NodeJS.ProcessEnv = process.env): string {
-  return env['WICKED_CREW_SKILL_USAGE'] ?? join(crewStateHome(), SKILL_USAGE_FILENAME);
+/** The skill usage file, under the state home (crew#2013 retired the `WICKED_CREW_SKILL_USAGE` override, which had no user). */
+export function defaultSkillUsagePath(): string {
+  return join(crewStateHome(), SKILL_USAGE_FILENAME);
 }
 
 /** A frame's fields, validated; `null` when it is not a usage frame this rollup accepts. */

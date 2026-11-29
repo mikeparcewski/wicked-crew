@@ -210,6 +210,23 @@ describe('crew#1408: the person’s Goal, Approach and Constraints from the cont
     expect(h.launches).toHaveLength(1);
   });
 
+  it('crew#2024: a run log the engine cannot vouch for files nothing at the end; the end is on disk, so the next start’s recovery hands it over', async () => {
+    const h = harness();
+    const svc = h.svc as unknown as { deps: { adapter: { runEvents: () => Promise<LooseEvent[] | null> } } };
+    const real = svc.deps.adapter.runEvents;
+    // wicked-core src/event_log.rs `read_run_after`, through the NAPI `runEvents` rejection.
+    svc.deps.adapter.runEvents = async () => { throw new Error("the event log writer did not drain in time; the run's history may be incomplete"); };
+    h.svc.onEvent({ type: 'sessionCompleted', session: 'run-1' });
+    await settle();
+    expect(h.launches).toHaveLength(0);
+    expect(h.submitted).toHaveLength(0);
+    expect(existsSync(join(h.dir, 'run-1'))).toBe(true);
+    expect(existsSync(join(h.dir, 'run-1', FILED_FILE))).toBe(false);
+    svc.deps.adapter.runEvents = real;
+    await h.svc.recover();
+    expect(h.launches).toHaveLength(1);
+  });
+
   it('a context that cannot be read yet leaves the end unfiled; the next start’s recovery hands it over (review r1)', async () => {
     let down = true;
     const h = harness({ personContext: async () => { if (down) throw new Error('interactive is down'); return context; } });

@@ -8,6 +8,8 @@
  *                                       (`kind: "rest"`, slice S5a: the tools of an OpenAPI 3 document,
  *                                       each pinned to the base `url`; see `mcp/rest.ts`)
  *   POST   /mcp/servers                 save: `{previewHash, enabledWrites?, allowOrigin?}`; missing, unknown or expired → 409.
+ *                                       (crew#2047) The hash binds the staged secret and the saved entry the preview
+ *                                       was taken against: saved, added or removed since → 409 `server_changed`.
  *                                       (G1) a write/destructive tool that is new or whose schema changed
  *                                       is registered DISABLED; `enabledWrites` names the ones the operator
  *                                       grants (human operator only → else 403), each audited
@@ -688,6 +690,9 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
             const over = await r.get(held.name).catch(() => null);
             if (envFingerprint(held.env) !== envFingerprint(over?.env)) return null;
           }
+          // (crew#2047) A preview taken against another revision of the saved entry is refused here, before any
+          // approval is withdrawn for a save that would not land.
+          if (held !== null && parsed.data.previewHash !== undefined) await r.checkBase(parsed.data.previewHash);
           if (held !== null && deps.policies !== undefined) {
             const tokens = await deps.policies.withdrawnBySave(held);
             if (tokens.length > 0) {
