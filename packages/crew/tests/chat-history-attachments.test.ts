@@ -21,6 +21,7 @@ import {
 } from '../src/api/chat-attachments.js';
 import { ChatHistoryStore, titleOf } from '../src/api/chat-history.js';
 import { removeScratch } from './setup/scratch.js';
+import { expectFasterThan } from './support/wall-clock.js';
 
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(56, 7)]);
 
@@ -83,7 +84,7 @@ describe('multipart and types', () => {
     const pdf = Buffer.from(`%PDF-1.4\n<< >>\nstream\n${char.repeat(200_000)}\nendstream\n`);
     const started = performance.now();
     expect(extractPdfText(pdf)).toBe('');
-    expect(performance.now() - started).toBeLessThan(1000);
+    expectFasterThan(performance.now() - started, 1000, 'the unclosed-bytes scan in ms');
     expect(extractPdfText(pdfWith('following request'))).toBe('following request');
   }, 120_000);
 
@@ -93,7 +94,7 @@ describe('multipart and types', () => {
     const pdf = Buffer.concat([Buffer.from('%PDF-1.4\n' + bad.repeat(200_000)), pdfWith('past budget')]);
     const started = performance.now();
     expect(extractPdfText(pdf)).toBe('');
-    expect(performance.now() - started).toBeLessThan(1000);
+    expectFasterThan(performance.now() - started, 1000, 'the inflate budget in ms');
     expect(extractPdfText(pdfWith('following request'))).toBe('following request');
   }, 30_000);
 

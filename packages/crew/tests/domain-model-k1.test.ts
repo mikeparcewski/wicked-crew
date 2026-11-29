@@ -351,6 +351,69 @@ describe('scope card: garden scope.py output', () => {
     expect(r3.outcome === 'exit' && r3.stderr.trimEnd().endsWith('FINAL_REASON')).toBe(true);
   });
 
+  // crew main went red on macOS (run 46275320479): late.txt existed about 3 s in, though its writer sleeps 30 s first.
+  // One SIGKILL to the group is not atomic on macOS: the kernel signals the group's members one at a time, newest
+  // first, so a child can die while its `sh -c` parent is still to be signalled, and that parent runs its next command
+  // in the gap. Here each parent waits on its NEWEST child and has 48 children, so in that order the gap spans its 47
+  // other children's signals (on 7d355eed macOS CI saw all 4 parents run on). execScope stops the whole group before it
+  // kills it, so a parent runs no next command.
+  it('the time limit stops the whole group before it kills it, so no parent runs on after its child dies', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'k1-order-'));
+    dirs.push(dir);
+    const late = join(dir, 'late.txt');
+    const pids = join(dir, 'pids.txt');
+    const launcher = join(dir, 'launcher.sh');
+    const parents = 4;
+    // Each parent writes its pid only once all its children run, just before it waits: a parent listed is one in the race.
+    const parent = `i=0; while [ $i -lt 47 ]; do sleep 30 & i=$((i+1)); done; sleep 30 & last=$!; echo $$ >> "${pids}"; wait $last; echo late >> "${late}"`;
+    writeFileSync(launcher, `#!/bin/sh\nfor p in ${Array.from({ length: parents }, (_, k) => k).join(' ')}; do\n  sh -c '${parent}' &\ndone\nwait\n`);
+    chmodSync(launcher, 0o755);
+    const r = await execScope(launcher, [], { env: { ...process.env }, timeoutMs: 3000 });
+    expect(r.outcome).toBe('timeout');
+    const started = existsSync(pids) ? readFileSync(pids, 'utf8').trim().split('\n').map(Number) : [];
+    expect(started.length, 'the parents never reached their wait inside the limit').toBe(parents);
+    const alive = (pid: number): boolean => {
+      try { process.kill(pid, 0); } catch { return false; }
+      const st = (spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '').trim();
+      return st !== '' && !st.startsWith('Z');
+    };
+    for (let i = 0; i < 150 && started.some(alive); i += 1) await new Promise((res) => setTimeout(res, 20));
+    expect(started.filter(alive)).toEqual([]);
+    expect(existsSync(late) ? readFileSync(late, 'utf8').split('\n').filter(Boolean).length : 0, 'parents that ran on after the kill').toBe(0);
+  });
+
+  // The R-B on #2056 (fault injection): the stop lands and the kill is refused. kill(2) checks the same rights for both,
+  // so no real actor is known, but a group left stopped would hold the answer for good, where main's group ran on and
+  // finished. A refused kill lets the group run on, as it did before the stop.
+  it('a kill refused after the stop lets the group run on, so the answer still comes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'k1-refused-'));
+    dirs.push(dir);
+    const launcher = join(dir, 'launcher.sh');
+    writeFileSync(launcher, '#!/bin/sh\nsleep 4\n');
+    chmodSync(launcher, 0o755);
+    const realKill = process.kill.bind(process);
+    const groups: number[] = [];
+    const kill = vi.spyOn(process, 'kill').mockImplementation((pid: number, signal?: string | number) => {
+      if (pid < 0 && signal === 'SIGKILL') {
+        groups.push(-pid);
+        throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+      }
+      return realKill(pid, signal);
+    });
+    try {
+      const stuck = new Promise<'stuck'>((res) => setTimeout(() => res('stuck'), 20_000));
+      const r = await Promise.race([execScope(launcher, [], { env: { ...process.env }, timeoutMs: 1000 }), stuck]);
+      expect(groups, 'the limit never tried the kill').toHaveLength(1);
+      expect(r).toMatchObject({ outcome: 'timeout' });
+    } finally {
+      kill.mockRestore();
+      // A group a failing run left stopped is ended here, not left to the tests after this one.
+      for (const g of groups) {
+        try { process.kill(-g, 'SIGKILL'); } catch { /* gone */ }
+      }
+    }
+  }, 30_000);
+
   it('a phrase is kept as its own key whatever it says (a phrase "__proto__" included)', () => {
     const raw = fixture('scope-mini-cobol.json') as Record<string, unknown>;
     const card = scopeCardOf({ ...raw, phrases: JSON.parse('{"__proto__": ["app/cbl/PAYCALC1.cbl"]}') })!;
