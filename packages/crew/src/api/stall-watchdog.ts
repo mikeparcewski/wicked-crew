@@ -9,8 +9,7 @@
 // - `ingest` stamps the run's last-observed-event time on EVERY frame carrying a `session`
 //   (any CoreEvent counts, `unitOutputDelta` included) EXCEPT a heartbeat (`isHeartbeatFrame`):
 //   a live but wedged seat heartbeats every 15 s and must still read as stalled (crew#1501) and RE-ARMS the alert for that run.
-//   A `cliOutputDelta` does not count either: it is the raw copy of a seat's output, read from its `unitOutputDelta`
-//   (crew#2057).
+//   A `cliOutputDelta` (the raw copy of a seat's output) stamps it too, unless it is a reconnect line (crew#2057).
 // - a periodic sweep lists the runs whose engine status is `executing` (`awaiting_human` is
 //   quiet BY DESIGN and never counts) and, when a run has been silent past the threshold
 //   (`workerStallMinutes` setting, default 15), broadcasts ONE synthetic frame on /ws —
@@ -359,6 +358,8 @@ export class WorkerStallWatchdog {
   private readonly outputSinceDispatch = new Map<string, number>();
   /** crew#2007: run id → the unclosed reconnect text its last delta ended with (the next delta continues it). */
   private readonly reconnectOpen = new Map<string, string>();
+  /** crew#2057: the same for the run's `cliOutputDelta` copies, which arrive cut where the seat's writes were. */
+  private readonly rawOpen = new Map<string, string>();
   /** crew#2007: run id → since when its seat has printed only reconnect lines, and the newest one. Cleared by
    *  any other frame (heartbeats aside) and when the run leaves `executing`. */
   private readonly reconnectingRuns = new Map<string, { since: number; line: string }>();
@@ -384,12 +385,23 @@ export class WorkerStallWatchdog {
     if (session === undefined) return;
     // A heartbeat is not output: it never stamps the clock, never re-arms a quiet period.
     if (isHeartbeatFrame(event as { type?: unknown; state?: unknown; kind?: unknown })) return;
-    // crew#2057: nor is a `cliOutputDelta`, the raw copy of a seat's output. Core sends every chunk again as a
-    // `unitOutputDelta` after its per-unit throttle (a unit's first chunk at once; a held chunk with the next one that
-    // arrives 500 ms or more after the last release or tips the buffer past 2 KiB, or when the result folds), which is
-    // where the seat's output is read, reconnect lines included. Read here too, a copy of a reconnect line stamped the
-    // clock and cleared the reading, so a seat with no gateway read Working.
-    if (event.type === 'cliOutputDelta') return;
+    // crew#2057: a `cliOutputDelta` is the raw copy of a seat's output, sent as it comes in. Core sends each chunk again
+    // as a `unitOutputDelta` after its per-unit throttle, which has no timer (core src/output_throttle.rs:90-99): a
+    // chunk that comes under 500 ms after the last release waits for a later chunk or the fold, however long that is.
+    // So the copy is read with the same classifier, on its own open text: a reconnect line does nothing (a copy of one
+    // used to stamp the clock and clear the reading, so a seat with no gateway read Working), and real output stamps
+    // the clock and ends the reading, so a seat back from a reconnect reads live while its first words are held. The
+    // copy never counts as output and never sets the reading: those come from the delta.
+    if (event.type === 'cliOutputDelta') {
+      const chunk = (event as { chunk?: unknown }).chunk;
+      const noise = typeof chunk === 'string' ? readReconnectNoise(chunk, this.rawOpen.get(session)) : null;
+      if (noise !== null) {
+        if (noise.open !== undefined) this.rawOpen.set(session, noise.open);
+        else this.rawOpen.delete(session);
+        return;
+      }
+      this.rawOpen.delete(session);
+    }
     // crew#2007: nor is a seat's reconnect line ("cannot reach my model"): no stamp, no re-arm, no output count.
     if (event.type === 'unitOutputDelta') {
       const text = (event as { text?: unknown }).text;
@@ -535,9 +547,10 @@ export class WorkerStallWatchdog {
         }
       }
       // A noise-only run (a restart mid-reconnect) has no clock entry yet: prune its reconnect state on its own keys.
-      for (const key of [...this.reconnectOpen.keys(), ...this.reconnectingRuns.keys()]) {
+      for (const key of [...this.reconnectOpen.keys(), ...this.rawOpen.keys(), ...this.reconnectingRuns.keys()]) {
         if (!ids.has(key)) {
           this.reconnectOpen.delete(key);
+          this.rawOpen.delete(key);
           this.reconnectingRuns.delete(key);
         }
       }

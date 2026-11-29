@@ -166,6 +166,24 @@ describe('evaluator ≠ creator across a stall failover (crew#638, crew#583)', (
     const last = escalated(frames).at(-1);
     expect(last).toMatchObject({ action: 'reassign', outcome: 'exhausted', needsYou: true, reason: 'no_output' });
   });
+
+  it('crew#2057: a cliOutputDelta copy stamps the clock but never counts as output', async () => {
+    const { wd, frames, reassigns, tick } = build([
+      { id: 'r-raw', ord: 3, cli: 'claude', seats: ['claude', 'codex', 'pi'] },
+    ]);
+    wd.ingest(ev({ type: 'unitDispatched', session: 'r-raw', ord: 3 }));
+    for (let i = 0; i < 2; i++) {
+      await quietFor(wd, tick, 31);
+      // The new seat prints its banner (copy, then delta) and one more chunk the throttle holds (its copy only).
+      wd.ingest(ev({ type: 'unitDispatched', session: 'r-raw', ord: 3 }));
+      wd.ingest(ev({ type: 'cliOutputDelta', session: 'r-raw', ord: 3, chunk: 'pi v0.9 ready' }));
+      wd.ingest(ev({ type: 'unitOutputDelta', session: 'r-raw', ord: 3, text: 'pi v0.9 ready' }));
+      wd.ingest(ev({ type: 'cliOutputDelta', session: 'r-raw', ord: 3, chunk: ' ' }));
+    }
+    await quietFor(wd, tick, 31);
+    expect(reassigns).toHaveLength(2);
+    expect(escalated(frames).at(-1)).toMatchObject({ action: 'reassign', outcome: 'exhausted', reason: 'no_output' });
+  });
 });
 
 describe('a working unit is not a stalled unit (crew#629, crew#581)', () => {

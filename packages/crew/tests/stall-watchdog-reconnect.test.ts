@@ -260,22 +260,23 @@ describe('runLiveness says reconnecting only on a live verdict (crew#2007)', () 
   });
 });
 
-// crew#2057 — the raw copy of a seat's output is not evidence (t20 J8 clause 2).
+// crew#2057 — the raw copy of a reconnect line is not evidence (t20 J8 clause 2); the copy of real output is.
 //
 // wicked-core emits each chunk of a seat's output twice: `cliOutputDelta { session, ord, chunk }` as it comes in
 // (core src/event.rs:329, emitted at src/actor.rs:3212), and `unitOutputDelta { session, ord, attempt, text }`
 // after the per-unit throttle (src/event.rs:343, src/actor.rs:3222; src/output_throttle.rs: a unit's first chunk at
-// once, then at most every 500 ms or past 2 KiB, and the held tail when the result folds, src/actor.rs:2775). The
+// once; a held chunk goes with a later one that comes 500 ms or more after the last release or tips it past 2 KiB, or
+// when the result folds, src/actor.rs:2775; there is no timer, src/output_throttle.rs:90-99). The
 // relay sends both on /ws, the copy first. Release's /ws tap of the t20 J8 run (crew#2057, 16:30:11):
 //   cliOutputDelta  {"chunk":"error sending request)Reconnecting... waiting for network (Connection failed: ","ord":3,…}
 //   unitOutputDelta {"attempt":0,"ord":3,…,"text":"error sending request)Reconnecting... waiting for network (Connection failed: ",…}
-// The watchdog reads a seat's output once, from `unitOutputDelta`; the copy neither stamps the clock nor clears the
-// reconnect reading.
+// The watchdog reads the copy with the same classifier on its own open text: a reconnect line does nothing, real
+// output stamps the clock and ends the reading. Only the delta sets the reading and counts output.
 
 /** The raw copy core's writer sends just before a delta whose text it released at once (same session, ord, text). */
 const twin = (d: Delta): Record<string, unknown> => ({ type: 'cliOutputDelta', session: d.session, ord: d.ord, chunk: d.text });
 
-describe('a cliOutputDelta copy is not evidence (crew#2057)', () => {
+describe('a cliOutputDelta copy of a reconnect line is not evidence; of real output, it is (crew#2057)', () => {
   it('reconnect frames sent twice, as the relay sends them, read quiet at 7 min with the line named; real output clears it', async () => {
     const { wd, feed, dispatch, at, now } = build();
     at(bySeq(J8, 4977).ts - 75_000);
@@ -316,11 +317,12 @@ describe('a cliOutputDelta copy is not evidence (crew#2057)', () => {
     feed({ ...twin(out), ts: out.ts } as unknown as Delta);
     wd.ingest(ev(out as unknown as Record<string, unknown>));
     expect(wd.evidence(RUN)).toEqual({ at: out.ts, source: 'relay' });
-    // Two more chunks inside the 500 ms window: the throttle holds them, so only their copies arrive.
+    // Two more chunks inside the 500 ms window: the throttle holds them, so only their copies arrive, and stamp the clock.
     at(out.ts + 150);
     wd.ingest(ev({ type: 'cliOutputDelta', session: RUN, ord: 2, chunk: 'Fixed `mean([])`: it returns 0. ' }));
     at(out.ts + 300);
     wd.ingest(ev({ type: 'cliOutputDelta', session: RUN, ord: 2, chunk: 'Tests pass.' }));
+    expect(wd.evidence(RUN)).toEqual({ at: out.ts + 300, source: 'relay' });
     // The worker returns: core flushes the held tail as a delta before the result folds (actor.rs:2775).
     const foldAt = out.ts + 400;
     at(foldAt);
