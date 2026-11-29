@@ -103,12 +103,11 @@ export function pmCite(system: string, ref: string, at: string): string {
 /**
  * A vendor answer with the injected credential taken out of it in every form it can take: as sent (the outer
  * result), JSON-escaped (inside a text part's JSON), and decoded (each text part's JSON parsed, scrubbed and written
- * back), so no projector or person read ever holds the value, whatever escapes it went through. `stored` is the value
- * as stored when crew sent it encoded (`auth.encode`, crew#2011): both are taken out.
+ * back), so no projector or person read ever holds the value, whatever escapes it went through.
  */
-export function scrubDecoded(result: Record<string, unknown>, secret: string | null, stored: string | null = secret): Record<string, unknown> {
+export function scrubDecoded(result: Record<string, unknown>, secret: string | null): Record<string, unknown> {
   if (secret === null || secret === '') return scrubResult(result, []);
-  const forms = [...new Set([secret, ...(stored === null || stored === '' ? [] : [stored])].flatMap((s) => [s, JSON.stringify(s).slice(1, -1)]))];
+  const forms = [...new Set([secret, JSON.stringify(secret).slice(1, -1)])];
   const outer = scrubResult(result, forms);
   const content = outer['content'];
   if (!Array.isArray(content)) return outer;
@@ -439,7 +438,7 @@ export class PmGate {
       const sent = secret === null ? null : injectedSecret(config.auth, secret);
       const result = await this.invoke(config, sent, tool, args, this.deps.deadlineMs ?? MCP_CALL_TIMEOUT_MS, null, undefined, beforeCall);
       lease.done({ outcome: 'ok' });
-      return { ok: true, result: scrubDecoded(result, sent, secret), credential };
+      return { ok: true, result: scrubDecoded(result, sent), credential };
     } catch (err) {
       lease.done({ outcome: 'error' });
       if (err instanceof DispatchRevokedError || (err instanceof Error && err.message.includes(DispatchRevokedError.MARK))) {

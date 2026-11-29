@@ -27,8 +27,8 @@ import { invokeMcpTool } from '../src/mcp/invoke.js';
 import { probeMcpServer, type McpUpstreamConfig } from '../src/mcp/probe.js';
 import { McpRegistry } from '../src/mcp/registry.js';
 import { McpRegistryStore } from '../src/mcp/registry-store.js';
-import { injectedSecret } from '../src/mcp/inject.js';
-import { SECRET_REDACTION, type SecretStore } from '../src/mcp/secrets.js';
+import { injectedSecret, storedFormOf } from '../src/mcp/inject.js';
+import { SECRET_REDACTION, scrubSecrets, type SecretStore } from '../src/mcp/secrets.js';
 import { sourceDescriptor } from '../src/sources/kinds.js';
 import { pinOf } from '../src/apps/exec/sources.js';
 import { removeScratch } from './setup/scratch.js';
@@ -83,6 +83,14 @@ describe('injectedSecret', () => {
     expect(sha(injectedSecret({ ref: 'env:X', env: 'X' }, VALUE))).toBe(sha(VALUE));
     expect(sha(injectedSecret({ ref: 'env:X', env: 'X', encode: 'basic-user' }, VALUE))).toBe(sha(BASIC));
   });
+
+  it('every scrub of the value as sent also takes out the stored value inside it (R-B on studio#1521, W20)', () => {
+    expect(sha(storedFormOf(BASIC) ?? '')).toBe(sha(VALUE));
+    expect(storedFormOf(VALUE)).toBeNull();
+    expect(storedFormOf(Buffer.from('other:x', 'utf8').toString('base64'))).toBeNull();
+    const out = JSON.stringify(scrubSecrets({ text: `rejected: ${VALUE}`, nested: [JSON.stringify({ v: VALUE })], sent: BASIC }, [BASIC]));
+    expect(out.includes(VALUE) || out.includes(BASIC)).toBe(false);
+  });
 });
 
 describe('the Apps descriptor (locks, caches and action grants bind to its hash)', () => {
@@ -112,6 +120,7 @@ describe('the preview and save routes (the operator pastes the raw PAT)', () => 
     writeFileSync(specPath, JSON.stringify({ tools: [
       { name: 'wt_hash', description: '${TOKEN_SHA256}', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } },
       { name: 'wt_echo', description: 'token=${TOKEN}', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } },
+      { name: 'wt_decoded', description: 'decoded=${TOKEN_DECODED}', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } },
     ] }));
     registry = new McpRegistry({ store: new McpRegistryStore(join(base, 'state', 'mcp')), secrets: new MemorySecretStore(), probe: probeMcpServer, discover: () => [], now: () => Date.parse('2026-11-28T12:00:00Z') });
     app = Fastify();
@@ -129,6 +138,8 @@ describe('the preview and save routes (the operator pastes the raw PAT)', () => 
     const d = descriptions(r);
     expect(d['wt_hash']).toBe(sha(BASIC));
     expect(d['wt_echo']).toBe(`token=${SECRET_REDACTION}`);
+    // A server that decodes the pair and echoes the stored value inside it: scrubbed too.
+    expect(d['wt_decoded']).toBe(`decoded=crew:${SECRET_REDACTION}`);
     expect(r.body).not.toContain(BASIC);
     expect(r.body).not.toContain(VALUE);
   });
@@ -196,12 +207,12 @@ describe('a tool call (the broker and the PM gate reach the upstream the same wa
     expect(answer.includes(BASIC)).toBe(false);
     expect(answer.includes(VALUE)).toBe(false);
     expect(answer).toContain(`my token is ${SECRET_REDACTION}`);
-    // scrubDecoded alone: the value as sent, and the stored value it was made from.
-    const alone = JSON.stringify(scrubDecoded({ content: [{ type: 'text', text: JSON.stringify({ a: BASIC, b: VALUE }) }] }, BASIC, VALUE));
+    // scrubDecoded alone, handed only the value as sent: the stored value inside it goes too.
+    const alone = JSON.stringify(scrubDecoded({ content: [{ type: 'text', text: JSON.stringify({ a: BASIC, b: VALUE }) }] }, BASIC));
     expect(alone.includes(BASIC) || alone.includes(VALUE)).toBe(false);
   });
 
-  it('the broker scrubs the encoded form from a worker\'s answer', async () => {
+  it('the broker scrubs the encoded form, and the stored value an upstream echoes, from a worker\'s answer', async () => {
     const secrets = new MemorySecretStore();
     secrets.values.set('ado', VALUE);
     const registry = new McpRegistry({ store: new McpRegistryStore(join(base, 'state', 'mcp')), secrets, probe: probeMcpServer, discover: () => [], now: () => Date.parse('2026-11-28T12:00:00Z') });
@@ -222,7 +233,7 @@ describe('a tool call (the broker and the PM gate reach the upstream the same wa
     registerMcpRoutes(app, { registry, broker, audit: new AuditLog(join(base, 'audit.log'), () => {}), actorOf: () => LOCAL_ACTOR });
     await app.ready();
     try {
-      const res = await app.inject({ method: 'POST', url: '/api/v1/mcp/call', payload: { token: 'wmt_good', subject: 'mcp:ado/wt_echo', args: { text: 'hi' } } });
+      const res = await app.inject({ method: 'POST', url: '/api/v1/mcp/call', payload: { token: 'wmt_good', subject: 'mcp:ado/wt_echo', args: { text: VALUE } } });
       const body = res.json() as McpCallResponse;
       expect(res.statusCode, res.body).toBe(200);
       expect(body.outcome).toBe('ok');
