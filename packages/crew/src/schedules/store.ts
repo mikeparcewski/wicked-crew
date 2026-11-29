@@ -3,8 +3,8 @@
  * runs it. Generic: any workflow by id. The default entries are `review-recent-work` and `run-evals`, every 48 h.
  *
  * Same posture as the learn schedules (`src/learn/schedule-store.ts`): one JSON map in the state home
- * (`daemon-schedules.json`, the `daemon-` prefix the state-home fence already classifies;
- * `WICKED_CREW_SCHEDULES` overrides), written atomically (tmp + rename), read tolerantly per row.
+ * (`daemon-schedules.json`, the `daemon-` prefix the state-home fence already classifies), written
+ * atomically (tmp + rename), read tolerantly per row.
  */
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -101,8 +101,9 @@ export interface ScheduleInput {
   reducedAssurance?: boolean | undefined;
 }
 
-export function defaultSchedulesPath(env: NodeJS.ProcessEnv = process.env): string {
-  return env['WICKED_CREW_SCHEDULES'] ?? join(crewStateHome(), SCHEDULES_FILENAME);
+/** The schedules file, under the state home (crew#2013 retired the `WICKED_CREW_SCHEDULES` override, which had no user). */
+export function defaultSchedulesPath(): string {
+  return join(crewStateHome(), SCHEDULES_FILENAME);
 }
 
 const str = (v: unknown): v is string => typeof v === 'string';
