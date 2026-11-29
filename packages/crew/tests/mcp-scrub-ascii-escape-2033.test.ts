@@ -108,6 +108,32 @@ describe('scrubSecrets takes out the ASCII-escaped (\\uXXXX) form of a non-ASCII
     expect(JSON.parse(two)).toEqual({ example: '\\u00e9-token', ok: true });
   });
 
+  it("never takes a JSON string's own quote (xreview r3)", () => {
+    const parses = (t: string): unknown => JSON.parse(t);
+    // A secret that starts with a quote: the structural quote before "\u00e9-token" is not the secret's.
+    const one = '{"suffix":"\\u00e9-token","echoed":"\\"\\u00e9-token"}';
+    expect(parses(scrubSecrets(one, ['"\u00e9-token']))).toEqual({ suffix: '\u00e9-token', echoed: SECRET_REDACTION });
+    // A secret that ends with, or is wrapped in, quotes: the string's closing quote is not the secret's.
+    const two = '{"echoed":"made-up-s\\u00e9cret"}';
+    expect(scrubSecrets(two, ['made-up-s\u00e9cret"'])).toBe(two);
+    expect(scrubSecrets(two, ['"made-up-s\u00e9cret"'])).toBe(two);
+    // Its own quotes, escaped, are matched.
+    const three = '{"echoed":"\\"made-up-s\\u00e9cret\\""}';
+    expect(parses(scrubSecrets(three, ['"made-up-s\u00e9cret"']))).toEqual({ echoed: SECRET_REDACTION });
+  });
+
+  it("every secret's escaped pass runs before any plain pass (xreview r3)", () => {
+    // The longer ASCII secret is spelled inside the shorter one's escape; the escaped one is taken whole first.
+    const text = '{"echoed":"\\u001b-token"}';
+    expect(JSON.parse(scrubSecrets(text, ['u001b-token', '\u001b-token']))).toEqual({ echoed: SECRET_REDACTION });
+  });
+
+  it('still takes a secret written as-is after a backslash in text that is not JSON (a leak outranks a broken escape)', () => {
+    // "\t" here is a path separator then "t", not a tab: the escaped pass reads a tab, the plain pass still finds it.
+    expect(scrubSecrets('C:\\tokens\\made-up-value.txt', ['tokens'])).toBe(`C:\\${SECRET_REDACTION}\\made-up-value.txt`);
+    expect(scrubSecrets('C:\\data\\nmade-up-value', ['nmade-up-value'])).toBe(`C:\\data\\${SECRET_REDACTION}`);
+  });
+
   it('stays linear on long backslash runs, in the text and in the secret (xreview r2: quadratic and exponential cases)', () => {
     const secret = `A${'\\'.repeat(40)}Z`;
     const started = Date.now();
