@@ -216,6 +216,8 @@ describe('crew#2011 G1b: a launch reads GitLab references through the GitLab pro
     const gh = ghCounting();
     const r = await resolveLinkedIssues('see grp/app#4', undefined, undefined, gh.exec, [], reader(file, calls));
     expect(r.issues).toEqual([expect.objectContaining({ ref: 'grp/app#4', resolved: false, code: 'ambiguous' })]);
+    // The words name the way out for either system: its URL (R-B).
+    expect(r.issues[0]!.error).toContain('a github.com issue URL, or a GitLab work item URL');
     expect(calls).toEqual([]);
     expect(gh.calls).toEqual([]);
   });

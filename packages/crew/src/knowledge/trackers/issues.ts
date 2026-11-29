@@ -189,7 +189,7 @@ export function ambiguousWords(cands: readonly TrackerSetEntry[]): string {
   if (cands.every((c) => c.system === 'github')) return `${cands.length} GitHub sources link this repository: a person unlinks it from all but one`;
   const names: Partial<Record<PmSystem, string>> = { github: 'GitHub', gitlab: 'GitLab' };
   const each = cands.map((c) => `${names[c.system] ?? c.system} on ${c.tenant} (source ${c.source})`);
-  return `${cands.length} linked trackers have it (${each.join('; ')}): name a GitLab issue by its full path or URL, or a person unlinks all but one`;
+  return `${cands.length} linked trackers have it (${each.join('; ')}): name the issue by its URL (a github.com issue URL, or a GitLab work item URL, which names its host), or a person unlinks all but one`;
 }
 
 /** One issue rendered for the block (vendor text; the caller makes the whole block inert). */
