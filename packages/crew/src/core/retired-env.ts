@@ -60,9 +60,11 @@ const moved = (name: string, what: string, file: string): Retired => ({
  */
 const graphRoot: Retired = {
   name: 'WICKED_CREW_PROJECT_GRAPH_ROOT',
-  instead: (v, home) =>
-    `the project graphs live in ${join(home, 'project-graphs')} now and ${v} is not read; Build on a project's code ` +
-    `graph page rebuilds its graph there (so does its next automatic refresh), after which ${v} can be deleted`,
+  // No claim about the old directory (R-B): the state home can sit inside it, or be it, so neither "not read" nor
+  // "can be deleted" holds for every layout.
+  instead: (_v, home) =>
+    `the project graphs live in ${join(home, 'project-graphs')}, whatever the variable names; Build on a project's ` +
+    `code graph page rebuilds a missing graph there (so does its next automatic refresh)`,
 };
 
 const RETIRED: Retired[] = [

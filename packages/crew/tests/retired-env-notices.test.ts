@@ -30,7 +30,7 @@ const CASES: Array<[string, string, RegExp[]]> = [
   ['WICKED_CREW_SCHEDULES', 'missing.json', [/daemon-schedules\.json/, /does not exist/]],
   ['WICKED_CREW_LEARN_SCHEDULES', 'missing.json', [/learn-schedules\.json/, /does not exist/]],
   ['WICKED_CREW_SKILL_USAGE', 'missing.json', [/daemon-skill-usage\.json/, /does not exist/]],
-  ['WICKED_CREW_PROJECT_GRAPH_ROOT', 'old-graphs', [/project-graphs now and .* is not read/, /Build on a project's code graph page/]],
+  ['WICKED_CREW_PROJECT_GRAPH_ROOT', 'old-graphs', [/project-graphs, whatever the variable names/, /Build on a project's code graph page/]],
 ];
 const valueOf = (name: string, v: string): string => (name.startsWith('WICKED_CREW_') ? join(scratch, v) : v);
 
@@ -160,10 +160,20 @@ describe('retireEnv (crew#2013)', () => {
     writeFileSync(join(oldRoot, 'proj_1', 'code-graph.db'), 'old');
     mkdirSync(HOME, { recursive: true });
     const [note] = retireEnv({ WICKED_CREW_PROJECT_GRAPH_ROOT: oldRoot }, HOME);
-    expect(note).toContain(`the project graphs live in ${join(HOME, 'project-graphs')} now and ${oldRoot} is not read`);
+    expect(note).toContain(`the project graphs live in ${join(HOME, 'project-graphs')}, whatever the variable names`);
     expect(existsSync(join(HOME, 'project-graphs'))).toBe(false);
     expect(readFileSync(join(oldRoot, 'proj_1', 'code-graph.db'), 'utf8')).toBe('old');
     expect(surveyStateHome(HOME)).toEqual([]);
+  });
+
+  // R-B: the state home can sit inside the old root, or be it; the notice must never advise deleting it.
+  it('never advises deleting the old root, which can hold the state home itself', () => {
+    const outer = join(scratch, 'graphs');
+    for (const home of [join(outer, 'state'), outer]) {
+      const [note] = retireEnv({ WICKED_CREW_PROJECT_GRAPH_ROOT: outer }, home);
+      expect(note).not.toMatch(/delete/i);
+      expect(note).not.toContain(`${outer} is not read`);
+    }
   });
 
   it('the interactive notice names the default docs root', () => {
