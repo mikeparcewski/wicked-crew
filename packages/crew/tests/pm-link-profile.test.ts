@@ -3,7 +3,9 @@
 // keys read `KAN-7`, as Linear's do) beside the real GitHub and Jira ones. RED before P4:
 // - deliver-text named Jira's title key and `Tracks:` line itself, so the fake's refs never reached the PR;
 // - a fake key-family tracker could be linked beside Jira's with the same key, and a launch read `SQR-1` as Jira's;
-// - `fixes a/b/c#1` (a GitLab subgroup path) was read as GitHub's `b/c#1`, and closed that repository's issue.
+// - the crew#1377 marker knew GitHub's forms only, so a quoted `Fixes a/b/c#1` (a GitLab subgroup path), a GitLab
+//   issue URL or an `implements #9` reached the published text unmarked. (crew never read `a/b/c#1` as a reference:
+//   `issueRefs` gives none before and after, pinned below as a guard.)
 
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
