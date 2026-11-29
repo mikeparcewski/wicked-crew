@@ -188,19 +188,22 @@ const SCOPES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Atlassian's fixed words when it cannot resolve the sites an API token reaches (atlassian-mcp-server#285): matched,
- * never repeated, and read so only on a Jira source's in-band 401 (a 429 or 500 with the same words is not a scope
- * problem). Its v2 server resolves them for every site-scoped call under token sign-in, whatever `cloudId` says, and
- * a scoped token needs `read:account` for it (Atlassian's answer on #285).
+ * A profile's own advice for an error answer (`PmProfile.errors`): matched against the vendor's fixed words, never
+ * repeated. Without it, an error gets the vendor-neutral words below.
  */
-const NO_SITES = /^Failed to fetch accessible products\b/i;
+export interface PmErrorWords {
+  /** The vendor's fixed words for "this credential reaches no tenant", read so only on an in-band 401, and the advice. */
+  noSites?: { pattern: RegExp; advice: string };
+  /** The advice for any other 401 (the sign-in reached the server, which refused the call). */
+  refused401?: string;
+}
 
 /**
  * What an error answer may say: its HTTP status, and the scopes the vendor says are missing (each checked to be a
- * scope name), or what Atlassian's fixed "no sites" words mean. The vendor's other words are not shown: they can echo
- * a request. Atlassian's advice is given only for a Jira source (`system`); any other gets the vendor-neutral words.
+ * scope name), or what the profile's fixed words mean (`words`). The vendor's other words are not shown: they can
+ * echo a request.
  */
-function vendorErrorReason(who: string, p: unknown, system: PmSystem | null): string {
+function vendorErrorReason(who: string, p: unknown, words: PmErrorWords | null): string {
   const env = isObj(p) ? p : {};
   const raw = env['statusCode'] ?? env['status'] ?? (isObj(env['error']) ? (env['error'] as Record<string, unknown>)['status'] : undefined);
   const status = typeof raw === 'number' && Number.isInteger(raw) && raw >= 100 && raw <= 599 ? raw : null;
@@ -208,16 +211,13 @@ function vendorErrorReason(who: string, p: unknown, system: PmSystem | null): st
   const m = /Insufficient scopes?\.?\s*Required:\s*([^\n]{1,300})$/i.exec(msg.trim());
   const scopes = m === null ? [] : m[1]!.replace(/\.$/, '').split(/[\s,]+/).filter((x) => x !== '');
   const named = scopes.length > 0 && scopes.length <= 10 && scopes.every((x) => SCOPES.has(x)) ? scopes : [];
-  const jira = system === 'jira';
   const hint =
     named.length > 0
       ? `: it says the token needs the scope${named.length === 1 ? '' : 's'} ${named.join(', ')}`
-      : jira && status === 401 && NO_SITES.test(msg.trim())
-        ? ': Atlassian could not find the sites this API token reaches, which it checks on every site call. A scoped API token needs the read:account scope for that, beside its Jira scopes: create the token again with read:account and enter it again (if it has read:account, check that your organization allows API-token sign-in to its MCP server)'
+      : words?.noSites !== undefined && status === 401 && words.noSites.pattern.test(msg.trim())
+        ? words.noSites.advice
         : status === 401
-          ? jira
-            ? ': Atlassian refused this call for the credential, although the sign-in reached its server (check the token\'s scopes: a scoped API token needs read:account and its Jira scopes; that the token belongs to the account email; and that your organization allows API-token sign-in to its MCP server)'
-            : ': the server refused this call for the credential, although the sign-in reached it (check the token and its scopes)'
+          ? (words?.refused401 ?? ': the server refused this call for the credential, although the sign-in reached it (check the token and its scopes)')
         : status === 403
           ? ': the credential is not allowed this (a scoped API token may lack a scope, or your organization has not allowed the tool)'
           : status === 404
@@ -234,7 +234,7 @@ export type PayloadRead = { ok: true; payload: unknown } | { ok: false; code: st
  * `isError` or answered as an error envelope, is `vendor_error` with its HTTP status; a shape no reader knows is
  * `unknown_shape` with the answer's outline (block types, field names, array lengths; never a value).
  */
-export function readPayload(result: Record<string, unknown>, who = 'the tracker', system: PmSystem | null = null): PayloadRead {
+export function readPayloadWith(result: Record<string, unknown>, who: string, words: PmErrorWords | null): PayloadRead {
   const content = result['content'];
   const jsons: unknown[] = [];
   if (Array.isArray(content)) {
@@ -250,23 +250,63 @@ export function readPayload(result: Record<string, unknown>, who = 'the tracker'
   if (result['isError'] === true) {
     const j = jsons.length === 1 ? jsons[0] : null;
     const inner = unwrapData(j);
-    return refuse('vendor_error', vendorErrorReason(who, isErrorEnvelope(j) ? j : isErrorEnvelope(inner) ? inner : j, system));
+    return refuse('vendor_error', vendorErrorReason(who, isErrorEnvelope(j) ? j : isErrorEnvelope(inner) ? inner : j, words));
   }
   if (!Array.isArray(content) || jsons.length !== 1) return refuse('unknown_shape', `${who} answered a shape crew does not know (${resultOutline(result)})`);
   const p = jsons[0];
-  if (isErrorEnvelope(p)) return refuse('vendor_error', vendorErrorReason(who, p, system));
+  if (isErrorEnvelope(p)) return refuse('vendor_error', vendorErrorReason(who, p, words));
   const inner = unwrapData(p);
   // An error wrapped in `data` is an error too.
-  if (inner !== p && isErrorEnvelope(inner)) return refuse('vendor_error', vendorErrorReason(who, inner, system));
+  if (inner !== p && isErrorEnvelope(inner)) return refuse('vendor_error', vendorErrorReason(who, inner, words));
   return { ok: true, payload: inner };
 }
 
-/** {@link readPayload} for the projectors, with the binding's system (whose advice an error may carry). */
-export function payloadOf(result: Record<string, unknown>, system: PmSystem | null = null): PayloadRead {
-  return readPayload(result, 'the tracker', system);
+/** {@link readPayloadWith} for the projectors, with their profile's error words. */
+export function payloadOf(result: Record<string, unknown>, words: PmErrorWords | null = null): PayloadRead {
+  return readPayloadWith(result, 'the tracker', words);
 }
 
 /** A refusal for a payload that parsed, but not as the shape `what` needs: names its outline, never a value. */
 export function unknownShape(who: string, what: string, payload: unknown): { ok: false; code: string; reason: string } {
   return refuse('unknown_shape', `${who} answered ${what} in a shape crew does not know (got ${outlineOf(payload)})`);
 }
+
+/** At most this many characters of a tracker's label (crew's storage bound). */
+export const TRACKER_LABEL_MAX = 120;
+
+/** A tracker label as stored and shown: one line, at most {@link TRACKER_LABEL_MAX} characters. */
+export function trackerLabel(raw: unknown, fallback: string): string {
+  const flat = (typeof raw === 'string' ? raw : '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const t = flat === '' ? fallback : flat;
+  return t.length <= TRACKER_LABEL_MAX ? t : `${t.slice(0, TRACKER_LABEL_MAX - 1)}…`;
+}
+
+/** One person read's answer, as the gate gives it: the vendor's result, or a refusal class with its reason. */
+export type PersonRead = { ok: true; result: Record<string, unknown> } | { ok: false; code: string; reason: string };
+
+/**
+ * The I/O a profile's picker gets (DES-2011 §1.2, P2): a person's own reads, made by the gate on its person-read path
+ * (scheduler, the entry's credential, scrubbing, error classes), and only of the tools the profile's `picker.tools`
+ * names (any other is refused `pm_tool_not_allowed`, nothing sent). It carries no credential, env, URL or client.
+ * Only the three picker flows (list trackers, look one up, read structure) get one, and only a person's routes make one.
+ */
+export interface PickerIo {
+  /** The PM source's name, for the picker's own words. */
+  readonly source: string;
+  /** Calls `tool` by name. */
+  call(tool: string, args: Record<string, unknown>): Promise<PersonRead>;
+  /** An operation on `tenant` the vendor's server may list directly or only through its read meta-tool. */
+  op(tool: string, tenant: string, inputs: Record<string, unknown>): Promise<PersonRead>;
+}
+
+/** A picker page's cursor: the profile's own position object, opaque to the person. */
+export const pickerCursor = (v: unknown): string => Buffer.from(JSON.stringify(v), 'utf8').toString('base64url');
+
+/** The object list of an answer (the answer itself, or its first array under `lists`), at most 50 entries. */
+export function listOf(p: unknown, ...lists: string[]): Array<Record<string, unknown>> {
+  const l = Array.isArray(p) ? p : isObj(p) ? lists.map((k) => p[k]).find(Array.isArray) : null;
+  return Array.isArray(l) ? (l as unknown[]).filter(isObj).slice(0, 50) : [];
+}
+
+/** The trackers one picker page asks the vendor for. */
+export const PICKER_PAGE = 50;

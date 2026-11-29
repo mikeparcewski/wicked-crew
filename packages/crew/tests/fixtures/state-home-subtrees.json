@@ -215,7 +215,7 @@
       "name": "interactive",
       "kind": "dir",
       "owner": "crew",
-      "source": "src/interactive/bridge-root.ts — join(crewStateHome(), 'interactive', 'docs') (the default docs root the spawned wicked-interactive bridge writes its docs store and `.wi-serve.json` under) and join(crewStateHome(), 'interactive', 'recorder-browsers') (the recorder browser the first recording provisions); `$WICKED_INTERACTIVE_ROOT` relocates the docs root and may name any path, inside the state home or out (it was the rig's placement, core#411 / crew#497 F-032/F-033, before the default moved here)",
+      "source": "src/interactive/bridge-root.ts — join(crewStateHome(), 'interactive', 'docs') (the default docs root the spawned wicked-interactive bridge writes its docs store and `.wi-serve.json` under) and join(crewStateHome(), 'interactive', 'recorder-browsers') (the recorder browser the first recording provisions); a project's `interactiveRoot` setting may bind its docs anywhere, inside the state home or out (the env-wide `WICKED_INTERACTIVE_ROOT` was retired by crew#2013)",
       "worker_read": "none — a governed doc run reads its documents through the bridge / explicit write roots, never off the state home"
     },
     {
