@@ -1069,6 +1069,14 @@ export async function readWeek(
 export class WeekFoldCache {
   private value: { at: number; fold: WeekFold | null } | null = null;
   private inFlight: Promise<WeekFold | null> | null = null;
+  /** (crew#2036) Why the last fold failed, until one succeeds: a fold that fails after the snapshot stopped waiting (a
+   *  hung run log takes its full 10 s bound, longer than a snapshot waits) is still named by the next snapshot. */
+  private failure: string | null = null;
+
+  /** Why the last fold failed (none since, or since a fold succeeded: `null`). Diagnostics only: never cached data. */
+  lastFailure(): string | null {
+    return this.failure;
+  }
 
   constructor(
     private readonly ttlMs: number = SYSTEM_STATS_TTL_MS,
@@ -1085,15 +1093,25 @@ export class WeekFoldCache {
       .then((settled) => {
         if (settled.kind === 'ok') {
           this.value = { at: this.now(), fold: settled.value };
+          this.failure = null;
           return settled.value;
         }
-        throw new Error(settled.kind === 'timeout' ? `the 7-day fold did not finish within ${this.maxMs / 1000} s` : settled.error);
+        this.failure = settled.kind === 'timeout' ? `the 7-day fold did not finish within ${this.maxMs / 1000} s` : settled.error;
+        throw new Error(this.failure);
       })
       .finally(() => {
         this.inFlight = null;
       });
     return this.inFlight;
   }
+}
+
+/** (crew#2036) The snapshot's note while the 7-day fold is still running past its wait: the last failure, if the last fold
+ *  failed (a persistently hung run log would otherwise read as "the next read has it" forever). */
+export function weekFoldPendingNote(lastFailure: string | null): string {
+  return lastFailure === null
+    ? 'the 7-day fold did not finish inside this snapshot’s bound; it keeps going and the next read has it'
+    : `the 7-day fold failed: ${lastFailure}; it is being read again`;
 }
 
 // ── clis[] ──────────────────────────────────────────────────────────────────

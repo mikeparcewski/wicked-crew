@@ -376,6 +376,7 @@ import {
   SYSTEM_STATS_DAYS,
   SYSTEM_STATS_TTL_MS,
   WeekFoldCache,
+  weekFoldPendingNote,
   assembleSnapshot,
   buildNeeds,
   buildClis,
@@ -13086,7 +13087,7 @@ export function registerRoutes(
           : week === null
             ? 'the run store has no event-log read binding on this engine'
             : week.kind === 'timeout'
-              ? 'the 7-day fold did not finish inside this snapshot’s bound; it keeps going and the next read has it'
+              ? weekFoldPendingNote(weekFoldCache.lastFailure())
               : week.kind === 'error'
                 ? `the 7-day fold failed: ${week.error}`
                 : weekFold === null
