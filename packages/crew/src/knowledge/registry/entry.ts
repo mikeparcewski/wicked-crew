@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto';
 
 import { SECRET_PLACEHOLDER, type ToolboxSourceDocument } from './policy.js';
+import { PROFILES } from '../trackers/profiles/index.js';
 
 export type { ToolboxSourceDocument } from './policy.js';
 
@@ -121,10 +122,10 @@ export function legacyEntryId(name: string, registeredAt: string): string {
 
 // ── Project-management entries (DES-PM-001 rev 4, PM-1) ──────────────────────────────────────────────
 
-/** A project-management system. PM-1 registers `github` and `jira`; `gitlab` and `ado` are wave PM-2. */
+/** A project-management system. A system crew governs has a profile (knowledge/trackers/profiles, crew#2011). */
 export type PmSystem = 'github' | 'jira' | 'gitlab' | 'ado';
-/** The systems a registration may name in this release. */
-export const PM_SYSTEMS_REGISTERED: readonly PmSystem[] = ['github', 'jira'];
+/** The systems a registration may name in this release: those with a profile. */
+export const PM_SYSTEMS_REGISTERED: readonly PmSystem[] = Object.freeze(PROFILES.map((p) => p.system));
 
 /** Marks an `mcp-http` / `mcp-stdio` entry as a PM system's own MCP server (DES-PM-001 §3), set at registration. */
 export interface PmMarker {
@@ -217,7 +218,7 @@ export function hasPmMarker(rec: { kind: string; pm?: unknown }): boolean {
 export function pmOf(rec: { kind: string; pm?: Partial<PmMarker> | null }): PmMarker | null {
   if (rec.kind !== 'mcp-http' && rec.kind !== 'mcp-stdio') return null;
   const s = rec.pm?.system;
-  return s === 'github' || s === 'jira' ? { system: s } : null;
+  return s !== undefined && PM_SYSTEMS_REGISTERED.includes(s) ? { system: s } : null;
 }
 
 /** The trackers a stored record holds, well-formed ones only. */

@@ -210,6 +210,23 @@ describe('crew#1408: the person’s Goal, Approach and Constraints from the cont
     expect(h.launches).toHaveLength(1);
   });
 
+  it('crew#2024: a run log the engine cannot vouch for files nothing at the end; the end is on disk, so the next start’s recovery hands it over', async () => {
+    const h = harness();
+    const svc = h.svc as unknown as { deps: { adapter: { runEvents: () => Promise<LooseEvent[] | null> } } };
+    const real = svc.deps.adapter.runEvents;
+    // wicked-core src/event_log.rs `read_run_after`, through the NAPI `runEvents` rejection.
+    svc.deps.adapter.runEvents = async () => { throw new Error("the event log writer did not drain in time; the run's history may be incomplete"); };
+    h.svc.onEvent({ type: 'sessionCompleted', session: 'run-1' });
+    await settle();
+    expect(h.launches).toHaveLength(0);
+    expect(h.submitted).toHaveLength(0);
+    expect(existsSync(join(h.dir, 'run-1'))).toBe(true);
+    expect(existsSync(join(h.dir, 'run-1', FILED_FILE))).toBe(false);
+    svc.deps.adapter.runEvents = real;
+    await h.svc.recover();
+    expect(h.launches).toHaveLength(1);
+  });
+
   it('a context that cannot be read yet leaves the end unfiled; the next start’s recovery hands it over (review r1)', async () => {
     let down = true;
     const h = harness({ personContext: async () => { if (down) throw new Error('interactive is down'); return context; } });
@@ -225,7 +242,7 @@ describe('crew#1408: the person’s Goal, Approach and Constraints from the cont
   });
 });
 
-function harness(opts: { seats?: unknown[]; mode?: 'distill' | 'extract'; proposals?: ProposalRow[]; memories?: string[]; launchFails?: boolean; cancelFails?: number; view?: SessionView; personContext?: () => Promise<Array<{ id: string; text: string }>> } = {}) {
+function harness(opts: { seats?: unknown[]; mode?: 'distill' | 'extract' | (() => 'off' | 'extract' | 'distill'); proposals?: ProposalRow[]; memories?: string[]; launchFails?: boolean; cancelFails?: number; view?: SessionView; personContext?: () => Promise<Array<{ id: string; text: string }>> } = {}) {
   const dir = scratch();
   const view = opts.view ?? runView();
   const submitted: Array<{ runId: string; agent: string; args: SubmitArgs }> = [];
@@ -272,6 +289,42 @@ function harness(opts: { seats?: unknown[]; mode?: 'distill' | 'extract'; propos
   });
   return { svc, dir, submitted, queue, launches, views, cancels, reads };
 }
+
+describe('RunLearningsService: the mode is read when a frame arrives (crew#2013)', () => {
+  it('a saved runLearnings change applies to the next run end, with no restart', async () => {
+    let mode: 'off' | 'extract' | 'distill' = 'off';
+    const h = harness({ mode: () => mode });
+    h.svc.onEvent({ type: 'sessionCompleted', session: 'run-1' });
+    await settle();
+    expect(h.reads.runs).toBe(0); // off: the frame is ignored
+    mode = 'extract';
+    h.svc.onEvent({ type: 'sessionCompleted', session: 'run-1' });
+    await settle();
+    expect(h.reads.runs).toBeGreaterThanOrEqual(1);
+    const seen = h.reads.runs;
+    mode = 'off';
+    h.svc.onEvent({ type: 'sessionCompleted', session: 'run-1' });
+    await settle();
+    expect(h.reads.runs).toBe(seen);
+  });
+
+  it('switching off never strands a distil already launched: its parked frame still stops it (round 2)', async () => {
+    let mode: 'off' | 'extract' | 'distill' = 'distill';
+    const h = harness({ mode: () => mode });
+    h.svc.onEvent({ type: 'sessionCompleted', session: 'run-1' });
+    await settle();
+    expect(h.launches).toHaveLength(1); // distill-1 runs for run-1
+    mode = 'off';
+    h.svc.onEvent({ type: 'awaitingHuman', session: 'distill-1', gateKind: 'escalation', prompt: 'worker failed' } as never);
+    await settle();
+    expect(h.cancels).toEqual(['distill-1']);
+    expect((await h.svc.view('run-1')).distilling).toBe(false);
+    // New work stays off: another run's end launches nothing.
+    h.svc.onEvent({ type: 'sessionCompleted', session: 'run-2' });
+    await settle();
+    expect(h.launches).toHaveLength(1);
+  });
+});
 
 describe('RunLearningsService: proposals, never writes', () => {
   it('crew#1775: a checkpoint or end sweep reads its one run, never a fold of the store', async () => {
