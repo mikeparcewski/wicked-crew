@@ -15,15 +15,22 @@
 
 // Function-only imports (no module-evaluation use), so the cycles with deliver.ts and deliver-credentials.ts are inert.
 import { adoCredentials, adoRepoOf, githubCredentials, type DeliverCredentials, type DeliverProvider } from './deliver-credentials.js';
-import { githubRepoOn, type AdoHelperExec, type GhExec } from './deliver.js';
+import { githubRepoOn, gitlabProjectOn, type AdoHelperExec, type GhExec } from './deliver.js';
 import { codeHalfOf, type CodeAdapterId, type CodeHalf, type ForgeHost } from './providers.js';
 
 /** gh's sign-ins for one host: the logins, `'absent'` = gh is not installed, `null` = no answer in time. */
 export type GhLoginsProbe = (host: string) => Promise<readonly string[] | 'absent' | null>;
 
+/** (crew#2011 C2) glab's sign-in for one host: `true`, `false`, `'absent'` = glab is not installed, `null` = no answer. */
+export type GlabSignInProbe = (host: string) => Promise<boolean | 'absent' | null>;
+
+/** (crew#2011 C2) One `glab` call (argv after `glab`), as {@link GhExec} runs gh. */
+export type GlabExec = (args: string[], opts: { cwd?: string; timeoutMs: number }) => Promise<{ stdout: string; stderr: string; code: number | null }>;
+
 export interface ViewExecs {
   gh: GhExec;
   ado: AdoHelperExec;
+  glab: GlabExec;
 }
 
 export interface CodeAdapter {
@@ -33,7 +40,7 @@ export interface CodeAdapter {
   /** Who answers, in a refusal ("gh could not read PR #4: …"). */
   who: string;
   /** The presence-only preflight. `probe` runs only when its answer can matter. */
-  credentials(half: CodeHalf, env: NodeJS.ProcessEnv, probe: GhLoginsProbe, account: string | null): Promise<DeliverCredentials>;
+  credentials(half: CodeHalf, env: NodeJS.ProcessEnv, probe: GhLoginsProbe, account: string | null, glabProbe: GlabSignInProbe): Promise<DeliverCredentials>;
   /** The pull request `n` of the repository at `repoRoot`, in gh's `pr view --json headRefName,state,isCrossRepository,url` shape. */
   view(half: CodeHalf, originUrl: string, repoRoot: string, n: number, execs: ViewExecs): Promise<{ stdout: string; stderr: string; code: number | null }>;
 }
@@ -66,6 +73,65 @@ export function githubEnterpriseCredentials(_env: NodeJS.ProcessEnv, logins: rea
       `Run \`gh auth login --hostname ${host}\` on this machine (an exported GH_ENTERPRISE_TOKEN is not used). The deliver phase refuses before anything is staged and the run waits at the deliver gate with its work kept.`,
   };
 }
+
+/**
+ * (crew#2011 C2) A GitLab host (gitlab.com, or a self-managed host the operator declared): glab's own sign-in for that
+ * host is the one credential, presence-checked by exit status (crew never reads or prints a GitLab token; glab holds
+ * it). A forge token in the daemon's environment is not used: the deliver script unsets it before anything runs.
+ * `signedIn`: `true`, `false`, `'absent'` (glab not installed) or `null` (no answer in time).
+ */
+export function gitlabCredentials(signedIn: boolean | 'absent' | null, host: string): DeliverCredentials {
+  if (signedIn === null) {
+    return { provider: 'gitlab', status: 'unknown', source: null, missing: [], message: `GitLab credentials: glab did not answer in time for ${host}; the deliver phase checks again before it stages anything.` };
+  }
+  if (signedIn === true) {
+    return { provider: 'gitlab', status: 'configured', source: 'glab_login', missing: [], message: `GitLab credentials: glab is signed in to ${host}.` };
+  }
+  return {
+    provider: 'gitlab',
+    status: 'missing',
+    source: null,
+    missing: [`glab auth login --hostname ${host}`],
+    message:
+      `GitLab credentials not configured: ${signedIn === 'absent' ? 'glab is not installed' : `glab is not signed in to ${host}`}. ` +
+      `Run \`glab auth login --hostname ${host}\` on this machine (a GITLAB_TOKEN in the daemon's environment is not used). The deliver phase refuses before anything is staged and the run waits at the deliver gate with its work kept.`,
+  };
+}
+
+/** GitLab's merge request in gh's `pr view --json headRefName,state,isCrossRepository,url` shape, so the one parse in
+ *  `resolvePullRequest` serves it: opened → OPEN, merged → MERGED, closed (and locked) → CLOSED; a source project other
+ *  than the target is a fork. The answer must be merge request `n` of `project` on `host` (its web URL, as the deliver
+ *  script checks it), with numeric project ids: anything else is no answer. */
+function ghShapeOfMergeRequest(stdout: string, host: string, project: string, n: number): string | null {
+  try {
+    const mr = JSON.parse(stdout) as Record<string, unknown>;
+    const state = mr['state'] === 'opened' ? 'OPEN' : mr['state'] === 'merged' ? 'MERGED' : typeof mr['state'] === 'string' ? 'CLOSED' : null;
+    if (state === null || typeof mr['source_project_id'] !== 'number' || typeof mr['target_project_id'] !== 'number') return null;
+    const url = mr['web_url'];
+    if (typeof url !== 'string' || url.toLowerCase() !== `https://${host}/${project}/-/merge_requests/${n}`.toLowerCase()) return null;
+    return JSON.stringify({ headRefName: mr['source_branch'], state, isCrossRepository: mr['source_project_id'] !== mr['target_project_id'], url });
+  } catch {
+    return null;
+  }
+}
+
+const GITLAB: CodeAdapter = {
+  id: 'gitlab',
+  provider: 'gitlab',
+  who: 'glab',
+  async credentials(half, _env, _probe, _account, glabProbe) {
+    return gitlabCredentials(await glabProbe(half.host).catch(() => null), half.host);
+  },
+  // The merge request `n` (its iid) of the project the origin names on its host, through glab's sign-in for that host.
+  async view(half, originUrl, repoRoot, n, execs) {
+    const project = gitlabProjectOn(originUrl, half.host);
+    if (project === null) return { stdout: '', stderr: `the origin names no project on ${half.host}`, code: 1 };
+    const out = await execs.glab(['api', '--hostname', half.host, `projects/${encodeURIComponent(project)}/merge_requests/${n}`], { cwd: repoRoot, timeoutMs: 10_000 });
+    if (out.code !== 0) return out;
+    const shaped = ghShapeOfMergeRequest(out.stdout, half.host, project, n);
+    return shaped === null ? { stdout: '', stderr: `its answer was not merge request !${n} of ${project} on ${half.host}`, code: 1 } : { stdout: shaped, stderr: '', code: 0 };
+  },
+};
 
 const GITHUB: CodeAdapter = {
   id: 'github',
@@ -110,7 +176,7 @@ const ADO: CodeAdapter = {
 };
 
 /** The adapters, by id. Frozen: no per-tenant state. */
-export const DELIVER_ADAPTERS: Readonly<Record<CodeAdapterId, CodeAdapter>> = Object.freeze({ github: GITHUB, ado: ADO });
+export const DELIVER_ADAPTERS: Readonly<Record<CodeAdapterId, CodeAdapter>> = Object.freeze({ github: GITHUB, ado: ADO, gitlab: GITLAB });
 
 /**
  * The adapter a delivery to `originUrl` uses, with the code half it resolved, or `null` (no code half: gh is tried and
@@ -120,5 +186,7 @@ export function deliverAdapterFor(originUrl: string | null | undefined, forgeHos
   const half = codeHalfOf(originUrl, forgeHosts);
   if (half === null) return null;
   if (half.adapter === 'ado' && adoRepoOf(originUrl) === null) return null;
+  // (crew#2011 C2) A GitLab origin whose URL names no project still routes to the adapter: the card and the script
+  // refuse it by name rather than fall back to gh.
   return { adapter: DELIVER_ADAPTERS[half.adapter], half };
 }

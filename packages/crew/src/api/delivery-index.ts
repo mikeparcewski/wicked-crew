@@ -443,7 +443,8 @@ export function gitRunBranchIsEmpty(
  * Azure Repos' own push hint, `…/pullrequestcreate?…`, carries no `/<digits>` and never matches.
  */
 export function prUrlFrom(text: string): string | null {
-  const matches = text.match(/https:\/\/\S+\/pull(?:request)?\/\d+/g);
+  // (crew#2011 C2) A GitLab merge request is `https://<host>/<group>/<project>/-/merge_requests/<iid>`.
+  const matches = text.match(/https:\/\/\S+\/(?:pull(?:request)?|-\/merge_requests)\/\d+/g);
   return matches === null ? null : (matches[matches.length - 1] ?? null);
 }
 
