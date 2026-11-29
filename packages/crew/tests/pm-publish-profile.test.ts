@@ -84,7 +84,8 @@ vi.mock('../src/knowledge/trackers/profiles/index.js', async (importOriginal) =>
         created(result: Record<string, unknown>, _who: string, t: { key: string }) {
           const v = one(result);
           const iid = v === null ? null : v['iid'];
-          return typeof iid === 'number' && v!['project'] === t.key ? { ok: true, ref: iid, url: `https://gitlab.example/${t.key}/-/work_items/${iid}` } : { ok: false, why: 'GitLab answered in a shape crew could not read' };
+          // A profile may give no address for a numbered issue (here #12): the journal keeps it, the read-back shows it.
+          return typeof iid === 'number' && v!['project'] === t.key ? { ok: true, ref: iid, url: iid === 12 ? null : `https://gitlab.example/${t.key}/-/work_items/${iid}` } : { ok: false, why: 'GitLab answered in a shape crew could not read' };
         },
         prove: false,
       },
@@ -231,7 +232,16 @@ describe('crew#2011 P3: a profile publishes with no product-publish edit', () =>
     // Journaled as crew journals a numbered issue.
     const root = join(journalDir, 'product-publish');
     const lines = readdirSync(root).flatMap((d) => readdirSync(join(root, d)).flatMap((f) => readFileSync(join(root, d, f), 'utf8').trim().split('\n'))).map((l) => JSON.parse(l) as Record<string, unknown>);
-    expect(lines.filter((l) => l['kind'] === 'created').map((l) => [l['key'], l['number'], l['ref'] ?? null])).toEqual([['e1', 10, null], ['e1.f1', 11, null], ['e1.f1.s1', 12, null]]);
+    expect(lines.filter((l) => l['kind'] === 'created').map((l) => [l['key'], l['number'], l['ref'] ?? null, l['url']])).toEqual([
+      ['e1', 10, null, `https://gitlab.example/${KEY}/-/work_items/10`],
+      ['e1.f1', 11, null, `https://gitlab.example/${KEY}/-/work_items/11`],
+      ['e1.f1.s1', 12, null, null],
+    ]);
+    // The same card again sends nothing more.
+    calls.length = 0;
+    const again = await app.inject({ method: 'POST', url, payload: { runId: RUN, repo: KEY, confirm: c.publishHash } });
+    expect(again.statusCode, again.body).toBe(200);
+    expect(calls.filter((x) => x.tool === 'create_work_item')).toEqual([]);
     // The GET lists the publication by the card's system.
     const pubs = async (a: typeof app) => {
       const r = await a.inject({ method: 'GET', url: `${url}/${RUN}` });
