@@ -110,11 +110,13 @@ function tracker(tenant: string, key: string, targets: Array<{ kind: 'project' |
   return { id, tenant, tenantLabel: SITES[tenant]!.label, siteHost: SITES[tenant]!.host, key, label: `${key} project`, links: targets.map((t) => ({ id: trackerLinkIdOf(id, t), target: t, linkedAt: stamp, linkedBy: 'local' })) };
 }
 
-interface World { enabled?: boolean; writeOn?: boolean; links?: Array<{ kind: 'project' | 'repo'; id: string }>; c2?: boolean; createSchema?: Record<string, unknown>; hostless?: string }
+interface World { enabled?: boolean; writeOn?: boolean; links?: Array<{ kind: 'project' | 'repo'; id: string }>; c2?: boolean; createSchema?: Record<string, unknown>; hostless?: string; host?: string }
 function world(w: World = {}): void {
   const first = tracker('c1', 'PROJA', w.links ?? [{ kind: 'project', id: PID }]);
   // A site linked without a host: only its label, which is the vendor's text.
   if (w.hostless !== undefined) Object.assign(first, { siteHost: null, tenantLabel: w.hostless });
+  // (crew#1999) The same site linked again under another host.
+  if (w.host !== undefined) Object.assign(first, { siteHost: w.host });
   const trackers = [first, ...(w.c2 === true ? [tracker('c2', 'PROJA', [{ kind: 'project', id: PID }])] : [])];
   const servers = [{
     id: JIRA_ID, name: 'jira', enabled: w.enabled ?? true, url: null, kind: 'mcp-stdio', command: process.execPath, args: [FAKE_JIRA, jiraLog],
@@ -589,12 +591,40 @@ describe('crew#1999: the GET names each Jira target\'s and publication\'s site, 
     expect(g.publications.map((p) => [p.repo, p.site]).sort()).toEqual([['PROJA@c1', 'acme.atlassian.net'], ['PROJA@c2', 'acme-two.atlassian.net']]);
   });
 
-  it('a publication keeps the site its card was confirmed on: a later link without a host moves only the target', async () => {
+  // R-B on wicked-studio#1527 (W16): a publication's site must be the one its pages are read back on, or a client that
+  // binds the pages to it refuses the whole answer after a relink.
+  type Paged = Sited & { items: Array<{ url: string | null }> };
+  it('after the site is linked again under another host, a publication names the site its pages are read back on', async () => {
+    await publish();
+    world({ host: 'acme-new.atlassian.net' });
+    nowMs += READ_BACK_FRESH_MS + 1;
+    const g = (await getPub()).json() as { targets: Sited[]; publications: Paged[] };
+    expect(g.targets.map((t) => t.site)).toEqual(['acme-new.atlassian.net']);
+    expect(g.publications.map((p) => p.site)).toEqual(['acme-new.atlassian.net']);
+    expect(g.publications[0]!.items.map((i) => i.url)).toEqual(['PROJA-100', 'PROJA-101', 'PROJA-102', 'PROJA-103'].map((k) => `https://acme-new.atlassian.net/browse/${k}`));
+    // A card built now names the same site, so a POST answer's publication is that card's.
+    const c = await card();
+    expect(c.card['site']).toBe('acme-new.atlassian.net');
+    const again = await post({ confirm: c.publishHash });
+    expect((again.json() as { publication: Sited }).publication.site).toBe('acme-new.atlassian.net');
+    // The journal keeps the confirmed card as it was.
+    expect(journal().find((l) => l['kind'] === 'approved')!['card']).toMatchObject({ site: 'acme.atlassian.net' });
+  });
+
+  it('linked again without a host: the publication names the cloud id, and no page', async () => {
     await publish();
     world({ hostless: 'acme' });
-    const g = await got();
+    nowMs += READ_BACK_FRESH_MS + 1;
+    const g = (await getPub()).json() as { targets: Sited[]; publications: Paged[] };
     expect(g.targets.map((t) => t.site)).toEqual(['c1']);
+    expect(g.publications.map((p) => p.site)).toEqual(['c1']);
+    expect(g.publications[0]!.items.map((i) => i.url)).toEqual([null, null, null, null]);
+  });
+
+  it('a publication crew can no longer read through its tracker names the site its card was confirmed on', async () => {
+    await publish();
+    world({ links: [] });
+    const g = (await getPub()).json() as { publications: Paged[] };
     expect(g.publications.map((p) => p.site)).toEqual(['acme.atlassian.net']);
-    expect(journal().find((l) => l['kind'] === 'approved')!['card']).toMatchObject({ site: 'acme.atlassian.net' });
   });
 });
