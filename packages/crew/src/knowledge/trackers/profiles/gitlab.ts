@@ -134,6 +134,11 @@ const gitlabGetWorkItem: PmToolBinding = {
     const include = args['include'] ?? [];
     if (!Array.isArray(include) || include.some((x) => x !== 'notes')) return refuse('bad_request', 'include may name notes only (discussions and related merge requests are not bound)');
     for (const k of Object.keys(args)) if (!['project_id', 'work_item_iid', 'include', 'notes_first', 'notes_after'].includes(k)) return refuse('bad_request', `get_work_item is bound for project_id, work_item_iid, include, notes_first and notes_after (not ${k})`);
+    // A notes page argument is bound or refused, never dropped (a dropped cursor would answer the first page as if asked).
+    const nf = args['notes_first'];
+    if (nf !== undefined && (typeof nf !== 'number' || !Number.isInteger(nf) || nf < 1)) return refuse('bad_request', 'notes_first is a positive integer');
+    const na = args['notes_after'];
+    if (na !== undefined && (typeof na !== 'string' || na.length > 200 || include.length === 0)) return refuse('bad_request', 'notes_after is a notes cursor of at most 200 characters, with include notes');
     const out: Record<string, unknown> = { project_id: r.tracker.key, work_item_iid: n };
     if (include.length > 0) {
       out['include'] = ['notes'];
@@ -166,11 +171,27 @@ const gitlabListWorkItems: PmToolBinding = {
   bindArgs(args, linked) {
     const r = gitlabProjectArgs(args, linked);
     if (!r.ok) return r;
-    const out: Record<string, unknown> = { project_id: r.tracker.key, first: typeof args['first'] === 'number' && args['first'] > 0 ? Math.min(Math.trunc(args['first']), PM_PAGE_MAX) : 20 };
-    if (typeof args['search'] === 'string' && args['search'].length <= 400) out['search'] = args['search'];
-    if (args['state'] === 'opened' || args['state'] === 'closed' || args['state'] === 'all') out['state'] = args['state'];
-    if (Array.isArray(args['types']) && args['types'].length <= 10 && args['types'].every((x) => typeof x === 'string' && /^[A-Z_]{1,40}$/.test(x))) out['types'] = args['types'];
-    // No `after`: the answer's cursor is never passed on to an agent (PmReadEnvelope.next), so it has none to send.
+    // Every argument is bound or refused, never dropped: a filter left out would answer as if it had been applied. No
+    // `after`: the answer's cursor is never passed on to an agent (PmReadEnvelope.next), so it has none to send.
+    for (const [k, v] of Object.entries(args)) {
+      if (v !== undefined && !['project_id', 'first', 'search', 'state', 'types'].includes(k)) return refuse('bad_request', `list_work_items takes project_id, first, search, state and types only (${k.slice(0, 40)} is not bound)`);
+    }
+    const first = args['first'];
+    if (first !== undefined && (typeof first !== 'number' || !Number.isInteger(first) || first < 1)) return refuse('bad_request', 'first is a positive integer');
+    const out: Record<string, unknown> = { project_id: r.tracker.key, first: typeof first === 'number' ? Math.min(first, PM_PAGE_MAX) : 20 };
+    const { search, state, types } = args;
+    if (search !== undefined) {
+      if (typeof search !== 'string' || search.length > 400) return refuse('bad_request', 'search is text of at most 400 characters');
+      out['search'] = search;
+    }
+    if (state !== undefined) {
+      if (state !== 'opened' && state !== 'closed' && state !== 'all') return refuse('bad_request', 'state is opened, closed or all');
+      out['state'] = state;
+    }
+    if (types !== undefined) {
+      if (!Array.isArray(types) || types.length > 10 || !types.every((x) => typeof x === 'string' && /^[A-Z_]{1,40}$/.test(x))) return refuse('bad_request', 'types is a list of at most 10 work item type names such as ISSUE');
+      out['types'] = types;
+    }
     return { ok: true, args: out, tenant: r.tracker.tenant, trackers: [r.tracker] };
   },
   project(result, prepared, opts) {

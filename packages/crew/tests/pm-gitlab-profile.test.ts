@@ -106,6 +106,9 @@ describe('crew#2011 G1: get_work_item is bound to one linked project', () => {
   });
 
   it('include names notes only, capped; other facets and unknown arguments are refused', () => {
+    for (const extra of [{ notes_first: 0 }, { notes_first: '5' }, { notes_after: 9 }, { notes_after: 'x'.repeat(201) }, { notes_after: 'c1', include: [] }]) {
+      expect(get.bindArgs({ project_id: SUB.key, work_item_iid: 1, include: ['notes'], ...extra }, [SUB]), JSON.stringify(extra)).toMatchObject({ ok: false, code: 'bad_request' });
+    }
     expect(prep(get, { project_id: 'Acme-Group/Sub/Tracker', work_item_iid: 1, include: ['notes'], notes_first: 500 }).args).toEqual({ project_id: SUB.key, work_item_iid: 1, include: ['notes'], notes_first: 20 });
     expect(get.bindArgs({ project_id: SUB.key, work_item_iid: 1, include: ['related_merge_requests'] }, [SUB])).toMatchObject({ ok: false, code: 'bad_request' });
     expect(get.bindArgs({ project_id: SUB.key, work_item_iid: 1, include: ['discussions'] }, [SUB])).toMatchObject({ ok: false, code: 'bad_request' });
@@ -171,7 +174,11 @@ describe('crew#2011 G1: list_work_items lists one linked project', () => {
     const answer = { work_items: [row({}), row({ webUrl: 'https://gitlab.com/acme-group/unlinked/-/work_items/3', iid: '3' }), row({ webUrl: `https://evil.example/${KEY}/-/work_items/4`, iid: '4' })], pageInfo: { hasNextPage: true, endCursor: 'c1' } };
     // GitLab's cursor is vendor text and is never passed on to an agent (PmReadEnvelope.next), and no `after` is sent.
     expect(list.project(text(answer), p, PROVEN)).toMatchObject({ ok: true, items: [{ ref: `${KEY}#1` }], next: null });
-    expect(prep(list, { project_id: SUB.key, after: 'c0' }).args).not.toHaveProperty('after');
+    // Every argument is bound or refused, never dropped: a filter the binding left out would answer as if applied.
+    for (const extra of [{ after: 'c0' }, { author_username: 'gl-user-a' }, { label_name: ['sample'] }, { created_after: '2026-11-30' }, { state: 'merged' }, { types: 'ISSUE' }, { search: 7 }, { first: 0 }, { first: '5' }]) {
+      expect(list.bindArgs({ project_id: SUB.key, ...extra }, [SUB]), JSON.stringify(extra)).toMatchObject({ ok: false, code: 'bad_request' });
+    }
+    expect(prep(list, { project_id: SUB.key, types: ['ISSUE'], first: 3 }).args).toEqual({ project_id: SUB.key, first: 3, types: ['ISSUE'] });
     expect(list.project(text({ unexpected: 1 }), p, PROVEN)).toMatchObject({ ok: false, code: 'unknown_shape' });
     expect(list.project(text({ nodes: [row({})] }), p, PROVEN)).toMatchObject({ ok: false, code: 'unknown_shape' });
   });
