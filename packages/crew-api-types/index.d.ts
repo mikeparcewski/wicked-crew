@@ -3087,9 +3087,11 @@ export interface CoreEvent {
    * replayed envelope 4700. Sort a replay by `seq`; order live frames by arrival, per terminal id.
    */
   seq?: number;
-  /** Capture time, epoch millis. Present ONLY on entries replayed from the durable event log
-   *  (`runEvents` / `GET /runs/:id/events`); live `/ws` frames are not stamped, because for those
-   *  the arrival IS the time. */
+  /** Capture time, epoch millis. On an entry replayed from the durable event log (`runEvents` /
+   *  `GET /runs/:id/events`), when it was recorded. (api-types next, wicked-studio#1522) On a live
+   *  `/ws` frame, the daemon's relay time: read once per frame and handed to its stall watchdog too,
+   *  so it is on the same clock as a `/system` run's `lastEventAt`. Compare a frame with crew's
+   *  evidence on these server times, never on a browser's arrival time. */
   ts?: number;
   /** `terminalOutput`: raw PTY bytes, base64-encoded (decode → send to the owning socket). */
   bytesB64?: string;
@@ -13112,7 +13114,9 @@ export interface SystemRun {
   /** The seat on the cursor unit; `null` when none. */
   seat: string | null;
   /** ISO-8601 of the newest evidence of life (an event or a busy process); `null` when none is on
-   *  record. */
+   *  record. (api-types next, wicked-studio#1522) When a relayed frame is the evidence, this is
+   *  exactly that live frame's `ts`. Before the first frame of a run reaches the daemon, a `relay`
+   *  value is when the daemon started the run's clock. */
   lastEventAt: string | null;
   /** Where `lastEventAt` came from: the durable event log, the live relay, or a busy process. */
   evidence: 'event_log' | 'relay' | 'process' | null;
