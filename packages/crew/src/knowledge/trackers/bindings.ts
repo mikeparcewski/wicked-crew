@@ -75,6 +75,24 @@ export function toolArgs(use: ToolUse, built: Record<string, unknown>): { ok: tr
   return { ok: true, args: { ...built, ...fixed } };
 }
 
+/**
+ * (crew#2011 G1) The host an entry's server proves, for a profile whose tenant is its server's host (`proof: 'origin'`):
+ * the profile's fixed `tenant.host`, or else the host of an https `mcp-http` entry's URL with no userinfo or port.
+ * `null` for any other profile or entry (a stdio server, plain http): it proves no host.
+ */
+export function tenantHostOf(config: { kind: string; url?: string | null }, system: PmSystem): string | null {
+  const tenant = profileFor(system)?.tenant;
+  if (tenant === undefined || tenant.proof !== 'origin') return null;
+  if (tenant.host !== undefined) return tenant.host;
+  if (config.kind !== 'mcp-http' || typeof config.url !== 'string') return null;
+  try {
+    const u = new URL(config.url);
+    return u.protocol === 'https:' && u.username === '' && u.password === '' && u.port === '' ? u.hostname.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The profile of a PM system, or `null`: a system with no profile is no PM system. */
 export function profileFor(system: PmSystem): PmProfile | null {
   return PROFILES.find((p) => p.system === system) ?? null;

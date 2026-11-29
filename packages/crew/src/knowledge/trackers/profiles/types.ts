@@ -76,7 +76,12 @@ export type PickerFound =
  * - `launch`: fixed when the server starts (Azure DevOps' organization).
  */
 export type PmTenantProof =
-  | { proof: 'origin' | 'launch' }
+  | { proof: 'launch' }
+  | {
+      proof: 'origin';
+      /** The one host every server of this system runs on (GitHub's `github.com`); absent: the entry URL's host. */
+      host?: string;
+    }
   | {
       proof: 'arg';
       /** The argument that names the tenant. */

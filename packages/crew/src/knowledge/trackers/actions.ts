@@ -70,6 +70,18 @@ function payload(result: Record<string, unknown>): unknown {
   return r.ok ? r.payload : null;
 }
 
+/**
+ * The account a tracker answers its account tool with: the name the card shows and the id the write is pinned to.
+ * GitHub `get_me`: {login}; Atlassian v2 `atlassianUserInfo`: {accountId} (the older shape: {account_id, name});
+ * GitLab `get_user {me: true}`: {id, username, name} (tests/fixtures/pm/gitlab/get_user.json).
+ */
+export function accountOf(me: unknown): { identity: string | null; principal: string | null } {
+  if (!isObj(me)) return { identity: null, principal: null };
+  const identity = String(me['login'] ?? me['username'] ?? me['name'] ?? me['displayName'] ?? me['nickname'] ?? me['account_id'] ?? me['accountId'] ?? '') || null;
+  const principal = String(me['account_id'] ?? me['accountId'] ?? me['id'] ?? me['login'] ?? '') || null;
+  return { identity, principal };
+}
+
 /** A reference as a card takes it: `PROJA-1`, `<source>:PROJA-1`, `owner/repo#42`, `#42`. */
 export function parseActionIssue(raw: string, jiraKeys: ReadonlySet<string>): PmRef | null {
   const t = raw.trim();
@@ -142,9 +154,7 @@ async function plan(deps: TrackerActionDeps, runId: string, body: z.infer<typeof
   const whoArgs = toolArgs(profile.tools.account, {});
   const who = whoArgs.ok ? await pm.vendorRead(e, profile.tools.account.tool, whoArgs.args, 'person') : null;
   const me = who !== null && who.ok ? payload(who.result) : null;
-  // GitHub `get_me`: {login}; Atlassian v2 `atlassianUserInfo`: {accountId} (the older shape: {account_id, name}).
-  const identity = isObj(me) ? String(me['login'] ?? me['name'] ?? me['displayName'] ?? me['nickname'] ?? me['account_id'] ?? me['accountId'] ?? '') || null : null;
-  const principal = isObj(me) ? String(me['account_id'] ?? me['accountId'] ?? me['id'] ?? me['login'] ?? '') || null : null;
+  const { identity, principal } = accountOf(me);
   // The credential the posting account was read with: the write is sent only with the same one.
   const credential = who !== null && who.ok ? who.credential : null;
   // A card is offered only when crew could read what it acts on and as whom: nothing is approved blind.

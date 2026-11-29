@@ -98,7 +98,8 @@ function pickerOf(pm: Pick<PmGate, 'personCall' | 'personOp'>, e: PmEntry): { pi
 
 const noProfile = (e: PmEntry): Fail => ({ ok: false, code: 'tracker_unknown', reason: `${e.name} is a ${e.system} source, which crew has no tracker picker for` });
 
-function dec(c: string | undefined): Record<string, unknown> | null {
+/** The picker route's cursor, decoded to a profile's own position object; `null` when it is none of the shapes a profile pages by. */
+export function decodePickerCursor(c: string | undefined): Record<string, unknown> | null {
   if (c === undefined || c === '') return {};
   try {
     const v = JSON.parse(Buffer.from(c, 'base64url').toString('utf8')) as unknown;
@@ -108,6 +109,8 @@ function dec(c: string | undefined): Record<string, unknown> | null {
     const nat = (x: unknown, min: number): boolean => typeof x === 'number' && Number.isInteger(x) && x >= min && x <= 1_000_000;
     if (keys.every((k) => k === 't' || k === 's') && (v['t'] === undefined || nat(v['t'], 0)) && (v['s'] === undefined || nat(v['s'], 0))) return v;
     if (keys.length === 1 && keys[0] === 'p' && nat(v['p'], 1)) return v;
+    // A GitLab page: the vendor's own `after` cursor, bounded as the GitLab picker sends it.
+    if (keys.length === 1 && keys[0] === 'after' && typeof v['after'] === 'string' && v['after'].length >= 1 && v['after'].length <= 200) return v;
     return null;
   } catch {
     return null;
@@ -396,7 +399,7 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
       const actor = deps.actorOf(req);
       if (!isHumanOperator(actor)) return humanOnly(reply, actor);
       const q = SourceTrackersQuery.safeParse(req.query ?? {});
-      const cursor = q.success ? dec(q.data.cursor) : null;
+      const cursor = q.success ? decodePickerCursor(q.data.cursor) : null;
       if (!q.success || cursor === null) return reply.code(400).send({ error: 'q is at most 200 characters; cursor is a cursor this route answered', code: 'bad_request' });
       if (deps.store === undefined || deps.pm === undefined) return reply.code(503).send({ error: 'the connector registry is not available on this daemon', code: 'registry_unavailable' });
       if (!MCP_SERVER_NAME_RE.test(req.params.name)) return reply.code(404).send({ error: `no source named ${req.params.name}`, code: 'source_not_found' });

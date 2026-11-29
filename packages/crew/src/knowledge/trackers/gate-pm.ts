@@ -39,7 +39,7 @@ import { injectedSecret } from '../../mcp/inject.js';
 import { ghCliErrorOf } from '../../mcp/secrets.js';
 import { GateBusyError, type GateSchedulers, DEFAULT_LIMITS } from '../gate/scheduler.js';
 import { effectiveDisclosure } from '../registry/entry.js';
-import { atlassianSiteIdsOf, bindingInForce, type PersonRead, type PickerIo, type PmItem, profileFor, type ProjectOpts, readPayload, vendorBindsTenant } from './bindings.js';
+import { atlassianSiteIdsOf, bindingInForce, type PersonRead, type PickerIo, type PmItem, profileFor, type ProjectOpts, readPayload, tenantHostOf, vendorBindsTenant } from './bindings.js';
 import { linkedSetOf, type PmEntry, pmEntriesOf, type TrackerScope, type TrackerSetEntry, trackerSetOf, unitRepos } from './set.js';
 
 export interface PmGateDeps {
@@ -168,6 +168,9 @@ export class PmGate {
    * the answer being judged was read with (`vendorRead`'s): the sites must have been read with the same one.
    */
   async projectOpts(e: PmEntry, credential: string | null, cls: 'unit' | 'person' = 'person'): Promise<ProjectOpts> {
+    // (crew#2011 G1) Set only for a profile whose tenant is its server's host, so the other profiles' opts are unchanged.
+    const host = tenantHostOf(configOf(e.record), e.system);
+    if (host !== null) return { vendorBindsTenant: false, soleSite: null, tenantHost: host };
     if (!vendorBindsTenant(configOf(e.record), e.system)) return { vendorBindsTenant: false, soleSite: null };
     const k = `${e.id}\u0000${pmDescriptorHash(configOf(e.record))}`;
     const hit = this.soleSites.get(k);
