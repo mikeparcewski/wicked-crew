@@ -62,6 +62,7 @@ import { composeDeliverWorkflow, DELIVER_PHASE_ID, deliverPresetStep, deliverIde
 import { engineCampaignDef, engineRosterJson } from './engine-roster.js';
 import { composeDeliverableFloor } from './deliverable-floor.js';
 import { deliverCredentialsProbe, type DeliverCredentials } from './deliver-credentials.js';
+import { forgeHostsFrom, type ForgeHost } from './providers.js';
 import {
   isSyntheticWorkflowId,
   resolveRunIdentity,
@@ -2083,20 +2084,23 @@ export class CoreAdapter {
    */
   private async resolveDeliverIdentity(
     repoRef: string | null | undefined,
-  ): Promise<{ login: string; source: 'repo' | 'setting'; authorNoreply: boolean }> {
+  ): Promise<{ login: string; source: 'repo' | 'setting'; authorNoreply: boolean; forgeHosts: ForgeHost[] }> {
     let login = '';
     let authorNoreply = false;
     let source: 'repo' | 'setting' = 'setting';
+    // (crew#2011) The declared forge hosts, read in the same settings read: they decide the origin's adapter.
+    let forgeHosts: ForgeHost[] = [];
     try {
       const settings = await this.getSettings();
       ({ login, source } = deliverIdentityFor(settings, repoRef));
       authorNoreply = settings.deliverAuthorNoreply === true;
+      forgeHosts = settings.forgeHosts ?? [];
     } catch {
       // A settings file that cannot be read leaves the identity unconfigured rather than
       // failing the launch — the deliver script still cross-checks gh against git's credential.
       login = '';
     }
-    return { login, source, authorNoreply };
+    return { login, source, authorNoreply, forgeHosts };
   }
 
   /**
@@ -2156,7 +2160,7 @@ export class CoreAdapter {
     /** (F2) The origin this launch resolved — launch-local, never adapter state. */
     originUrl: string | null,
     /** (crew#737) The identity this launch resolved — launch-local, never adapter state. */
-    identity: { login: string; source: 'repo' | 'setting'; authorNoreply: boolean },
+    identity: { login: string; source: 'repo' | 'setting'; authorNoreply: boolean; forgeHosts: ForgeHost[] },
     /** (crew#720) The provider credential preflight this launch read. */
     credentials: DeliverCredentials | null,
     commitIdents: { author: GitIdent; committer: GitIdent } | null | undefined,
@@ -2174,6 +2178,7 @@ export class CoreAdapter {
       deliverIdentitySource: identity.source,
       credentials,
       ...(commitIdents !== undefined ? { commitIdents } : {}),
+      forgeHosts: identity.forgeHosts,
     });
   }
 
@@ -2187,7 +2192,7 @@ export class CoreAdapter {
     const deliverOriginUrl = input.deliver === 'pr' ? await this.resolveDeliverOrigin(input.repoRef) : null;
     const deliverCommitIdents = input.deliver === 'pr' ? await this.resolveDeliverCommitIdents(input.repoRef) : undefined;
     // (crew#720) And whether the provider credential is there — presence only, read once.
-    const deliverCredentials = input.deliver === 'pr' ? await deliverCredentialsProbe(deliverOriginUrl, process.env, undefined, pushIdentityOf(deliverIdentity.login)) : null;
+    const deliverCredentials = input.deliver === 'pr' ? await deliverCredentialsProbe(deliverOriginUrl, process.env, undefined, pushIdentityOf(deliverIdentity.login), deliverIdentity.forgeHosts) : null;
     const opts: LaunchOptions = {
       problem: input.problem,
       sessionId: input.sessionId,
@@ -2510,6 +2515,8 @@ export class CoreAdapter {
             deliverIdentitySource: deliverIdentity.source,
             // crew#720 — the provider credential preflight, said on the card before approval.
             credentials: deliverCredentials,
+            // crew#2011 — the declared forge hosts: the origin's adapter is resolved from them.
+            forgeHosts: deliverIdentity.forgeHosts,
           });
         }
       }
@@ -3365,7 +3372,7 @@ export class CoreAdapter {
     const previewOriginUrl = opts.deliver === true ? await this.resolveDeliverOrigin(opts.repoRef) : null;
     const previewCommitIdents = opts.deliver === true ? await this.resolveDeliverCommitIdents(opts.repoRef) : undefined;
     const previewIdentity = await this.resolveDeliverIdentity(opts.repoRef);
-    const previewCredentials = opts.deliver === true ? await deliverCredentialsProbe(previewOriginUrl, process.env, undefined, pushIdentityOf(previewIdentity.login)) : null;
+    const previewCredentials = opts.deliver === true ? await deliverCredentialsProbe(previewOriginUrl, process.env, undefined, pushIdentityOf(previewIdentity.login), previewIdentity.forgeHosts) : null;
     const deliverStep =
       opts.deliver === true
         ? JSON.stringify(
@@ -4601,6 +4608,13 @@ export class CoreAdapter {
           }
           parsed.deliverIdentityByRepo = kept;
         }
+      }
+      // forgeHosts (crew#2011): the same validator PUT /settings answers with; a hand-edited value it refuses is dropped
+      // (no host declared), never half-kept.
+      if ('forgeHosts' in parsed) {
+        const hosts = forgeHostsFrom(parsed.forgeHosts);
+        if (hosts.ok) parsed.forgeHosts = hosts.value;
+        else delete parsed.forgeHosts;
       }
       // workerStallMinutes (crew#287): positive minutes; a hand-edited zero/negative/NaN would
       // make the stall watchdog fire on every sweep, so drop it and fall back to the default.
