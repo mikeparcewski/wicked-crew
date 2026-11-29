@@ -694,8 +694,9 @@ export const CLOSING_REFERENCE_MARKER = '\u200b';
  * {@link CLOSING_REFERENCE_MARKER} right after the keyword, so a forge never reads keyword + `:`/whitespace + reference.
  * (crew#2011 P4, coord ruling: this is the ONE list for every forge.) The keywords are GitHub's and GitLab's (close,
  * fix, resolve and implement, each with GitLab's -ing form); the references are `#N`, a path of two or more segments
- * (`owner/repo#N`, GitLab's `group/sub/project#N`), a GitHub issue URL and a GitLab issue or work item URL
- * (`<host>/<path>/-/issues/N`, `/-/work_items/N`), with GitLab's optional `issue` word between.
+ * (`owner/repo#N`, GitLab's `group/sub/project#N`), and an issue or work item URL on any host and port (github.com and
+ * GitHub Enterprise `<host>/<owner>/<repo>/issues/N`; GitLab `<host>/<path>/-/issues/N`, `/-/work_items/N` and the
+ * legacy path without `/-/`), with GitLab's optional `issue` word between.
  * A Markdown code span would not do: this text is also the deliver commit's message, which GitHub reads as plain text
  * (a single-commit squash lands it on the default branch), so code is marked too. The text reads the same; a keyword
  * already followed by the marker no longer matches (idempotent). `generatedLines` are the 0-based line indexes left as
@@ -703,7 +704,7 @@ export const CLOSING_REFERENCE_MARKER = '\u200b';
  */
 export function quoteClosingReferences(text: string, generatedLines: ReadonlySet<number> = new Set()): string {
   const closing =
-    /\b(close[sd]?|closing|fix(?:es|ed|ing)?|resolve[sd]?|resolving|implement(?:s|ed|ing)?)(?=(?::\s*|\s+)(?:issues?\s+)?(?:[\w.-]+(?:\/[\w.-]+)+#\d+|#\d+|https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+|https?:\/\/[\w.-]+(?:\/[\w.-]+)+\/-\/(?:issues|work_items)\/\d+)\b)/gi;
+    /\b(close[sd]?|closing|fix(?:es|ed|ing)?|resolve[sd]?|resolving|implement(?:s|ed|ing)?)(?=(?::\s*|\s+)(?:issues?\s+)?(?:[\w.-]+(?:\/[\w.-]+)+#\d+|#\d+|https?:\/\/[\w.-]+(?::\d+)?(?:\/[\w.-]+)+\/(?:issues|work_items)\/\d+)\b)/gi;
   const mark = (part: string): string => part.replace(closing, `$1${CLOSING_REFERENCE_MARKER}`);
   if (generatedLines.size === 0) return mark(text);
   // A closing clause may span a line break (`Fixes\n#9`), so the text between generated lines is marked as one piece.

@@ -38,12 +38,13 @@ export interface PmIssueRead {
 
 /**
  * The Jira references an intent names: `PROJ-12` whose key a registered Jira tracker has; `<source>:PROJ-12` (one
- * source of several); `<source>@<cloudId>:PROJ-12` (one site of a source that reaches several).
+ * source of several); `<source>@<cloudId>:PROJ-12` (one site of a source that reaches several). A tenant may be a
+ * host name (`gl@gl.example:KAN-7`, crew#2011 P4), so it is read whole, never as a source named after its last label.
  */
 export function jiraRefs(intent: string, knownKeys: ReadonlySet<string>): PmRef[] {
   const out: PmRef[] = [];
   const seen = new Set<string>();
-  for (const m of intent.matchAll(/(?<![\w@:-])(?:([a-z0-9][a-z0-9_-]{0,62})(?:@([A-Za-z0-9-]{1,64}))?:)?([A-Z][A-Z0-9_]{0,19})-([1-9][0-9]{0,9})(?![\w-])/g)) {
+  for (const m of intent.matchAll(/(?<![\w@:-])(?:([a-z0-9][a-z0-9_-]{0,62})(?:@([A-Za-z0-9.-]{1,64}))?:)?([A-Z][A-Z0-9_]{0,19})-([1-9][0-9]{0,9})(?![\w-])/g)) {
     const key = m[3]!;
     if (!knownKeys.has(key)) continue;
     const source = m[1] ?? null;
@@ -68,7 +69,7 @@ export function githubRef(ref: string): PmRef | null {
  * key-family system reads the same `KEY-N`, so a key reference is read across all of them: the names `jiraRefs`,
  * `jiraKeys` and the `jira` tag of a key `PmRef` stay from when Jira was the only one.
  */
-const keyFamily = (system: PmSystem): boolean => profileFor(system)?.link?.family === 'key';
+export const keyFamily = (system: PmSystem): boolean => profileFor(system)?.link?.family === 'key';
 
 /** Every registered system, and every key a registered key-family tracker (Jira's) has (any link), from one registry read. */
 export function pmRegistered(entries: readonly PmEntry[]): { systems: Set<PmSystem>; jiraKeys: Set<string> } {

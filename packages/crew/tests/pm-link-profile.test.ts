@@ -14,7 +14,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { CLOSING_REFERENCE_MARKER, composeDeliverText, type DeliverTextFacts, issueRefs, quoteClosingReferences } from '../src/core/deliver-text.js';
 import { trackerIdOf, trackerLinkIdOf } from '../src/knowledge/registry/entry.js';
-import { candidatesFor, pmRegistered } from '../src/knowledge/trackers/issues.js';
+import { resolveLinkedIssues } from '../src/core/linked-issues.js';
+import { candidatesFor, jiraRefs, pmRegistered, type PmRef } from '../src/knowledge/trackers/issues.js';
 import { registerTrackerRoutes } from '../src/knowledge/trackers/routes.js';
 import { pmEntriesOf, type TrackerSetEntry } from '../src/knowledge/trackers/set.js';
 import type { McpRegistryFile } from '../src/mcp/registry-store.js';
@@ -85,6 +86,11 @@ describe('crew#2011 P4 (coord ruling: one marker list for every forge): a quoted
     ['implements', 'Implements: #9', 'Implements'],
     ['implemented', 'implemented #9 already', 'implemented'],
     ['implementing', 'Implementing grp/sub/app#9', 'Implementing'],
+    // Review round 1 (codex P2): an instance on an explicit port, and a GitHub Enterprise or legacy GitLab issue URL.
+    ['GitLab issue URL on a port', 'Closes https://gitlab.example.com:8443/grp/app/-/issues/9', 'Closes'],
+    ['GitLab work item URL on a port', 'fixes http://10.0.0.5:8080/grp/app/-/work_items/3', 'fixes'],
+    ['GitHub Enterprise issue URL', 'Resolves https://ghe.example.com/o/r/issues/5', 'Resolves'],
+    ['GitLab legacy issue URL', 'closes https://gitlab.example.com/grp/sub/app/issues/7', 'closes'],
   ];
   for (const [label, text, word] of cases) {
     it(`${label}: \`${text}\``, () => {
@@ -97,7 +103,7 @@ describe('crew#2011 P4 (coord ruling: one marker list for every forge): a quoted
 
   it("GitHub's forms are marked as before, and prose with no reference is left alone", () => {
     expect(quoteClosingReferences('Fixes #3, closes owner/repo#4, resolves https://github.com/o/r/issues/5')).toBe(`Fixes${M} #3, closes${M} owner/repo#4, resolves${M} https://github.com/o/r/issues/5`);
-    for (const text of ['we implement the export', 'implements a/b/c', 'fixes https://gitlab.example.com/grp/app/-/merge_requests/3', 'closes https://example.com/-/issues']) expect(quoteClosingReferences(text)).toBe(text);
+    for (const text of ['we implement the export', 'implements a/b/c', 'fixes https://gitlab.example.com/grp/app/-/merge_requests/3', 'closes https://example.com/-/issues', 'fixes https://example.com:8443/', 'closes https://ghe.example.com/o/r/pull/5']) expect(quoteClosingReferences(text)).toBe(text);
   });
 });
 
@@ -140,6 +146,35 @@ describe('crew#2011 P4: two key families never share one key (409 tracker_key_am
     file = registry();
   });
 
+  it('the refusal is decided on the registry inside the locked write, and allows the same system and another target (review round 1)', async () => {
+    // What the route reads before the lock has no Jira link; the write sees one (a link that landed in between).
+    const stale = registry();
+    stale.servers.find((s) => s.name === 'jira')!.trackers = [];
+    let file = registry();
+    // A second source of the same system, in both reads.
+    for (const f of [stale, file]) f.servers.push({ ...f.servers.find((s) => s.name === 'gl')!, id: '11111111-0000-4000-8000-00000000f005', name: 'gl2' });
+    let mutated = 0;
+    const app = Fastify({ logger: false });
+    registerTrackerRoutes(app, {
+      store: { read: async () => stale, mutate: async (fn: (f: McpRegistryFile) => unknown) => { mutated++; return fn(file); } } as never,
+      pm: { personCall: async () => ({ ok: false, code: 'x', reason: 'x' }), personOp: async () => ({ ok: false, code: 'x', reason: 'x' }), vendorRead: async () => ({ ok: false, code: 'x', reason: 'x' }), trackerSet: async () => [] } as never,
+      projects: { get: async (id: string) => ({ id, name: id, status: 'active' }), repos: async () => [], ofRepo: async () => [], allRepos: async () => ['r'] },
+      audit: { record: () => undefined },
+      actorOf: () => ({ id: 'local', kind: 'human', trust: 'admin' }),
+    } as never);
+    await app.ready();
+    const link = (source: string, key: string, target: { kind: 'project' | 'repo'; id: string }) => app.inject({ method: 'POST', url: '/api/v1/tracker-links', payload: { source, tenant: 'gl.example', key, target } });
+    const raced = await link('gl', 'SQR', { kind: 'project', id: P });
+    expect([raced.statusCode, raced.json().code, mutated]).toEqual([409, 'tracker_key_ambiguous', 1]);
+    // Another target kind (the run's repo) is not this project: it links, and launch reports the pair as ambiguous.
+    expect((await link('gl', 'SQR', { kind: 'repo', id: 'r' })).statusCode).toBe(201);
+    // The same system twice is not two families: gl2 links what gl links.
+    expect((await link('gl', 'KAN', { kind: 'project', id: 'proj_q' })).statusCode).toBe(201);
+    expect((await link('gl2', 'KAN', { kind: 'project', id: 'proj_q' })).statusCode).toBe(201);
+    await app.close();
+    file = registry();
+  });
+
   it('a launch reads a key across every key family: two families linking SQR is ambiguous, never a guess', () => {
     const entries = pmEntriesOf(registry());
     expect([...pmRegistered(entries).jiraKeys]).toEqual(['SQR']);
@@ -149,5 +184,21 @@ describe('crew#2011 P4: two key families never share one key (409 tracker_key_am
     const row = (system: 'jira' | 'gitlab', source: string): TrackerSetEntry => ({ sourceId: source, source, system, trackerId: `t-${system}`, tenant: system === 'jira' ? SITE : 'gl.example', tenantLabel: null, siteHost: null, key: 'SQR', label: 'SQR', via: [{ kind: 'project' }] });
     const cands = candidatesFor({ system: 'jira', ref: 'SQR-1', key: 'SQR', number: 1, source: null }, [row('jira', 'jira'), row('gitlab', 'gl')], null);
     expect(cands.map((c) => c.system)).toEqual(['jira', 'gitlab']);
+  });
+
+  it('a launch with only a key-family source other than Jira reads its key and records a closing address (review round 1)', async () => {
+    const asked: string[] = [];
+    const pm = {
+      systems: new Set(['gitlab']),
+      jiraKeys: pmRegistered(pmEntriesOf({ ...registry(), servers: registry().servers.filter((s) => s.name === 'gl').map((s) => ({ ...s, trackers: [{ id: trackerIdOf(GL, 'gl.example', 'KAN'), tenant: 'gl.example', tenantLabel: null, siteHost: null, key: 'KAN', label: 'KAN', links: [] }] })) } as McpRegistryFile)).jiraKeys,
+      read: async (refs: readonly PmRef[]) => refs.map((r) => { asked.push(r.ref); return { issue: { ref: r.ref, resolved: true, title: 't' }, text: `### ${r.ref}: t`, address: { trackerId: 't-gl', source: 'gl', system: 'gitlab' as const, ref: r.ref, asked: r.ref } }; }),
+    };
+    const out = await resolveLinkedIssues('Fix KAN-7 now', undefined, 'r', async () => { throw new Error('gh is never asked'); }, [], pm);
+    expect(asked).toEqual(['KAN-7']);
+    expect(out.addresses).toEqual([{ trackerId: 't-gl', source: 'gl', system: 'gitlab', ref: 'KAN-7', asked: 'KAN-7', closing: true }]);
+  });
+
+  it('a key qualified by a dotted tenant is read whole, never as a source named after its last label (review round 1)', () => {
+    expect(jiraRefs('see gl@gl.example:KAN-7', new Set(['KAN']))).toEqual([{ system: 'jira', ref: 'gl@gl.example:KAN-7', key: 'KAN', number: 7, source: 'gl', tenant: 'gl.example' }]);
   });
 });

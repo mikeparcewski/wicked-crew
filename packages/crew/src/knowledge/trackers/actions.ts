@@ -31,7 +31,7 @@ import { mcpStateDir, type McpRegistryStore } from '../../mcp/registry-store.js'
 import { bindingInForce } from './bindings.js';
 import type { TrackerAddresses } from './addresses.js';
 import { type PmGate, projectOptsVia } from './gate-pm.js';
-import { candidatesFor, githubRef, jiraRefs, type PmRef } from './issues.js';
+import { candidatesFor, githubRef, jiraRefs, pmRegistered, type PmRef } from './issues.js';
 import { profileFor, readPayload, toolArgs } from './bindings.js';
 import { linkedSetOf, type PmEntry, pmEntriesOf, type TrackerSetEntry, trackerSetOf, unitRepos } from './set.js';
 
@@ -87,8 +87,7 @@ async function admit(
   const scope = await deps.runScope(runId);
   if (scope === null) return { ok: false, status: 404, code: 'run_not_found', error: `no run ${runId}` };
   const entries = pmEntriesOf(await deps.store!.read());
-  const jiraKeys = new Set(entries.filter((e) => e.system === 'jira').flatMap((e) => e.trackers.map((t) => t.key)));
-  const ref = parseActionIssue(issue, jiraKeys);
+  const ref = parseActionIssue(issue, pmRegistered(entries).jiraKeys);
   if (ref === null) return { ok: false, status: 404, code: 'issue_not_in_tracker_set', error: `${issue} is not an issue of this run's trackers` };
   const set = trackerSetOf(entries, scope.projectId, await unitRepos(scope, deps.members));
   const cands = candidatesFor(ref, set, scope.repoId);
