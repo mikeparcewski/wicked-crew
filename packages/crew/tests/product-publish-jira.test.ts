@@ -632,6 +632,31 @@ describe('crew#1999: the GET names each Jira target\'s and publication\'s site, 
     expect(g.publications[0]!.items.map((i) => i.url)).toEqual(['PROJA-100', 'PROJA-101', 'PROJA-102', 'PROJA-103'].map((k) => `https://acme-new.atlassian.net/browse/${k}`));
   });
 
+  // R-G (DES-1999-RG; final R-B on wicked-studio#1527, W12): with no reader, the site and every page come from one
+  // source, the journal (the confirmed card's site and the create-time pages), never a fresh read-back memo.
+  it('relinked, read back, then unlinked inside the read-back window: the journal\'s site and its create-time pages', async () => {
+    await publish();
+    world({ host: 'acme-new.atlassian.net' });
+    nowMs += READ_BACK_FRESH_MS + 1;
+    const moved = (await getPub()).json() as { publications: Paged[] };
+    expect(moved.publications[0]!.items.map((i) => i.url)).toEqual(['PROJA-100', 'PROJA-101', 'PROJA-102', 'PROJA-103'].map((k) => `https://acme-new.atlassian.net/browse/${k}`));
+    world({ links: [] });
+    const g = (await getPub()).json() as { publications: Paged[] };
+    expect(g.publications.map((p) => p.site)).toEqual(['acme.atlassian.net']);
+    expect(g.publications[0]!.items.map((i) => i.url)).toEqual(['PROJA-100', 'PROJA-101', 'PROJA-102', 'PROJA-103'].map((k) => `https://acme.atlassian.net/browse/${k}`));
+  });
+
+  it('relinked without a host, read back, then unlinked: still the journal\'s site and create-time pages', async () => {
+    await publish();
+    world({ hostless: 'acme' });
+    nowMs += READ_BACK_FRESH_MS + 1;
+    await getPub();
+    world({ links: [] });
+    const g = (await getPub()).json() as { publications: Paged[] };
+    expect(g.publications.map((p) => p.site)).toEqual(['acme.atlassian.net']);
+    expect(g.publications[0]!.items.map((i) => i.url)).toEqual(['PROJA-100', 'PROJA-101', 'PROJA-102', 'PROJA-103'].map((k) => `https://acme.atlassian.net/browse/${k}`));
+  });
+
   it('a publication crew can no longer read through its tracker names the site its card was confirmed on', async () => {
     await publish();
     world({ links: [] });
