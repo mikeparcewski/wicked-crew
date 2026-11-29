@@ -31,6 +31,7 @@ import { LOST_RECORDS_REASON, WatchRegistry, type WatchRegistryOptions } from '.
 import { PushRing } from '../src/watch/ring.js';
 import type { WatchCheck } from '../src/watch/types.js';
 import { removeScratch } from './setup/scratch.js';
+import { expectFasterThan } from './support/wall-clock.js';
 
 let dir: string;
 let busPath: string;
@@ -259,7 +260,7 @@ describe('the push ring and the hot path (test 6)', () => {
     }
     times.sort((a, b) => a - b);
     const p99 = times[Math.floor(times.length * 0.99)]!;
-    expect(p99).toBeLessThan(50);
+    expectFasterThan(p99, 50, 'offer() p99 in µs');
     await r.flush();
     // The 352 test points (the deltas were dropped by Set.has): 5 rows at the rate, then ONE live
     // roll-up row standing for the other 347; a burst's roll-up updates coalesce in the batch.
