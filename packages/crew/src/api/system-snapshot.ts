@@ -1496,7 +1496,7 @@ export function buildGovernance(g: GovernanceInput): SystemGovernanceCard[] {
       label: 'QE acceptance (7 days)',
       state: 'unknown',
       value: null,
-      reason: `${cut} (in them, ${judged === 0 ? 'no QE acceptance unit was gated' : `${week.qe.passed} of ${judged} QE acceptance gates passed`})`,
+      reason: `${cut} (in them, ${judged === 0 ? 'no QE acceptance unit was gated' : `${week.qe.passed} of ${judged} QE acceptance gates passed (the QE unit's last gate per run)`})`,
       remedy: null,
       since: week.since,
     });
@@ -1534,10 +1534,10 @@ export function buildGovernance(g: GovernanceInput): SystemGovernanceCard[] {
     value: gatesCut !== null || g.gatesByYou === null || byJudges === null ? null : g.gatesByYou + byJudges,
     breakdown: { ...(g.gatesByYou !== null ? { byYou: g.gatesByYou } : {}), ...(byJudges !== null && gatesCut === null ? { byJudges } : {}) },
     reason:
-      g.gatesByYou === null || byJudges === null
-        ? `${g.gatesByYou === null ? 'the audit trail could not be read' : weekReason}`
-        : gatesCut !== null
-          ? `${gatesCut}; ${g.gatesByYou} answered by you`
+      gatesCut !== null
+        ? `${gatesCut}; ${g.gatesByYou === null ? 'the audit trail could not be read' : `${g.gatesByYou} answered by you`}`
+        : g.gatesByYou === null || byJudges === null
+          ? `${g.gatesByYou === null ? 'the audit trail could not be read' : weekReason}`
           : `${g.gatesByYou} answered by you, ${byJudges} ruled by a judge`,
     remedy: null,
     ...(week !== null ? { since: week.since } : {}),

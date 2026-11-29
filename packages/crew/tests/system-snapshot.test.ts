@@ -606,10 +606,10 @@ describe('crew#2039: a 7-day fold the run cap cut says its count is incomplete',
     created_at: Math.floor(D(6) / 1000),
     ended_at: Math.floor(D(5) / 1000),
   });
-  const cards = async (views: SessionView[]) => {
-    const week = await readWeek(views, async (id) => (id === 'run-oldest' ? eventsA : []), { days: 7, now: NOW });
+  const cards = async (views: SessionView[], read: readonly string[] = ['run-oldest'], gatesByYou: number | null = 1) => {
+    const week = await readWeek(views, async (id) => (read.includes(id) ? eventsA : []), { days: 7, now: NOW });
     const by = Object.fromEntries(
-      buildGovernance({ governance: null, skillsFindings: [], decisions: null, clis: [], judgeGapCount: 0, week, gatesByYou: 1, steeringRules: 1 }).map((c) => [c.key, c]),
+      buildGovernance({ governance: null, skillsFindings: [], decisions: null, clis: [], judgeGapCount: 0, week, gatesByYou, steeringRules: 1 }).map((c) => [c.key, c]),
     );
     return { week: week!, by };
   };
@@ -624,6 +624,30 @@ describe('crew#2039: a 7-day fold the run cap cut says its count is incomplete',
     }
     expect(by['floor_outcomes']!.reason).not.toMatch(/no repo-checks floor ran in the window/);
     expect(by['qe_acceptance']!.reason).not.toMatch(/no QE acceptance unit was gated in the window/);
+    // No fold count is offered as a 7-day breakdown; the gates card keeps only the audit trail's own count.
+    expect(by['floor_outcomes']!.breakdown).toBeUndefined();
+    expect(by['qe_acceptance']!.breakdown).toBeUndefined();
+    expect(by['gates_answered']!.breakdown).toEqual({ byYou: 1 });
+  });
+
+  it('what the newest runs show is named as theirs, never as the window\'s (xreview r1 on #2040)', async () => {
+    // The newest run carries run-a's units and events: two floors (one passed), a QE unit whose last gate
+    // passed, two judged gates.
+    const newestA = { ...newest[SYSTEM_STATS_RUN_CAP - 1]!, units: runA.units } as SessionView;
+    const views = [...newest.slice(0, -1), newestA, oldest];
+    const { week, by } = await cards(views, [newestA.session.id, 'run-oldest']);
+    expect(week).toMatchObject({ truncated: true, floors: { passed: 1, failed: 1 }, qe: { passed: 1, failed: 0 }, judgedGates: 2 });
+    expect(by['floor_outcomes']).toMatchObject({ state: 'unknown', value: null });
+    expect(by['floor_outcomes']!.reason).toMatch(/incomplete: .* \(in them, 1 of 2 repo-checks floors passed\)$/);
+    expect(by['qe_acceptance']).toMatchObject({ state: 'unknown', value: null });
+    expect(by['qe_acceptance']!.reason).toMatch(/incomplete: .* \(in them, 1 of 1 QE acceptance gates passed \(the QE unit's last gate per run\)\)$/);
+    expect(by['gates_answered']).toMatchObject({ state: 'unknown', value: null, breakdown: { byYou: 1 } });
+    expect(by['gates_answered']!.reason).toMatch(/incomplete: .* \(in them, 2 ruled by a judge\); 1 answered by you$/);
+    for (const key of ['floor_outcomes', 'qe_acceptance'] as const) expect(by[key]!.breakdown).toBeUndefined();
+    // An unreadable audit trail on a capped window names both causes.
+    const { by: noAudit } = await cards(views, [newestA.session.id], null);
+    expect(noAudit['gates_answered']).toMatchObject({ state: 'unknown', value: null, breakdown: {} });
+    expect(noAudit['gates_answered']!.reason).toMatch(/^the 7-day count is incomplete: .*; the audit trail could not be read$/);
   });
 
   it('a window under the cap still says what it read, as fact', async () => {
