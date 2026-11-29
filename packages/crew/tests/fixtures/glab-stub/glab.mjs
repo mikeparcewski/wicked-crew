@@ -48,6 +48,10 @@ for (let i = 1; i < args.length; i++) {
     if ((a === '-F' || a === '--field') && v.startsWith('@')) v = readFileSync(v.slice(1), 'utf8');
     else if (a === '-F' || a === '--field') v = v === 'true' ? true : v === 'false' ? false : /^\d+$/.test(v) ? Number(v) : v;
     fields[kv.slice(0, eq)] = v;
+  } else if (a === '--input') {
+    // A raw JSON body (what the deliver phase sends, so no text is read as a glab placeholder or a typed field).
+    Object.assign(fields, JSON.parse(readFileSync(args[++i], 'utf8')));
+    method ??= 'POST';
   } else if (a.startsWith('-')) {
     process.stderr.write(`glab stub: unexpected flag ${a}\n`);
     process.exit(2);
@@ -90,7 +94,7 @@ if (rest === 'merge_requests' && method === 'GET') {
   for (const k of ['source_branch', 'target_branch', 'title']) if (!fields[k]) fail(400, `${k} is missing`);
   const open = st.mrs.find((mr) => mr.state === 'opened' && mr.source_branch === fields.source_branch && mr.target_branch === fields.target_branch);
   if (open) fail(409, [`Another open merge request already exists for this source branch: !${open.iid}`]);
-  const mr = { iid: st.mrs.length + 1, state: 'opened', source_branch: fields.source_branch, target_branch: fields.target_branch, title: fields.title, description: fields.description ?? '', source_project_id: 42, target_project_id: 42 };
+  const mr = { iid: st.mrs.length + 1, state: 'opened', source_branch: fields.source_branch, target_branch: fields.target_branch, title: fields.title, description: fields.description ?? '', remove_source_branch: fields.remove_source_branch, source_project_id: 42, target_project_id: 42 };
   st.mrs.push(mr);
   save();
   if (process.env.GL_STUB_CREATE_TIMEOUT) {

@@ -44,8 +44,8 @@ describe('crew#2011 C1 provider table and code-half resolution (pure)', () => {
     expect(codeHalfOf('git@ssh.github.com:o/r.git')?.adapter).toBe('github');
     expect(codeHalfOf('https://dev.azure.com/org/proj/_git/repo')?.adapter).toBe('ado');
     expect(codeHalfOf('https://org.visualstudio.com/proj/_git/repo')?.adapter).toBe('ado');
-    // GitLab and Bitbucket have no code half until their adapters land (C2, C3): push-only, as before.
-    expect(codeHalfOf('https://gitlab.com/g/sub/p.git')).toBeNull();
+    // Bitbucket has no code half until its adapter lands (C3): push-only, as before. GitLab's landed with C2.
+    expect(codeHalfOf('https://gitlab.com/g/sub/p.git')?.adapter).toBe('gitlab');
     expect(codeHalfOf('https://bitbucket.org/w/r.git')).toBeNull();
     expect(codeHalfOf('/srv/git/r.git')).toBeNull();
     expect(codeHalfOf(null)).toBeNull();
@@ -62,9 +62,9 @@ describe('crew#2011 C1 provider table and code-half resolution (pure)', () => {
     const by = Object.fromEntries(PROVIDERS.map((p) => [p.id, { code: p.code, pm: p.pm }]));
     expect(by['github']).toEqual({ code: 'github', pm: 'github' });
     expect(by['ado']).toEqual({ code: 'ado', pm: 'ado' });
-    expect(by['gitlab']).toEqual({ code: null, pm: 'gitlab' });
+    expect(by['gitlab']).toEqual({ code: 'gitlab', pm: 'gitlab' });
     expect(by['jira']).toEqual({ code: null, pm: 'jira' });
-    expect(declarableKinds()).toEqual(['github']);
+    expect(declarableKinds()).toEqual(['github', 'gitlab']);
   });
 
   it('forgeHosts: one validator; hosts are lowercased; a built-in host, a duplicate, a kind with no adapter and a URL are refused', () => {
@@ -79,7 +79,7 @@ describe('crew#2011 C1 provider table and code-half resolution (pure)', () => {
     expect(refused([{ host: 'github.com', kind: 'github' }])).toMatch(/built in/);
     expect(refused([{ host: 'x.visualstudio.com', kind: 'github' }])).toMatch(/built in \(ado\)/);
     expect(refused([{ host: GHES, kind: 'github' }, { host: GHES.toUpperCase(), kind: 'github' }])).toMatch(/twice/);
-    expect(refused([{ host: 'git.example.test', kind: 'gitlab' }])).toMatch(/kind must be one of: github/);
+    expect(refused([{ host: 'git.example.test', kind: 'bitbucket' }])).toMatch(/kind must be one of: github, gitlab/);
     for (const host of [`https://${GHES}`, `${GHES}:8443`, `${GHES}/o`, `u@${GHES}`, '', '-bad.test', 'a..b']) {
       expect(refused([{ host, kind: 'github' }])).toMatch(/host name/);
     }
@@ -419,7 +419,7 @@ describe('crew#2011 C1 forgeHosts setting: PUT/GET /settings and the settings.js
 
     it('keeps a valid list, normalised; drops the whole value the API would refuse, never half of it', async () => {
       expect((await read([{ host: 'GHE.Example.Test', kind: 'github' }])).forgeHosts).toEqual(DECLARED);
-      for (const bad of [[{ host: GHES, kind: 'github' }, { host: 'github.com', kind: 'github' }], [{ host: GHES, kind: 'gitlab' }], { host: GHES, kind: 'github' }, 'ghe.example.test']) {
+      for (const bad of [[{ host: GHES, kind: 'github' }, { host: 'github.com', kind: 'github' }], [{ host: GHES, kind: 'bitbucket' }], { host: GHES, kind: 'github' }, 'ghe.example.test']) {
         const got = await read(bad);
         expect(Object.hasOwn(got, 'forgeHosts'), JSON.stringify(bad)).toBe(false);
         expect(got.graphNodeLimit).toBe(150);

@@ -18,7 +18,7 @@ import type { PmSystem } from '../knowledge/registry/entry.js';
 import type { ForgeHost } from 'wicked-crew-api-types';
 
 /** The deliver adapters crew has. Each one is a code half (`core/deliver-adapters.ts`). */
-export type CodeAdapterId = 'github' | 'ado';
+export type CodeAdapterId = 'github' | 'ado' | 'gitlab';
 
 export type ProviderId = 'github' | 'ado' | 'gitlab' | 'bitbucket' | 'jira';
 
@@ -37,12 +37,13 @@ export interface Provider {
 
 const frozen = (rows: Provider[]): readonly Provider[] => Object.freeze(rows.map((r) => Object.freeze({ ...r, hosts: Object.freeze([...r.hosts]) })));
 
-/** DES-2011 §0. GitLab's code half lands with its merge-request adapter (crew#2011 C2) and Bitbucket's with C3; until
- *  then a repository on either is delivered push-only, exactly as before this table existed. */
+/** DES-2011 §0. GitLab's code half is its merge-request adapter through `glab api` (crew#2011 C2): gitlab.com is built
+ *  in and a self-managed host is declared. Bitbucket's lands with C3; until then a repository there is delivered
+ *  push-only, exactly as before this table existed. */
 export const PROVIDERS: readonly Provider[] = frozen([
   { id: 'github', code: 'github', pm: 'github', hosts: ['github.com', 'ssh.github.com'], selfHosted: true },
   { id: 'ado', code: 'ado', pm: 'ado', hosts: ['dev.azure.com', 'ssh.dev.azure.com', 'visualstudio.com', '*.visualstudio.com'], selfHosted: false },
-  { id: 'gitlab', code: null, pm: 'gitlab', hosts: ['gitlab.com'], selfHosted: false },
+  { id: 'gitlab', code: 'gitlab', pm: 'gitlab', hosts: ['gitlab.com'], selfHosted: true },
   { id: 'bitbucket', code: null, pm: null, hosts: ['bitbucket.org'], selfHosted: false },
   { id: 'jira', code: null, pm: 'jira', hosts: [], selfHosted: false },
 ]);

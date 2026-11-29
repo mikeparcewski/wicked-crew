@@ -175,7 +175,10 @@ describe('crew#2011 C2 GitLab: provider table, setting, closing verbs, URLs (pur
     expect(prUrlFrom(`deliver: opened\n${MR_URL(7)}\n`)).toBe(MR_URL(7));
   });
 
-  it('GitLab\'s closing verbs and issue URLs are marked in quoted text, so they never close an issue', () => {
+  // coord ruling (C2, 2026-11-29): the crew#1377 marker list has ONE owner, crew-1901's P4 (t24, merges before C2), which
+  // adds GitLab's issue URLs, the implement* verbs and multi-segment refs. Skipped until P4 lands; then it asserts C2's
+  // delivered text against P4's list. Not deleted.
+  it.skip('GitLab\'s closing verbs and issue URLs are marked in quoted text, so they never close an issue (waits on crew-1901 P4)', () => {
     for (const t of ['implements #9', 'Implemented: grp/proj#3', 'implementing #2', 'Implement #4', `closes https://gitlab.com/${PROJECT}/-/issues/5`, `Fixes https://gitlab.com/${PROJECT}/-/work_items/6`]) {
       const marked = quoteClosingReferences(t);
       expect(marked, t).toContain(CLOSING_REFERENCE_MARKER);
@@ -207,10 +210,12 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
     expect(lastLine(r)).toBe(MR_URL(1));
     expect(r.glab).toContain('auth status --hostname gitlab.com');
     expect(creates(r)).toHaveLength(1);
-    expect(creates(r)[0]).toContain('remove_source_branch=false');
+    expect(creates(r)[0]).toContain('--input');
     const [mr] = mrsOf(fx);
     expect(mr).toMatchObject({ source_branch: `wicked/${RUN_ID}`, target_branch: 'main', state: 'opened' });
     expect(mr!.description.length).toBeGreaterThan(0);
+    // Kept after merge: the branch is the run's record.
+    expect((mr as Mr & { remove_source_branch?: unknown }).remove_source_branch).toBe(false);
     expect(remoteHas(fx, `wicked/${RUN_ID}`)).toBe(true);
     expect(r.gh).toEqual([]);
   });
@@ -314,7 +319,7 @@ describe('crew#2011 C2 the revision read through glab', () => {
     const fx = fixture();
     const g = glabAnswering({});
     const r = await resolveWith(fx.workdir, 1, gh, undefined, [], g.exec);
-    expect(r).toMatchObject({ ok: true, headRef: 'feat/x', url: MR_URL(1) });
+    expect(r).toMatchObject({ ok: true, pr: { number: 1, headRef: 'feat/x', url: MR_URL(1), state: 'OPEN' } });
     expect(g.calls[0]).toEqual(['api', '--hostname', 'gitlab.com', `projects/${encodeURIComponent(PROJECT)}/merge_requests/1`]);
   });
 

@@ -78,7 +78,8 @@ describe('the deliver gate names the real origin (F2)', () => {
 
   it('another HOST is told the condition, never "no pull request" — GHES is an arbitrary hostname', () => {
     for (const [url, host] of [
-      ['git@gitlab.com:group/proj.git', 'gitlab.com'],
+      // (crew#2011 C2) Not gitlab.com any more: its merge requests open through glab (deliver-gitlab.test.ts).
+      ['git@forge.example.test:group/proj.git', 'forge.example.test'],
       ['ssh://git@gitea.internal:2222/team/repo.git', 'gitea.internal'],
       ['https://github.acme.example/owner/repo.git', 'github.acme.example'],
     ] as const) {

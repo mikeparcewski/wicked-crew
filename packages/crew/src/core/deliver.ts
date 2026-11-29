@@ -98,8 +98,8 @@ import { ADO_RAW_ENV, FSMONITOR_OFF_PARAMETER, gitChildEnv, withAdoCredential } 
 import type { PhaseDef, WorkflowDef } from './types.js';
 import { ADO_HELPER_JS } from './ado-deliver-helper.js';
 import { prChecksJs } from './pr-checks-helper.js';
-import { ADO_PAT_ENV, ADO_SP_ENV, DELIVER_CREDENTIALS_MISSING_MARKER, adoRepoOf, type AdoRepo, type DeliverCredentials } from './deliver-credentials.js';
-import { DELIVER_ADAPTERS, deliverAdapterFor } from './deliver-adapters.js';
+import { ADO_PAT_ENV, ADO_SP_ENV, DELIVER_CREDENTIALS_MISSING_MARKER, GLAB_ENV_TOKENS, adoRepoOf, glabChildEnv, type AdoRepo, type DeliverCredentials } from './deliver-credentials.js';
+import { DELIVER_ADAPTERS, deliverAdapterFor, type GlabExec } from './deliver-adapters.js';
 import { codeHalfOf, unknownForgeHostOf, type ForgeHost } from './providers.js';
 import { DELIVER_NOT_SHIPPED_HEADING, DELIVER_STRANDED_SENTINEL, ENV_TEMPLATE_SAFE_LINE_ERE, HOME_SLUG_SEGMENT_ERE, SCRATCH_DIRS, SEAT_TEMP_DIR_ERE, TOOL_ARTIFACT_DIRS } from './deliver-exclusions.js';
 import {
@@ -380,7 +380,7 @@ export function isSafeRefName(name: string): boolean {
 
 /** The one shape a PR URL may take before it is baked into the script and printed as the phase's
  *  last line (crew re-derives "delivered" from that line — `prUrlFrom`). */
-const SAFE_PR_URL = /^https:\/\/[A-Za-z0-9.-]+\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/pull\/[0-9]+$|^https:\/\/dev\.azure\.com\/[A-Za-z0-9._~%()-]+\/[A-Za-z0-9._~%()-]+\/_git\/[A-Za-z0-9._~%()-]+\/pullrequest\/[0-9]+$/;
+const SAFE_PR_URL = /^https:\/\/[A-Za-z0-9.-]+(?:\/[A-Za-z0-9._-]+){2,}\/-\/merge_requests\/[0-9]+$|^https:\/\/[A-Za-z0-9.-]+\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/pull\/[0-9]+$|^https:\/\/dev\.azure\.com\/[A-Za-z0-9._~%()-]+\/[A-Za-z0-9._~%()-]+\/_git\/[A-Za-z0-9._~%()-]+\/pullrequest\/[0-9]+$/;
 
 /** (crew#933) The seam the Azure DevOps resolver runs the deliver helper through (`node ado.mjs …`). */
 export type AdoHelperExec = (args: string[], opts: { timeoutMs: number }) => Promise<{ stdout: string; stderr: string; code: number | null }>;
@@ -421,6 +421,16 @@ export type GhExec = (
   /** `env`: variables set for this one gh call on top of the daemon's (the pinned token, {@link pinnedGhExec}). */
   opts: { cwd: string; timeoutMs: number; env?: Readonly<Record<string, string>> },
 ) => Promise<{ stdout: string; stderr: string; code: number | null }>;
+
+/** (crew#2011 C2) One glab call, with glab's own sign-in as the only credential: a forge token in the daemon's
+ *  environment is dropped (`glabChildEnv`), as the deliver script unsets it. */
+export const defaultGlabExec: GlabExec = (args, opts) =>
+  new Promise((resolve) => {
+    execFile('glab', args, { cwd: opts.cwd, timeout: opts.timeoutMs, encoding: 'utf8', env: glabChildEnv(childEnvWithBootEstateDb(process.env)) }, (err, stdout, stderr) => {
+      const code = err === null ? 0 : typeof (err as { code?: unknown }).code === 'number' ? ((err as { code: number }).code) : null;
+      resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), code });
+    });
+  });
 
 export const defaultGhExec: GhExec = (args, opts) =>
   new Promise((resolve) => {
@@ -618,6 +628,8 @@ export async function resolvePullRequest(
   adoExec: AdoHelperExec = defaultAdoHelperExec,
   /** (crew#2011) The operator-declared forge hosts (`forgeHosts` setting); (crew#2032) `null` = unknown. */
   forgeHosts: readonly ForgeHost[] | null = [],
+  /** (crew#2011 C2) The glab a GitLab origin's merge request is read with. */
+  glabExec: GlabExec = defaultGlabExec,
 ): Promise<PullRequestResolution> {
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: `revisesPr must be a positive pull request number (got ${number})` };
   // (crew#2011) The origin's deliver adapter answers (`view`), in gh's shape, so one parse serves every adapter: gh, or
@@ -636,7 +648,7 @@ export async function resolvePullRequest(
     out =
       found === null
         ? await exec(['pr', 'view', String(number), '--json', 'headRefName,state,isCrossRepository,url'], { cwd: repoRoot, timeoutMs: 5000 })
-        : await adapter.view(found.half, originUrl ?? '', repoRoot, number, { gh: exec, ado: adoExec });
+        : await adapter.view(found.half, originUrl ?? '', repoRoot, number, { gh: exec, ado: adoExec, glab: glabExec });
   } catch (err) {
     return { ok: false, error: `${who} could not read PR #${number}: ${err instanceof Error ? err.message : String(err)}` };
   }
@@ -820,6 +832,109 @@ export const REBASING_LINE =
     '_rebasing() { [ -d "$(git rev-parse --git-path rebase-merge 2>/dev/null)" ] || [ -d "$(git rev-parse --git-path rebase-apply 2>/dev/null)" ]; }';
 
 /**
+ * (crew#2011 C2) The JSON the GitLab arm writes and reads, run by the node crew runs on (`node -e`): glab answers JSON and
+ * the shell has no parser. One verb per use; it prints nothing and exits 1 when the answer is not what was asked for.
+ *  - `mr <title file> <body file> <source> <target>` / `edit <title file> <body file>` / `note <body file>`: a request
+ *    body for `glab api --input` (raw JSON, so nothing in the text is read as a glab placeholder or a typed field);
+ *  - `open <host> <project> <source> <target>` (a list on stdin) and `one …` (one merge request): the web URL of an
+ *    OPEN merge request for exactly that source and target branch in that project (never a fork's, never a closed one);
+ *  - `state` (one merge request): OPEN, MERGED or CLOSED; `login` (the user): the username.
+ */
+export const GITLAB_JSON_JS = [
+  'const fs=require("fs");const [op,...a]=process.argv.slice(1);',
+  'const rd=()=>JSON.parse(fs.readFileSync(0,"utf8"));const txt=(f)=>fs.readFileSync(f,"utf8");const say=(x)=>{if(typeof x!=="string"||x==="")process.exit(1);process.stdout.write(x+"\\n");};',
+  'const ok=(m,h,p,s,t)=>m!==null&&typeof m==="object"&&m.state==="opened"&&m.source_branch===s&&m.target_branch===t&&m.source_project_id===m.target_project_id&&typeof m.web_url==="string"&&m.web_url.toLowerCase()===("https://"+h+"/"+p+"/-/merge_requests/"+m.iid).toLowerCase();',
+  'try{',
+  'if(op==="mr")say(JSON.stringify({source_branch:a[2],target_branch:a[3],title:txt(a[0]).replace(/\\n+$/,""),description:txt(a[1]),remove_source_branch:false}));',
+  'else if(op==="edit")say(JSON.stringify({title:txt(a[0]).replace(/\\n+$/,""),description:txt(a[1])}));',
+  'else if(op==="note")say(JSON.stringify({body:txt(a[0])}));',
+  'else if(op==="open"){const l=rd();const m=Array.isArray(l)?l.filter((x)=>ok(x,a[0],a[1],a[2],a[3])).sort((x,y)=>x.iid-y.iid)[0]:undefined;say(m&&m.web_url);}',
+  'else if(op==="one"){const m=rd();say(ok(m,a[0],a[1],a[2],a[3])?m.web_url:"");}',
+  'else if(op==="state"){const m=rd();say(m.state==="opened"?"OPEN":m.state==="merged"?"MERGED":typeof m.state==="string"?"CLOSED":"");}',
+  'else if(op==="login"){say(rd().username);}',
+  'else process.exit(2);',
+  '}catch(e){process.exit(1);}',
+].join('');
+
+/**
+ * (crew#2011 C2) The GitLab arm of a NEW merge request, after the push. The open merge request for exactly this source and
+ * target branch is ADOPTED before one is created (a retry after "pushed, then the create timed out" finds it), and a
+ * create that answers no merge request asks again before it fails, so the same attempt adopts one it made. A closed or
+ * merged one is never adopted. Done is re-derived as on GitHub: a merge request URL in this project AND the remote
+ * branch ahead of the base. An adopted merge request's description is rewritten from this attempt's run record.
+ */
+const GITLAB_MR_LINES: readonly string[] = [
+  `  printf '%s\\n' "$TITLE" > "$TD/title"`,
+  '  _glopen() { _glab -X GET "$GLAPI/merge_requests" -f source_branch="$B" -f target_branch="$DEF" -f state=opened 2>/dev/null | _gljs open "$GLHOST" "$GLPROJ" "$B" "$DEF" 2>/dev/null; }',
+  '  OUT=""; EOUT=""; URL=$(_glopen || true)',
+  '  if [ -n "$URL" ]; then EXISTING=1',
+  '  else',
+  '    _gljs mr "$TD/title" "$TD/body" "$B" "$DEF" > "$TD/mr.json" || { echo "deliver: could not write the merge request body for $B — the branch is pushed; approve to retry the deliver phase"; exit 1; }',
+  '    if OUT=$(_glab -X POST "$GLAPI/merge_requests" --input "$TD/mr.json" 2>&1); then URL=$(printf \'%s\' "$OUT" | _gljs one "$GLHOST" "$GLPROJ" "$B" "$DEF" 2>/dev/null || true); fi',
+  '    if [ -z "$URL" ]; then echo "$OUT"; URL=$(_glopen || true); if [ -n "$URL" ]; then EXISTING=1; fi; fi',
+  '  fi',
+  '  [ -n "$URL" ] || { echo "deliver: the GitLab merge request for $B was not opened (above) — the branch is pushed; approve to retry the deliver phase (it re-pushes $B and opens or adopts the merge request)"; exit 1; }',
+  '  P=$(git rev-list --count "$D..origin/$B")',
+  '  [ "$P" -ge 1 ] || { echo "deliver: $B is not ahead of $D on the remote after the push — refusing to report a delivery with no commits"; exit 1; }',
+  '  if [ -z "${EXISTING:-}" ]; then',
+  '    echo "deliver: merge request $URL opened for $B with $P commit(s) on top of $D"',
+  `    if [ -n "\${WICKED_DELIVER_TEXT_OUT:-}" ]; then { printf '%s\\n\\n' "$TITLE"; cat "$TD/body"; } > "$WICKED_DELIVER_TEXT_OUT" 2>/dev/null || true; fi`,
+  '  else',
+  '    echo "deliver: merge request $URL already exists for $B (an earlier attempt of this run opened it); the push updated it with $P commit(s) on top of $D — recorded as this run\'s delivery"',
+  '    if [ -z "$FROMRUN" ]; then echo "deliver: the merge request text is the launch-time fallback, not the run record — the description of $URL is left as it is"',
+  '    elif _gljs edit "$TD/title" "$TD/body" > "$TD/edit.json" && EOUT=$(_glab -X PUT "$GLAPI/merge_requests/${URL##*/}" --input "$TD/edit.json" 2>&1); then',
+  '      echo "deliver: description of $URL rewritten from the run record"',
+  `      if [ -n "\${WICKED_DELIVER_TEXT_OUT:-}" ]; then { printf '%s\\n\\n' "$TITLE"; cat "$TD/body"; } > "$WICKED_DELIVER_TEXT_OUT" 2>/dev/null || true; fi`,
+  '    else echo "$EOUT"; echo "deliver: could not rewrite the description of $URL — it keeps its earlier text, and the rules deferred to delivery are held for you"; fi',
+  '  fi',
+];
+
+/**
+ * (crew#2011 C2) The deliver script's preflight on a GitLab origin: glab's own sign-in for the origin's host is the one
+ * credential. A forge token in the environment (GITLAB_TOKEN, GITLAB_ACCESS_TOKEN, OAUTH_TOKEN, CI_JOB_TOKEN), which glab
+ * would read before its sign-in, is unset first, so no git hook, filter or npm script the phase runs can read it either.
+ * The refusal names the host on its machine line (`CREDENTIALS-MISSING gitlab <host>`). `[]` for every other delivery.
+ */
+export function gitlabPreflightLines(glHost: string): string[] {
+  if (glHost === '') return [];
+  return [
+    `unset ${GLAB_ENV_TOKENS.join(' ')}`,
+    '[ -n "$GLPROJ" ] || { echo "deliver: origin on $GLHOST names no project there; nothing was staged, committed or pushed. The project is fixed when the delivery is composed, so a retry refuses the same way: reject, point origin at <group>/<project> on $GLHOST, and relaunch"; exit 1; }',
+    '[ -x "$GLNODE" ] || { echo "deliver: no node binary to read GitLab\'s answers; nothing was staged, committed or pushed"; exit 1; }',
+    `command -v glab >/dev/null 2>&1 || _credmissing "gitlab $GLHOST" "GitLab credentials not configured: glab is not installed, so no merge request can be opened on $GLHOST. Install glab and run glab auth login --hostname $GLHOST on this machine."`,
+    `glab auth status --hostname "$GLHOST" >/dev/null 2>&1 || _credmissing "gitlab $GLHOST" "GitLab credentials not configured: glab is not signed in to $GLHOST. Run glab auth login --hostname $GLHOST on this machine."`,
+  ];
+}
+
+/**
+ * The origin drift check for a delivery pinned to one repository on one host (a declared GitHub host, crew#2011; a
+ * GitLab project, C2), before anything is fetched, staged or pushed: EVERY push URL of origin must be on exactly that
+ * host (userinfo and port stripped, lowercased) and name exactly the consented path. The URLs are never printed.
+ */
+function pinnedOriginDriftLines(hostVar: string, pathVar: string, tag: string): string[] {
+  return [
+    `FL=$(printf '%s' "$${pathVar}" | tr 'A-Z' 'a-z'); FDRIFT=''; FANY=''`,
+    'while IFS= read -r OU; do',
+    '  [ -n "$OU" ] || continue; FANY=1',
+    '  case "$OU" in',
+    '    *://*) OH=${OU#*://}; OH=${OH%%/*}; OH=${OH##*@}; OH=${OH%%:*}; OP=${OU#*://*/};;',
+    '    *) OH=${OU%%:*}; OH=${OH##*@}; OP=${OU#*:};;',
+    '  esac',
+    "  OH=$(printf '%s' \"$OH\" | tr 'A-Z' 'a-z'); OP=$(printf '%s' \"$OP\" | tr 'A-Z' 'a-z'); OP=${OP#/}; OP=${OP%/}; OP=${OP%.git}",
+    `  [ "$OH" = "$${hostVar}" ] && [ "$OP" = "$FL" ] || FDRIFT=1`,
+    `done <<${tag}`,
+    '$(git remote get-url --push --all origin 2>/dev/null || true)',
+    tag,
+    `if [ -n "$FDRIFT" ] || [ -z "$FANY" ]; then echo "deliver: origin no longer points at $${pathVar} on $${hostVar} (or also pushes elsewhere), the repository this delivery was approved for — nothing was staged, committed or pushed. Point origin back at $${pathVar} on $${hostVar} alone, or reject and relaunch against the new remote"; exit 1; fi`,
+  ];
+}
+
+/** (crew#2011 C2) {@link pinnedOriginDriftLines} for a GitLab project; `[]` for every other delivery. */
+export function gitlabDriftLines(glHost: string): string[] {
+  return glHost === '' ? [] : pinnedOriginDriftLines('GLHOST', 'GLPROJ', 'GLHOST_URLS');
+}
+
+/**
  * (crew#2011) The deliver script's preflight on a host the operator declared a GitHub host (`forgeHosts`): only gh's own
  * sign-in for that host is the credential. An exported `GH_ENTERPRISE_TOKEN` / `GITHUB_ENTERPRISE_TOKEN` is unset first,
  * so no git hook, filter or npm script the phase runs can read it and no gh call (the checks helper's included, which
@@ -846,22 +961,7 @@ export function declaredGithubPreflightLines(fHost: string): string[] {
  * repository, as the github.com check (crew#736) reads github.com ones. The URLs are never printed.
  */
 export function declaredGithubDriftLines(fHost: string): string[] {
-  if (fHost === '') return [];
-  return [
-    "FL=$(printf '%s' \"$FREPO\" | tr 'A-Z' 'a-z'); FDRIFT=''; FANY=''",
-    'while IFS= read -r OU; do',
-    '  [ -n "$OU" ] || continue; FANY=1',
-    '  case "$OU" in',
-    '    *://*) OH=${OU#*://}; OH=${OH%%/*}; OH=${OH##*@}; OH=${OH%%:*}; OP=${OU#*://*/};;',
-    '    *) OH=${OU%%:*}; OH=${OH##*@}; OP=${OU#*:};;',
-    '  esac',
-    "  OH=$(printf '%s' \"$OH\" | tr 'A-Z' 'a-z'); OP=$(printf '%s' \"$OP\" | tr 'A-Z' 'a-z'); OP=${OP#/}; OP=${OP%/}; OP=${OP%.git}",
-    '  [ "$OH" = "$FHOST" ] && [ "$OP" = "$FL" ] || FDRIFT=1',
-    'done <<FHOST_URLS',
-    '$(git remote get-url --push --all origin 2>/dev/null || true)',
-    'FHOST_URLS',
-    'if [ -n "$FDRIFT" ] || [ -z "$FANY" ]; then echo "deliver: origin no longer points at $FREPO on $FHOST (or also pushes elsewhere), the repository this delivery was approved for — nothing was staged, committed or pushed. Point origin back at $FREPO on $FHOST alone, or reject and relaunch against the new remote"; exit 1; fi',
-  ];
+  return fHost === '' ? [] : pinnedOriginDriftLines('FHOST', 'FREPO', 'FHOST_URLS');
 }
 
 /** The shared additive CHANGELOG-only rebase resolver loop (needs `_rebasing`, `$F`-style staged stages). */
@@ -1063,6 +1163,17 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
   const unknownHost = unknownForgeHostOf(opts.originUrl, opts.forgeHosts === undefined ? [] : opts.forgeHosts);
   if (fHost !== '' && !/^[a-z0-9.-]+$/.test(fHost)) throw new Error(`forgeHosts: not a host name: ${JSON.stringify(fHost)}`);
   const fRepo = fHost === '' ? '' : (githubRepoOn(opts.originUrl, fHost) ?? '');
+  // (crew#2011 C2) A GitLab origin (gitlab.com, or a self-managed host declared in forgeHosts): the merge request opens
+  // through `glab api` on the project the origin names, with glab's own sign-in for that host.
+  const glHost = half !== null && half.adapter === 'gitlab' ? half.host : '';
+  if (glHost !== '' && !/^[a-z0-9.-]+$/.test(glHost)) throw new Error(`gitlab: not a host name: ${JSON.stringify(glHost)}`);
+  const glProj = glHost === '' ? '' : (gitlabProjectOn(opts.originUrl, glHost) ?? '');
+  // The revised merge request must be THIS project's, on THIS host; a merge request URL never revises anything else.
+  if (revises !== null && (glHost !== '' || /\/-\/merge_requests\//.test(revises.url))) {
+    if (glHost === '' || revises.url.toLowerCase() !== `https://${glHost}/${glProj}/-/merge_requests/${revises.number}`.toLowerCase()) {
+      throw new Error(`revisesPr #${revises.number}: ${revises.url} is not merge request !${revises.number} of the project this delivery pushes to`);
+    }
+  }
   const prNum = revises === null ? '' : String(revises.number);
   const target = revises === null ? '' : revises.headRef;
   const prUrl = revises === null ? '' : revises.url;
@@ -1142,6 +1253,18 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     `ADOWI='${adoWorkItems}'`,
     // (crew#2011) Only a delivery to a declared host carries these lines; every other script is byte-for-byte as before.
     ...(fHost === '' ? [] : [`FHOST='${fHost}'`, `FREPO='${fRepo}'`]),
+    // (crew#2011 C2) Only a GitLab delivery carries these lines. The node that runs crew reads glab's JSON.
+    ...(glHost === ''
+      ? []
+      : [
+          `GLHOST='${glHost}'`,
+          `GLPROJ='${glProj}'`,
+          `GLAPI='projects/${encodeURIComponent(glProj)}'`,
+          `GLNODE=$(command -v node || true); [ -n "$GLNODE" ] || GLNODE=${shellSingleQuote(process.execPath)}`,
+          `GLJS=${shellSingleQuote(GITLAB_JSON_JS)}`,
+          '_glab() { glab api --hostname "$GLHOST" "$@"; }',
+          '_gljs() { "$GLNODE" -e "$GLJS" "$@"; }',
+        ]),
     // (crew#940) THE PINNED GITHUB TOKEN lives in an UNEXPORTED shell variable and reaches each gh
     // and git network call one command at a time (`GH_TOKEN=… gh`, a one-command credential
     // helper for git) — never argv, disk or the log, and no child that does not talk to GitHub
@@ -1219,13 +1342,15 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     '  echo "deliver: the push identity $GH_ACCOUNT applies to github.com origins only; this origin is not one, so gh and git use their own credentials"',
     'fi',
     ...declaredGithubPreflightLines(fHost),
+    ...gitlabPreflightLines(glHost),
     // WHO PUSHES, said once. A keyring pin IS its account (the token was read for that login), so
     // there is nothing to compare. An exported GH_TOKEN is the one credential that can belong to
     // someone other than the configured identity: that mismatch is still refused.
     'if [ "$GHPIN" = keyring ]; then L="$GH_ACCOUNT"; echo "deliver: pushing as $GH_ACCOUNT with its own gh token, pinned for this phase (gh\'s active account is not used)"',
     'else',
     // (crew#2011) On a declared GitHub host, gh's login for THAT host is the one the pull request opens as.
-    fHost === '' ? '  L=$(_gh api user -q .login 2>/dev/null || true)' : '  L=$(gh api --hostname "$FHOST" user -q .login 2>/dev/null || true)',
+    // (crew#2011 C2) On a GitLab host, glab's sign-in for it is the one the merge request opens as.
+    fHost !== '' ? '  L=$(gh api --hostname "$FHOST" user -q .login 2>/dev/null || true)' : glHost !== '' ? '  L=$(_glab user 2>/dev/null | _gljs login 2>/dev/null || true)' : '  L=$(_gh api user -q .login 2>/dev/null || true)',
     '  if [ "$GHPIN" = exported ] && [ -n "${GH_ACCOUNT:-}" ]; then',
     '    [ "$L" = "$GH_ACCOUNT" ] || { echo "deliver: identity mismatch — the push identity is $GH_ACCOUNT but the exported GH_TOKEN authenticates as ${L:-unreadable}; nothing was staged, committed or pushed. Export $GH_ACCOUNT\'s token as GH_TOKEN in the daemon environment (or unset GH_TOKEN so the phase reads $GH_ACCOUNT\'s own gh token), then approve to retry the deliver phase"; exit 1; }',
     '    echo "deliver: pushing as $L (pinned by GH_TOKEN)"',
@@ -1331,6 +1456,7 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     '  if [ -n "$ODRIFT" ] || [ -z "$OANY" ]; then echo "deliver: origin no longer points at $GHREPO (or also pushes elsewhere), the repository this delivery was approved for — nothing was staged, committed or pushed. Point origin back at $GHREPO alone, or reject and relaunch against the new remote"; exit 1; fi',
     'fi',
     ...declaredGithubDriftLines(fHost),
+    ...gitlabDriftLines(glHost),
     // (a) The run branch: wicked/<worktree-basename> (the engine names run worktrees by run id),
     // falling back to the currently checked-out branch when that ref does not exist.
     'R=$(basename "$PWD")',
@@ -1831,9 +1957,14 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     '  _gnet fetch -q "${NETGIT:-origin}" "+refs/heads/$TARGET:refs/remotes/origin/$TARGET"',
     '  RT=$(git rev-parse "origin/$TARGET"); LT=$(git rev-parse "$B")',
     '  [ "$RT" = "$LT" ] || { echo "deliver: origin/$TARGET is at ${RT:0:10} after the push, not at $B (${LT:0:10}) — refusing to report a delivery the remote does not show"; exit 1; }',
-    '  if [ -n "$ADOGIT" ]; then ST=$(WICKED_ADO_AUTH="$ADOHDR" "$ADONODE" "$TD/ado.mjs" state "$ADOAPI" "$PRNUM" 2>/dev/null || true); else ST=$(_gh pr view "$PRNUM" ${GHREPO:+--repo "github.com/$GHREPO"} --json state -q .state 2>/dev/null || true); fi',
+    // (crew#2011 C2) A GitLab revision reads the merge request's state and notes the run record on it through glab.
+    glHost !== ''
+      ? '  ST=$(_glab "$GLAPI/merge_requests/$PRNUM" 2>/dev/null | _gljs state 2>/dev/null || true)'
+      : '  if [ -n "$ADOGIT" ]; then ST=$(WICKED_ADO_AUTH="$ADOHDR" "$ADONODE" "$TD/ado.mjs" state "$ADOAPI" "$PRNUM" 2>/dev/null || true); else ST=$(_gh pr view "$PRNUM" ${GHREPO:+--repo "github.com/$GHREPO"} --json state -q .state 2>/dev/null || true); fi',
     '  if [ "$ST" = "OPEN" ]; then echo "deliver: pull request #$PRNUM is OPEN and its branch $TARGET is at $B"; else echo "deliver: warning — pull request #$PRNUM reads ${ST:-unknown} (not OPEN) after the push; the commits landed on origin/$TARGET"; fi',
-    '  if COUT=$(if [ -n "$ADOGIT" ]; then WICKED_ADO_AUTH="$ADOHDR" "$ADONODE" "$TD/ado.mjs" comment "$ADOAPI" "$PRNUM" "$TD/body"; else _gh pr comment "$PRNUM" ${GHREPO:+--repo "github.com/$GHREPO"} --body-file "$TD/body"; fi 2>&1); then echo "deliver: run record commented on pull request #$PRNUM"; else echo "$COUT"; echo "deliver: could not comment on pull request #$PRNUM — the commits landed; the record is in the commit message"; fi',
+    glHost !== ''
+      ? '  if COUT=$({ _gljs note "$TD/body" > "$TD/note.json" && _glab -X POST "$GLAPI/merge_requests/$PRNUM/notes" --input "$TD/note.json" >/dev/null; } 2>&1); then echo "deliver: run record noted on merge request !$PRNUM"; else echo "$COUT"; echo "deliver: could not note the run record on merge request !$PRNUM — the commits landed; the record is in the commit message"; fi'
+      : '  if COUT=$(if [ -n "$ADOGIT" ]; then WICKED_ADO_AUTH="$ADOHDR" "$ADONODE" "$TD/ado.mjs" comment "$ADOAPI" "$PRNUM" "$TD/body"; else _gh pr comment "$PRNUM" ${GHREPO:+--repo "github.com/$GHREPO"} --body-file "$TD/body"; fi 2>&1); then echo "deliver: run record commented on pull request #$PRNUM"; else echo "$COUT"; echo "deliver: could not comment on pull request #$PRNUM — the commits landed; the record is in the commit message"; fi',
     '  URL="$PRURL"',
     'else',
     // (e2) A NON-GITHUB ORIGIN DELIVERS THE BRANCH (F2). `gh pr create` failing used to be
@@ -1859,6 +1990,7 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // handed one-shot to that one child. An existing ACTIVE PR for exactly this source and target
     // branch is adopted (a retry after the push landed). Done is re-derived as on GitHub: a PR URL
     // AND the remote branch (re-fetched from the canonical URL) ahead of the base.
+    ...(glHost === '' ? [] : ['  if [ -n "$GLHOST" ]; then', ...GITLAB_MR_LINES, '  else']),
     '  if [ -n "$ADOGIT" ]; then',
     `  printf '%s\\n' "$TITLE" > "$TD/title"`,
     '  if ! OUT=$(WICKED_ADO_AUTH="$ADOHDR" "$ADONODE" "$TD/ado.mjs" pr "$ADOAPI" "$ADOWEB" "$B" "$DEF" "$TD/title" "$TD/body" "$ADOWI"); then echo "deliver: the Azure DevOps pull request for $B was not opened (above) — the branch is pushed; approve to retry the deliver phase (it re-pushes $B and opens or adopts the pull request)"; exit 1; fi',
@@ -1934,6 +2066,7 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     '    fi',
     '  fi',
     '  fi',
+    ...(glHost === '' ? [] : ['  fi']),
     'fi',
     // (crew#1623) A PR a required check keeps from merging is not a delivery. On a GitHub PR the phase
     // now waits for the required checks' conclusion (the base branch's rulesets / protection, through
@@ -1941,7 +2074,8 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // pending past the timeout or unreadable -> `checks_unknown`; both exit 1 with the PR's URL in the
     // last line, so the run parks at the deliver-refusal gate and only all-green is done. Azure DevOps
     // has no gh to read with and is not watched.
-    'if [ -z "$ADOGIT" ]; then',
+    // (crew#2011 C2) Nor is GitLab (its pipelines are not read).
+    glHost === '' ? 'if [ -z "$ADOGIT" ]; then' : 'if [ -z "$ADOGIT" ] && [ -z "$GLHOST" ]; then',
     '  CHKNODE=$(command -v node || true); [ -n "$CHKNODE" ] || CHKNODE=' + shellSingleQuote(process.execPath),
     '  [ -x "$CHKNODE" ] || { VERDICT=checks_unknown; echo "deliver: no node binary to read the pull request\'s checks"; echo "' + DELIVER_PR_CHECKS_UNKNOWN_MARKER + ' — $URL: the checks could not be read; approve to re-check"; exit 1; }',
     "  cat > \"$TD/checks.cjs\" <<'WICKED_CREW_CHECKS_HELPER_EOF'",
@@ -2116,6 +2250,20 @@ export function githubRepoOn(url: string | null | undefined, host: string): stri
   return ownerRepoPath(url);
 }
 
+/** (crew#2011 C2) The full project path (`group/subgroup/project`, two or more segments) of an origin on the GitLab host
+ *  `host`, or `null`: another host, or a path that is not one. Each segment is `[A-Za-z0-9._-]+` (safe in a
+ *  single-quoted shell literal and one URL-encoded API id); `.git` is dropped; credentials never survive. */
+export function gitlabProjectOn(url: string | null | undefined, host: string): string | null {
+  const trimmed = (url ?? '').trim();
+  if (originRemoteHost(trimmed) !== host.toLowerCase()) return null;
+  const schemed = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/(?:[^@/]*@)?[^/]+\/(.*)$/.exec(trimmed);
+  const scp = schemed === null ? /^(?:[^@/\\]+@)?[A-Za-z0-9._-]+:(.*)$/.exec(trimmed) : null;
+  const path = (schemed ?? scp)?.[1] ?? null;
+  if (path === null) return null;
+  const segs = path.replace(/[?#].*$/, '').replace(/\/+$/, '').replace(/\.git$/i, '').split('/');
+  return segs.length >= 2 && segs.every((x) => /^[A-Za-z0-9._-]+$/.test(x) && x !== '.' && x !== '..') ? segs.join('/') : null;
+}
+
 /** The `owner/name` path of a schemed or scp-like remote URL (credentials never survive: only the path is read). */
 function ownerRepoPath(url: string | null | undefined): string | null {
   const trimmed = (url ?? '').trim();
@@ -2177,6 +2325,15 @@ export function newPrTargetSentence(originUrl: string | null | undefined, runId?
     return repo !== null
       ? `Pushes ${branch} to ${repo} on ${half.host} (declared a GitHub host in forgeHosts) and opens a pull request there with gh's sign-in for ${half.host}; merge stays human.`
       : `Pushes ${branch} to origin on ${half.host} (declared a GitHub host in forgeHosts), but its URL names no owner/repository there, so the deliver phase refuses before staging anything. Point origin at <owner>/<repo> on ${half.host} and relaunch: a retry of this delivery refuses the same way.`;
+  }
+  // (crew#2011 C2) A GitLab host (gitlab.com, or a self-managed host declared in forgeHosts): glab opens the merge request
+  // on the project the origin names, or adopts the one already open for this branch.
+  if (half !== null && half.adapter === 'gitlab') {
+    const project = gitlabProjectOn(originUrl, half.host);
+    const declared = half.declared ? ' (declared a GitLab host in forgeHosts)' : '';
+    return project !== null
+      ? `Pushes ${branch} to ${project} on ${half.host}${declared} and opens a merge request there (or updates the one already open for it) with glab's sign-in for ${half.host}; merge stays human.`
+      : `Pushes ${branch} to origin on ${half.host}${declared}, but its URL names no project there, so the deliver phase refuses before staging anything. Point origin at <group>/<project> on ${half.host} and relaunch: a retry of this delivery refuses the same way.`;
   }
   if (kind === 'github') {
     // R1: name the GitHub repository the pull request opens on, read off the origin URL (never
