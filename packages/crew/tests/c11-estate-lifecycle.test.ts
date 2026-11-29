@@ -476,8 +476,10 @@ describe('a re-save that changes only the allowed views re-projects the source (
     const registry = new McpRegistry({ store: new McpRegistryStore(dir), secrets: noSecrets, probe: probeMcpServer, discover: () => [] });
     const named: string[] = [];
     registry.onSourceChanged = (name) => named.push(name);
-    // A held preview with no new description (a Toolbox-runtime re-save describes nothing at preview).
-    const hold = (hash: string, viewsAllowed: string[]): void => {
+    // A held preview with no new description (a Toolbox-runtime re-save describes nothing at preview), taken against the
+    // entry as it is saved now (crew#2047: a preview binds the revision it was taken against, as `preview` records it).
+    const hold = async (hash: string, viewsAllowed: string[]): Promise<void> => {
+      const saved = (await registry.list()).servers.find((x) => x.name === 'shop-db');
       (registry as unknown as { previews: Map<string, unknown> }).previews.set(hash, {
         config: { name: 'shop-db', kind: 'sql', command: null, args: [], url: null, auth: null, sql: sqlConfig, viewsAllowed, address: { allow: ['127.0.0.0/8'], plaintext: false } },
         tools: [],
@@ -485,12 +487,13 @@ describe('a re-save that changes only the allowed views re-projects the source (
         secret: null,
         egress: null,
         source: null,
+        base: saved === undefined ? null : { id: saved.id, updatedAt: saved.updatedAt },
       });
     };
-    hold('p1', ['shop.v_orders']);
+    await hold('p1', ['shop.v_orders']);
     await registry.save('p1');
     expect(named).toEqual(['shop-db']);
-    hold('p2', ['shop.v_orders']);
+    await hold('p2', ['shop.v_orders']);
     await registry.save('p2');
     expect(named).toEqual(['shop-db']);
   });
