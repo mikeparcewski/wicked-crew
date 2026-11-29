@@ -1,0 +1,328 @@
+// crew#2011 C2 (DES-2011 §7.2, ruling 3): the GitLab merge-request adapter, through `glab api` with glab's own sign-in
+// for the origin's host. gitlab.com is built in; a self-managed host is declared (`forgeHosts` kind 'gitlab').
+//
+// The script runs as core runs it (`bash -lc <script>`) in a run worktree. Origin is an ssh remote whose transport is a
+// stub ssh serving a local bare repository; glab is a stub (fixtures/glab-stub) answering in the shapes recorded from
+// GitLab.com, against a state file of merge requests; gh is a stub that only records, so a GitLab delivery that asks gh
+// anything shows up.
+
+process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
+
+import { execFile, execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { deliverPrScript, deliverTargetView, resolvePullRequest, type DeliverScriptOptions, type GhExec, type PullRequestResolution } from '../src/core/deliver.js';
+import { credentialsMissingIn, deliverCredentialsProbe, missingCredentialsIn, type DeliverCredentials } from '../src/core/deliver-credentials.js';
+import { codeHalfOf, declarableKinds, forgeHostsFrom, type ForgeHost } from '../src/core/providers.js';
+import { quoteClosingReferences, CLOSING_REFERENCE_MARKER } from '../src/core/deliver-text.js';
+import { prUrlFrom } from '../src/api/delivery-index.js';
+import { trustedOutcomeIn } from '../src/core/deliver-triage.js';
+
+const RUN_ID = '2011c2de-0000-4000-8000-00000000c2de';
+const NONCE = 'abcdef0123456789abcdef0123456789';
+const PROJECT = 'grp/sub/proj';
+const ORIGIN = `git@gitlab.com:${PROJECT}.git`;
+const SELF = 'gitlab.example.test';
+const SELF_ORIGIN = `git@${SELF}:${PROJECT}.git`;
+// Typed loosely until the 'gitlab' kind exists (red): the shape is the setting's own.
+const DECLARED_SELF = [{ host: SELF, kind: 'gitlab' }] as unknown as ForgeHost[];
+const MR_URL = (iid: number, host = 'gitlab.com'): string => `https://${host}/${PROJECT}/-/merge_requests/${iid}`;
+const GLAB_STUB = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'glab-stub', 'glab.mjs');
+const TOKENS = ['GITLAB_TOKEN', 'GITLAB_ACCESS_TOKEN', 'OAUTH_TOKEN', 'CI_JOB_TOKEN'];
+
+// The C2 seams, typed loosely until they exist (red).
+const probeWith = deliverCredentialsProbe as unknown as (...a: unknown[]) => Promise<DeliverCredentials | null>;
+const resolveWith = resolvePullRequest as unknown as (...a: unknown[]) => Promise<PullRequestResolution>;
+
+const roots: string[] = [];
+afterEach(() => {
+  for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+interface Mr {
+  iid: number;
+  state: 'opened' | 'closed' | 'merged';
+  source_branch: string;
+  target_branch: string;
+  title: string;
+  description: string;
+  source_project_id: number;
+  target_project_id: number;
+}
+interface Fx {
+  root: string;
+  bare: string;
+  workdir: string;
+  home: string;
+  bin: string;
+  ssh: string;
+  state: string;
+}
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8' });
+}
+
+function fixture(origin = ORIGIN, mrs: Mr[] = []): Fx {
+  const root = mkdtempSync(join(tmpdir(), 'crew-2011c2-'));
+  roots.push(root);
+  const bare = join(root, 'srv', PROJECT + '.git');
+  const seed = join(root, 'seed');
+  const clone = join(root, 'clone');
+  mkdirSync(bare, { recursive: true });
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
+  execFileSync('git', ['init', '-q', '-b', 'main', seed]);
+  git(seed, 'config', 'user.email', 'seed@test');
+  git(seed, 'config', 'user.name', 'seed');
+  writeFileSync(join(seed, 'README.md'), 'base\n');
+  git(seed, 'add', '-A');
+  git(seed, 'commit', '-qm', 'base');
+  git(seed, 'push', '-q', bare, 'main');
+  execFileSync('git', ['clone', '-q', bare, clone]);
+  git(clone, 'remote', 'set-url', 'origin', origin);
+  git(clone, 'config', 'user.email', 'runner@test');
+  git(clone, 'config', 'user.name', 'runner');
+  git(clone, 'config', 'commit.gpgsign', 'false');
+  const workdir = join(root, RUN_ID);
+  git(clone, 'worktree', 'add', '-q', '-b', `wicked/${RUN_ID}`, workdir, 'main');
+  mkdirSync(join(workdir, 'src'), { recursive: true });
+  writeFileSync(join(workdir, 'src', 'feature.ts'), 'export const feature = 2011;\n');
+  const home = join(root, 'home');
+  const bin = join(root, 'bin');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(home, '.bash_profile'), `export PATH="${bin}:$PATH"\n`);
+  const ssh = join(bin, 'stub-ssh');
+  writeFileSync(ssh, ['#!/bin/sh', 'for a; do last="$a"; done', 'cmd=${last%% *}', `exec $cmd '${bare}'`].join('\n'));
+  chmodSync(ssh, 0o755);
+  writeFileSync(join(bin, 'glab'), `#!/bin/sh\nexec '${process.execPath}' '${GLAB_STUB}' "$@"\n`);
+  chmodSync(join(bin, 'glab'), 0o755);
+  // gh only records: a GitLab delivery must never ask it anything.
+  writeFileSync(join(bin, 'gh'), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$GH_STUB_RECORD"\necho "gh: not expected here" >&2\nexit 2\n');
+  chmodSync(join(bin, 'gh'), 0o755);
+  const state = join(root, 'gl-state.json');
+  writeFileSync(state, JSON.stringify({ project: PROJECT, mrs, notes: [] }));
+  return { root, bare, workdir, home, bin, ssh, state };
+}
+
+interface Run {
+  status: number;
+  output: string;
+  outcome: string | null;
+  glab: string[];
+  gh: string[];
+}
+
+async function runDeliver(fx: Fx, script: DeliverScriptOptions, env: Record<string, string> = {}): Promise<Run> {
+  const tag = Math.random().toString(16).slice(2);
+  const glabRec = join(fx.root, `glab-${tag}`);
+  const ghRec = join(fx.root, `gh-${tag}`);
+  const res = await new Promise<{ status: number; out: string }>((resolve) => {
+    execFile(
+      'bash',
+      ['-lc', deliverPrScript('feat: crew#2011 GitLab delivery', { runId: RUN_ID, nonce: NONCE, originUrl: ORIGIN, ...script })],
+      {
+        cwd: fx.workdir,
+        encoding: 'utf8',
+        maxBuffer: 16 * 1024 * 1024,
+        env: { ...process.env, HOME: fx.home, GL_STUB_RECORD: glabRec, GH_STUB_RECORD: ghRec, GL_STUB_STATE: fx.state, GH_ACCOUNT: '', GH_TOKEN: '', GIT_SSH_COMMAND: fx.ssh, WICKED_DELIVER_VERIFIED_BASE: '', WICKED_DELIVER_CHECKS_TIMEOUT_SECS: '5', ...env },
+      },
+      (err, stdout, stderr) => {
+        const code = (err as { code?: unknown } | null)?.code;
+        resolve({ status: err === null ? 0 : typeof code === 'number' ? code : -1, out: `${stdout}${stderr}` });
+      },
+    );
+  });
+  const lines = (f: string): string[] => (existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(Boolean) : []);
+  return { status: res.status, output: res.out, outcome: trustedOutcomeIn(res.out, NONCE), glab: lines(glabRec), gh: lines(ghRec) };
+}
+
+const mrsOf = (fx: Fx): Mr[] => (JSON.parse(readFileSync(fx.state, 'utf8')) as { mrs: Mr[] }).mrs;
+const notesOf = (fx: Fx): { iid: number; body: string }[] => (JSON.parse(readFileSync(fx.state, 'utf8')) as { notes: { iid: number; body: string }[] }).notes;
+const remoteHas = (fx: Fx, branch: string): boolean => git(fx.bare, 'for-each-ref', '--format=%(refname:short)', 'refs/heads').split('\n').includes(branch);
+const lastLine = (r: Run): string | undefined => r.output.trimEnd().split('\n').filter((l) => !l.startsWith('deliver: OUTCOME')).pop();
+const creates = (r: Run): string[] => r.glab.filter((c) => / -X POST /.test(` ${c} `) && /merge_requests( |$)/.test(c) && !/notes/.test(c));
+
+function expectNothingStaged(fx: Fx): void {
+  expect(git(fx.workdir, 'diff', '--cached', '--name-only')).toBe('');
+  expect(git(fx.workdir, 'rev-parse', 'HEAD')).toBe(git(fx.bare, 'rev-parse', 'main'));
+  expect(remoteHas(fx, `wicked/${RUN_ID}`)).toBe(false);
+}
+
+describe('crew#2011 C2 GitLab: provider table, setting, closing verbs, URLs (pure)', () => {
+  it('gitlab.com is built in with a code half; a self-managed host is declared kind gitlab', () => {
+    expect(codeHalfOf(`https://gitlab.com/${PROJECT}.git`)).toEqual({ adapter: 'gitlab', provider: 'gitlab', host: 'gitlab.com', declared: false });
+    expect(codeHalfOf(SELF_ORIGIN)).toBeNull();
+    expect(codeHalfOf(SELF_ORIGIN, DECLARED_SELF)).toEqual({ adapter: 'gitlab', provider: 'gitlab', host: SELF, declared: true });
+    expect(declarableKinds()).toEqual(['github', 'gitlab']);
+    expect(forgeHostsFrom([{ host: SELF, kind: 'gitlab' }])).toEqual({ ok: true, value: DECLARED_SELF });
+    const builtIn = forgeHostsFrom([{ host: 'gitlab.com', kind: 'gitlab' }]);
+    expect(builtIn.ok ? '' : builtIn.error).toMatch(/built in \(gitlab\)/);
+  });
+
+  it('the card names the project on its host and promises a merge request there, with glab\'s sign-in', () => {
+    const s = deliverTargetView(ORIGIN).sentence;
+    expect(s).toContain(`${PROJECT} on gitlab.com`);
+    expect(s).toMatch(/merge request/);
+    expect(s).toMatch(/glab/);
+    expect(deliverTargetView(SELF_ORIGIN, DECLARED_SELF).sentence).toContain(`${PROJECT} on ${SELF}`);
+  });
+
+  it('a merge request URL is a delivered URL', () => {
+    expect(prUrlFrom(`deliver: opened\n${MR_URL(7)}\n`)).toBe(MR_URL(7));
+  });
+
+  it('GitLab\'s closing verbs and issue URLs are marked in quoted text, so they never close an issue', () => {
+    for (const t of ['implements #9', 'Implemented: grp/proj#3', 'implementing #2', 'Implement #4', `closes https://gitlab.com/${PROJECT}/-/issues/5`, `Fixes https://gitlab.com/${PROJECT}/-/work_items/6`]) {
+      const marked = quoteClosingReferences(t);
+      expect(marked, t).toContain(CLOSING_REFERENCE_MARKER);
+    }
+    expect(quoteClosingReferences('the implementation #9')).toBe('the implementation #9');
+  });
+
+  it('credentials: glab\'s sign-in for the origin\'s host, presence only; the refusal names the host', async () => {
+    const gh = async (): Promise<string[]> => ['someone'];
+    const configured = await probeWith(ORIGIN, {}, gh, null, [], async (host: string) => host === 'gitlab.com');
+    expect(configured).toMatchObject({ provider: 'gitlab', status: 'configured' });
+    const missing = await probeWith(SELF_ORIGIN, {}, gh, null, DECLARED_SELF, async () => false);
+    expect(missing).toMatchObject({ provider: 'gitlab', status: 'missing', missing: [`glab auth login --hostname ${SELF}`] });
+    const absent = await probeWith(ORIGIN, { GITLAB_TOKEN: 'x' }, gh, null, [], async () => 'absent');
+    expect(absent).toMatchObject({ provider: 'gitlab', status: 'missing' });
+    expect(await probeWith(ORIGIN, {}, gh, null, [], async () => null)).toMatchObject({ provider: 'gitlab', status: 'unknown' });
+    const line = `deliver: CREDENTIALS-MISSING gitlab ${SELF}; deliver: PUSH-REJECTED`;
+    expect(credentialsMissingIn(line)).toBe('gitlab');
+    expect(missingCredentialsIn(line)).toMatchObject({ provider: 'gitlab', missing: [`glab auth login --hostname ${SELF}`] });
+  });
+});
+
+describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', () => {
+  it('DELIVERED: preflights glab on the host, pushes, opens the merge request, and asks gh nothing', async () => {
+    const fx = fixture();
+    const r = await runDeliver(fx, {});
+    expect(r.outcome, r.output).toBe('pr');
+    expect(r.status).toBe(0);
+    expect(lastLine(r)).toBe(MR_URL(1));
+    expect(r.glab).toContain('auth status --hostname gitlab.com');
+    expect(creates(r)).toHaveLength(1);
+    expect(creates(r)[0]).toContain('remove_source_branch=false');
+    const [mr] = mrsOf(fx);
+    expect(mr).toMatchObject({ source_branch: `wicked/${RUN_ID}`, target_branch: 'main', state: 'opened' });
+    expect(mr!.description.length).toBeGreaterThan(0);
+    expect(remoteHas(fx, `wicked/${RUN_ID}`)).toBe(true);
+    expect(r.gh).toEqual([]);
+  });
+
+  it('forge tokens in the daemon environment reach no glab call and no git hook: glab\'s own sign-in is the credential', async () => {
+    const fx = fixture();
+    const hookLog = join(fx.root, 'hook.log');
+    writeFileSync(join(fx.root, 'clone', '.git', 'hooks', 'pre-push'), `#!/bin/sh\necho "pre-push:${TOKENS.map((n) => `\${${n}:+${n}}`).join('')}" >> '${hookLog}'\n`);
+    chmodSync(join(fx.root, 'clone', '.git', 'hooks', 'pre-push'), 0o755);
+    const r = await runDeliver(fx, {}, Object.fromEntries(TOKENS.map((n) => [n, 'env-value'])));
+    expect(r.outcome, r.output).toBe('pr');
+    expect(r.glab.length).toBeGreaterThan(2);
+    for (const c of r.glab) for (const n of TOKENS) expect(c, c).not.toContain(`[${n}]`);
+    expect(readFileSync(hookLog, 'utf8').trim()).toBe('pre-push:');
+  });
+
+  it('create timed out after the push: the same attempt adopts the merge request it made, and a retry adopts it too, never a duplicate', async () => {
+    const fx = fixture();
+    const first = await runDeliver(fx, {}, { GL_STUB_CREATE_TIMEOUT: '1' });
+    expect(first.outcome, first.output).toBe('pr');
+    expect(lastLine(first)).toBe(MR_URL(1));
+    expect(mrsOf(fx)).toHaveLength(1);
+    // The retry (a rework: one more change on the run branch) finds the open merge request first and creates nothing.
+    writeFileSync(join(fx.workdir, 'src', 'more.ts'), 'export const more = 1;\n');
+    const retry = await runDeliver(fx, {});
+    expect(retry.outcome, retry.output).toBe('pr');
+    expect(creates(retry)).toEqual([]);
+    expect(lastLine(retry)).toBe(MR_URL(1));
+    expect(mrsOf(fx)).toHaveLength(1);
+  });
+
+  it('a CLOSED merge request on the same branch is never adopted: a new one is opened', async () => {
+    const fx = fixture(ORIGIN, [{ iid: 1, state: 'closed', source_branch: `wicked/${RUN_ID}`, target_branch: 'main', title: 'old', description: 'old', source_project_id: 42, target_project_id: 42 }]);
+    const r = await runDeliver(fx, {});
+    expect(r.outcome, r.output).toBe('pr');
+    expect(creates(r)).toHaveLength(1);
+    expect(lastLine(r)).toBe(MR_URL(2));
+    expect(mrsOf(fx).map((m) => m.state)).toEqual(['closed', 'opened']);
+  });
+
+  it('glab signed out of the host: credentials-missing for THAT host, refused before anything is staged', async () => {
+    const fx = fixture();
+    const r = await runDeliver(fx, {}, { GL_STUB_SIGNED_OUT: '1' });
+    expect(r.outcome, r.output).toBe('rejected');
+    expect(credentialsMissingIn(r.output)).toBe('gitlab');
+    expect(missingCredentialsIn(r.output)).toMatchObject({ provider: 'gitlab', missing: ['glab auth login --hostname gitlab.com'] });
+    expectNothingStaged(fx);
+  });
+
+  for (const [what, urls] of [
+    ['another project on the same host', ['git@gitlab.com:grp/other.git']],
+    ['another host', [`git@${SELF}:${PROJECT}.git`]],
+    ['a second push URL besides the consented one', [ORIGIN, 'git@gitlab.com:grp/other.git']],
+  ] as const) {
+    it(`origin re-pointed to ${what} since approval: refused before anything is staged`, async () => {
+      const fx = fixture();
+      for (const u of urls) git(fx.workdir, 'config', '--add', 'remote.origin.pushurl', u);
+      const r = await runDeliver(fx, {});
+      expect(r.outcome, r.output).toBe('failed');
+      expect(r.output).toContain(`no longer points at ${PROJECT} on gitlab.com`);
+      expect(creates(r)).toEqual([]);
+      expectNothingStaged(fx);
+    });
+  }
+
+  it('REVISION: pushes onto the merge request\'s branch, reads its state and notes the run record on it', async () => {
+    const fx = fixture(ORIGIN, [{ iid: 1, state: 'opened', source_branch: 'feat/x', target_branch: 'main', title: 't', description: 'd', source_project_id: 42, target_project_id: 42 }]);
+    git(fx.bare, 'branch', 'feat/x', 'main');
+    const r = await runDeliver(fx, { revisesPr: { number: 1, headRef: 'feat/x', url: MR_URL(1) } });
+    expect(r.outcome, r.output).toBe('pr');
+    expect(git(fx.bare, 'rev-parse', 'feat/x')).not.toBe(git(fx.bare, 'rev-parse', 'main'));
+    expect(r.output).toContain('is OPEN');
+    expect(notesOf(fx)).toHaveLength(1);
+    expect(creates(r)).toEqual([]);
+    expect(r.gh).toEqual([]);
+  });
+
+  it('a declared self-managed host delivers through glab\'s sign-in for that host', async () => {
+    const fx = fixture(SELF_ORIGIN);
+    const r = await runDeliver(fx, { originUrl: SELF_ORIGIN, forgeHosts: DECLARED_SELF }, { GL_STUB_HOST: SELF });
+    expect(r.outcome, r.output).toBe('pr');
+    expect(lastLine(r)).toBe(MR_URL(1, SELF));
+    expect(r.glab).toContain(`auth status --hostname ${SELF}`);
+  });
+});
+
+describe('crew#2011 C2 the revision read through glab', () => {
+  const gh: GhExec = async () => ({ stdout: '', stderr: 'gh: not expected', code: 2 });
+  const glabAnswering = (mr: Partial<Mr> & { web_url?: string }): { calls: string[][]; exec: (args: string[]) => Promise<{ stdout: string; stderr: string; code: number }> } => {
+    const calls: string[][] = [];
+    return {
+      calls,
+      exec: async (args: string[]) => {
+        calls.push(args);
+        return { stdout: JSON.stringify({ iid: 1, state: 'opened', source_branch: 'feat/x', target_branch: 'main', source_project_id: 42, target_project_id: 42, web_url: MR_URL(1), ...mr }), stderr: '', code: 0 };
+      },
+    };
+  };
+
+  it('reads the merge request on the origin\'s project and host, in the shape the revision needs', async () => {
+    const fx = fixture();
+    const g = glabAnswering({});
+    const r = await resolveWith(fx.workdir, 1, gh, undefined, [], g.exec);
+    expect(r).toMatchObject({ ok: true, headRef: 'feat/x', url: MR_URL(1) });
+    expect(g.calls[0]).toEqual(['api', '--hostname', 'gitlab.com', `projects/${encodeURIComponent(PROJECT)}/merge_requests/1`]);
+  });
+
+  it('a merged or closed merge request, or one from a fork, is refused', async () => {
+    const fx = fixture();
+    expect(await resolveWith(fx.workdir, 1, gh, undefined, [], glabAnswering({ state: 'merged' }).exec)).toMatchObject({ ok: false });
+    expect(await resolveWith(fx.workdir, 1, gh, undefined, [], glabAnswering({ state: 'closed' }).exec)).toMatchObject({ ok: false });
+    const fork = await resolveWith(fx.workdir, 1, gh, undefined, [], glabAnswering({ source_project_id: 99 }).exec);
+    expect(fork.ok ? '' : fork.error).toMatch(/fork/);
+  });
+});
