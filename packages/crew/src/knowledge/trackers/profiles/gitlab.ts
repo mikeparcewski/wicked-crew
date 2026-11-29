@@ -87,11 +87,25 @@ function hostProven(opts: ProjectOpts | undefined, tracker: LinkedTracker): bool
 // labels, assignees and notes inside `widgets[]` by `type` (LABELS, ASSIGNEES, NOTES), each a `nodes` connection.
 const nodes = (v: unknown): unknown[] => (Array.isArray(v) ? v : isObj(v) && Array.isArray(v['nodes']) ? (v['nodes'] as unknown[]) : []);
 const username = (v: unknown): string | null => (isObj(v) ? str(v['username']) : null);
-/** The work item's widget of `type` (`LABELS`, `ASSIGNEES`, `NOTES`), or `{}`. */
-const widget = (i: Record<string, unknown>, type: string): Record<string, unknown> => (Array.isArray(i['widgets']) ? ((i['widgets'] as unknown[]).find((w) => isObj(w) && w['type'] === type) as Record<string, unknown> | undefined) : undefined) ?? {};
+/** The work item's widget of `type` (`LABELS`, `ASSIGNEES`, `NOTES`), or `null` when the answer has none. */
+const widgetOrNull = (i: Record<string, unknown>, type: string): Record<string, unknown> | null =>
+  (Array.isArray(i['widgets']) ? ((i['widgets'] as unknown[]).find((w) => isObj(w) && w['type'] === type) as Record<string, unknown> | undefined) : undefined) ?? null;
+/** The work item's widget of `type`, or `{}`. */
+const widget = (i: Record<string, unknown>, type: string): Record<string, unknown> => widgetOrNull(i, type) ?? {};
+
+/**
+ * (crew#2052) GitLab's MCP server answers the LABELS widget with `nodes: []` for an item that has labels when the token's
+ * grants hide them, with no refusal and no documented grant that un-hides them (captured 2026-11-29; `search_labels`
+ * answers `[]` too). An empty answer cannot be told from "no labels", so it reads `null` (unknown) with this note, never
+ * `[]`. A list_work_items row has no widgets at all: its labels and assignees are `null` (not read), with no note.
+ */
+export const GITLAB_LABELS_UNKNOWN = "GitLab's MCP server answered no labels for this item. It answers none to a token it hides labels from, so crew cannot tell no labels from hidden ones: see the item in GitLab.";
 
 function gitlabItemValue(i: Record<string, unknown>, iid: number): Record<string, unknown> {
-  const labels = nodes(widget(i, 'LABELS')['labels']).map((l) => (isObj(l) ? str(l['title']) : null)).filter((l): l is string => l !== null).slice(0, 20);
+  const labelsWidget = widgetOrNull(i, 'LABELS');
+  const titles = nodes(labelsWidget?.['labels']).map((l) => (isObj(l) ? str(l['title']) : null)).filter((l): l is string => l !== null).slice(0, 20);
+  const labels = titles.length > 0 ? titles : null;
+  const assigneesWidget = widgetOrNull(i, 'ASSIGNEES');
   const state = str(i['state']);
   return {
     iid,
@@ -100,7 +114,8 @@ function gitlabItemValue(i: Record<string, unknown>, iid: number): Record<string
     type: isObj(i['workItemType']) ? str(i['workItemType']['name']) : null,
     author: username(i['author']),
     labels,
-    assignees: nodes(widget(i, 'ASSIGNEES')['assignees']).map(username).filter((x): x is string => x !== null).slice(0, 20),
+    ...(labels === null && labelsWidget !== null ? { labelsUnknown: GITLAB_LABELS_UNKNOWN } : {}),
+    assignees: assigneesWidget === null ? null : nodes(assigneesWidget['assignees']).map(username).filter((x): x is string => x !== null).slice(0, 20),
     created: str(i['createdAt']),
     updated: str(i['updatedAt']),
     closed: str(i['closedAt']),
