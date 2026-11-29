@@ -280,22 +280,16 @@ const GH_MEMO_MS = 30_000;
 
 /** The environment every gh child of crew's credential reads runs in: an exported GH_TOKEN / GITHUB_TOKEN is dropped, so
  *  the listing and the resolver see the same signed-in identities (an env-token account is never offered then refused).
+ *  (crew#2011) So are GH_ENTERPRISE_TOKEN / GITHUB_ENTERPRISE_TOKEN: a declared GitHub Enterprise host is answered from
+ *  gh's own sign-in alone, as the deliver script reads it (it unsets both before anything runs).
  *  `base` is the crew child env the CALL SITE builds with `childEnvWithBootEstateDb(process.env)`, named there so the
  *  static spawn-site guard (tests/governance-child-env.test.ts, crew#495) sees it at every gh call. Returns a copy. */
 export function ghChildEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   delete env['GH_TOKEN'];
   delete env['GITHUB_TOKEN'];
-  return env;
-}
-
-/** (crew#2011) A declared GitHub Enterprise host is answered from gh's own sign-in alone, as the deliver script reads it
- *  (it unsets the enterprise token variables before anything runs). */
-function ghStatusEnv(host: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  if (host !== 'github.com') {
-    delete env['GH_ENTERPRISE_TOKEN'];
-    delete env['GITHUB_ENTERPRISE_TOKEN'];
-  }
+  delete env['GH_ENTERPRISE_TOKEN'];
+  delete env['GITHUB_ENTERPRISE_TOKEN'];
   return env;
 }
 
@@ -315,7 +309,7 @@ export async function ghLoginsOrAbsent(host = 'github.com'): Promise<string[] | 
 
 function ghStatusUncached(host: string): Promise<GhStatus> {
   return new Promise((resolve) => {
-    execFile('gh', ['auth', 'status', '--hostname', host], { timeout: 4_000, encoding: 'utf8', env: ghStatusEnv(host, ghChildEnv(childEnvWithBootEstateDb(process.env))) }, (err, stdout, stderr) => {
+    execFile('gh', ['auth', 'status', '--hostname', host], { timeout: 4_000, encoding: 'utf8', env: ghChildEnv(childEnvWithBootEstateDb(process.env)) }, (err, stdout, stderr) => {
       const code = (err as { code?: unknown } | null)?.code;
       if (code === 'ENOENT') return resolve('absent');
       // A non-numeric code (a timeout kill, another spawn failure) is no answer at all.
