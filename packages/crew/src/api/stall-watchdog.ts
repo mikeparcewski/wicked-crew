@@ -385,9 +385,10 @@ export class WorkerStallWatchdog {
     // A heartbeat is not output: it never stamps the clock, never re-arms a quiet period.
     if (isHeartbeatFrame(event as { type?: unknown; state?: unknown; kind?: unknown })) return;
     // crew#2057: nor is a `cliOutputDelta`, the raw copy of a seat's output. Core sends every chunk again as a
-    // `unitOutputDelta` (after its per-unit throttle, at most 500 ms later, and the held tail when the result folds),
-    // which is where the seat's output is read, reconnect lines included. Read here too, a copy of a reconnect line
-    // stamped the clock and cleared the reading, so a seat with no gateway read Working.
+    // `unitOutputDelta` after its per-unit throttle (a unit's first chunk at once; a held chunk with the next one that
+    // arrives 500 ms or more after the last release or tips the buffer past 2 KiB, or when the result folds), which is
+    // where the seat's output is read, reconnect lines included. Read here too, a copy of a reconnect line stamped the
+    // clock and cleared the reading, so a seat with no gateway read Working.
     if (event.type === 'cliOutputDelta') return;
     // crew#2007: nor is a seat's reconnect line ("cannot reach my model"): no stamp, no re-arm, no output count.
     if (event.type === 'unitOutputDelta') {
