@@ -382,6 +382,38 @@ describe('scope card: garden scope.py output', () => {
     expect(existsSync(late) ? readFileSync(late, 'utf8').split('\n').filter(Boolean).length : 0, 'parents that ran on after the kill').toBe(0);
   });
 
+  // The R-B on #2056 (fault injection): the stop lands and the kill is refused. kill(2) checks the same rights for both,
+  // so no real actor is known, but a group left stopped would hold the answer for good, where main's group ran on and
+  // finished. A refused kill lets the group run on, as it did before the stop.
+  it('a kill refused after the stop lets the group run on, so the answer still comes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'k1-refused-'));
+    dirs.push(dir);
+    const launcher = join(dir, 'launcher.sh');
+    writeFileSync(launcher, '#!/bin/sh\nsleep 4\n');
+    chmodSync(launcher, 0o755);
+    const realKill = process.kill.bind(process);
+    const groups: number[] = [];
+    const kill = vi.spyOn(process, 'kill').mockImplementation((pid: number, signal?: string | number) => {
+      if (pid < 0 && signal === 'SIGKILL') {
+        groups.push(-pid);
+        throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+      }
+      return realKill(pid, signal);
+    });
+    try {
+      const stuck = new Promise<'stuck'>((res) => setTimeout(() => res('stuck'), 20_000));
+      const r = await Promise.race([execScope(launcher, [], { env: { ...process.env }, timeoutMs: 1000 }), stuck]);
+      expect(groups, 'the limit never tried the kill').toHaveLength(1);
+      expect(r).toMatchObject({ outcome: 'timeout' });
+    } finally {
+      kill.mockRestore();
+      // A group a failing run left stopped is ended here, not left to the tests after this one.
+      for (const g of groups) {
+        try { process.kill(-g, 'SIGKILL'); } catch { /* gone */ }
+      }
+    }
+  }, 30_000);
+
   it('a phrase is kept as its own key whatever it says (a phrase "__proto__" included)', () => {
     const raw = fixture('scope-mini-cobol.json') as Record<string, unknown>;
     const card = scopeCardOf({ ...raw, phrases: JSON.parse('{"__proto__": ["app/cbl/PAYCALC1.cbl"]}') })!;
