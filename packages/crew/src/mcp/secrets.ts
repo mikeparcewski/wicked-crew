@@ -162,8 +162,9 @@ const HEX4 = /^[0-9a-fA-F]{4}$/;
  * Take `secret` out of `text` where it is spelled with JSON escapes. One forward pass decodes the text unit by unit (a
  * backslash always opens an escape, so `\\u00e9` is a backslash then "u00e9", never "é"), the secret is found in the
  * decoded units, and the source span it came from is replaced. A match never starts or ends inside an escape, and never
- * takes an unescaped `"` (in JSON that is a string's delimiter; a secret's own quote is escaped there), so valid JSON
- * stays valid. Linear in the text; no regex, so no backtracking.
+ * takes an unescaped `"` (in JSON that is a string's delimiter; a secret's own quote is escaped there), so it never
+ * splits an escape or a string delimiter. It is not a JSON parser: a secret that is also a bare value outside a string
+ * (a number) is replaced there too, as main's plain pass does. Linear in the text; no regex, so no backtracking.
  */
 function scrubEscaped(text: string, secret: string): string {
   if (!text.includes('\\')) return text;
