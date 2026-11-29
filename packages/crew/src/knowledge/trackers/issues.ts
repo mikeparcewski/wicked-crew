@@ -63,13 +63,20 @@ export function githubRef(ref: string): PmRef | null {
   return { system: 'github', ref, repo: m[1] === undefined ? null : m[1].toLowerCase(), number: Number(m[2]), source: null };
 }
 
-/** Every registered system, and every key a registered Jira tracker has (any link), from one registry read. */
+/**
+ * Whether a system's issues are named by a project key (`KEY-N`), as its profile's `link` says (crew#2011 P4). Every
+ * key-family system reads the same `KEY-N`, so a key reference is read across all of them: the names `jiraRefs`,
+ * `jiraKeys` and the `jira` tag of a key `PmRef` stay from when Jira was the only one.
+ */
+const keyFamily = (system: PmSystem): boolean => profileFor(system)?.link?.family === 'key';
+
+/** Every registered system, and every key a registered key-family tracker (Jira's) has (any link), from one registry read. */
 export function pmRegistered(entries: readonly PmEntry[]): { systems: Set<PmSystem>; jiraKeys: Set<string> } {
   const systems = new Set<PmSystem>();
   const jiraKeys = new Set<string>();
   for (const e of entries) {
     systems.add(e.system);
-    if (e.system === 'jira') for (const t of e.trackers) jiraKeys.add(t.key);
+    if (keyFamily(e.system)) for (const t of e.trackers) jiraKeys.add(t.key);
   }
   return { systems, jiraKeys };
 }
@@ -81,7 +88,8 @@ const fail = (ref: string, code: NonNullable<LinkedIssue['code']>, error: string
 
 /** The trackers of a set that a reference names. */
 export function candidatesFor(r: PmRef, set: readonly TrackerSetEntry[], repoRef: string | null): TrackerSetEntry[] {
-  if (r.system === 'jira') return set.filter((t) => t.system === 'jira' && t.key === r.key && (r.source === null || t.source === r.source) && (r.tenant == null || t.tenant === r.tenant));
+  // A key reference: every key-family tracker with that key, so two families sharing one is `ambiguous`, never a guess.
+  if (r.system === 'jira') return set.filter((t) => keyFamily(t.system) && t.key === r.key && (r.source === null || t.source === r.source) && (r.tenant == null || t.tenant === r.tenant));
   if (r.repo !== null) return set.filter((t) => t.system === 'github' && t.tenant === GITHUB_TENANT && t.key.toLowerCase() === r.repo);
   // `#N`: the GitHub tracker(s) linked to the run's own repo.
   if (repoRef === null) return [];

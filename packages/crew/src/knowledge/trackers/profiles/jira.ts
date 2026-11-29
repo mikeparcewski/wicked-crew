@@ -833,5 +833,13 @@ export const jiraProfile: PmProfile = {
     },
   },
   publish: jiraPublish,
+  // A Jira key leads the PR title (Jira links a pull request whose title names the key) and rides a `Tracks:` line.
+  link: {
+    family: 'key',
+    isRef: (ref) => /^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]{0,9}$/.test(ref),
+    titleKey: true,
+    trackLine: (refs) => `Tracks: ${refs.join(', ')} (Jira)`,
+    bareAs: false,
+  },
   errors: JIRA_ERRORS,
 };

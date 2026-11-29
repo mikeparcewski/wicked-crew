@@ -34,6 +34,9 @@ import { PROJECTION_UNKNOWN, type TrackerProjectionLookup, trackerLinkView } fro
 
 const V = API_PREFIX;
 
+/** Whether a system's issues are named by a project key (`KEY-N`): its profile's `link` (crew#2011 P4). */
+const keyFamily = (system: PmSystem): boolean => profileFor(system)?.link?.family === 'key';
+
 export interface TrackerRouteDeps {
   store?: Pick<McpRegistryStore, 'read' | 'mutate'>;
   pm?: Pick<PmGate, 'personCall' | 'personOp' | 'vendorRead' | 'trackerSet'>;
@@ -296,12 +299,19 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
       const target: TrackerLinkTarget = b.target.kind === 'project' ? { kind: 'project', id: b.target.id } : { kind: 'repo', id: b.target.id };
       const linkId = trackerLinkIdOf(trackerId, target);
       const stamp = new Date().toISOString();
-      let out: { created: boolean; tracker: StoredTracker; link: StoredTracker['links'][number] } | { gone: true } | { full: true };
+      let out: { created: boolean; tracker: StoredTracker; link: StoredTracker['links'][number] } | { gone: true } | { full: true } | { clash: string };
       try {
         out = await deps.store.mutate((f) => {
           const s = f.servers.find((x) => x.name === b.source);
           // Saved again as another entry (a new id), or re-pointed at another server, since the lookup: nothing is linked.
           if (s === undefined || s.id !== e.id || pmDescriptorHash(configOf(s)) !== pmDescriptorHash(configOf(e.record))) return { gone: true as const };
+          // (crew#2011 P4, DES-2011 §6) Every key-family system reads the same `KEY-N`: a key another family's tracker
+          // already links to this target would make one reference name two issues. Two trackers of ONE system (one
+          // key on two Jira sites) stay allowed: a launch qualifies those (`<source>@<site>:KEY-N`).
+          if (keyFamily(e.system)) {
+            const other = pmEntriesOf(f).find((x) => x.system !== e.system && keyFamily(x.system) && x.trackers.some((t) => t.key === found.key && t.links.some((l) => l.target.kind === target.kind && l.target.id === target.id)));
+            if (other !== undefined) return { clash: other.name };
+          }
           const trackers = trackersOf(s);
           let t = trackers.find((x) => x.id === trackerId);
           if (t === undefined) {
@@ -332,6 +342,9 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
       }
       if ('gone' in out) return reply.code(409).send({ error: `${b.source} was removed or saved again while linking; nothing was linked: try again`, code: 'source_changed' });
       if ('full' in out) return reply.code(409).send({ error: `${found.key} already has ${TRACKER_LINKS_MAX} links`, code: 'too_many_links' });
+      if ('clash' in out) {
+        return reply.code(409).send({ error: `${out.clash} already links ${found.key} to this ${target.kind}, so a reference like ${found.key}-1 would name an issue of both: ${b.source} cannot link ${found.key} here`, code: 'tracker_key_ambiguous' });
+      }
       if (out.created) deps.audit.record('knowledge.source.tracker_linked', actor, { detail: { source: b.source, tenant: b.tenant, key: found.key, target } });
       // Projected either way: a link made again may carry a new label.
       deps.changed?.(b.source, trackerId);
