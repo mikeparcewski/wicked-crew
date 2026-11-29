@@ -352,10 +352,11 @@ describe('scope card: garden scope.py output', () => {
   });
 
   // crew main went red on macOS (run 46275320479): late.txt existed about 3 s in, though its writer sleeps 30 s first.
-  // One SIGKILL to the group is not atomic on macOS: the kernel signals the group's members one at a time, so a child
-  // can die while its `sh -c` parent is still to be signalled, and that parent runs its next command in the gap. Here
-  // each parent waits on its NEWEST child and has 48 children, so the gap spans its other children's signals whichever
-  // order the kernel takes. execScope stops the whole group before it kills it, so no parent can run on.
+  // One SIGKILL to the group is not atomic on macOS: the kernel signals the group's members one at a time, newest
+  // first, so a child can die while its `sh -c` parent is still to be signalled, and that parent runs its next command
+  // in the gap. Here each parent waits on its NEWEST child and has 48 children, so in that order the gap spans its 47
+  // other children's signals (on 7d355eed macOS CI saw all 4 parents run on). execScope stops the whole group before it
+  // kills it, so a parent runs no next command.
   it('the time limit stops the whole group before it kills it, so no parent runs on after its child dies', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'k1-order-'));
     dirs.push(dir);
@@ -363,16 +364,17 @@ describe('scope card: garden scope.py output', () => {
     const pids = join(dir, 'pids.txt');
     const launcher = join(dir, 'launcher.sh');
     const parents = 4;
-    const parent = `i=0; while [ $i -lt 47 ]; do sleep 30 & i=$((i+1)); done; sleep 30 & wait $!; echo late >> "${late}"`;
-    writeFileSync(launcher, `#!/bin/sh\nfor p in ${Array.from({ length: parents }, (_, k) => k).join(' ')}; do\n  sh -c '${parent}' &\n  echo $! >> "${pids}"\ndone\nwait\n`);
+    // Each parent writes its pid only once all its children run, just before it waits: a parent listed is one in the race.
+    const parent = `i=0; while [ $i -lt 47 ]; do sleep 30 & i=$((i+1)); done; sleep 30 & last=$!; echo $$ >> "${pids}"; wait $last; echo late >> "${late}"`;
+    writeFileSync(launcher, `#!/bin/sh\nfor p in ${Array.from({ length: parents }, (_, k) => k).join(' ')}; do\n  sh -c '${parent}' &\ndone\nwait\n`);
     chmodSync(launcher, 0o755);
     const r = await execScope(launcher, [], { env: { ...process.env }, timeoutMs: 3000 });
     expect(r.outcome).toBe('timeout');
     const started = existsSync(pids) ? readFileSync(pids, 'utf8').trim().split('\n').map(Number) : [];
-    expect(started.length, 'the parents never started inside the limit').toBe(parents);
+    expect(started.length, 'the parents never reached their wait inside the limit').toBe(parents);
     const alive = (pid: number): boolean => {
       try { process.kill(pid, 0); } catch { return false; }
-      const st = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim();
+      const st = (spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '').trim();
       return st !== '' && !st.startsWith('Z');
     };
     for (let i = 0; i < 150 && started.some(alive); i += 1) await new Promise((res) => setTimeout(res, 20));

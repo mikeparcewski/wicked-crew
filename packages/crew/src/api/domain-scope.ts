@@ -27,7 +27,8 @@ const STDERR_CAP = 64 * 1024;
 
 /**
  * Runs the launcher in its own process group, so the time limit ends the whole tree (the launcher runs Python, maybe
- * through uv, as children of its own): it stops the group, then kills it, so no member runs on once another has died.
+ * through uv, as children of its own): it stops the group, then kills it, so a parent runs no next command once its
+ * child has died.
  * Resolves once every process holding its output has closed.
  */
 export const execScope: ScopeExec = (cmd, args, opts) =>
@@ -46,18 +47,26 @@ export const execScope: ScopeExec = (cmd, args, opts) =>
     const child = spawn(cmd, args, { env: childEnvWithBootEstateDb(opts.env), stdio: ['ignore', 'ignore', 'pipe'], detached: group });
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        if (group && child.pid !== undefined) {
-          // Stop the whole group, then kill it. One SIGKILL to a group is not atomic (macOS signals its members one at
-          // a time), so a child could die while its parent, still to be signalled, runs its next command in the gap
-          // (a write after the scratch directory is gone). Stopped, no member runs again; the kill then ends them all.
-          process.kill(-child.pid, 'SIGSTOP');
-          process.kill(-child.pid, 'SIGKILL');
+      const pid = child.pid;
+      if (group && pid !== undefined) {
+        // Stop the whole group, then kill it. One SIGKILL to a group is not atomic (macOS signals its members one at a
+        // time, newest first), so a child could die while its parent, still to be signalled, ran its next command in
+        // the gap (a write after the scratch directory is gone). A stopped parent runs no next command; the kill then
+        // ends them all. Each is sent on its own, so the kill is sent whatever the stop met.
+        for (const signal of ['SIGSTOP', 'SIGKILL'] as const) {
+          try {
+            process.kill(-pid, signal);
+          } catch {
+            // The group is gone already.
+          }
         }
-        else if (child.pid !== undefined) {
+        return;
+      }
+      try {
+        if (pid !== undefined) {
           // Windows has no process groups: taskkill ends the tree, and the limit answers when it is done, whether or
           // not a descendant still holds stderr.
-          spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { env: childEnvWithBootEstateDb(process.env), stdio: 'ignore' }).on('close', () => done({ outcome: 'timeout', stderr }));
+          spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { env: childEnvWithBootEstateDb(process.env), stdio: 'ignore' }).on('close', () => done({ outcome: 'timeout', stderr }));
         }
       } catch {
         // already gone
