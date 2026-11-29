@@ -152,39 +152,66 @@ export async function secretIsSet(ref: string, store: SecretStore, env: NodeJS.P
   return store.available ? store.has(parsed.account) : false;
 }
 
-// A JSON string may spell any UTF-16 unit as \uXXXX, with each hex digit in either case. Encoders differ in which ones
-// they spell that way: Python's default json.dumps everything outside space..tilde; Go's encoding/json `<`, `>`, `&`,
-// U+2028 and U+2029; others `/` as `\/`. Two-letter escapes cover a quote, a backslash, a slash and five controls.
-const SHORT_ESCAPE: Readonly<Record<string, string>> = { '"': '"', '\\': '\\', '/': '/', '\b': 'b', '\f': 'f', '\n': 'n', '\r': 'r', '\t': 't' };
-// Before a match that starts with an escape: an even run of backslashes, so the escape isn't the tail of an escaped
-// backslash (`\\u00e9` is the text "é", not "é", and replacing inside it would also leave invalid JSON).
-const ESCAPE_START = '(?<=(?:^|[^\\\\])(?:\\\\\\\\)*)';
+// A JSON string may spell any UTF-16 unit as \uXXXX (each hex digit in either case), and a quote, a backslash, a slash
+// and five controls as a two-letter escape. Encoders differ in which they use: Python's default json.dumps escapes
+// everything outside space..tilde; Go's encoding/json `<`, `>`, `&`, U+2028 and U+2029; others `/` as `\/`.
+const SHORT_UNESCAPE: Readonly<Record<string, string>> = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
+const HEX4 = /^[0-9a-fA-F]{4}$/;
 
-/** One regex that matches `secret` written raw or JSON-escaped in any of the spellings above, unit by unit. */
-function secretPattern(secret: string): RegExp {
-  const unit = (c: string, first: boolean): string => {
-    const raw = c.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&');
-    const hex = c.charCodeAt(0).toString(16).padStart(4, '0').replace(/[a-f]/g, (h) => `[${h}${h.toUpperCase()}]`);
-    const short = SHORT_ESCAPE[c];
-    const escapes = [`\\\\u${hex}`, ...(short !== undefined ? [`\\\\${short.replace(/[\\/]/g, '\\$&')}`] : [])].join('|');
-    return `(?:${raw}|${first ? ESCAPE_START : ''}(?:${escapes}))`;
-  };
-  return new RegExp([...secret.split('')].map((c, i) => unit(c, i === 0)).join(''), 'g');
+/**
+ * Take `secret` out of `text` where it is spelled with JSON escapes. One forward pass decodes the text unit by unit (a
+ * backslash always opens an escape, so `\\u00e9` is a backslash then "u00e9", never "é"), the secret is found in the
+ * decoded units, and the source span it came from is replaced. A match never starts or ends inside an escape, so valid
+ * JSON stays valid. Linear in the text; no regex, so no backtracking.
+ */
+function scrubEscaped(text: string, secret: string): string {
+  if (!text.includes('\\')) return text;
+  const units: string[] = [];
+  const at: number[] = [];
+  for (let i = 0; i < text.length; ) {
+    at.push(i);
+    if (text[i] === '\\' && i + 1 < text.length) {
+      const next = text[i + 1] as string;
+      const hex = text.slice(i + 2, i + 6);
+      if (next === 'u' && HEX4.test(hex)) {
+        units.push(String.fromCharCode(parseInt(hex, 16)));
+        i += 6;
+        continue;
+      }
+      const short = SHORT_UNESCAPE[next];
+      if (short !== undefined) {
+        units.push(short);
+        i += 2;
+        continue;
+      }
+    }
+    units.push(text[i] as string);
+    i += 1;
+  }
+  at.push(text.length);
+  const decoded = units.join(''); // one UTF-16 unit per entry, so decoded index k is unit k
+  let out = '';
+  let from = 0;
+  for (let k = decoded.indexOf(secret); k !== -1; k = decoded.indexOf(secret, k + secret.length)) {
+    out += text.slice(from, at[k]) + SECRET_REDACTION;
+    from = at[k + secret.length] as number;
+  }
+  return out === '' ? text : out + text.slice(from);
 }
 
 /**
- * Replace every occurrence of each secret in every string of `value` (object keys included), as written or in any
- * JSON-escaped spelling (`secretPattern`). Pure: `value` is not mutated. Empty secrets are ignored; longer secrets are
- * replaced first, so a secret that contains another is never left half-exposed.
+ * Replace every occurrence of each secret in every string of `value` (object keys included), spelled with JSON escapes
+ * (`scrubEscaped`) or as written. Pure: `value` is not mutated. Empty secrets are ignored; longer secrets are replaced
+ * first, so a secret that contains another is never left half-exposed.
  */
 export function scrubSecrets<T>(value: T, secrets: ReadonlyArray<string>): T {
   // (crew#2011) A value sent as `encode: 'basic-user'` also takes out the stored value inside it: an upstream that
-  // decodes the pair can echo it. (crew#2033) Each is matched in every JSON spelling, not only JSON.stringify's: an
-  // upstream's encoder may escape characters JSON.stringify leaves raw, and the worker reads the secret back on parse.
+  // decodes the pair can echo it. (crew#2033) The escaped spellings go first, so a secret that ends in a backslash
+  // takes its whole `\\` with it; the plain pass then catches it as written in text that isn't JSON.
   const inner = secrets.map(storedFormOf).filter((s): s is string => s !== null);
-  const live = [...new Set([...secrets, ...inner].filter((s) => s.length > 0))].sort((a, b) => b.length - a.length).map(secretPattern);
+  const live = [...new Set([...secrets, ...inner].filter((s) => s.length > 0))].sort((a, b) => b.length - a.length);
   if (live.length === 0) return value;
-  const scrubText = (text: string): string => live.reduce((acc, re) => acc.replace(re, () => SECRET_REDACTION), text);
+  const scrubText = (text: string): string => live.reduce((acc, s) => scrubEscaped(acc, s).split(s).join(SECRET_REDACTION), text);
   const walk = (v: unknown): unknown => {
     if (typeof v === 'string') return scrubText(v);
     if (Array.isArray(v)) return v.map(walk);

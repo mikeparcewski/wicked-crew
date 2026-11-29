@@ -88,6 +88,35 @@ describe('scrubSecrets takes out the ASCII-escaped (\\uXXXX) form of a non-ASCII
     expect(scrubSecrets(`raw ${LATIN} end`, [LATIN])).toBe(`raw ${SECRET_REDACTION} end`);
   });
 
+  it('takes a trailing backslash whole, in every spelling, and the JSON still parses (xreview r2)', () => {
+    const secret = 'made-up-value\\';
+    const v = (t: string): unknown => (JSON.parse(t) as { v: unknown }).v;
+    for (const text of ['{"v":"made-up-value\\\\"}', '{"v":"made-up-value\\u005c"}', '{"v":"made-up-value\\u005C"}']) {
+      expect(v(text)).toBe(secret);
+      expect(v(scrubSecrets(text, [secret]))).toBe(SECRET_REDACTION);
+    }
+    expect(v(scrubSecrets('{"v":"made-up-value\\\\more"}', [secret]))).toBe(`${SECRET_REDACTION}more`);
+    expect(v(scrubSecrets('{"v":"made-up-value\\\\\\\\"}', ['made-up-value\\\\']))).toBe(SECRET_REDACTION);
+  });
+
+  it('never starts a match inside another escape (xreview r2)', () => {
+    // "ªé-token" is "ª" then "é-token", not "aé-token"; and "\\u00e9-token" is a backslash then "u00e9-token".
+    const one = '{"echoed":"\\u00aa\\u00e9-token"}';
+    expect(scrubSecrets(one, ['aé-token'])).toBe(one);
+    const two = '{"example":"\\\\u00e9-token","ok":true}';
+    expect(scrubSecrets(two, ['\\é-token'])).toBe(two);
+    expect(JSON.parse(two)).toEqual({ example: '\\u00e9-token', ok: true });
+  });
+
+  it('stays linear on long backslash runs, in the text and in the secret (xreview r2: quadratic and exponential cases)', () => {
+    const secret = `A${'\\'.repeat(40)}Z`;
+    const started = Date.now();
+    expect(scrubSecrets(`A${'\\'.repeat(80)}Y`, [secret])).toBe(`A${'\\'.repeat(80)}Y`);
+    const run = `{"v":"${'\\\\'.repeat(500_000)}"}`;
+    expect(scrubSecrets(run, ['made-up-value'])).toBe(run);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
   it('scrubs it inside nested values and object keys', () => {
     const out: Record<string, unknown> = scrubSecrets({ answer: [PY_LATIN], [PY_ASTRAL]: 1 }, [LATIN, ASTRAL]);
     expect(echoed((out['answer'] as string[])[0] as string)).toBe(SECRET_REDACTION);
