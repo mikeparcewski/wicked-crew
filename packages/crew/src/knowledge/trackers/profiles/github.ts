@@ -372,5 +372,8 @@ export const githubProfile: PmProfile = {
     },
   },
   publish: githubPublish,
+  // `Fixes #N` / `Refs:` are the intent's own words; a bare `#N` the launch resolved through the run repo's tracker is
+  // written as that tracker's `owner/repo#N`, so a tracker in another repository is named, never guessed.
+  link: { family: 'path', isRef: (ref) => /^[\w.-]+\/[\w.-]+#\d+$/.test(ref), titleKey: false, trackLine: null, bareAs: true },
   errors: {},
 };
