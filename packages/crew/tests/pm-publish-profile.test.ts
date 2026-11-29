@@ -1,7 +1,7 @@
 // crew#2011 P3 (DES-2011 §10): product publish takes every vendor-specific piece from the PROFILE's `publish`, so a
 // system crew has never published to publishes with no edit to product-publish.ts. The registry here holds a fake
 // GitLab profile (a `group/sub/project` target on gitlab.example, issues named by number, its own create and read
-// tools, argument shapes, text rules and footer) beside the real GitHub and Jira ones. A person lists it, gets its card,
+// tools, argument shapes, text rules and footer) in place of the real GitLab profile, beside the real GitHub and Jira ones. A person lists it, gets its card,
 // confirms it, and every item is created under its parent and read back ok, journaled as crew journals a GitHub issue.
 // RED before P3: product-publish named GitHub's and Jira's targets, tools and rules itself.
 
@@ -109,7 +109,8 @@ vi.mock('../src/knowledge/trackers/profiles/index.js', async (importOriginal) =>
     },
     errors: {},
   };
-  return { ...real, PROFILES: Object.freeze([...real.PROFILES, gitlab]) };
+  // The fake takes the place of the real GitLab profile (crew#2011 G1), so `gitlab` names this fake alone.
+  return { ...real, PROFILES: Object.freeze([...real.PROFILES.filter((p) => p['system'] !== 'gitlab'), gitlab]) };
 });
 
 const HERE = dirname(fileURLToPath(import.meta.url));
