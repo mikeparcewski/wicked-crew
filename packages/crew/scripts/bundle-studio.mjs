@@ -14,7 +14,7 @@
 // workflows use so the published tarball still ships the UI. A crew built
 // without it serves headless API+WS (server.ts degrades gracefully).
 //
-// Cross-platform: pure Node `fs` — NO shell cp/rm (repo CLAUDE.md rule).
+// Cross-platform: pure Node `fs` — NO shell cp/rm.
 
 import { createRequire } from 'node:module';
 import { cpSync, existsSync, rmSync } from 'node:fs';
