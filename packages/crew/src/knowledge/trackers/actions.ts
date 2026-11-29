@@ -93,6 +93,9 @@ export function parseActionIssue(raw: string, jiraKeys: ReadonlySet<string>, git
   if (j.length === 1 && j[0]!.ref === t) return j[0]!;
   const g = gitlabRefs(t, gitlabKeys);
   if (g.length === 1 && g[0]!.ref === t) return g[0]!;
+  // (crew#2011 G1b) A github.com issue URL, the form `takenRef` answers for a GitHub issue whose path GitLab shares.
+  const u = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/([1-9][0-9]{0,9})$/i.exec(t);
+  if (u !== null) return { system: 'github', ref: t, repo: u[1]!.toLowerCase(), number: Number(u[2]), source: null, githubOnly: true };
   return githubRef(t);
 }
 

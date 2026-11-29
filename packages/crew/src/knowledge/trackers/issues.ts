@@ -154,6 +154,13 @@ export function takenRef(t: TrackerSetEntry, set: readonly TrackerSetEntry[], re
     const sharing = set.filter((y) => y.key.toLowerCase() === key && (y.system === 'gitlab' || (y.system === 'github' && !key.slice(key.indexOf('/') + 1).includes('/'))));
     if (m !== null && sharing.length > 1) return `https://${t.tenant.toLowerCase()}/${key}/-/issues/${m[1]}`;
   }
+  // A GitHub issue whose repository path a GitLab tracker of the set shares is taken by its github.com issue URL, which
+  // names GitHub alone, so its card is never ambiguous (main gave it a card on `owner/repo#N`).
+  if (t.system === 'github' && t.tenant === GITHUB_TENANT) {
+    const m = /#([1-9][0-9]{0,9})$/.exec(ref);
+    const key = t.key.toLowerCase();
+    if (m !== null && set.some((y) => y.system === 'gitlab' && y.key.toLowerCase() === key)) return `https://github.com/${key}/issues/${m[1]}`;
+  }
   return ref;
 }
 

@@ -22,6 +22,7 @@ import { trackerIdOf, trackerLinkIdOf } from '../src/knowledge/registry/entry.js
 import { registerTrackerActionRoutes } from '../src/knowledge/trackers/actions.js';
 import { bindingFor, bindingPolicy } from '../src/knowledge/trackers/bindings.js';
 import { candidatesFor, githubRef, pmRegistered, readPmIssues, takenRef } from '../src/knowledge/trackers/issues.js';
+import { githubMcp } from './fixtures/pm/recorded-shapes.js';
 import { type PmEntry, pmEntriesOf, trackerSetOf } from '../src/knowledge/trackers/set.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -183,9 +184,12 @@ describe('crew#2011 G1b: a launch reads GitLab references through the GitLab pro
   it("a two-segment path inside another site's URL names no GitLab project (xreview round 2)", async () => {
     const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
     const file = registry([{ tenant: HOST, key: 'grp/app', links: [{ kind: 'project', id: P }] }]);
-    const r = await resolveLinkedIssues('see https://other.example/?ref=grp/app#4', undefined, undefined, ghCounting().exec, [], reader(file, calls));
+    const gh = ghCounting();
+    const r = await resolveLinkedIssues('see https://other.example/?ref=grp/app#4', undefined, undefined, gh.exec, [], reader(file, calls));
     expect(calls).toEqual([]);
     expect(r.issues.every((i) => i.system !== 'gitlab')).toBe(true);
+    // main's registry has a GitHub source, so the reference is the PM reader's, never gh's.
+    expect(gh.calls).toEqual([]);
   });
 
   it('a bare group/project#N next to a github.com URL of the same path: the bare one is still a reference (xreview round 2)', async () => {
@@ -310,6 +314,39 @@ describe('crew#2011 G1b: a GitLab issue gets a governed comment card', () => {
     expect(why).toContain('GitLab on gitlab.example.org (source gitlab-self)');
     const card = await app.inject({ method: 'POST', url: '/api/v1/runs/run-x/tracker-actions', payload: { issue: taken, comment: 'shipped' } });
     expect(card.statusCode).toBe(200);
+    await app.close();
+  });
+
+  it('a GitHub issue whose path a GitLab tracker shares: its action reference is its github.com URL, and a card takes it (R-B)', async () => {
+    // main gave a GitHub card on `owner/app#7` with no GitLab tracker in the reading; G1b makes the bare form ambiguous,
+    // so the GitHub tracker is taken by its own URL, as the GitLab one is (recorded GitHub MCP shapes, owner/app#7).
+    const file = registry([{ tenant: HOST, key: 'owner/app', links: [{ kind: 'project', id: P }] }], [{ tenant: 'github.com', key: 'owner/app', links: [{ kind: 'project', id: P }] }]);
+    const gh = (file as unknown as { servers: Array<Record<string, unknown>> }).servers.find((x) => x['name'] === 'github')!;
+    gh['tools'] = (gh['tools'] as Array<Record<string, unknown>>).map((t) => {
+      const b = bindingFor('github', String(t['name']));
+      return b === null ? t : { ...t, binding: { policy: bindingPolicy(b), schemaHash: t['schemaHash'] } };
+    });
+    const set = trackerSetOf(pmEntriesOf(file), P, []);
+    const ghT = set.find((x) => x.system === 'github')!;
+    const glT = set.find((x) => x.system === 'gitlab')!;
+    expect(takenRef(ghT, set, 'owner/app#7')).toBe('https://github.com/owner/app/issues/7');
+    expect(takenRef(glT, set, 'owner/app#7')).toBe(`https://${HOST}/owner/app/-/issues/7`);
+    const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const app = Fastify({ logger: false });
+    registerTrackerActionRoutes(app, {
+      store: { read: async () => file },
+      pm: stubPm(calls, { ...ANSWERS, issue_read: githubMcp.issue, get_me: githubMcp.me }) as never,
+      runScope: async () => ({ projectId: P, repoId: null }),
+      audit: { record: () => undefined },
+      actorOf: () => ({ id: 'local', kind: 'human', trust: 'admin' }),
+      recordDir: join(base, 'actions4'),
+    });
+    await app.ready();
+    const bare = await app.inject({ method: 'POST', url: '/api/v1/runs/run-x/tracker-actions', payload: { issue: 'owner/app#7', comment: 'shipped' } });
+    expect(bare.statusCode).toBe(409);
+    const card = await app.inject({ method: 'POST', url: '/api/v1/runs/run-x/tracker-actions', payload: { issue: 'https://github.com/owner/app/issues/7', comment: 'shipped' } });
+    expect(card.statusCode).toBe(200);
+    expect(calls.map((c) => c.tool)).toContain('issue_read');
     await app.close();
   });
 
