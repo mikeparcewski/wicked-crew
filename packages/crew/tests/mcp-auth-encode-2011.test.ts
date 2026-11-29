@@ -91,6 +91,14 @@ describe('injectedSecret', () => {
     const out = JSON.stringify(scrubSecrets({ text: `rejected: ${VALUE}`, nested: [JSON.stringify({ v: VALUE })], sent: BASIC }, [BASIC]));
     expect(out.includes(VALUE) || out.includes(BASIC)).toBe(false);
   });
+
+  it('a secret with a quote or backslash, echoed inside JSON text, is scrubbed too (R-B round 2 on studio#1521, W10)', () => {
+    const quoted = 'made-up"secret\\value'; // ggignore: made-up test value
+    const text = JSON.stringify({ echoed: quoted });
+    expect(text.includes(quoted)).toBe(false); // only its escaped form is in the text
+    const out = scrubSecrets(text, [quoted]);
+    expect((JSON.parse(out) as { echoed: string }).echoed).toBe(SECRET_REDACTION);
+  });
 });
 
 describe('the Apps descriptor (locks, caches and action grants bind to its hash)', () => {
