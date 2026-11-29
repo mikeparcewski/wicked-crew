@@ -76,7 +76,6 @@ export interface DocDeleteDeps {
    *  outcome yet: it would never get one), or `null`. */
   busyReason?: (projectId: string, documentId: string) => string | null;
   admitDocument<T>(ref: string, fn: () => Promise<T>): Promise<T>;
-  env?: NodeJS.ProcessEnv;
   /** The daemon state home the DEFAULT docs root hangs off (crew ≥ 0.7.35, D-L7-1; tests point it at a scratch dir). */
   stateHome?: string;
   /** The HOME a leading `~` in an EXPLICIT `interactiveRoot` expands against. */

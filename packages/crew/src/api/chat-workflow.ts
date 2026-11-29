@@ -93,10 +93,15 @@ export function servedChatWorkflows(presets: readonly Preset[]): string[] {
  * the turn budget), carrying the workflow's skill and its instructions ahead of the turn's own
  * (the scope statement, the preface, the operator's words).
  */
-export function chatTurnStep(stepId: string, text: string, workflow?: ChatWorkflow): { catalog: string; id: string; [k: string]: unknown } {
-  if (workflow === undefined) return answerStep(stepId, text);
+export function chatTurnStep(
+  stepId: string,
+  text: string,
+  workflow: ChatWorkflow | undefined,
+  budgetSecs: number,
+): { catalog: string; id: string; [k: string]: unknown } {
+  if (workflow === undefined) return answerStep(stepId, text, budgetSecs);
   return {
-    ...answerStep(stepId, `${workflow.instructions}\n\n${text}`),
+    ...answerStep(stepId, `${workflow.instructions}\n\n${text}`, budgetSecs),
     ...(workflow.skillRef !== undefined ? { skill_ref: workflow.skillRef } : {}),
   };
 }

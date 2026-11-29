@@ -35,10 +35,11 @@ import type { McpRegistryStore, McpToolRecord } from '../../mcp/registry-store.j
 import { agentMay, neededFor } from '../gate/access.js';
 import type { GateListedTool, GateUnitResult, GateUnitScope } from '../gate/gate.js';
 import type { SourceAgentQueryEntry, SourceReadLog } from '../gate/record.js';
+import { injectedSecret } from '../../mcp/inject.js';
 import { ghCliErrorOf } from '../../mcp/secrets.js';
 import { GateBusyError, type GateSchedulers, DEFAULT_LIMITS } from '../gate/scheduler.js';
 import { effectiveDisclosure } from '../registry/entry.js';
-import { atlassianSiteIdsOf, bindingInForce, type PmItem, type ProjectOpts, readPayload, vendorBindsTenant } from './bindings.js';
+import { atlassianSiteIdsOf, bindingInForce, type PersonRead, type PickerIo, type PmItem, profileFor, type ProjectOpts, readPayload, vendorBindsTenant } from './bindings.js';
 import { linkedSetOf, type PmEntry, pmEntriesOf, type TrackerScope, type TrackerSetEntry, trackerSetOf, unitRepos } from './set.js';
 
 export interface PmGateDeps {
@@ -433,9 +434,11 @@ export class PmGate {
       const beforeCall = beforeDispatch === undefined ? undefined : async (): Promise<void> => {
         if ((await beforeDispatch()) === null) throw new DispatchRevokedError();
       };
-      const result = await this.invoke(config, secret, tool, args, this.deps.deadlineMs ?? MCP_CALL_TIMEOUT_MS, null, undefined, beforeCall);
+      // (crew#2011) The value as it is sent (`auth.encode`); the credential's hash above stays the stored value's.
+      const sent = secret === null ? null : injectedSecret(config.auth, secret);
+      const result = await this.invoke(config, sent, tool, args, this.deps.deadlineMs ?? MCP_CALL_TIMEOUT_MS, null, undefined, beforeCall);
       lease.done({ outcome: 'ok' });
-      return { ok: true, result: scrubDecoded(result, secret), credential };
+      return { ok: true, result: scrubDecoded(result, sent), credential };
     } catch (err) {
       lease.done({ outcome: 'error' });
       if (err instanceof DispatchRevokedError || (err instanceof Error && err.message.includes(DispatchRevokedError.MARK))) {
@@ -467,4 +470,30 @@ export class PmGate {
     if (t === undefined) return { ok: false, code: 'tool_missing', reason: `${e.name} does not list the tool ${tool}: save the source again with the vendor's server` };
     return this.vendorRead(e, tool, args, 'person');
   }
+}
+
+/**
+ * The io a profile's picker gets (DES-2011 §1.2, P2), for ONE of a person's picker flows (list trackers, look one up,
+ * read structure) on entry `e`: the gate's person-read path above (`personCall`/`personOp`: the source's scheduler,
+ * its credential, scrubbing, error classes), limited to the tools the profile's `picker.tools` names. Any other tool
+ * is refused `pm_tool_not_allowed` before anything is sent. The io holds no credential, env, URL or client.
+ *
+ * A person's only: called by the person-only tracker routes (routes.ts), never by the gate's agent path. An agent
+ * cannot obtain a picker io or run a picker flow; a tool that is also bound for agents (Jira's
+ * `getAccessibleAtlassianResources`) reaches an agent only through its binding and projector, under the agent's rules
+ * (pinned by tests/pm-picker-io.test.ts). `null`: no profile.
+ */
+export function pickerIo(pm: Pick<PmGate, 'personCall' | 'personOp'>, e: PmEntry): PickerIo | null {
+  const profile = profileFor(e.system);
+  if (profile === null) return null;
+  const allowed = new Set(profile.picker.tools);
+  const refused = (tool: string): Promise<PersonRead> =>
+    Promise.resolve({ ok: false, code: 'pm_tool_not_allowed', reason: `${e.name}'s tracker picker may not call ${tool}; nothing was sent` });
+  // Only the answer goes on: the gate's own fields (the credential's hash) stay with the gate.
+  const only = (r: PersonRead): PersonRead => (r.ok ? { ok: true, result: r.result } : { ok: false, code: r.code, reason: r.reason });
+  return Object.freeze({
+    source: e.name,
+    call: async (tool: string, args: Record<string, unknown>): Promise<PersonRead> => (allowed.has(tool) ? only(await pm.personCall(e, tool, args)) : refused(tool)),
+    op: async (tool: string, tenant: string, inputs: Record<string, unknown>): Promise<PersonRead> => (allowed.has(tool) ? only(await pm.personOp(e, tool, tenant, inputs)) : refused(tool)),
+  });
 }

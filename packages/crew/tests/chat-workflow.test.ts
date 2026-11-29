@@ -48,11 +48,11 @@ describe('chat workflows (crew#1157)', () => {
   it('a turn is the ask path\'s answer step with the workflow\'s skill and instructions first', () => {
     const r = resolveChatWorkflow('analyze', [analyze]);
     if (!r.ok) throw new Error('resolves');
-    expect(chatTurnStep('answer-3', '# Chat scope\n\nQ?', r.workflow)).toEqual({
+    expect(chatTurnStep('answer-3', '# Chat scope\n\nQ?', r.workflow, 600)).toEqual({
       catalog: 'understand', id: 'answer-3', gate: { human_confirm: { unconditional: true } }, budget_secs: 600,
       instructions: 'Answer READ-ONLY, cited.\n\n# Chat scope\n\nQ?', skill_ref: 'wicked-garden-search',
     });
-    expect(chatTurnStep('answer-1', 'Q?')).not.toHaveProperty('skill_ref');
+    expect(chatTurnStep('answer-1', 'Q?', undefined, 600)).not.toHaveProperty('skill_ref');
   });
 });
 

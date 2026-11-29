@@ -23,7 +23,7 @@ describe('the retire route and a working document', () => {
     dirs.push(home);
     const settings = new ProjectSettingsStore(join(home, 'settings.json'), () => undefined);
     const adapter = {} as CoreAdapter;
-    const opts = { stateHome: home, env: {} as NodeJS.ProcessEnv, home };
+    const opts = { stateHome: home, home };
     const root = (await projectDocsRoot(adapter, settings, 'default', opts))!;
     writeSidecar(join(root, 'working-run-1'), 'run-1');
     let asked = 0;

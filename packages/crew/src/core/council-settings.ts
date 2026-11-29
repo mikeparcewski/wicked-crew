@@ -2,10 +2,11 @@
 // convenes (`councilSize`, default 3, drawn at random from the run's eligible seats) and how far
 // apart its seat spawns are (`councilSpawnStaggerMs`, default 3000).
 //
-// One mechanism, the same as `worker_config_root` → `WICKED_WORKER_HOME`: the daemon exports the
-// persisted values as env at boot and on every settings change, and the engine reads the env per
-// council (`wicked_council::pick::{council_size, spawn_stagger}`), so a change is live on the next
-// council with no restart. An absent setting deletes the variable and the engine's default holds.
+// The daemon exports both as env through the Advanced settings table (core/env-settings.ts,
+// crew#2013) at boot and on every settings change, and the engine reads the env per council
+// (`wicked_council::pick::{council_size, spawn_stagger}`), so a change is live on the next council
+// with no restart. An absent setting deletes the variable the daemon wrote and the engine's default
+// holds; a value the host environment set is left alone (it used to be deleted at boot).
 
 export const COUNCIL_SIZE_ENV = 'WICKED_COUNCIL_SIZE';
 export const COUNCIL_STAGGER_ENV = 'WICKED_COUNCIL_SPAWN_STAGGER_MS';
@@ -24,17 +25,3 @@ export function isCouncilStaggerMs(v: unknown): v is number {
   return typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= COUNCIL_STAGGER_MAX_MS;
 }
 
-/**
- * Export the council settings to `env` (default: this process, which the in-process engine
- * reads). A missing or invalid value deletes the variable, so the engine's own default applies.
- */
-export function applyCouncilSettings(
-  settings: { councilSize?: unknown; councilSpawnStaggerMs?: unknown },
-  env: NodeJS.ProcessEnv = process.env,
-): void {
-  if (isCouncilSize(settings.councilSize)) env[COUNCIL_SIZE_ENV] = String(settings.councilSize);
-  else delete env[COUNCIL_SIZE_ENV];
-  if (isCouncilStaggerMs(settings.councilSpawnStaggerMs)) {
-    env[COUNCIL_STAGGER_ENV] = String(settings.councilSpawnStaggerMs);
-  } else delete env[COUNCIL_STAGGER_ENV];
-}

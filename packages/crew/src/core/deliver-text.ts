@@ -43,6 +43,7 @@ function intentOnly(problem: string): string {
 }
 import { withRootAliases, type ChatRepoRoot } from './host-paths.js';
 import { FRAMING_LINES } from '../workflow-catalog/framing-lines.js';
+import { PROFILES } from '../knowledge/trackers/profiles/index.js';
 
 /**
  * The PR title cap (crew#860, S17b F15 / S17a F20). GitHub ACCEPTS 256 characters, and under that
@@ -690,14 +691,20 @@ export const CLOSING_REFERENCE_MARKER = '\u200b';
 /**
  * crew#1377: only crew's generated `Fixes <ref>` lines may close issues. Every other closing keyword followed by an
  * issue reference (the quoted intent, seat reports, follow-ups, anything else in the text) gets
- * {@link CLOSING_REFERENCE_MARKER} right after the keyword, so GitHub never reads keyword + `:`/whitespace + reference.
+ * {@link CLOSING_REFERENCE_MARKER} right after the keyword, so a forge never reads keyword + `:`/whitespace + reference.
+ * (crew#2011 P4, coord ruling: this is the ONE list for every forge.) The keywords are GitHub's and GitLab's (close,
+ * fix, resolve and implement, each with GitLab's -ing form); the references are `#N`, a path of two or more segments
+ * (`owner/repo#N`, GitLab's `group/sub/project#N`), and an issue or work item URL on any host and port (github.com and
+ * GitHub Enterprise `<host>/<owner>/<repo>/issues/N`; GitLab `<host>/<path>/-/issues/N`, `/-/work_items/N` and the
+ * legacy path without `/-/`), with GitLab's optional `issue` word between.
  * A Markdown code span would not do: this text is also the deliver commit's message, which GitHub reads as plain text
  * (a single-commit squash lands it on the default branch), so code is marked too. The text reads the same; a keyword
  * already followed by the marker no longer matches (idempotent). `generatedLines` are the 0-based line indexes left as
  * written.
  */
 export function quoteClosingReferences(text: string, generatedLines: ReadonlySet<number> = new Set()): string {
-  const closing = /\b(close[sd]?|fix(?:es|ed)?|resolve[sd]?)(?=(?::\s*|\s+)(?:[\w.-]+\/[\w.-]+#\d+|#\d+|https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+)\b)/gi;
+  const closing =
+    /\b(close[sd]?|closing|fix(?:es|ed|ing)?|resolve[sd]?|resolving|implement(?:s|ed|ing)?)(?=(?::\s*|\s+)(?:issues?\s+)?(?:[\w.-]+(?:\/[\w.-]+)+#\d+|#\d+|https?:\/\/[\w.-]+(?::\d+)?(?:\/[\w.-]+)+\/(?:issues|work_items)\/\d+)\b)/gi;
   const mark = (part: string): string => part.replace(closing, `$1${CLOSING_REFERENCE_MARKER}`);
   if (generatedLines.size === 0) return mark(text);
   // A closing clause may span a line break (`Fixes\n#9`), so the text between generated lines is marked as one piece.
@@ -729,15 +736,19 @@ export function composeDeliverText(raw: DeliverTextFacts, links: IssueRefs = iss
   // and a cut through a home path would no longer match it (codex on crew#887). The output pass
   // below stays as the backstop.
   const f = redactFacts(raw);
-  const jiraKeys = [...new Set((f.trackerRefs ?? []).filter((t) => t.system === 'jira' && /^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]{0,9}$/.test(t.ref)).map((t) => t.ref))];
+  // (crew#2011 P4) Each system's addressed issues as its profile's `link` writes them, in the registry's order: only a
+  // ref of the system's own form (`isRef`) is ever written.
+  const linked = PROFILES.flatMap((p) => (p.link === undefined ? [] : [{ link: p.link, at: (f.trackerRefs ?? []).filter((t) => t.system === p.system && p.link!.isRef(t.ref)) }]));
+  const refsOf = (x: (typeof linked)[number]): string[] => [...new Set(x.at.map((t) => t.ref))];
+  const titleKeys = [...new Set(linked.filter((x) => x.link.titleKey).flatMap(refsOf))];
   const bare = deliverTitle(intentOnly(f.intent), f.runId, f.workflowId);
-  // A Jira key the title does not already name leads it, so a cut at the title's bound never drops it.
-  const missing = jiraKeys.filter((k) => !new RegExp(`(?<![\\w-])${k}(?![\\w-])`).test(bare));
+  // A key (Jira's) the title does not already name leads it, so a cut at the title's bound never drops it.
+  const missing = titleKeys.filter((k) => !new RegExp(`(?<![\\w-])${escapeRe(k)}(?![\\w-])`).test(bare));
   const title = missing.length === 0 ? bare : boundedTitle(`${missing.join(' ')} ${bare}`);
-  // (DES-PM-001 §6 step 3) A bare `#N` the launch resolved through the run repo's linked GitHub tracker is THAT
+  // (DES-PM-001 §6 step 3) A bare `#N` the launch resolved through the run repo's linked tracker (GitHub's) is THAT
   // tracker's issue: it links back as `owner/repo#N`, so a tracker in another repository is named, never guessed.
   // Keyed by the reference as the intent spelled it, so `#42` and `owner/other#42` never stand in for each other.
-  const viaTracker = new Map((f.trackerRefs ?? []).filter((t) => t.system === 'github' && t.asked !== undefined && t.asked.startsWith('#') && /^[\w.-]+\/[\w.-]+#\d+$/.test(t.ref)).map((t) => [t.asked!, t.ref]));
+  const viaTracker = new Map(linked.filter((x) => x.link.bareAs).flatMap((x) => x.at.filter((t) => t.asked !== undefined && t.asked.startsWith('#')).map((t) => [t.asked!, t.ref] as const)));
   const canon = (r: string): string => (r.startsWith('#') ? (viaTracker.get(r) ?? r) : r);
   const fixes = links.fixes.map(canon);
   const refs = links.refs.map(canon);
@@ -760,7 +771,7 @@ export function composeDeliverText(raw: DeliverTextFacts, links: IssueRefs = iss
     }
     out.push('');
   }
-  if (jiraKeys.length > 0) out.push(`Tracks: ${jiraKeys.join(', ')} (Jira)`, '');
+  for (const x of linked) if (x.link.trackLine !== null && x.at.length > 0) out.push(x.link.trackLine(refsOf(x)), '');
 
   out.push('## Run', '');
   // The label is the same one-line code span as the unlinked form — a caller-supplied id cannot
@@ -1690,7 +1701,7 @@ export function factsFromWorkflow(input: {
  * trailers are kept; anything else is dropped rather than breaking the commit's trailer block.
  */
 export const DELIVER_TRAILERS_ENV = 'WICKED_CREW_DELIVER_TRAILERS';
-const TRAILER_LINE = /^[A-Za-z][A-Za-z0-9-]*: \S.*$/;
+export const TRAILER_LINE = /^[A-Za-z][A-Za-z0-9-]*: \S.*$/;
 
 /** The configured trailers, validated; `[]` when none. */
 export function configuredTrailers(env: NodeJS.ProcessEnv = process.env): string[] {
@@ -1727,10 +1738,19 @@ export function urlPathSegment(s: string): string {
   );
 }
 
-/** Is `host` (as `URL.hostname` spells it) the local machine — `127.0.0.0/8`, `::1`, `localhost`? */
-function isLoopbackHost(host: string): boolean {
-  const h = host.replace(/^\[|\]$/g, '').toLowerCase();
-  return h === 'localhost' || h === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+/** Is `host` (as `URL.hostname` spells it) the local machine — `127.0.0.0/8`, `::1`, `::`, `0.0.0.0`, `localhost` and its subdomains? */
+export function isLoopbackHost(host: string): boolean {
+  // A trailing dot is the absolute spelling of the same name (`localhost.`); `*.localhost` resolves to
+  // loopback too (RFC 6761 §6.3), and 0.0.0.0 / :: reach this machine when dialled.
+  const h = host.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+  return (
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h === '::1' ||
+    h === '::' ||
+    h === '0.0.0.0' ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)
+  );
 }
 
 /**

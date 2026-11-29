@@ -2,10 +2,12 @@
 // 7-day CLI fold and the governance cards over fixture stores, and the attention ordering.
 
 import { beforeAll, describe, expect, it } from 'vitest';
+import { RunHistoryUnreadable } from '../src/core/run-history.js';
 import type { RecordedEvent, SessionView, SystemCli } from 'wicked-crew-api-types';
 
 import {
   WeekFoldCache,
+  weekFoldPendingNote,
   buildNeeds,
   buildClis,
   buildGovernance,
@@ -26,6 +28,7 @@ import {
   probeVault,
   powerWaitOf,
   readWeek,
+  SYSTEM_STATS_RUN_CAP,
   runLiveness,
   settleWithin,
   skillsRow,
@@ -590,6 +593,97 @@ describe('governance cards over a fixture store', () => {
   });
 });
 
+describe('crew#2039: a 7-day fold the run cap cut says its count is incomplete', () => {
+  // 201 runs in the window: the newest SYSTEM_STATS_RUN_CAP (200) carry no floor and no gate; the
+  // oldest, which the cap leaves unread, ran two floors and two judged gates (eventsA).
+  const newest = Array.from({ length: SYSTEM_STATS_RUN_CAP }, (_, i) =>
+    view(`run-new-${String(i).padStart(3, '0')}`, 'completed', [{ ord: 0, status: 'done', assigned_cli: 'claude' }], {
+      created_at: Math.floor(D(1, i * 1000) / 1000),
+      ended_at: Math.floor(D(1, i * 1000 + 500) / 1000),
+    }),
+  );
+  const oldest = view('run-oldest', 'completed', [{ ord: 0, status: 'done', assigned_cli: 'claude' }], {
+    created_at: Math.floor(D(6) / 1000),
+    ended_at: Math.floor(D(5) / 1000),
+  });
+  const cards = async (views: SessionView[], read: readonly string[] = ['run-oldest'], gatesByYou: number | null = 1) => {
+    const week = await readWeek(views, async (id) => (read.includes(id) ? eventsA : []), { days: 7, now: NOW });
+    const by = Object.fromEntries(
+      buildGovernance({ governance: null, skillsFindings: [], decisions: null, clis: [], judgeGapCount: 0, week, gatesByYou, steeringRules: 1 }).map((c) => [c.key, c]),
+    );
+    return { week: week!, by };
+  };
+
+  it('the floor, QE and gates cards never read "none ran" or ok when the cap cut the window', async () => {
+    const { week, by } = await cards([...newest, oldest]);
+    expect(week).toMatchObject({ truncated: true, runsRead: SYSTEM_STATS_RUN_CAP });
+    for (const key of ['floor_outcomes', 'qe_acceptance', 'gates_answered'] as const) {
+      expect(by[key]).toMatchObject({ state: 'unknown', value: null });
+      expect(by[key]!.reason).toMatch(/the 7-day count is incomplete/);
+      expect(by[key]!.reason).toContain(`more than ${SYSTEM_STATS_RUN_CAP} runs can touch the window (they ended in it or have not ended) and only the newest ${SYSTEM_STATS_RUN_CAP} were read`);
+    }
+    expect(by['floor_outcomes']!.reason).not.toMatch(/no repo-checks floor ran in the window/);
+    expect(by['qe_acceptance']!.reason).not.toMatch(/no QE acceptance unit was gated in the window/);
+    // No fold count is offered as a 7-day breakdown; the gates card keeps only the audit trail's own count.
+    expect(by['floor_outcomes']!.breakdown).toBeUndefined();
+    expect(by['qe_acceptance']!.breakdown).toBeUndefined();
+    expect(by['gates_answered']!.breakdown).toEqual({ byYou: 1 });
+  });
+
+  it('what the newest runs show is named as theirs, never as the window\'s (xreview r1 on #2040)', async () => {
+    // The newest run carries run-a's units and events: two floors (one passed), a QE unit whose last gate
+    // passed, two judged gates.
+    const newestA = { ...newest[SYSTEM_STATS_RUN_CAP - 1]!, units: runA.units } as SessionView;
+    const views = [...newest.slice(0, -1), newestA, oldest];
+    const { week, by } = await cards(views, [newestA.session.id, 'run-oldest']);
+    expect(week).toMatchObject({ truncated: true, floors: { passed: 1, failed: 1 }, qe: { passed: 1, failed: 0 }, judgedGates: 2 });
+    expect(by['floor_outcomes']).toMatchObject({ state: 'unknown', value: null });
+    expect(by['floor_outcomes']!.reason).toMatch(/incomplete: .* \(in them, 1 of 2 repo-checks floors passed\)$/);
+    expect(by['qe_acceptance']).toMatchObject({ state: 'unknown', value: null });
+    expect(by['qe_acceptance']!.reason).toMatch(/incomplete: .* \(in them, 1 of 1 QE acceptance gates passed \(the QE unit's last gate per run\)\)$/);
+    expect(by['gates_answered']).toMatchObject({ state: 'unknown', value: null, breakdown: { byYou: 1 } });
+    expect(by['gates_answered']!.reason).toMatch(/incomplete: .* \(in them, 2 ruled by a judge\); 1 answered by you$/);
+    for (const key of ['floor_outcomes', 'qe_acceptance'] as const) expect(by[key]!.breakdown).toBeUndefined();
+    // An unreadable audit trail on a capped window names both causes.
+    const { by: noAudit } = await cards(views, [newestA.session.id], null);
+    expect(noAudit['gates_answered']).toMatchObject({ state: 'unknown', value: null, breakdown: {} });
+    expect(noAudit['gates_answered']!.reason).toMatch(/^the 7-day count is incomplete: .*; the audit trail could not be read$/);
+  });
+
+  it('an empty window is a fact: no run touches it, none is read, and nothing ran (failure-mode pass)', async () => {
+    const reads: string[] = [];
+    const week = await readWeek([runOld], async (id) => { reads.push(id); return eventsA; }, { days: 7, now: NOW });
+    expect(reads).toEqual([]);
+    expect(week).toMatchObject({ runsRead: 0, truncated: false, floors: {}, judgedGates: 0 });
+    const by = Object.fromEntries(
+      buildGovernance({ governance: null, skillsFindings: [], decisions: null, clis: [], judgeGapCount: 0, week, gatesByYou: 0, steeringRules: 1 }).map((c) => [c.key, c]),
+    );
+    expect(by['floor_outcomes']).toMatchObject({ state: 'ok', value: 0, reason: 'no repo-checks floor ran in the window' });
+    expect(by['gates_answered']).toMatchObject({ state: 'ok', value: 0 });
+  });
+
+  it('two snapshots at once share one fold: a concurrent refresh never starts a second (failure-mode pass)', async () => {
+    let n = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const cache = new WeekFoldCache(1000, () => 0);
+    const compute = async () => { n += 1; await gate; return foldWeek([], { days: 7, now: NOW, truncated: false }); };
+    const a = cache.get(compute);
+    const b = cache.get(compute);
+    release();
+    expect(await a).toBe(await b);
+    expect(n).toBe(1);
+  });
+
+  it('a window under the cap still says what it read, as fact', async () => {
+    const { week, by } = await cards(newest);
+    expect(week.truncated).toBe(false);
+    expect(by['floor_outcomes']).toMatchObject({ state: 'ok', value: 0, reason: 'no repo-checks floor ran in the window' });
+    expect(by['qe_acceptance']).toMatchObject({ state: 'ok', value: null, reason: 'no QE acceptance unit was gated in the window' });
+    expect(by['gates_answered']).toMatchObject({ state: 'ok', value: 1 });
+  });
+});
+
 describe('review fixes (xreview r1 on #1137)', () => {
   const cli = (key: string, extra: Partial<SystemCli> = {}): SystemCli =>
     ({ cli: key, label: key, state: 'signed_in', stateReason: null, canSignIn: false, councilEligible: true, workEligible: true, ...extra }) as SystemCli;
@@ -630,9 +724,28 @@ describe('review fixes (xreview r1 on #1137)', () => {
     expect(claude?.costUsd).toBeUndefined();
   });
 
-  it('a run whose log read hangs is skipped (truncated), and a fold that never settles is dropped, never cached', async () => {
-    const fold = await readWeek([runA, runB], async (id) => (id === 'run-a' ? eventsA : never()), { days: 7, now: NOW, runReadTimeoutMs: 30 });
-    expect(fold).toMatchObject({ runsRead: 1, truncated: true });
+  it('crew#2036: a run whose log read hangs fails the fold whole (as a rejection does), and the cache keeps nothing', async () => {
+    // Left out, the run would read as "no floor ran" / "no QE gate" in the governance cards, cached for the TTL.
+    let hang = true;
+    const read = async (id: string) => (id === 'run-a' || !hang ? eventsA : never());
+    const compute = () => readWeek([runA, runB], read, { days: 7, now: NOW, runReadTimeoutMs: 30 });
+    const err = await compute().then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(RunHistoryUnreadable);
+    expect(err).toMatchObject({ runId: 'run-b' });
+    expect((err as Error).message).toMatch(/did not answer within/);
+    const folds = new WeekFoldCache(60_000, () => 0, 5_000);
+    await expect(folds.get(compute)).rejects.toThrow(/run run-b/);
+    // The failure outlives the request that started the fold (a hung log takes its full bound, longer than a snapshot
+    // waits): the next snapshot, still waiting on a fresh fold, names it rather than "the next read has it".
+    expect(folds.lastFailure()).toMatch(/run run-b/);
+    expect(weekFoldPendingNote(folds.lastFailure())).toMatch(/^the 7-day fold failed: .*run run-b.*; it is being read again$/);
+    hang = false;
+    await expect(folds.get(compute)).resolves.toMatchObject({ runsRead: 2, truncated: false });
+    expect(folds.lastFailure()).toBeNull();
+    expect(weekFoldPendingNote(folds.lastFailure())).toMatch(/the next read has it/);
+  });
+
+  it('a fold that never settles is dropped, never cached', async () => {
     let t = 0;
     const cache = new WeekFoldCache(1000, () => t, 30);
     await expect(cache.get(never)).rejects.toThrow(/did not finish/);

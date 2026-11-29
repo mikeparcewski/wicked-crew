@@ -56,6 +56,7 @@ import { childEnvWithBootEstateDb } from '../core/governance-store.js';
 import { runTouchesWindow } from './seat-record.js';
 import { GARDEN_INSTALL_COMMAND, GARDEN_NOT_PUBLISHED, GARDEN_UPDATE_COMMAND } from '../skills/plugin-source.js';
 import { repoFolderMissing } from '../core/repoPaths.js';
+import { RunHistoryUnreadable } from '../core/run-history.js';
 
 // ── Bounds ──────────────────────────────────────────────────────────────────
 
@@ -845,7 +846,7 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== 
 const RATE_LIMIT = /quota|rate[ _-]?limit|usage[ _-]?limit|429|too many requests/i;
 /** Frames folded between yields to the event loop. */
 const FOLD_YIELD_EVERY = 2_000;
-/** One run's event-log read inside the week fold; a read past it is skipped (`truncated`). */
+/** One run's event-log read inside the week fold; a read past it fails the fold (crew#2036). */
 const RUN_READ_TIMEOUT_MS = 10_000;
 /** The whole week fold; past it the in-flight fold is dropped (never cached) and retried later. */
 export const WEEK_FOLD_MAX_MS = 90_000;
@@ -1049,17 +1050,18 @@ export async function readWeek(
     .sort((a, b) => (num(b.session.created_at) ?? -Infinity) - (num(a.session.created_at) ?? -Infinity) || a.session.id.localeCompare(b.session.id));
   const read = candidates.slice(0, SYSTEM_STATS_RUN_CAP);
   const runs: Array<{ view: SessionView; events: readonly RecordedEvent[] }> = [];
-  let skipped = 0;
+  const bound = opts.runReadTimeoutMs ?? RUN_READ_TIMEOUT_MS;
   for (const view of read) {
-    const got = await settleWithin(() => readEvents(view.session.id), opts.runReadTimeoutMs ?? RUN_READ_TIMEOUT_MS);
-    if (got.kind !== 'ok') {
-      skipped += 1; // a hung or failed read never wedges the fold: the run is left out, and said so
-      continue;
-    }
+    const got = await settleWithin(() => readEvents(view.session.id), bound);
+    // crew#2024, crew#2036: a log the engine cannot vouch for, or one whose read does not answer within its bound, fails
+    // the fold whole (the snapshot says "the 7-day fold failed"; the cache keeps nothing). Left out, its run would read as
+    // "no floor ran" / "no QE gate" in the governance cards, and a hung read still never wedges the fold.
+    if (got.kind === 'error') throw new RunHistoryUnreadable(view.session.id, got.full);
+    if (got.kind === 'timeout') throw new RunHistoryUnreadable(view.session.id, `its read did not answer within ${bound / 1000} s`);
     if (got.value === null) return null;
     runs.push({ view, events: got.value });
   }
-  return foldWeek(runs, { days: opts.days, now: opts.now, truncated: candidates.length > read.length || skipped > 0 });
+  return foldWeek(runs, { days: opts.days, now: opts.now, truncated: candidates.length > read.length });
 }
 
 /** A short-TTL, in-flight-deduplicated holder for the week fold: the snapshot never waits past its
@@ -1067,6 +1069,14 @@ export async function readWeek(
 export class WeekFoldCache {
   private value: { at: number; fold: WeekFold | null } | null = null;
   private inFlight: Promise<WeekFold | null> | null = null;
+  /** (crew#2036) Why the last fold failed, until one succeeds: a fold that fails after the snapshot stopped waiting (a
+   *  hung run log takes its full 10 s bound, longer than a snapshot waits) is still named by the next snapshot. */
+  private failure: string | null = null;
+
+  /** Why the last fold failed (none since, or since a fold succeeded: `null`). Diagnostics only: never cached data. */
+  lastFailure(): string | null {
+    return this.failure;
+  }
 
   constructor(
     private readonly ttlMs: number = SYSTEM_STATS_TTL_MS,
@@ -1083,15 +1093,25 @@ export class WeekFoldCache {
       .then((settled) => {
         if (settled.kind === 'ok') {
           this.value = { at: this.now(), fold: settled.value };
+          this.failure = null;
           return settled.value;
         }
-        throw new Error(settled.kind === 'timeout' ? `the 7-day fold did not finish within ${this.maxMs / 1000} s` : settled.error);
+        this.failure = settled.kind === 'timeout' ? `the 7-day fold did not finish within ${this.maxMs / 1000} s` : settled.error;
+        throw new Error(this.failure);
       })
       .finally(() => {
         this.inFlight = null;
       });
     return this.inFlight;
   }
+}
+
+/** (crew#2036) The snapshot's note while the 7-day fold is still running past its wait: the last failure, if the last fold
+ *  failed (a persistently hung run log would otherwise read as "the next read has it" forever). */
+export function weekFoldPendingNote(lastFailure: string | null): string {
+  return lastFailure === null
+    ? 'the 7-day fold did not finish inside this snapshot’s bound; it keeps going and the next read has it'
+    : `the 7-day fold failed: ${lastFailure}; it is being read again`;
 }
 
 // ── clis[] ──────────────────────────────────────────────────────────────────
@@ -1419,6 +1439,13 @@ export interface GovernanceInput {
   steeringNote?: string;
 }
 
+/** crew#2039: what a governance card says when the run cap cut the 7-day window (`week.truncated`):
+ *  the fold read only the newest `runsRead` runs, so a count from it is not the window's. The candidates are the runs
+ *  `runTouchesWindow` keeps (ended in the window, or not ended), not runs known to have acted in it. */
+function capCut(week: WeekFold): string {
+  return `the 7-day count is incomplete: more than ${week.runsRead} runs can touch the window (they ended in it or have not ended) and only the newest ${week.runsRead} were read`;
+}
+
 export function buildGovernance(g: GovernanceInput): SystemGovernanceCard[] {
   const cards: SystemGovernanceCard[] = [];
   const judges = g.clis.filter((c) => c.councilEligible).map((c) => c.cli);
@@ -1450,6 +1477,30 @@ export function buildGovernance(g: GovernanceInput): SystemGovernanceCard[] {
     ] as const) {
       cards.push({ key, label, state: 'unknown', value: null, reason: weekReason, remedy: null });
     }
+  } else if (week.truncated) {
+    // crew#2039: the run cap cut the window, so the fold read only its newest runs. A floor or gate in
+    // an unread run is not counted: the 7-day number is not known, and "none ran" would be a false fact.
+    const total = Object.values(week.floors).reduce((a, b) => a + b, 0);
+    const judged = week.qe.passed + week.qe.failed;
+    const cut = capCut(week);
+    cards.push({
+      key: 'floor_outcomes',
+      label: 'Floor outcomes (7 days)',
+      state: 'unknown',
+      value: null,
+      reason: `${cut} (in them, ${total === 0 ? 'no repo-checks floor ran' : `${week.floors['passed'] ?? 0} of ${total} repo-checks floors passed`})`,
+      remedy: null,
+      since: week.since,
+    });
+    cards.push({
+      key: 'qe_acceptance',
+      label: 'QE acceptance (7 days)',
+      state: 'unknown',
+      value: null,
+      reason: `${cut} (in them, ${judged === 0 ? 'no QE acceptance unit was gated' : `${week.qe.passed} of ${judged} QE acceptance gates passed (the QE unit's last gate per run)`})`,
+      remedy: null,
+      since: week.since,
+    });
   } else {
     const total = Object.values(week.floors).reduce((a, b) => a + b, 0);
     cards.push({
@@ -1475,16 +1526,20 @@ export function buildGovernance(g: GovernanceInput): SystemGovernanceCard[] {
     });
   }
   const byJudges = week?.judgedGates ?? null;
+  // crew#2039: a fold the run cap cut has an unknown judged-gate count too (see the floor card).
+  const gatesCut = week?.truncated === true ? `${capCut(week)} (in them, ${week.judgedGates} ruled by a judge)` : null;
   cards.push({
     key: 'gates_answered',
     label: 'Gates answered (7 days)',
-    state: g.gatesByYou === null || byJudges === null ? 'unknown' : 'ok',
-    value: g.gatesByYou === null || byJudges === null ? null : g.gatesByYou + byJudges,
-    breakdown: { ...(g.gatesByYou !== null ? { byYou: g.gatesByYou } : {}), ...(byJudges !== null ? { byJudges } : {}) },
+    state: gatesCut !== null || g.gatesByYou === null || byJudges === null ? 'unknown' : 'ok',
+    value: gatesCut !== null || g.gatesByYou === null || byJudges === null ? null : g.gatesByYou + byJudges,
+    breakdown: { ...(g.gatesByYou !== null ? { byYou: g.gatesByYou } : {}), ...(byJudges !== null && gatesCut === null ? { byJudges } : {}) },
     reason:
-      g.gatesByYou === null || byJudges === null
-        ? `${g.gatesByYou === null ? 'the audit trail could not be read' : weekReason}`
-        : `${g.gatesByYou} answered by you, ${byJudges} ruled by a judge`,
+      gatesCut !== null
+        ? `${gatesCut}; ${g.gatesByYou === null ? 'the audit trail could not be read' : `${g.gatesByYou} answered by you`}`
+        : g.gatesByYou === null || byJudges === null
+          ? `${g.gatesByYou === null ? 'the audit trail could not be read' : weekReason}`
+          : `${g.gatesByYou} answered by you, ${byJudges} ruled by a judge`,
     remedy: null,
     ...(week !== null ? { since: week.since } : {}),
   });
