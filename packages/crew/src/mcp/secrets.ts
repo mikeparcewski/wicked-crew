@@ -152,28 +152,39 @@ export async function secretIsSet(ref: string, store: SecretStore, env: NodeJS.P
   return store.available ? store.has(parsed.account) : false;
 }
 
+// A JSON string may spell any UTF-16 unit as \uXXXX, with each hex digit in either case. Encoders differ in which ones
+// they spell that way: Python's default json.dumps everything outside space..tilde; Go's encoding/json `<`, `>`, `&`,
+// U+2028 and U+2029; others `/` as `\/`. Two-letter escapes cover a quote, a backslash, a slash and five controls.
+const SHORT_ESCAPE: Readonly<Record<string, string>> = { '"': '"', '\\': '\\', '/': '/', '\b': 'b', '\f': 'f', '\n': 'n', '\r': 'r', '\t': 't' };
+// Before a match that starts with an escape: an even run of backslashes, so the escape isn't the tail of an escaped
+// backslash (`\\u00e9` is the text "é", not "é", and replacing inside it would also leave invalid JSON).
+const ESCAPE_START = '(?<=(?:^|[^\\\\])(?:\\\\\\\\)*)';
+
+/** One regex that matches `secret` written raw or JSON-escaped in any of the spellings above, unit by unit. */
+function secretPattern(secret: string): RegExp {
+  const unit = (c: string, first: boolean): string => {
+    const raw = c.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&');
+    const hex = c.charCodeAt(0).toString(16).padStart(4, '0').replace(/[a-f]/g, (h) => `[${h}${h.toUpperCase()}]`);
+    const short = SHORT_ESCAPE[c];
+    const escapes = [`\\\\u${hex}`, ...(short !== undefined ? [`\\\\${short.replace(/[\\/]/g, '\\$&')}`] : [])].join('|');
+    return `(?:${raw}|${first ? ESCAPE_START : ''}(?:${escapes}))`;
+  };
+  return new RegExp([...secret.split('')].map((c, i) => unit(c, i === 0)).join(''), 'g');
+}
+
 /**
- * Replace every exact occurrence of each secret in every string of `value` (object keys included).
- * Pure: `value` is not mutated. Empty secrets are ignored; longer secrets are replaced first, so a
- * secret that contains another is never left half-exposed.
+ * Replace every occurrence of each secret in every string of `value` (object keys included), as written or in any
+ * JSON-escaped spelling (`secretPattern`). Pure: `value` is not mutated. Empty secrets are ignored; longer secrets are
+ * replaced first, so a secret that contains another is never left half-exposed.
  */
 export function scrubSecrets<T>(value: T, secrets: ReadonlyArray<string>): T {
-  // Each secret is taken out as written and JSON-escaped (a value with a quote or backslash, echoed inside JSON text,
-  // is otherwise left whole), and (crew#2011) a value sent as `encode: 'basic-user'` also takes out the stored value
-  // inside it, in every form: an upstream that decodes the pair can echo it. crew#2033: an ASCII-only JSON encoder
-  // (Python's default json.dumps) writes each UTF-16 unit outside space..tilde as \uXXXX, in either hex case.
-  const forms = (s: string): string[] => {
-    const escaped = JSON.stringify(s).slice(1, -1);
-    const ascii = (upper: boolean): string => escaped.replace(/[^\x20-\x7e]/g, (c) => {
-      const hex = c.charCodeAt(0).toString(16).padStart(4, '0');
-      return `\\u${upper ? hex.toUpperCase() : hex}`;
-    });
-    return [s, escaped, ascii(false), ascii(true)];
-  };
+  // (crew#2011) A value sent as `encode: 'basic-user'` also takes out the stored value inside it: an upstream that
+  // decodes the pair can echo it. (crew#2033) Each is matched in every JSON spelling, not only JSON.stringify's: an
+  // upstream's encoder may escape characters JSON.stringify leaves raw, and the worker reads the secret back on parse.
   const inner = secrets.map(storedFormOf).filter((s): s is string => s !== null);
-  const live = [...new Set([...secrets, ...inner].flatMap(forms).filter((s) => s.length > 0))].sort((a, b) => b.length - a.length);
+  const live = [...new Set([...secrets, ...inner].filter((s) => s.length > 0))].sort((a, b) => b.length - a.length).map(secretPattern);
   if (live.length === 0) return value;
-  const scrubText = (text: string): string => live.reduce((acc, s) => acc.split(s).join(SECRET_REDACTION), text);
+  const scrubText = (text: string): string => live.reduce((acc, re) => acc.replace(re, () => SECRET_REDACTION), text);
   const walk = (v: unknown): unknown => {
     if (typeof v === 'string') return scrubText(v);
     if (Array.isArray(v)) return v.map(walk);

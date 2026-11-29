@@ -32,10 +32,60 @@ describe('scrubSecrets takes out the ASCII-escaped (\\uXXXX) form of a non-ASCII
     expect(echoed(scrubSecrets(PY_ASTRAL, [ASTRAL]))).toBe(SECRET_REDACTION);
   });
 
-  it('scrubs uppercase hex escapes too (JSON allows either case)', () => {
-    const upper = PY_LATIN.replace(/\\u([0-9a-f]{4})/g, (_, h: string) => `\\u${h.toUpperCase()}`);
-    expect(upper).not.toBe(PY_LATIN);
-    expect(echoed(scrubSecrets(upper, [LATIN]))).toBe(SECRET_REDACTION);
+  it('scrubs uppercase hex escapes too, BMP and astral (JSON allows either case)', () => {
+    const upper = (t: string): string => t.replace(/\\u([0-9a-f]{4})/g, (_, h: string) => `\\u${h.toUpperCase()}`);
+    expect(upper(PY_LATIN)).not.toBe(PY_LATIN);
+    expect(echoed(scrubSecrets(upper(PY_LATIN), [LATIN]))).toBe(SECRET_REDACTION);
+    expect(upper(PY_ASTRAL)).not.toBe(PY_ASTRAL);
+    expect(echoed(scrubSecrets(upper(PY_ASTRAL), [ASTRAL]))).toBe(SECRET_REDACTION);
+  });
+
+  it('scrubs mixed hex case within and between escapes (xreview P2)', () => {
+    const mixed = '{"echoed": "made-up-s\\u00E9cret-\\u20aC-value"}';
+    expect(echoed(mixed)).toBe(LATIN);
+    expect(echoed(scrubSecrets(mixed, [LATIN]))).toBe(SECRET_REDACTION);
+  });
+
+  it('scrubs a control character JSON.stringify already escapes, in uppercase hex (xreview P2)', () => {
+    const withEsc = 'made-up-\u00e9\u001b-value';
+    const upper = '{"echoed": "made-up-\\u00E9\\u001B-value"}';
+    expect(echoed(upper)).toBe(withEsc);
+    expect(echoed(scrubSecrets(upper, [withEsc]))).toBe(SECRET_REDACTION);
+  });
+
+  it("scrubs Go's encoding/json HTML escapes of < > & (a non-ASCII secret Go leaves raw)", () => {
+    // Go 1.27 json.Marshal(map[string]string{"echoed": GO_SECRET}), exact output. Go escapes <, > and & as \u003c,
+    // \u003e and \u0026 by default (encoding/json, HTMLEscape) and writes é and / raw.
+    const GO_SECRET = 'made-up-<a&b>-valu\u00e9/x';
+    const GO_TEXT = '{"echoed":"made-up-\\u003ca\\u0026b\\u003e-valu\u00e9/x"}';
+    expect(GO_TEXT.includes(GO_SECRET)).toBe(false);
+    expect(echoed(GO_TEXT)).toBe(GO_SECRET);
+    expect(echoed(scrubSecrets(GO_TEXT, [GO_SECRET]))).toBe(SECRET_REDACTION);
+  });
+
+  it('scrubs a slash written as \\/ and the two-letter escapes', () => {
+    const secret = 'made-up/"q"\\\n-value';
+    const text = '{"echoed": "made-up\\/\\"q\\"\\\\\\n-value"}';
+    expect(echoed(text)).toBe(secret);
+    expect(echoed(scrubSecrets(text, [secret]))).toBe(SECRET_REDACTION);
+  });
+
+  it('does not match the tail of an escaped backslash, and the JSON still parses (xreview P2)', () => {
+    // The text "\u00e9-token" spelled out (an escaped backslash, then u00e9), not the secret é-token.
+    const text = '{"example":"\\\\u00e9-token","ok":true}';
+    expect((JSON.parse(text) as { example: string }).example).toBe('\\u00e9-token');
+    expect(scrubSecrets(text, ['\u00e9-token'])).toBe(text);
+    // An even run before a real escape still matches: "\\" is one backslash, then the secret.
+    const real = '{"example":"\\\\\\u00e9-token"}';
+    const out = scrubSecrets(real, ['\u00e9-token']);
+    expect((JSON.parse(out) as { example: string }).example).toBe(`\\${SECRET_REDACTION}`);
+  });
+
+  it('still scrubs a secret written raw in plain text, including one that starts with a backslash', () => {
+    expect(scrubSecrets('x \\made-up-value y', ['\\made-up-value'])).toBe(`x ${SECRET_REDACTION} y`);
+    // Inside JSON text the same secret is written with its backslash escaped, and that is the secret too.
+    expect(scrubSecrets('{"v":"\\\\made-up-value"}', ['\\made-up-value'])).toBe(`{"v":"${SECRET_REDACTION}"}`);
+    expect(scrubSecrets(`raw ${LATIN} end`, [LATIN])).toBe(`raw ${SECRET_REDACTION} end`);
   });
 
   it('scrubs it inside nested values and object keys', () => {
