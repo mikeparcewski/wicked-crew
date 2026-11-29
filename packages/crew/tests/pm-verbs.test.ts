@@ -94,16 +94,21 @@ const ANSWERS: Record<string, Record<string, unknown>> = {
   set_state: text({ ok: 1 }),
 };
 
+/** How each call was dispatched: `read <tool>` (by name) or `op <name>@<tenant>` (an operation on a tenant). */
+const paths: string[] = [];
+
 function stubPm(calls: Array<{ tool: string; args: unknown }>) {
   const answer = (tool: string) => (ANSWERS[tool] === undefined ? { ok: false as const, code: 'tool_missing', reason: `no ${tool}` } : { ok: true as const, result: ANSWERS[tool]!, credential: 'cred' });
   return {
     vendorRead: async (e: PmEntry, tool: string, args: Record<string, unknown>, _cls: string, before?: () => Promise<PmEntry | null>) => {
       if (before !== undefined && (await before()) === null) return { ok: false as const, code: 'changed', reason: 'changed' };
       calls.push({ tool, args });
+      paths.push(`read ${tool}`);
       return answer(tool);
     },
-    personOp: async (_e: PmEntry, name: string, _tenant: string, inputs: Record<string, unknown>) => {
+    personOp: async (_e: PmEntry, name: string, tenant: string, inputs: Record<string, unknown>) => {
       calls.push({ tool: name, args: inputs });
+      paths.push(`op ${name}@${tenant}`);
       return answer(name);
     },
   };
@@ -115,6 +120,7 @@ afterAll(() => rmSync(base, { recursive: true, force: true }));
 describe("crew#2011 P2: crew's own tracker calls follow the profile's verbs", () => {
   it('a governed comment and transition card, and its confirm, send the profile\'s tools and arguments', async () => {
     const calls: Array<{ tool: string; args: unknown }> = [];
+    paths.length = 0;
     const file = registry();
     const app = Fastify({ logger: false });
     registerTrackerActionRoutes(app, {
@@ -137,6 +143,9 @@ describe("crew#2011 P2: crew's own tracker calls follow the profile's verbs", ()
       { tool: 'whoami', args: { who: 'me' } },
       { tool: 'list_states', args: { ref: 'owner/app!7' } },
     ]);
+    // The transitions list is dispatched as the profile's `via` says: an op on the tracker's tenant, never by name.
+    expect(paths).toContain('op list_states@github.com');
+    expect(paths).not.toContain('read list_states');
     calls.length = 0;
     const done = await app.inject({ method: 'POST', url: '/api/v1/runs/run-x/tracker-actions', payload: { ...ask, confirm: (card.json() as { actionHash: string }).actionHash } });
     expect(done.json()).toMatchObject({ done: true, results: [{ part: 'comment', ok: true }, { part: 'transition', ok: true }] });
