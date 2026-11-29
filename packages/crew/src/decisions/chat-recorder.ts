@@ -28,7 +28,7 @@
 import { z } from '../zod.js';
 
 import type { ChatTranscriptStore } from '../api/chat-transcripts.js';
-import { chatTurnStaleAfterMs } from '../api/chat-turns.js';
+import { CHAT_TURN_STALE_BUDGETS, chatTurnStaleAfterMs } from '../api/chat-turns.js';
 import type { Actor, CoreEvent, DecisionView, DiagnosticsDecisions, SteeringType } from '../core/types.js';
 import { ingestDecision } from './ingest.js';
 import type { DecisionService } from './land.js';
@@ -250,6 +250,8 @@ interface TurnState {
   /** cliKey → the seat's parsed block (`null`: no block, or a malformed one). */
   replies: Map<string, ParsedDecisionsBlock | null>;
   prevTurnId?: string;
+  /** The lost-turn window when the send was recorded: a later save of the chat budget never shortens a running turn (crew#2013). */
+  staleAfterMs: number;
 }
 
 export interface ChatRecorderDeps {
@@ -287,7 +289,8 @@ export class ChatDecisionRecorder {
   private unclassified = 0;
   private recorded = 0;
   private readonly now: () => number;
-  private readonly staleAfterMs: number;
+  /** A fixed window (tests); unset, it follows the saved turn budget at each sweep (crew#2013). */
+  private readonly staleAfterMs: number | undefined;
   private readonly inFlight = new Set<Promise<unknown>>();
   /** Per chat: the recordings in flight (a sweep's or a reply's), so a close can drain them. */
   private readonly inFlightByChat = new Map<string, Set<Promise<unknown>>>();
@@ -301,7 +304,7 @@ export class ChatDecisionRecorder {
 
   constructor(private readonly deps: ChatRecorderDeps) {
     this.now = deps.now ?? Date.now;
-    this.staleAfterMs = deps.staleAfterMs ?? chatTurnStaleAfterMs();
+    this.staleAfterMs = deps.staleAfterMs;
     this.closeDrainMs = deps.closeDrainMs ?? 15_000;
   }
 
@@ -323,7 +326,9 @@ export class ChatDecisionRecorder {
   }
 
   /** The route recorded a send: who said it (the actor), to whom (the audience the engine reached). */
-  noteSend(chat: string, turnId: string, actor: Actor, text: string, seats: ReadonlyArray<string>): void {
+  /** `turnBudgetSecs`: the budget the route read once for this message and gave its answer step, so the
+   *  turn's stale window is that message's own even if the setting is saved during the launch (R-B). */
+  noteSend(chat: string, turnId: string, actor: Actor, text: string, seats: ReadonlyArray<string>, turnBudgetSecs?: number): void {
     // codex r1: a send sweeps too, so a chat whose seat went quiet does not keep its stale turns
     // until some reply happens to arrive. Tracked, never awaited on the route.
     this.track(this.sweep());
@@ -338,6 +343,7 @@ export class ChatDecisionRecorder {
       seats: [...new Set(seats)],
       replies: new Map(),
       ...(prev !== undefined ? { prevTurnId: prev } : {}),
+      staleAfterMs: this.staleAfterMs ?? (turnBudgetSecs !== undefined ? CHAT_TURN_STALE_BUDGETS * turnBudgetSecs * 1000 : chatTurnStaleAfterMs()),
     });
     this.lastTurn.set(chat, turnId);
     // A reply that beat the send record (codex on #810 r3, 3) is folded now.
@@ -441,9 +447,10 @@ export class ChatDecisionRecorder {
 
   private async sweep(): Promise<void> {
     const now = this.now();
-    for (const [key, slot] of [...this.early]) if (now - slot.at >= this.staleAfterMs) this.early.delete(key);
+    const staleAfterMs = this.staleAfterMs ?? chatTurnStaleAfterMs();
+    for (const [key, slot] of [...this.early]) if (now - slot.at >= staleAfterMs) this.early.delete(key);
     for (const turn of [...this.turns.values()]) {
-      if (now - turn.at >= this.staleAfterMs) await this.finalize(turn);
+      if (now - turn.at >= turn.staleAfterMs) await this.finalize(turn);
     }
   }
 

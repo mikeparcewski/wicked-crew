@@ -14,6 +14,8 @@
 import { createHash } from 'node:crypto';
 
 import { SECRET_PLACEHOLDER, type ToolboxSourceDocument } from './policy.js';
+import { PROFILES } from '../trackers/profiles/index.js';
+import { TRACKER_LABEL_MAX, trackerLabel } from '../trackers/binding-kit.js';
 
 export type { ToolboxSourceDocument } from './policy.js';
 
@@ -121,10 +123,10 @@ export function legacyEntryId(name: string, registeredAt: string): string {
 
 // ── Project-management entries (DES-PM-001 rev 4, PM-1) ──────────────────────────────────────────────
 
-/** A project-management system. PM-1 registers `github` and `jira`; `gitlab` and `ado` are wave PM-2. */
+/** A project-management system. A system crew governs has a profile (knowledge/trackers/profiles, crew#2011). */
 export type PmSystem = 'github' | 'jira' | 'gitlab' | 'ado';
-/** The systems a registration may name in this release. */
-export const PM_SYSTEMS_REGISTERED: readonly PmSystem[] = ['github', 'jira'];
+/** The systems a registration may name in this release: those with a profile. */
+export const PM_SYSTEMS_REGISTERED: readonly PmSystem[] = Object.freeze(PROFILES.map((p) => p.system));
 
 /** Marks an `mcp-http` / `mcp-stdio` entry as a PM system's own MCP server (DES-PM-001 §3), set at registration. */
 export interface PmMarker {
@@ -184,8 +186,6 @@ export interface ToolBinding {
   schemaHash: string;
 }
 
-export const TRACKER_LABEL_MAX = 120;
-
 const hash16 = (...parts: string[]): string => createHash('sha256').update(parts.join('\0')).digest('hex').slice(0, 16);
 
 /** A tracker's id: derived from (source id, tenant, key), so two sites that both have `PROJ` are two trackers. */
@@ -198,12 +198,7 @@ export function trackerLinkIdOf(trackerId: string, target: TrackerLinkTarget): s
   return `tl_${hash16('wicked-tracker-link', trackerId, target.kind, target.id)}`;
 }
 
-/** A tracker label as stored and shown: one line, at most {@link TRACKER_LABEL_MAX} characters. */
-export function trackerLabel(raw: unknown, fallback: string): string {
-  const flat = (typeof raw === 'string' ? raw : '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
-  const t = flat === '' ? fallback : flat;
-  return t.length <= TRACKER_LABEL_MAX ? t : `${t.slice(0, TRACKER_LABEL_MAX - 1)}…`;
-}
+export { TRACKER_LABEL_MAX, trackerLabel };
 
 /**
  * Whether a stored record carries a PM marker AT ALL, readable or not. The plain path (raw tool lists, Apps, the
@@ -217,7 +212,7 @@ export function hasPmMarker(rec: { kind: string; pm?: unknown }): boolean {
 export function pmOf(rec: { kind: string; pm?: Partial<PmMarker> | null }): PmMarker | null {
   if (rec.kind !== 'mcp-http' && rec.kind !== 'mcp-stdio') return null;
   const s = rec.pm?.system;
-  return s === 'github' || s === 'jira' ? { system: s } : null;
+  return s !== undefined && PM_SYSTEMS_REGISTERED.includes(s) ? { system: s } : null;
 }
 
 /** The trackers a stored record holds, well-formed ones only. */

@@ -3,7 +3,7 @@
 // `councilSize` (1..9, default 3 in the engine) and `councilSpawnStaggerMs` (0..30000, default
 // 3000) are persisted in settings.json, validated at the PUT boundary, and APPLIED as env
 // WICKED_COUNCIL_SIZE / WICKED_COUNCIL_SPAWN_STAGGER_MS — on every settings change (the PUT route)
-// and at boot (createServer → applyCouncilSettings). The engine reads both per council.
+// and at boot (createServer → applyEnvSettings, crew#2013). The engine reads both per council.
 
 process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 
@@ -12,11 +12,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { registerRoutes } from '../src/api/routes.js';
 import { GateCache } from '../src/api/gate-cache.js';
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
-import {
-  applyCouncilSettings,
-  COUNCIL_SIZE_ENV,
-  COUNCIL_STAGGER_ENV,
-} from '../src/core/council-settings.js';
+import { COUNCIL_SIZE_ENV, COUNCIL_STAGGER_ENV } from '../src/core/council-settings.js';
+import { applyEnvSettings } from '../src/core/env-settings.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import type { SystemSettings } from '../src/core/types.js';
 import type { FastifyInstance } from 'fastify';
@@ -117,16 +114,24 @@ describe('PUT/GET /settings councilSize + councilSpawnStaggerMs', () => {
     expect((put.json() as { error: string }).error).toMatch(/councilSpawnStaggerMs/);
   });
 
-  it('an unset setting deletes the variable so the engine default (3 seats, 3000 ms) holds', () => {
-    const env: NodeJS.ProcessEnv = { [COUNCIL_SIZE_ENV]: '7', [COUNCIL_STAGGER_ENV]: '9' };
-    applyCouncilSettings({}, env);
-    expect(env[COUNCIL_SIZE_ENV]).toBeUndefined();
-    expect(env[COUNCIL_STAGGER_ENV]).toBeUndefined();
-    applyCouncilSettings({ councilSize: 2, councilSpawnStaggerMs: 5000 }, env);
+  it('an unset setting deletes the variable the daemon wrote so the engine default (3 seats, 3000 ms) holds', () => {
+    const env: NodeJS.ProcessEnv = {};
+    applyEnvSettings({ councilSize: 2, councilSpawnStaggerMs: 5000 }, env);
     expect(env).toMatchObject({ [COUNCIL_SIZE_ENV]: '2', [COUNCIL_STAGGER_ENV]: '5000' });
-    // A hand-edited invalid value is never exported.
-    applyCouncilSettings({ councilSize: 99, councilSpawnStaggerMs: -5 }, env);
+    applyEnvSettings({}, env);
     expect(env[COUNCIL_SIZE_ENV]).toBeUndefined();
     expect(env[COUNCIL_STAGGER_ENV]).toBeUndefined();
+    // A hand-edited invalid value is never exported.
+    applyEnvSettings({ councilSize: 99, councilSpawnStaggerMs: -5 }, env);
+    expect(env[COUNCIL_SIZE_ENV]).toBeUndefined();
+    expect(env[COUNCIL_STAGGER_ENV]).toBeUndefined();
+  });
+
+  it('a value the host environment set survives boot and every save (crew#2013; it used to be deleted)', () => {
+    const env: NodeJS.ProcessEnv = { [COUNCIL_SIZE_ENV]: '7', [COUNCIL_STAGGER_ENV]: '9' };
+    applyEnvSettings({}, env);
+    expect(env).toMatchObject({ [COUNCIL_SIZE_ENV]: '7', [COUNCIL_STAGGER_ENV]: '9' });
+    applyEnvSettings({ councilSize: 2, councilSpawnStaggerMs: 5000 }, env);
+    expect(env).toMatchObject({ [COUNCIL_SIZE_ENV]: '7', [COUNCIL_STAGGER_ENV]: '9' });
   });
 });
