@@ -63,7 +63,20 @@ export interface KeptFacts {
   fp: string;
   launched?: string | null;
   endedAt?: number;
+  /** crew#2051: 1 when derived by a crew that reads `eventLogGap` records (crew#2044); every line written from now on
+   *  carries it. A line without it may come from crew 0.22.0, which skipped them (see {@link GAPS_POSSIBLE_SINCE}). */
+  g?: 1;
 }
+
+/**
+ * crew#2051: the earliest `finished_at` (unix millis) of a run whose log can hold an `eventLogGap` record. Only
+ * core-ts 0.18.0 and later write one (core#2052, published 2026-11-29T05:14Z), and a kept fact is wrong only when
+ * records were lost AHEAD of its frame, so that frame, and the run's end after it, landed after gap records existed.
+ * The engine sets `finished_at` at every terminal transition. This is 2026-11-28T00:00Z: a day of margin for a host
+ * clock. An unstamped line of a run that finished since then is not served; the caller reads that run's log once
+ * and keeps the result stamped. Every other line answers with no read (no crew#1880 cold start, no format bump).
+ */
+export const GAPS_POSSIBLE_SINCE = Date.parse('2026-11-28T00:00:00Z');
 
 interface Header {
   v: typeof FORMAT;
@@ -123,10 +136,14 @@ export class RunFactsFile {
     private readonly say: (line: string) => void = (line) => console.warn(line),
   ) {}
 
-  /** The kept facts for `runId`, when they were derived from the run with this fingerprint. */
-  get(runId: string, fp: string): KeptFacts | undefined {
+  /** The kept facts for `runId`, when they were derived from the run with this fingerprint. crew#2051: not an
+   *  unstamped line of a run that finished on or after {@link GAPS_POSSIBLE_SINCE} (`finishedAt`: the engine's
+   *  `finished_at`, unix millis; absent on an engine before the field, which never wrote gap records). */
+  get(runId: string, fp: string, finishedAt?: unknown): KeptFacts | undefined {
     const k = this.load().get(runId);
-    return k !== undefined && k.fp === fp ? k : undefined;
+    if (k === undefined || k.fp !== fp) return undefined;
+    const since = typeof finishedAt === 'number' && Number.isFinite(finishedAt) && finishedAt >= GAPS_POSSIBLE_SINCE;
+    return k.g === 1 || !since ? k : undefined;
   }
 
   /** Keep a run's positive facts (no-op when there is none or they are already kept). */
@@ -135,8 +152,10 @@ export class RunFactsFile {
     if (facts.launched !== undefined) kept.launched = facts.launched;
     if (facts.endedAt !== null) kept.endedAt = facts.endedAt;
     if (kept.launched === undefined && kept.endedAt === undefined) return;
+    kept.g = 1;
     const prior = this.load().get(runId);
-    if (prior !== undefined && prior.fp === fp && prior.launched === kept.launched && prior.endedAt === kept.endedAt) return;
+    // An unstamped prior with the same facts is written again, stamped (crew#2051: checked once, then never again).
+    if (prior !== undefined && prior.fp === fp && prior.launched === kept.launched && prior.endedAt === kept.endedAt && prior.g === 1) return;
     this.load().set(runId, kept);
     if (this.off) return;
     this.pending.push(JSON.stringify({ v: FORMAT, run: runId, ...kept }) + '\n');
@@ -249,6 +268,7 @@ export class RunFactsFile {
       if (typeof launched === 'string' || launched === null) kept.launched = launched;
       const endedAt = r['endedAt'];
       if (typeof endedAt === 'number' && endedAt > 0) kept.endedAt = endedAt;
+      if (r['g'] === 1) kept.g = 1;
       this.kept.set(run, kept);
     }
     this.torn = text.length > 0 && !text.endsWith('\n');

@@ -3058,7 +3058,9 @@ export class CoreAdapter {
    *  memo (so later folds skip the hash); the memo is FINAL only when both facts were kept (a negative never is). */
   private keptRunFacts(view: SessionView): KeptFacts | undefined {
     if (this.runFactsFile === null) return undefined;
-    const kept = this.runFactsFile.get(view.session.id, runFingerprint(view.session.problem, view.session.finished_at));
+    // crew#2051: an unstamped line of a run that could have lost records (crew 0.22.0 skipped them) is not served: the
+    // caller's one shared log read decides, as for a run with no line.
+    const kept = this.runFactsFile.get(view.session.id, runFingerprint(view.session.problem, view.session.finished_at), view.session.finished_at);
     if (kept?.launched !== undefined) {
       this.runFactsMemo.set(view.session.id, {
         launched: kept.launched,
