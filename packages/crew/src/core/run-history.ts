@@ -45,33 +45,33 @@ export async function readRunHistory<T>(runId: string, read: (runId: string) => 
  *
  * wicked-core's log writer (src/event_log.rs, core#2051) turns records it failed to write into ONE `eventLogGap` record
  * (`session`, `reason: 'writeFailed'`, `dropped`, and the `seq`/`ts` of the LAST lost record), written into the file
- * right before the next record that lands. So a lost record's `ts` is at most its gap's, and it sat, in file order, just
- * before the gap. Unlike a rejection (transient: retry), a gap is permanent: reading the log again never fills it.
+ * right before the next record that lands. So a lost record sat, in file order, just before its gap (its `ts` says
+ * little: the clock can step back). Unlike a rejection (transient: retry), a gap is permanent: reading the log again
+ * never fills it.
  *
- * The one rule: a reader whose answer rests on records a gap could hide asks {@link lostFrom} for that range and gives
- * its own existing "unknown" / "cannot tell" answer. Nothing derived from a gapped range is kept as final (crew#1880).
+ * The one rule: a reader whose answer rests on records a gap could hide asks {@link lostFrom} (the whole log) or
+ * {@link lostAfter} (the records after one of the log's own) and gives its own existing "unknown" / "cannot tell" answer. Nothing derived from a gapped range is kept as final (crew#1880).
  * A reader that only shows the log passes the gap through.
  */
 export const EVENT_LOG_GAP = 'eventLogGap';
 
 /** One `eventLogGap` record, read loosely. */
 export interface LostRecords {
+  /** The last lost record's `ts` (NaN when unreadable): for the record only, never a range bound. */
   ts: number;
   seq: number | null;
   dropped: number | null;
 }
 
-/** The gaps that could hide a record at or after `fromTs` (a gap whose `ts` is at least `fromTs`), in log order.
- *  The default range is the whole log. */
-export function lostFrom(events: ReadonlyArray<unknown> | null | undefined, fromTs = Number.NEGATIVE_INFINITY): LostRecords[] {
+/** The gaps in `events`, in log order. A range by time is never asked: a gap carries the LAST lost record's `ts`, not
+ *  the latest (the clock can step back), so only log position bounds what a gap could hide ({@link lostAfter}). */
+export function lostFrom(events: ReadonlyArray<unknown> | null | undefined): LostRecords[] {
   const out: LostRecords[] = [];
   for (const e of events ?? []) {
     if (typeof e !== 'object' || e === null) continue;
     const r = e as Record<string, unknown>;
     if (r['type'] !== EVENT_LOG_GAP) continue;
-    // A gap with no readable `ts` could hide anything: it is in every range.
-    const ts = typeof r['ts'] === 'number' && Number.isFinite(r['ts']) ? r['ts'] : Number.POSITIVE_INFINITY;
-    if (ts < fromTs) continue;
+    const ts = typeof r['ts'] === 'number' && Number.isFinite(r['ts']) ? r['ts'] : Number.NaN;
     out.push({
       ts,
       seq: typeof r['seq'] === 'number' ? r['seq'] : null,

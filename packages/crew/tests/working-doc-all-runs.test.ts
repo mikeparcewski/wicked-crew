@@ -496,6 +496,23 @@ describe('crew#2044: lost records', () => {
     await service.syncLines('run-1', { create: true });
     expect(sectionsOf(backend.latest('run-1')!.html).approach).toBe('');
   });
+
+  it('a revision whose plan gate was lost between the two reads is not written as approved (xreview r2)', async () => {
+    const approved = phasedRun();
+    // The second read shows the first plan, then the hole where the revision's gate was, then a landed record.
+    const gapped = [...approved, ev('eventLogGap', min(30), { reason: 'writeFailed', dropped: 2 }), ev('unitDispatched', min(31), { ord: 5 })];
+    let reads = 0;
+    const backend = new FakeBackend();
+    const service = new WorkingDocService({
+      store: new WorkingDocStore({ stateHome: home() }), backend,
+      engine: { injectWorkerMessage: async () => 'q' },
+      run: async () => ({ title: 'x', problem: 'p', projectId: 'default', terminal: false, stepOf: () => null, steps: [...W12_STEPS, { ord: 5, name: 'parity', seat: 'codex' }] }),
+      events: async () => { reads += 1; return reads === 1 ? approved : gapped; },
+    });
+    await service.syncLines('run-1', { create: true });
+    expect(sectionsOf(backend.latest('run-1')!.html).approach).toBe('');
+    expect(reads).toBeGreaterThanOrEqual(2);
+  });
 });
 
 // xreview r5 (codex): crew's older note lines, whose notes left the index, read as a person's and blocked newer ones.

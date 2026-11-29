@@ -856,7 +856,7 @@ export interface WeekFold {
   until: number;
   runsRead: number;
   truncated: boolean;
-  /** (crew#2044) Read runs whose log marks lost records (`eventLogGap`) inside the window: their counts miss what was lost. */
+  /** (crew#2044) Read runs whose log marks lost records (`eventLogGap`): their counts may miss what was lost. */
   gapped: number;
   clis: Map<string, SystemCliStats>;
   floors: Record<string, number>;
@@ -923,9 +923,10 @@ export async function foldWeek(
     const dispatchAt = new Map<string, { at: number; cli: string }>();
     const timed = new Set<string>();
     const qeLast = new Map<number, boolean>();
-    // crew#2044: a gap whose ts (the LAST lost record's) is in the window may have lost a floor or gate inside it: this
-    // run's counts are incomplete, never "none ran". One before the window lost nothing in it.
-    const lost = lostFrom(events, since).length > 0;
+    // crew#2044: a read run whose log lost records may have lost a floor or gate inside the window: its counts are
+    // incomplete, never "none ran". The whole log, not the window (xreview r2): the gap carries the LAST lost record's
+    // ts, not the latest, so after a clock step back a gap dated before the window can still hide a record inside it.
+    const lost = lostFrom(events).length > 0;
     const sorted = [...events].sort((a, b) => a.ts - b.ts || (num(a.seq) ?? 0) - (num(b.seq) ?? 0));
     let seen = 0;
     for (const raw of sorted) {
@@ -1449,11 +1450,11 @@ export interface GovernanceInput {
 /** What a governance card says when the fold's count is not the window's; `null` when it is. crew#2039: the run cap cut
  *  the window (`week.truncated`), so the fold read only the newest `runsRead` runs (the candidates are the runs
  *  `runTouchesWindow` keeps: ended in the window, or not ended, not runs known to have acted in it). crew#2044: a read
- *  run's log marks lost records inside the window (`week.gapped`). */
+ *  run's log marks lost records (`week.gapped`; any in its log, see foldWeek). */
 function incompleteWhy(week: WeekFold): string | null {
   const why = [
     ...(week.truncated ? [`more than ${week.runsRead} runs can touch the window (they ended in it or have not ended) and only the newest ${week.runsRead} were read`] : []),
-    ...(week.gapped > 0 ? [`the event log of ${week.gapped} read run${week.gapped === 1 ? '' : 's'} lost records in the window`] : []),
+    ...(week.gapped > 0 ? [`the event log of ${week.gapped} read run${week.gapped === 1 ? '' : 's'} lost records (eventLogGap)`] : []),
   ];
   return why.length === 0 ? null : `the 7-day count is incomplete: ${why.join('; ')}`;
 }

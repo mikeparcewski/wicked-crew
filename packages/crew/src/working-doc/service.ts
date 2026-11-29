@@ -787,7 +787,8 @@ export class WorkingDocService {
     // The plan the unit list shows must be the one the events settled: a revision (and its new plan gate) landing
     // between the two reads would be written as approved (xreview r3). The event that changed it brings its own sync.
     const again = this.d.events !== undefined ? await this.d.events(runId) : null;
-    if (again === null) return null;
+    // crew#2044 (xreview r2): records lost since the first read may be the revision's own plan gate.
+    if (again === null || lostFrom(again).length > 0) return null;
     const now = foldLines(again);
     const settledNow = planSettled(now);
     if (settledNow === null || `${settledNow.approvedAt}|${settledNow.authorOrd}|${now.started.join(',')}|${now.gates.length}|${now.planned}` !== key) return null;

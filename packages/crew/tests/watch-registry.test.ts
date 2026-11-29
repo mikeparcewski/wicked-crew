@@ -27,7 +27,7 @@ import { SHIPPED_CHECKS } from '../src/watch/checks/index.js';
 import { WATCH_FINDING_CLEARED, WATCH_FINDING_PREFIX, WATCH_FINDING_RAISED } from '../src/watch/events.js';
 import { clearedKey, watchIdOf } from '../src/watch/keys.js';
 import { loadEntries, SHIPPED_ENTRIES_DIR } from '../src/watch/loader.js';
-import { WatchRegistry, type WatchRegistryOptions } from '../src/watch/registry.js';
+import { LOST_RECORDS_REASON, WatchRegistry, type WatchRegistryOptions } from '../src/watch/registry.js';
 import { PushRing } from '../src/watch/ring.js';
 import type { WatchCheck } from '../src/watch/types.js';
 import { removeScratch } from './setup/scratch.js';
@@ -664,8 +664,13 @@ describe('restart (test 7)', () => {
     await r.arm();
     await r.flush();
     expect(r.health().replay).toEqual({ core_gap: true });
-    expect(r.coverage('run-g')).toEqual([{ entry_id: 'point', state: 'not_checked', reason: 'the daemon was down' }]);
+    expect(r.coverage('run-g')).toEqual([{ entry_id: 'point', state: 'not_checked', reason: LOST_RECORDS_REASON }]);
     expect((await watchRows()).filter((x) => x.event_type === WATCH_FINDING_RAISED && x.payload['run_id'] === 'run-g')).toHaveLength(0);
+    // (xreview r2) A live input later joins nothing either: the run's history stays unknown, and its coverage says why.
+    r.offer(point('run-g', 4, 1));
+    await r.flush();
+    expect((await watchRows()).filter((x) => x.event_type === WATCH_FINDING_RAISED && x.payload['run_id'] === 'run-g')).toHaveLength(0);
+    expect(r.coverage('run-g')).toEqual([{ entry_id: 'point', state: 'not_checked', reason: LOST_RECORDS_REASON }]);
   });
 });
 

@@ -712,19 +712,33 @@ describe('crew#2044: a read log with lost records in the window says its count i
     for (const key of ['floor_outcomes', 'qe_acceptance', 'gates_answered'] as const) {
       expect(by[key]).toMatchObject({ state: 'unknown', value: null });
       expect(by[key]!.reason).toMatch(/^the 7-day count is incomplete: /);
-      expect(by[key]!.reason).toContain('the event log of 1 read run lost records in the window');
+      expect(by[key]!.reason).toContain('the event log of 1 read run lost records (eventLogGap)');
       expect(by[key]!.reason).not.toMatch(/runs can touch the window/);
     }
     expect(by['floor_outcomes']!.reason).not.toMatch(/no repo-checks floor ran in the window/);
     expect(by['floor_outcomes']!.breakdown).toBeUndefined();
   });
 
-  it('a gap before the window lost nothing in it: the cards keep their answer', async () => {
+  it('a gap DATED before the window still counts (xreview r2): after a clock step back the gap carries an older ts than a lost floor inside the window', async () => {
+    // The floor (in the window) and a later record were lost across a clock step back; the gap carries the LAST lost
+    // record's ts, which is before the window.
     const { by } = await cards([
-      gap(D(9), 1),
-      ev('unitDistributed', D(3), { ord: 0, cli: 'claude' }, 2),
-      ev('unitDispatched', D(3, 1000), { ord: 0, attempt: 0 }, 3),
-      ev('repoChecksEvaluated', D(3, 62_500), { ord: 0, passed: true, outcome: 'passed' }, 4),
+      ev('unitDistributed', D(3), { ord: 0, cli: 'claude' }, 1),
+      ev('unitDispatched', D(3, 1000), { ord: 0, attempt: 0 }, 2),
+      gap(D(9), 4, 2),
+      ev('unitOutputCaptured', D(3, 70_000), { ord: 0, attempt: 0 }, 5),
+    ]);
+    for (const key of ['floor_outcomes', 'qe_acceptance', 'gates_answered'] as const) {
+      expect(by[key]).toMatchObject({ state: 'unknown', value: null });
+    }
+    expect(by['floor_outcomes']!.reason).not.toMatch(/no repo-checks floor ran in the window/);
+  });
+
+  it('a whole log keeps the cards\' answer', async () => {
+    const { by } = await cards([
+      ev('unitDistributed', D(3), { ord: 0, cli: 'claude' }, 1),
+      ev('unitDispatched', D(3, 1000), { ord: 0, attempt: 0 }, 2),
+      ev('repoChecksEvaluated', D(3, 62_500), { ord: 0, passed: true, outcome: 'passed' }, 3),
     ]);
     expect(by['floor_outcomes']).toMatchObject({ state: 'ok', value: 1, reason: '1 of 1 repo-checks floors passed' });
   });
