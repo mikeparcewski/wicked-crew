@@ -46,7 +46,8 @@ const ADO2_ID = '11111111-0000-4000-8000-00000000a002';
 const P = 'proj_p';
 const ORG = 'example-org';
 const TITLE = 'Bug: sum() drops the first element, so sum([1,2,3]) returns 5 and mean() is wrong';
-const ADO_ORIGIN = 'https://dev.azure.com/org/proj/_git/repo';
+/** The run's repository, in the linked source's own organization. */
+const ADO_ORIGIN = `https://dev.azure.com/${ORG}/proj/_git/repo`;
 /** The intent the crew#1838 live proof launched (leg 2). */
 const LEG2_INTENT = 'In the wicked repo, fix AB#1: sum() in src/math.js returns the wrong total. The work item has the repro and the acceptance criteria.';
 /** The revision launch body's problem the live proof sent (leg 3). */
@@ -249,15 +250,31 @@ describe('crew#2011 A2: AB#<id> reads through the registered Azure DevOps source
   it('no Azure DevOps project linked to the run: not_linked, nothing read', async () => {
     write([tracker(ADO_ID, ORG, 'wicked', [{ kind: 'project', id: 'proj_other' }])]);
     const r = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], await reader(), { origin: async () => ADO_ORIGIN });
-    expect(r.issues[0]).toMatchObject({ ref: 'AB#1', resolved: false, code: 'not_linked', error: expect.stringContaining('no Azure DevOps project is linked') });
+    expect(r.issues[0]).toMatchObject({ ref: 'AB#1', resolved: false, code: 'not_linked', error: expect.stringContaining(`no project of ${ORG} is linked`) });
+    const onGithub = await resolveLinkedIssues('fix AB#1', '/srv/repo', 'repo', gh().exec, [], await reader(), { origin: async () => 'https://github.com/o/repo.git' });
+    expect(onGithub.issues[0]).toMatchObject({ ref: 'AB#1', resolved: false, code: 'not_linked', error: expect.stringContaining('no Azure DevOps project is linked') });
     expect(calls()).toEqual([]);
   }, 30_000);
 
   it('two Azure DevOps projects in the run\'s set: ambiguous, nothing read', async () => {
     write([WICKED()], { second: [tracker(ADO2_ID, 'contoso', 'wicked', [{ kind: 'repo', id: 'r' }])] });
-    const r = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], await reader(), { origin: async () => ADO_ORIGIN });
+    const r = await resolveLinkedIssues('fix AB#1', '/srv/repo', 'repo', gh().exec, [], await reader(), { origin: async () => 'https://github.com/o/repo.git' });
     expect(r.issues[0]).toMatchObject({ ref: 'AB#1', resolved: false, code: 'ambiguous' });
     expect(calls()).toEqual([]);
+  }, 30_000);
+
+  it('R-B (codex, cross-organization delivery): on an Azure DevOps repository, AB# names a work item of the repository\'s own organization', async () => {
+    // The linked project is in example-org; the repository is in contoso. The delivered pull request links contoso's
+    // AB#1 (core/deliver.ts adoWorkItemIds), so reading example-org's AB#1 would brief the run on another item.
+    const r = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], await reader(), { origin: async () => 'https://dev.azure.com/contoso/proj/_git/repo' });
+    expect(r.issues[0]).toMatchObject({ ref: 'AB#1', resolved: false, code: 'not_linked', error: expect.stringContaining('contoso') });
+    expect(r.block).not.toContain(TITLE);
+    expect(r.addresses).toBeUndefined();
+    expect(calls()).toEqual([]);
+    // With both linked, the repository's organization picks its own: one project, read, never ambiguous.
+    write([WICKED()], { second: [tracker(ADO2_ID, 'contoso', 'wicked', [{ kind: 'repo', id: 'r' }])] });
+    const same = await resolveLinkedIssues('fix AB#1', '/srv/wicked', 'wicked', gh().exec, [], await reader(), { origin: async () => ADO_ORIGIN });
+    expect(same.issues[0]).toMatchObject({ ref: 'AB#1', resolved: true, system: 'ado' });
   }, 30_000);
 
   it("the live proof's revision launch: \"Revise PR #1 … (refs AB#1)\" reads AB#1 and never reads PR #1 as an issue", async () => {

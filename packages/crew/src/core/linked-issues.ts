@@ -238,10 +238,12 @@ export async function resolveLinkedIssues(
   const jira = pm !== undefined ? jiraRefs(intent, pm.jiraKeys) : [];
   const named = [...fixes, ...refs, ...jira.map((r) => r.ref)];
   if (named.length === 0) return { issues: [], block: null };
-  // (crew#1838) On an Azure DevOps repository a bare `#N` is never handed to gh (gh cannot read Azure DevOps): the origin
-  // is read only when the intent names one. (crew#2011 A2) An `AB#<id>` reads through the registered Azure DevOps PM
-  // source on any repository (Azure Boards beside GitHub code too), or is reported as not read: never by the origin.
-  const needsOrigin = repoRoot !== undefined && named.some((r) => workItemRef(r) === null && !r.includes('/'));
+  // (crew#1838) On an Azure DevOps repository a bare `#N` is never handed to gh (gh cannot read Azure DevOps). (crew#2011
+  // A2) An `AB#<id>` reads through the registered Azure DevOps PM source on any repository (Azure Boards beside GitHub
+  // code too), or is reported as not read: never by the origin. On an Azure DevOps repository it is a work item of the
+  // repository's own organization, the one its pull request links (deliver.ts adoWorkItemIds), so only a project of
+  // that organization reads it (R-B on #2063). The origin is read only when the intent names either.
+  const needsOrigin = repoRoot !== undefined && named.some((r) => workItemRef(r) !== null || !r.includes('/'));
   const adoRepo = needsOrigin ? adoRepoOf(await (ado.origin ?? readDeliverOriginUrl)(repoRoot!).catch(() => null)) : null;
   const leftOut = new Set(exclude.map((r) => (jira.some((j) => j.ref === r.trim()) ? r.trim() : normalizeIssueRef(r, repoRef))).filter((r): r is string => r !== null));
   const excluded: LinkedIssue[] = named
@@ -254,7 +256,8 @@ export async function resolveLinkedIssues(
   const viaPm = (ref: string): boolean =>
     pm !== undefined && (workItemRef(ref) !== null ? pm.systems.has('ado') : !(adoRepo !== null && !ref.includes('/') && !jira.some((j) => j.ref === ref)) && (jira.some((j) => j.ref === ref) || (pm.systems.has('github') && !ref.includes(':'))));
   const reading = all.slice(0, MAX_LINKED_ISSUES);
-  const pmRefs = reading.filter(viaPm).map((ref) => jira.find((j) => j.ref === ref) ?? adoRef(ref) ?? githubRef(ref) ?? ref);
+  const withOrg = (r: PmRef | null): PmRef | null => (r !== null && r.system === 'ado' && adoRepo !== null ? { ...r, tenant: adoRepo.org } : r);
+  const pmRefs = reading.filter(viaPm).map((ref) => jira.find((j) => j.ref === ref) ?? withOrg(adoRef(ref)) ?? githubRef(ref) ?? ref);
   const pmRead = pm === undefined || pmRefs.length === 0 ? [] : await pm.read(pmRefs.filter((r): r is PmRef => typeof r !== 'string'));
   const pmByRef = new Map(pmRead.map((r) => [r.issue.ref, r]));
   const read: Array<{ issue: LinkedIssue; text: string; address?: RunAddress }> = await Promise.all(

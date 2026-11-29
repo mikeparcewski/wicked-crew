@@ -26,7 +26,8 @@ import { linkedSetOf, type PmEntry, type TrackerScope, type TrackerSetEntry, tra
 export type PmRef =
   | { system: 'github'; ref: string; repo: string | null; number: number; source: null }
   | { system: 'jira'; ref: string; key: string; number: number; source: string | null; tenant?: string | null }
-  | { system: 'ado'; ref: string; number: number; source: null };
+  /** `tenant`: the organization of the run's Azure DevOps repository, whose work item an `AB#` there names. */
+  | { system: 'ado'; ref: string; number: number; source: null; tenant?: string | null };
 
 /** What a PM read of one reference gives the linked-issues block. */
 export interface PmIssueRead {
@@ -117,7 +118,8 @@ export function candidatesFor(r: PmRef, set: readonly TrackerSetEntry[], repoRef
   // A key reference: every key-family tracker with that key, so two families sharing one is `ambiguous`, never a guess.
   if (r.system === 'jira') return set.filter((t) => keyFamily(t.system) && t.key === r.key && (r.source === null || t.source === r.source) && (r.tenant == null || t.tenant === r.tenant));
   // `AB#N`: an id of one organization, so the run's Azure DevOps trackers (two are `ambiguous`: crew reads one project).
-  if (r.system === 'ado') return set.filter((t) => t.system === 'ado');
+  // On an Azure DevOps repository it is that organization's (the pull request links it there): only its trackers.
+  if (r.system === 'ado') return set.filter((t) => t.system === 'ado' && (r.tenant == null || t.tenant.toLowerCase() === r.tenant.toLowerCase()));
   if (r.repo !== null) return set.filter((t) => t.system === 'github' && t.tenant === GITHUB_TENANT && t.key.toLowerCase() === r.repo);
   // `#N`: the GitHub tracker(s) linked to the run's own repo.
   if (repoRef === null) return [];
@@ -164,7 +166,7 @@ export async function readPmIssues(
     if (cands.length === 0) {
       const linked = candidatesFor(r, linkedOnly, scope.repoId);
       if (linked.length > 0) out.push(fail(r.ref, 'hidden', `${linked[0]!.source}'s Agents switches keep this project out, so it is not read`));
-      else out.push(fail(r.ref, 'not_linked', r.system === 'github' && r.repo === null ? "no GitHub tracker is linked to this run's repository" : r.system === 'ado' ? "no Azure DevOps project is linked to this run's project or repositories: link one on the Projects or Repositories page" : 'no tracker of this project or its repositories has it: link it on the Projects or Repositories page'));
+      else out.push(fail(r.ref, 'not_linked', r.system === 'github' && r.repo === null ? "no GitHub tracker is linked to this run's repository" : r.system === 'ado' ? (r.tenant == null ? "no Azure DevOps project is linked to this run's project or repositories: link one on the Projects or Repositories page" : `this repository is in the Azure DevOps organization ${r.tenant}, and no project of ${r.tenant} is linked to this run's project or repositories: link one on the Projects or Repositories page`) : 'no tracker of this project or its repositories has it: link it on the Projects or Repositories page'));
       continue;
     }
     if (cands.length > 1) {
