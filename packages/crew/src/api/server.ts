@@ -105,7 +105,6 @@ import { ProjectSettingsStore } from '../projects/settings.js';
 import { crewStateHome, isDefaultStateHome } from '../projects/state-home.js';
 import { RunSourcePicks } from './run-sources.js';
 import { coreUnitId } from './evidence.js';
-import { homedir } from 'node:os';
 import { discoverMcpServers } from '../mcp/discovery.js';
 import { probeMcpServer } from '../mcp/probe.js';
 import { budgetFromEnv, MCP_CALL_COMPLETED, McpBroker } from '../mcp/broker.js';
@@ -183,8 +182,8 @@ import { jobTitle as workingDocTitle } from './job-title.js';
 import { DEFAULT_PROJECT_ID as WORKING_DOC_DEFAULT_PROJECT } from '../projects/default-project.js';
 import { busRows, openPlanGateRisk } from '../team/routes.js';
 import { isSteeringAuthorRun } from './steering-landing.js';
-import { applyWorkerConfigRoot } from './seat-signin.js';
-import { applyCouncilSettings } from '../core/council-settings.js';
+import { applyWorkerConfigRoot, engineWorkerHome } from './seat-signin.js';
+import { applyEnvSettings } from '../core/env-settings.js';
 import { builtinPresetSkillRefs, coreSkillRefs, registeredSkillRefs } from '../skills/core-closure.js';
 import type { PluginSource } from '../skills/plugin-source.js';
 import { assertSkillsRootFenced } from '../skills/root-fence.js';
@@ -716,8 +715,9 @@ export async function createServer(
   // back to the engine default ~/.wicked-worker when the process booted without one.
   const bootSettings = await adapter.getSettings();
   applyWorkerConfigRoot(bootSettings.worker_config_root);
-  // Council size + spawn stagger (wicked-core#888): the same boot + on-change env seam.
-  applyCouncilSettings(bootSettings);
+  // The Advanced settings (crew#2013) — council size and stagger included: the same boot + on-change
+  // env seam. A variable the host environment set is left alone (core/env-settings.ts).
+  applyEnvSettings(bootSettings);
 
   // The skills seam (skills keystone): boot-time only — there is NO skills setting to re-apply on
   // PUT /settings (codex round 5: `skills_root` and its env override are retired). The store hangs
@@ -1077,8 +1077,14 @@ export async function createServer(
     // deliveredCommitFor}) so tests exercise the production code, not a copy (cs11-b review
     // P1/P2): it records NO commit when a later phase ran after the deliver unit (the pushed tip
     // may have moved) and when the SHA cannot be read — the join then keeps the run (fail-closed).
+    // (crew#2008) "nothing ran after Deliver" needs the unit status AND the engine's run log to agree.
     deliveredCommit: (view) =>
-      deliveredCommitFor(view, async (repoRef) => (await adapter.listRepos()).find((r) => r.id === repoRef)?.root_path),
+      deliveredCommitFor(
+        view,
+        async (repoRef) => (await adapter.listRepos()).find((r) => r.id === repoRef)?.root_path,
+        undefined,
+        typeof adapter.runEvents === 'function' ? (runId) => adapter.runEvents(runId) : undefined,
+      ),
     log: (m) => app.log.warn(m),
   });
   const resolveRunDelivery = (runId: string): Promise<void> => deliveryResolver.resolve(runId);
@@ -1576,7 +1582,8 @@ export async function createServer(
       }
     },
     learningsDir: defaultLearningsDir(),
-    mode: runLearningsMode(),
+    // Read per use, so a saved runLearnings setting applies without a restart (crew#2013).
+    mode: () => runLearningsMode(),
     log: (m) => app.log.info(m),
     newRunId: () => randomUUID(),
   });
@@ -2749,7 +2756,7 @@ export async function createServer(
     toolboxProbe: (config, secret) => (toolboxProber === null ? Promise.resolve({ ok: false as const, error: 'the data gate is not ready' }) : toolboxProber.toolboxProbe(config, secret)),
     probe: probeMcpServer,
     // Read the worker home at request time: `PUT /settings` can move it (applyWorkerConfigRoot).
-    discover: (managed) => discoverMcpServers({ home: homedir(), workerHome: process.env['WICKED_WORKER_HOME'] ?? null }, managed),
+    discover: (managed) => discoverMcpServers({ workerHome: engineWorkerHome(process.env['WICKED_WORKER_HOME']) }, managed),
   });
   // S3: every brokered call is judged by the in-process engine (the token registry is the
   // engine's, process-global), recorded to `<state home>/mcp/calls.ndjson`, and published on /ws
@@ -2983,6 +2990,7 @@ export async function createServer(
       // DES-SYSTEM-VIEW: the watchdog's evidence of life (relay frames, busy children) for `GET /system`.
       runEvidence: (runId) => stallWatchdog.evidence(runId),
       runClockStart: (runId) => stallWatchdog.clockStart(runId),
+    runReconnecting: (runId) => stallWatchdog.reconnecting(runId),
       personaVoice: (projectId) => {
         const p = personas.effective(projectId);
         return p === null ? null : voiceBlock(p.persona);
@@ -3070,9 +3078,9 @@ export async function createServer(
       },
       reviewLaunchRefused: (runId: string, reason: string) => reviewService.launchRefused(runId, reason),
       runLearnings,
-      ...(runLearningsMode() !== 'off'
-        ? { recallLearnings: (problem: string, repo: string | null, project: string | null) => recallLearnings(callEstateTool, problem, repo, project) }
-        : {}),
+      // The mode is read per launch (crew#2013): off leaves the brief as written, as no recall at all did.
+      recallLearnings: (problem: string, repo: string | null, project: string | null) =>
+        runLearningsMode() === 'off' ? Promise.resolve({ problem, recalled: 0 }) : recallLearnings(callEstateTool, problem, repo, project),
       // Routes that say something to the thread (a refused chat seat, F-2R2-007) emit through the
       // SAME /ws fan-out the engine's frames take.
       broadcast: (frame) => broadcast(frame),

@@ -87,8 +87,8 @@ import { GateReadTimer, untimed, type TimePart } from './gate-timing.js';
 import { SharedGateReads } from './gate-actions-shared.js';
 import { detectRefusal, gateSeqOf, isOpenGate, offeredChoices, replayOpenGate, type GateCache, type GateRead, type GateResolution } from './gate-cache.js';
 import type { ElicitationCache } from './elicitation-cache.js';
-import { acceptanceRequirementOf, buildAcceptanceView } from '../qe/acceptance.js';
-import type { EngineBoundVerdict } from '../qe/ledger.js';
+import { acceptanceRequirementOf, buildAcceptanceView, readAcceptanceLedger } from '../qe/acceptance.js';
+import { runQeLedgerRoot, type EngineBoundVerdict } from '../qe/ledger.js';
 import { runIdentityOf, wireIdentity } from '../core/run-identity.js';
 import { buildWorkflowCatalog, type CatalogRun } from '../workflow-catalog/build.js';
 import { buildEvidenceBundle, coreUnitId, evidenceFilename } from './evidence.js';
@@ -123,7 +123,8 @@ import { REPLACES_KEY, refuseStaleReplacement, replacesOf } from '../learnings/r
 import { matchRulesForJob, stripRulesBrief, withRulesBrief } from '../decisions/rules-brief.js';
 import { SeatHealthTracker } from './seat-health.js';
 import { applyWorkerConfigRoot, signedInHeuristic } from './seat-signin.js';
-import { applyCouncilSettings, isCouncilSize, isCouncilStaggerMs } from '../core/council-settings.js';
+import { isCouncilSize, isCouncilStaggerMs } from '../core/council-settings.js';
+import { ADVANCED_ENV_KEYS, applyEnvSettings, envSettingProblem, isAdvancedEnvKey, isEnvSettingKey, pinnedEnvSettings } from '../core/env-settings.js';
 import { defaultLaunchRoster, markOptIn } from '../core/opt-in-seats.js';
 import { chatSeatAdmission, homeless, type StandingSeat } from './seat-standing.js';
 import {
@@ -138,7 +139,7 @@ import { ROSTER_REFRESH_WAIT_MS, rosterWithStandingFactory, type RosterWithStand
 import {
   SeatContainerStatus, isContainerLoginCli, isContainerSeatFloor, isHostSeatFloor, registerSeatContainerLoginRoutes, seatLoginDepsFor, type ExecLike, type SeatLoginDeps,
 } from './seat-container-login.js';
-import { ChatTurnIndex } from './chat-turns.js';
+import { ChatTurnIndex, chatTurnBudgetSecs } from './chat-turns.js';
 import type { ChatRepoRoot, ChatTranscriptStore } from './chat-transcripts.js';
 import {
   CHAT_ID,
@@ -156,16 +157,17 @@ import {
   type ChatScopeRequest,
 } from './chat-scope.js';
 import { buildRequirementsMaps, publishRequirementsMaps, REQUIREMENTS_MAP_DIR } from './chat-requirements.js';
-import { ASK_TURN_BUDGET_SECS, AskPathIndex, isAskTurn } from './ask-paths.js';
+import { AskPathIndex, isAskTurn } from './ask-paths.js';
 import { chatTurnStep, resolveChatWorkflow, servedChatWorkflows, writeCapableStep, type ChatWorkflow } from './chat-workflow.js';
 import { reassignRefusedSeats } from '../core/reassign-refusal.js';
-import { allowedRootsFor, isInsideRoot, mayBeInsideRoot, openWithSystemDefault } from './open-path.js';
+import { allowedRootsFor, isInsideRoot, mayBeInsideRoot, openWithSystemDefault, relativeUnder } from './open-path.js';
 import {
   InvalidDiffBaseError,
   MERGE_BASE_LITERAL,
   NotARegularFileError,
   UnresolvableDiffBaseError,
   branchDiff,
+  branchFileCapped,
   isGitStopped,
   isPlainRef,
   readFileCapped,
@@ -1583,6 +1585,8 @@ interface RuntimeServices {
   runEvidence?: (runId: string) => { at: number; source: 'relay' | 'process' } | undefined;
   /** The watchdog's quiet-clock start for a run it observes (crew#1501); absent before its first sweep. */
   runClockStart?: (runId: string) => number | undefined;
+  /** crew#2007: the watchdog's reading that a run's seat prints only reconnect lines; absent ⇒ never said. */
+  runReconnecting?: (runId: string) => { since: number; line: string } | undefined;
   /** DES-SYSTEM-VIEW: the system snapshot's command runner (the gateway inspect, estate stats, the
    *  vault version). Injectable for tests; production uses `execCapped`. */
   systemExec?: (file: string, args: string[], opts: { timeout: number }) => Promise<{ stdout: string; stderr: string }>;
@@ -3273,6 +3277,68 @@ export function registerRoutes(
     return true;
   };
 
+  /** A git read for the viewer routes (the worktree diff, the run branch's diff and file) that failed: one mapping. */
+  const gitReadError = (reply: FastifyReply, err: unknown, what: 'diff' | 'file' = 'diff') => {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return reply.code(500).send({ error: 'git executable not found on server' });
+    }
+    // execCapped throws (no partial output attached) past its 64 MiB daemon-wide buffer —
+    // beyond graceful truncation, so the answer is an explicit, actionable refusal
+    // rather than a generic 500 (Copilot, #305).
+    if (err instanceof ExecOutputTooLarge) {
+      return reply.code(507).send({
+        error: what === 'diff'
+          ? "diff output exceeds the server's execution buffer — narrow the request with ?path="
+          : "the file's git read exceeds the server's execution buffer",
+      });
+    }
+    // crew#790: git stopped before it answered (the daemon's 10 s timeout on a busy host) is not a
+    // server fault to report as a bare 500 — say it is busy and when to ask again.
+    if (isGitStopped(err)) {
+      return reply
+        .code(503)
+        .header('retry-after', '5')
+        .send({ error: 'git did not answer in time — the host is busy; try again shortly', code: 'diff_busy' });
+    }
+    return reply.code(500).send({ error: message(err) });
+  };
+
+  /** A run's worktree is there to read: the directory exists and, for a run bound to a registered repository, its
+   *  `.git` link too (crew#1057: the delivered-worktree sweep deletes the link before the directory). */
+  const worktreeIntact = (session: SessionView['session']): boolean => {
+    const workdir = session.workdir;
+    if (typeof workdir !== 'string' || workdir.length === 0 || !existsSync(workdir)) return false;
+    return session.repo_ref === null || existsSync(join(workdir, '.git'));
+  };
+
+  /**
+   * (wave 6, F-7R2-013; crew#2006) Where a run's work lives once its worktree is gone: the registered repository root,
+   * the run branch (the engine-recorded `run_branch`, else `wicked/<id>`), its recorded `base_commit`, and a contained
+   * path made relative to the branch's tree: under the (gone) worktree first (engine worktrees live UNDER the repo
+   * root, `wicked-worktrees/<id>`, and a path inside one is worktree-relative on the branch, codex r1), else under the
+   * repo root. `{ outside }` when the path is in neither; `null` when the run has no registered repository.
+   */
+  const runBranchOf = async (
+    session: SessionView['session'],
+    id: string,
+    target: string | undefined,
+  ): Promise<{ root: string; branch: string; base: string | null; rel: string | undefined } | { outside: string } | null> => {
+    const root = session.repo_ref !== null ? await repoRootOf(session.repo_ref) : undefined;
+    if (root === undefined) return null;
+    const recorded = session as typeof session & { run_branch?: string; base_commit?: string };
+    const branch = typeof recorded.run_branch === 'string' && recorded.run_branch !== '' ? recorded.run_branch : `wicked/${id}`;
+    const base = typeof recorded.base_commit === 'string' && recorded.base_commit !== '' ? recorded.base_commit : null;
+    if (target === undefined) return { root, branch, base, rel: undefined };
+    // The path below the root as spelled: an alias spelling of the root maps to the same path (codex r1 on crew#2006),
+    // and a symlink in the checkout names itself, never its target (R-B on crew#2006).
+    const workdir = session.workdir;
+    const inWorktree = typeof workdir === 'string' && workdir.length > 0 ? relativeUnder(workdir, target) : null;
+    if (inWorktree !== null) return { root, branch, base, rel: inWorktree };
+    const inRepo = relativeUnder(root, target);
+    if (inRepo !== null) return { root, branch, base, rel: inRepo };
+    return { outside: root };
+  };
+
   // Fastify parses a repeated param as string[] (Copilot, #250/#266). These are FILE-READ
   // routes: `?path=a&path=b` is rejected outright (400) rather than silently reading as
   // either (Copilot, #305).
@@ -3284,7 +3350,8 @@ export function registerRoutes(
 
   // File content from the run's contained roots: 512 KB cap (`truncated: true` past it, first
   // 512 KB served), NUL-in-first-8KB binary sniff (`binary: true`, `content: ""`). Read-only by
-  // construction (`fs` read); no directory listing — the studio already has the file list.
+  // construction (`fs` read, or read-only git on the run branch once the worktree is reaped,
+  // crew#2006); no directory listing — the studio already has the file list.
   app.get(`${V}/runs/:id/files`, async (req, reply) => {
     const { id } = req.params as { id: string };
     const rawPath = singlePathQ((req.query as { path?: string | string[] }).path);
@@ -3298,11 +3365,39 @@ export function registerRoutes(
     if (resolved === null) return reply;
     if (await appFilesRefused(req, reply, resolved.session, resolved.target)) return reply;
     const target = resolved.target as string;
+    // (crew#2006) A finished run's worktree is reaped (or being swept): its work is the run branch, which its diff reads
+    // too. Chosen BEFORE any disk read, as the diff chooses it, so neither the registered checkout nor a half-swept
+    // worktree answers for the run (codex r1). A run with no branch keeps today's disk read.
+    const NO_BRANCH = Symbol('no run branch');
+    const fromBranch = async () => {
+      const at = await runBranchOf(resolved.session, id, target);
+      if (at === null || 'outside' in at || at.rel === undefined) return NO_BRANCH;
+      try {
+        const read = await branchFileCapped(at.root, at.branch, at.rel);
+        if (read === null) return NO_BRANCH;
+        if (read === 'no-entry') return reply.code(404).send({ error: `no such file: ${target}` });
+        return { path: target, ...read };
+      } catch (branchErr) {
+        if (branchErr instanceof NotARegularFileError) {
+          return reply.code(400).send({ error: `\`path\` is not a regular file in the run branch: ${target}` });
+        }
+        return gitReadError(reply, branchErr, 'file');
+      }
+    };
+    if (!worktreeIntact(resolved.session)) {
+      const answer = await fromBranch();
+      if (answer !== NO_BRANCH) return answer;
+    }
     try {
       const read = await readFileCapped(target);
       return { path: target, ...read };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        // The worktree went while this request read it.
+        if (!worktreeIntact(resolved.session)) {
+          const answer = await fromBranch();
+          if (answer !== NO_BRANCH) return answer;
+        }
         return reply.code(404).send({ error: `no such file: ${target}` });
       }
       if (err instanceof NotARegularFileError) {
@@ -3342,28 +3437,8 @@ export function registerRoutes(
       if (err instanceof InvalidDiffBaseError || err instanceof UnresolvableDiffBaseError) {
         return reply.code(400).send({ error: `${err.name}: ${message(err)}` });
       }
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        return reply.code(500).send({ error: 'git executable not found on server' });
-      }
-      // execCapped throws (no partial output attached) past its 64 MiB daemon-wide buffer —
-      // beyond graceful truncation, so the answer is an explicit, actionable refusal
-      // rather than a generic 500 (Copilot, #305).
-      if (err instanceof ExecOutputTooLarge) {
-        return reply.code(507).send({
-          error: "diff output exceeds the server's execution buffer — narrow the request with ?path=",
-        });
-      }
-      // crew#790: git stopped before it answered (the daemon's 10 s timeout on a busy host) is not a
-      // server fault to report as a bare 500 — say it is busy and when to ask again.
-      if (isGitStopped(err)) {
-        return reply
-          .code(503)
-          .header('retry-after', '5')
-          .send({ error: 'git did not answer in time — the host is busy; try again shortly', code: 'diff_busy' });
-      }
-      return reply.code(500).send({ error: message(err) });
+      return gitReadError(reply, err);
     };
-    const worktreeLive = typeof workdir === 'string' && workdir.length > 0 && existsSync(workdir);
     /** The run branch's diff, when the worktree is gone (or went while this request ran). */
     const fromBranchOr409 = async () => {
       // Wave 6 (F-7R2-013): the engine reaps a completed run's worktree, and the run page went dark
@@ -3373,17 +3448,9 @@ export function registerRoutes(
       // (else `wicked/<id>`) against the recorded base (else its merge-base with the default
       // branch), `?base=<ref>` overriding the base with a plain in-repo ref. Only when there is
       // neither a worktree nor a branch does the 409 stand — and then it says so.
-      const repoRef = resolved.session.repo_ref;
-      const root = repoRef !== null ? await repoRootOf(repoRef) : undefined;
-      if (root !== undefined) {
-        const session = resolved.session as typeof resolved.session & {
-          run_branch?: string;
-          base_commit?: string;
-        };
-        const branch =
-          typeof session.run_branch === 'string' && session.run_branch !== '' ? session.run_branch : `wicked/${id}`;
-        let base: string | null =
-          typeof session.base_commit === 'string' && session.base_commit !== '' ? session.base_commit : null;
+      const at = await runBranchOf(resolved.session, id, resolved.target);
+      if (at !== null) {
+        let base: string | null = 'base' in at ? at.base : null;
         if (rawBase !== undefined && rawBase !== '' && rawBase !== MERGE_BASE_LITERAL) {
           if (!isPlainRef(rawBase)) {
             return reply.code(400).send({
@@ -3393,22 +3460,13 @@ export function registerRoutes(
           base = rawBase;
         }
         // Narrowing: a path under the (gone) worktree or under the repo root, made repo-relative.
-        let rel: string | undefined;
-        if (resolved.target !== undefined) {
-          // The worktree first: engine worktrees live UNDER the repo root (`wicked-worktrees/<id>`),
-          // and a path inside one is worktree-relative on the branch (codex r1).
-          if (typeof workdir === 'string' && workdir.length > 0 && isInsideRoot(workdir, resolved.target)) {
-            rel = relative(workdir, resolved.target);
-          } else if (isInsideRoot(root, resolved.target)) {
-            rel = relative(root, resolved.target);
-          } else {
-            return reply.code(400).send({
-              error: `\`path\` must be inside the run's worktree or its repository to diff: ${root}`,
-            });
-          }
+        if ('outside' in at) {
+          return reply.code(400).send({
+            error: `\`path\` must be inside the run's worktree or its repository to diff: ${at.outside}`,
+          });
         }
         try {
-          const fromBranch = await branchDiff(root, branch, base, rel);
+          const fromBranch = await branchDiff(at.root, at.branch, base, at.rel);
           if (fromBranch !== null) return fromBranch;
         } catch (err) {
           return diffError(err);
@@ -3421,15 +3479,13 @@ export function registerRoutes(
         error: `run ${id}'s workdir no longer exists (${workdir}) and its run branch holds no commits — nothing to diff`,
       });
     };
-    if (!worktreeLive) return fromBranchOr409();
     // crew#1057: the delivered-worktree sweep (`git worktree remove`) deletes the worktree's files,
     // its `.git` link among them, BEFORE the directory itself. A bound run's worktree with no `.git`
     // link is being swept: git run in it finds the registered repo above it instead, and answers
     // about that checkout (an empty diff) or fails with no named error ("no merge base between
     // origin/main and HEAD"). Such a worktree is gone, checked before the read and again after it.
-    const bound = resolved.session.repo_ref !== null;
-    const worktreeIntact = () => existsSync(workdir) && (!bound || existsSync(join(workdir, '.git')));
-    if (!worktreeIntact()) return fromBranchOr409();
+    const intact = () => worktreeIntact(resolved.session);
+    if (typeof workdir !== 'string' || !intact()) return fromBranchOr409();
     // Narrowing is WORKTREE-scoped: a contained-but-outside-the-worktree path (extra write
     // root / repo root) is a valid FILE read but has no meaning as a diff pathspec — rejected
     // explicitly here rather than handing git a `../`-prefixed pathspec and surfacing its
@@ -3452,14 +3508,14 @@ export function registerRoutes(
       if (defaultBase !== undefined) {
         try {
           const read = await worktreeDiff(workdir, rel, defaultBase);
-          if (!worktreeIntact()) return fromBranchOr409();
+          if (!intact()) return fromBranchOr409();
           return { ...read, source: 'worktree' as const, base: defaultBase };
         } catch (err) {
           if (!(err instanceof UnresolvableDiffBaseError)) throw err;
         }
       }
       const read = await worktreeDiff(workdir, rel, rawBase);
-      if (!worktreeIntact()) return fromBranchOr409();
+      if (!intact()) return fromBranchOr409();
       return { ...read, source: 'worktree' as const };
     } catch (err) {
       // The worktree was removed WHILE this request ran (the delivered-worktree sweep, an engine
@@ -3470,7 +3526,7 @@ export function registerRoutes(
       // caller's 400 (codex r1). The `merge-base` literal names no ref: when the worktree is being
       // swept, its failure is the sweep's, not the caller's (crew#1057).
       const callersRef = err instanceof UnresolvableDiffBaseError && err.base !== MERGE_BASE_LITERAL;
-      if (!callersRef && !worktreeIntact()) return fromBranchOr409();
+      if (!callersRef && !intact()) return fromBranchOr409();
       return diffError(err);
     }
   });
@@ -5300,21 +5356,39 @@ export function registerRoutes(
       // Idempotency first: a recorded delivery answers the SAME URL — `gh pr create` is never
       // re-run on a delivered run, so a double-click (or a retry after a slow response) cannot
       // double-open. The index only ever holds real runs, so this needs no store round-trip.
-      const existing = deliveryIndex.urlFor(id);
-      if (existing !== undefined) {
-        const recorded = deliveryIndex.assuranceFor(id);
-        // crew#720: the run's final-codebase zip rides the replay too.
-        const zip = runtime.codebaseArchives?.get(id);
-        return { prUrl: existing, ...(recorded !== undefined ? { assurance: recorded } : {}), ...(zip !== undefined ? { codebase: zip } : {}) };
-      }
       // N1: a run whose branch is already on a non-GitHub origin has nothing left to lift, and no
       // pull request can be opened from here — say so instead of pushing the branch again.
-      const pushedAlready = deliveryIndex.pushedFor(id);
-      if (pushedAlready !== undefined) {
-        return reply.code(409).send({ error: pushedOnlyRefusal(id, pushedAlready) });
-      }
+      const replayRecorded = () => {
+        const existing = deliveryIndex.urlFor(id);
+        if (existing !== undefined) {
+          const recorded = deliveryIndex.assuranceFor(id);
+          // crew#720: the run's final-codebase zip rides the replay too.
+          const zip = runtime.codebaseArchives?.get(id);
+          return { prUrl: existing, ...(recorded !== undefined ? { assurance: recorded } : {}), ...(zip !== undefined ? { codebase: zip } : {}) };
+        }
+        const pushedAlready = deliveryIndex.pushedFor(id);
+        if (pushedAlready !== undefined) return reply.code(409).send({ error: pushedOnlyRefusal(id, pushedAlready) });
+        return undefined;
+      };
+      const early = replayRecorded();
+      if (early !== undefined) return early;
       const run = await adapter.runView(id);
       if (!run) return reply.code(404).send({ error: 'Run not found' });
+      // (crew#2016) The script below runs outside the engine (no `unitDispatched`) and can rebase the run branch. While
+      // the terminal frame's delivery read for this run is in flight the index is still empty, so the check above would
+      // let the script move the branch under that read. So, on THIS view (the one every check below decides on, so a
+      // run that turned terminal after an earlier read cannot slip past), wait for that read: the SAME shared promise,
+      // bounded. A delivery it records is replayed and nothing is spawned; a read that does not land is a 409.
+      if (deliveryResolver?.pending(run) === true) {
+        const landed = await deliveryResolver.settle([run], runtime.deliverySettleMs);
+        if (!landed || deliveryResolver.pending(run)) {
+          return reply.code(409).send({
+            error: `run ${id}'s delivery is still being recorded — retry in a moment`,
+          });
+        }
+        const recorded = replayRecorded();
+        if (recorded !== undefined) return recorded;
+      }
       // Freeze deliveries (idea 15): nothing pushes while the switch is on.
       if (deliveryFreeze.state().frozen) return reply.code(409).send(frozenRefusal(deliveryFreeze.state()));
       // crew#418/#432: a run stranded by a recoverable deliver lift failure reads `failed` from the
@@ -6461,6 +6535,9 @@ export function registerRoutes(
         ...(path.runId !== undefined ? { runId: path.runId } : {}),
       });
     }
+    // One budget for this message, read now (the saved chatTurnSecs, crew#2013): the answer step the engine runs,
+    // the turn index's lost-turn window and the decision recorder's stale window all use it.
+    const turnBudgetSecs = chatTurnBudgetSecs();
     // crew#826: the turn lives as long as its answer step may (`budget_secs`), not 3× the pool knob.
     let turn: ReturnType<ChatTurnIndex['begin']> = null;
     let turnId: string = randomUUID();
@@ -6498,6 +6575,7 @@ export function registerRoutes(
           // The turn index's voice; a turn already ended by an early reply names none, so the
           // path's PA stands in; the reserved audience last.
           settled !== undefined && settled.length > 0 ? settled : pa !== null ? [pa] : audience,
+          turnBudgetSecs,
         );
       } catch (err) {
         app.log.warn(`chat ${id}: turn ${turnId} was accepted by the engine but not fully recorded: ${message(err)}`);
@@ -6682,7 +6760,7 @@ export function registerRoutes(
       voice = path.pa !== null ? [path.pa] : [];
       // A random pick reserves every eligible seat until the relay names the PA.
       audience = voice.length > 0 ? voice : path.eligible;
-      turn = chatTurns.begin(id, audience, text, ASK_TURN_BUDGET_SECS);
+      turn = chatTurns.begin(id, audience, text, turnBudgetSecs);
       turnId = turn?.turnId ?? turnId;
       chatProposals.noteTurnAccepts(id, turnId, turnAccepts);
       // A repo-bound path can deliver; project and multi-repo scopes remain read-only asks. A workflow
@@ -6709,7 +6787,7 @@ export function registerRoutes(
           clisJson: JSON.stringify(roster),
           // A workflow chat is one seat and asks for no reviewer (crew#1157).
           plan: {
-            steps: [chatTurnStep(stepId, instructions, path.workflow)],
+            steps: [chatTurnStep(stepId, instructions, path.workflow, turnBudgetSecs)],
             ...(path.workflow === undefined ? { monitors: { asked: 1 } } : {}),
           },
           ...(path.primary !== undefined ? { primary: path.primary } : {}),
@@ -6798,7 +6876,7 @@ export function registerRoutes(
         }
         const decided = await gateForDecision(view, undefined);
         if ('refusal' in decided) return decided.refusal;
-        await adapter.proposePlan(pathRunId, { steps: [chatTurnStep(stepId, instructions, path.workflow)] }, turnId);
+        await adapter.proposePlan(pathRunId, { steps: [chatTurnStep(stepId, instructions, path.workflow, turnBudgetSecs)] }, turnId);
         await adapter.confirmGate(pathRunId, true);
         return null;
       });
@@ -7507,11 +7585,53 @@ export function registerRoutes(
   });
 
   /**
-   * One run's acceptance answer — the body `GET /runs/:id/acceptance` serves, and what a delivery
-   * reads (wicked-core#850 EX-03). `forceDeclared`: the run's assurance CONTRACT requires QE
-   * acceptance, so a verdict is owed even when no phase raises `verified_evidence` — missing denies.
+   * One run's acceptance answer — the body `GET /runs/:id/acceptance` serves (wicked-core#850 EX-03).
+   * `forceDeclared`: the run's assurance CONTRACT requires QE acceptance, so a verdict is owed even when no
+   * phase raises `verified_evidence` — missing denies. A delivery's check reads its ledger half only
+   * ({@link qeAcceptanceCheckFor}).
    */
   async function acceptanceViewOf(run: SessionView, opts: { qeRunId?: string; forceDeclared?: boolean; treeScoped?: boolean }) {
+    return buildAcceptanceView({
+      ...(await acceptanceInputsOf(run, { ...opts, repoRow: 'always' })),
+      // AW-14 (arch-R13a + R16): the conformance section reads the same wires the standalone
+      // `/governance/claims` and `/runs/:id/events` routes serve, but run-scoped and resolved
+      // deny-dominates BESIDE the QE gate — so a wiki-rule violation and an unenforced governed
+      // unit both appear on the page humans actually look at.
+      claims: () => adapter.listConformanceClaims(),
+      // IG1-crew-2: what fenced each unit — the run's binding and the roster's seat records.
+      enforcementContext: {
+        bound: run.session.repo_ref !== null,
+        worktree: run.session.workdir,
+        extraWriteRoots: run.session.extra_write_roots ?? [],
+        seatOf: (() => {
+          let seats: GovernanceSeatInput[] | null = null;
+          return (cli: string) => {
+            if (seats === null) {
+              try {
+                seats = rosterWithStanding() as unknown as GovernanceSeatInput[];
+              } catch {
+                seats = [];
+              }
+            }
+            return seats.find((seat) => seat.key === cli);
+          };
+        })(),
+      },
+    });
+  }
+
+  /**
+   * (crew#1950) What both the acceptance view and a delivery's QE check read of one run: the requirement, the
+   * walkthroughs, the ledger's place and linkage, and the event-log loader. `repoRow`: `'always'` reads the
+   * repo row (the view shows it); `'ledger'` reads it only when the ledger root needs it — a run with an
+   * evidence root keeps its ledger there (crew#951, `runQeLedgerRoot`), so its check makes no `listRepos`
+   * (an engine-actor round trip) at all.
+   */
+  async function acceptanceInputsOf(
+    run: SessionView,
+    opts: { qeRunId?: string; forceDeclared?: boolean; treeScoped?: boolean; repoRow: 'always' | 'ledger' },
+    time: TimePart = untimed,
+  ) {
     const id = run.session.id;
     // What the run must prove, from what it CONTAINS (seam X2): a plan or preset run's steps whose
     // catalog entry re-verifies evidence, a registered workflow's def, nothing for free text — and
@@ -7532,14 +7652,15 @@ export function registerRoutes(
     // WT-W2: every walkthrough step the requirement names is resolved from its proof root and seal.
     const walkthroughs = await walkthroughAcceptance(adapter, run, requirement.phases);
 
-    let repo = null;
-    if (run.session.repo_ref !== null) {
-      const repos = await adapter.listRepos();
+    const evidenceRoot = (run.session as { evidence_root?: unknown }).evidence_root;
+    let repo: RepoEntry | null = null;
+    const ledgerNeedsRepo = runQeLedgerRoot({ evidence_root: evidenceRoot }, null) === null;
+    if (run.session.repo_ref !== null && (opts.repoRow === 'always' || ledgerNeedsRepo)) {
+      const repos = await time('qe-repo', () => adapter.listRepos());
       repo = repos.find((r) => r.id === run.session.repo_ref) ?? null;
     }
 
-    const evidenceRoot = (run.session as { evidence_root?: unknown }).evidence_root;
-    return buildAcceptanceView({
+    return {
       runId: id,
       repo,
       // crew#951: a run with an evidence root keeps its QE ledger there (where its QE unit records).
@@ -7564,46 +7685,26 @@ export function registerRoutes(
       })(),
       requirement,
       ...(opts.qeRunId !== undefined ? { qeRunId: opts.qeRunId } : {}),
-      // AW-14 (arch-R13a + R16): the conformance section reads the same wires the standalone
-      // `/governance/claims` and `/runs/:id/events` routes serve, but run-scoped and resolved
-      // deny-dominates BESIDE the QE gate — so a wiki-rule violation and an unenforced governed
-      // unit both appear on the page humans actually look at.
-      claims: () => adapter.listConformanceClaims(),
-      events: (rid) => adapter.runEvents(rid),
+      events: (rid: string) => time('qe-events', () => adapter.runEvents(rid)),
       ...(walkthroughs.gates.length > 0 || walkthroughs.ownedByYou ? { walkthroughs } : {}),
-      // IG1-crew-2: what fenced each unit — the run's binding and the roster's seat records.
-      enforcementContext: {
-        bound: run.session.repo_ref !== null,
-        worktree: run.session.workdir,
-        extraWriteRoots: run.session.extra_write_roots ?? [],
-        seatOf: (() => {
-          let seats: GovernanceSeatInput[] | null = null;
-          return (cli: string) => {
-            if (seats === null) {
-              try {
-                seats = rosterWithStanding() as unknown as GovernanceSeatInput[];
-              } catch {
-                seats = [];
-              }
-            }
-            return seats.find((seat) => seat.key === cli);
-          };
-        })(),
-      },
-    });
+    };
   }
 
   /** EX-03: the run's QE acceptance check when its contract requires `qe_acceptance`; `null` when it
    *  does not. A read that fails is a refusal naming why, never a pass. QE-IN-APP-WORKFLOWS: a
    *  decision the score WAIVED or the operator SKIPPED is satisfied without a ledger read and says
    *  which, in the decision's words; only `required` reads the ledger. */
-  async function qeAcceptanceCheckFor(run: SessionView, where: 'gate' | 'post_hoc' = 'gate'): Promise<QeAcceptanceCheck | null> {
+  async function qeAcceptanceCheckFor(run: SessionView, where: 'gate' | 'post_hoc' = 'gate', time: TimePart = untimed): Promise<QeAcceptanceCheck | null> {
     const decision = qeDecisionOf(run);
     if (decision === null) return null;
     if (qeDecisionBypasses(decision)) return qeAcceptanceNotRequired(decision);
     let check: QeAcceptanceCheck;
     try {
-      check = qeAcceptanceFromView(await acceptanceViewOf(run, { forceDeclared: true, treeScoped: where === 'gate' }));
+      // (crew#1950) The ledger half only: the check reads the gate and the verdict, never the conformance claims
+      // or (on a run with an evidence root) the repo row.
+      const inputs = await acceptanceInputsOf(run, { forceDeclared: true, treeScoped: where === 'gate', repoRow: 'ledger' }, time);
+      const { state, gate } = await time('qe-ledger', () => readAcceptanceLedger(inputs));
+      check = qeAcceptanceFromView({ gate, acceptance: state !== null ? { verdict: state.verdict } : null });
     } catch (err) {
       return unreadableQeAcceptance(err);
     }
@@ -7887,6 +7988,8 @@ export function registerRoutes(
     deliverUnit: WorkUnit,
     /** (j4-gates) The operator's QE skip this approve carries (`action: 'skip_qe'`, its reason). */
     skipQeReason?: string,
+    /** (crew#1950) The QE check of THIS run snapshot, when the caller already reads it (GET /runs/:id/gate's one per request). */
+    qeCheck: (run: SessionView) => Promise<QeAcceptanceCheck | null> = qeAcceptanceCheckFor,
   ): Promise<{ refusal: { code: number; body: unknown } } | { qeAcceptance: QeAcceptanceCheck | null }> {
     if (deliveryFreeze.state().frozen) return { refusal: { code: 409, body: frozenRefusal(deliveryFreeze.state()) } };
     // (j4-gates) An explicit operator skip at THIS gate, on a run whose QE acceptance is still
@@ -7896,7 +7999,7 @@ export function registerRoutes(
     if (skipQeReason !== undefined && decision !== null && !qeDecisionBypasses(decision)) {
       return { qeAcceptance: qeAcceptanceSkippedAtGate(skipQeReason) };
     }
-    const qeAcceptance = await qeAcceptanceCheckFor(run);
+    const qeAcceptance = await qeCheck(run);
     if (qeAcceptance !== null && !qeAcceptance.satisfied) {
       return { refusal: { code: 409, body: qeAcceptanceRefusal(run.session.id, qeAcceptance, receiptOf(deliverUnit), 'gate') } };
     }
@@ -8915,14 +9018,21 @@ export function registerRoutes(
    * steering-author run (its approve lands the proposal). Marks
    * `humanOnly` where crew answers a non-human actor 403 `human_operator_only`.
    */
-  async function crewGateActions(run: SessionView, gated: WorkUnit | undefined, gateKind: string, actions: GateAction[], time: TimePart = untimed): Promise<GateAction[]> {
+  async function crewGateActions(
+    run: SessionView,
+    gated: WorkUnit | undefined,
+    gateKind: string,
+    actions: GateAction[],
+    /** (crew#1950) The run's QE check, read once per GET and shared with the `skipQe` offer. */
+    qeCheck: (run: SessionView) => Promise<QeAcceptanceCheck | null> = qeAcceptanceCheckFor,
+  ): Promise<GateAction[]> {
     const declines = (a: GateAction): boolean => a.action === 'reject' || a.action === 'request_changes';
     // crew#1157 / crew#1259: an analysis or delivering chat run's held plan change is never approved (`gateForDecision`): only the declines stay.
     let approveRefused = chatPlanRefusal(run.session.id, { gateKind }) !== null;
     let skipRefused = approveRefused;
     if (!approveRefused && gated !== undefined && isDeliverUnit(gated)) {
-      approveRefused = 'refusal' in (await time('deliver-qe', () => deliverApprovalRefusal(run, gated)));
-      skipRefused = 'refusal' in (await time('deliver-qe', () => deliverApprovalRefusal(run, gated, 'skip')));
+      approveRefused = 'refusal' in (await deliverApprovalRefusal(run, gated, undefined, qeCheck));
+      skipRefused = 'refusal' in (await deliverApprovalRefusal(run, gated, 'skip', qeCheck));
     }
     const steering = isSteeringAuthorRun(run);
     return actions
@@ -9188,6 +9298,13 @@ export function registerRoutes(
     // Read once per request: the cached-but-not-servable path and the miss path share it (coord review C6).
     let viewRead: Promise<SessionView | undefined> | undefined;
     const runOf = (): Promise<SessionView | undefined> => (viewRead ??= timer.time('view', () => adapter.runView(id)));
+    // (crew#1950) A deliver gate's QE acceptance check, read ONCE per request on this request's run snapshot: the
+    // skipQe offer and the approve filter (crewGateActions, and its retry) share it. Never kept past the request.
+    let qeRead: { run: SessionView; check: Promise<QeAcceptanceCheck | null> } | undefined;
+    const qeCheckOf = (run: SessionView): Promise<QeAcceptanceCheck | null> => {
+      if (qeRead?.run !== run) qeRead = { run, check: timer.time('deliver-qe', () => qeAcceptanceCheckFor(run, 'gate', timer.time)) };
+      return qeRead.check;
+    };
     // (rejudge, api-types 0.134.0) A gate whose unit no judge could rule on says whether its judge
     // can be re-run now, and from which seats — the engine's own selection, read each time (a seat
     // signed in since the pause counts). Absent on every other gate and on an addon without the read.
@@ -9215,7 +9332,7 @@ export function registerRoutes(
       if (run === undefined) return {};
       const decision = qeDecisionOf(run);
       if (decision === null || qeDecisionBypasses(decision)) return {};
-      const check = await timer.time('deliver-qe', () => qeAcceptanceCheckFor(run));
+      const check = await qeCheckOf(run);
       if (check === null || check.satisfied) return {};
       return {
         skipQe: {
@@ -9252,7 +9369,7 @@ export function registerRoutes(
         if (run === undefined) return {};
         const gated = run.units?.find((u) => u.ord === ord);
         return {
-          actions: await timer.time('crew-actions', () => crewGateActions(run, gated, listed.gateKind, listed.actions, timer.time)),
+          actions: await timer.time('crew-actions', () => crewGateActions(run, gated, listed.gateKind, listed.actions, qeCheckOf)),
           ...(listed.planRev !== undefined ? { planRev: listed.planRev } : {}),
         };
       }
@@ -10874,7 +10991,8 @@ export function registerRoutes(
   // now says where its settings file actually is (`WICKED_CREW_SYSTEM_SETTINGS` honoured) as the
   // additive `path` (api-types 0.38.0 `SettingsResponse.path?`; adjudicated §4.6 — `path`, not
   // `settings_path`).
-  app.get(`${V}/settings`, async () => ({ settings: await adapter.getSettings(), path: settingsFilePath() }));
+  // crew#2013: `environment` names the Advanced settings the host environment pins (read-only in studio).
+  app.get(`${V}/settings`, async () => ({ settings: await adapter.getSettings(), path: settingsFilePath(), environment: pinnedEnvSettings() }));
   // studio#1324: whether this daemon's port starts at login (`serve --install-service`), for Settings' status row. The
   // port is the one this daemon listens on (the default when it is not listening, as under inject).
   app.get(`${V}/settings/start-on-login`, { config: { manifest: { responseType: 'StartOnLoginStatus', statusCodes: [200] } } }, async () => {
@@ -10906,6 +11024,34 @@ export function registerRoutes(
       return reply
         .code(400)
         .send({ error: 'councilSpawnStaggerMs must be an integer between 0 and 30000' });
+    }
+    // Advanced settings (crew#2013): each is exported as an env variable the engine or crew reads
+    // (core/env-settings.ts). A bad value is a 400 naming the key; `null` clears the key. They
+    // change what helpers can see and reach (the inherit toggle hands a helper this computer's own
+    // accounts), so only a PERSON may change them: a worker's bearer gets 403.
+    const advancedNamed = ADVANCED_ENV_KEYS.filter((k) => Object.hasOwn(patch, k));
+    for (const key of advancedNamed) {
+      const v = (patch as Record<string, unknown>)[key];
+      if (v === null) continue;
+      const problem = envSettingProblem(key, v);
+      if (problem !== null) return reply.code(400).send({ error: problem });
+    }
+    if (advancedNamed.length > 0 && !isHumanOperator(actorOf(req))) {
+      return reply.code(403).send({ error: `Only a person can change the advanced settings (${advancedNamed.join(', ')})` });
+    }
+    // A key the host environment pins is read-only: the environment wins, never silently overridden.
+    {
+      const pinned = pinnedEnvSettings();
+      const key = Object.keys(patch).find((k) => isEnvSettingKey(k) && pinned[k] !== undefined);
+      if (key !== undefined && isEnvSettingKey(key)) {
+        const env = pinned[key]!.env;
+        return reply.code(409).send({
+          error: `${key} is set by this computer's environment (${env.join(', ')}); change it there`,
+          code: 'env_pinned',
+          key,
+          env,
+        });
+      }
     }
     if (Object.hasOwn(patch, 'worker_config_root')) {
       const root = patch.worker_config_root;
@@ -11158,6 +11304,7 @@ export function registerRoutes(
       'baseSkillPolicy',
       'councilSize',
       'councilSpawnStaggerMs',
+      ...ADVANCED_ENV_KEYS,
       // J6 M1: `requirementsGraph` (the minimum and the page knobs) is no longer a setting: a patch naming it is
       // dropped like any unknown key. The answer is `{ settings }` only; the audit record lists it as ignored.
     ];
@@ -11170,7 +11317,8 @@ export function registerRoutes(
       // content-type parsers, which can produce non-plain objects. Own properties only, and the
       // same spelling the `ignored` filter below uses, so the two can never disagree about what
       // "present" means.
-      if (Object.hasOwn(patch, key)) (safe as Record<string, unknown>)[key] = patch[key];
+      // An Advanced setting's `null` clears it (crew#2013): kept as undefined, so the write drops the key.
+      if (Object.hasOwn(patch, key)) (safe as Record<string, unknown>)[key] = patch[key] === null && isAdvancedEnvKey(key) ? undefined : patch[key];
     }
     for (const key of studioKeys) {
       (safe as Record<string, unknown>)[key] = (patch as Record<string, unknown>)[key];
@@ -11206,8 +11354,9 @@ export function registerRoutes(
     // WICKED_WORKER_HOME per worker spawn — never cached — so this alone makes the change live
     // at the next spawn: no daemon restart, no engine restart.
     applyWorkerConfigRoot(settings.worker_config_root);
-    // …and the council size + stagger, read by the engine per council (wicked-core#888).
-    applyCouncilSettings(settings);
+    // …and the Advanced settings, council size and stagger included (crew#2013, wicked-core#888): each
+    // read where it is used, so this alone makes a change live from the next spawn, turn or check.
+    applyEnvSettings(settings);
     // Re-judge and re-export the BASE skill (crew#554) — the engine reads WICKED_BASE_SKILL_REF at
     // intake, per launch, so this alone makes a changed name or policy live at the next launch.
     // Only when the patch named either key: an unrelated settings write must not re-log the seam.
@@ -12854,7 +13003,7 @@ export function registerRoutes(
             (view.session.status === 'awaiting_human' && cached !== undefined
               ? { interactionId: null, ord: cached.ord, kind: (cached as { gateKind?: string }).gateKind ?? null, prompt: cached.prompt.slice(0, 280), receivedAt: cached.receivedAt }
               : null);
-          const run = runLiveness({ view, now, evidence: await evidenceOf(view.session.id), gate: view.session.status === 'awaiting_human' ? gate : null, quietAfterMs, stallAfterMs });
+          const run = runLiveness({ view, now, evidence: await evidenceOf(view.session.id), gate: view.session.status === 'awaiting_human' ? gate : null, quietAfterMs, stallAfterMs, reconnecting: runtime.runReconnecting?.(view.session.id) ?? null });
           return { view, run };
         }),
       );

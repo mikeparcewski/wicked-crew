@@ -48,7 +48,7 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
-  delete process.env['WICKED_ESTATE_EXE'];
+  delete process.env['WICKED_ESTATE_BIN'];
   delete process.env['STUB_ARGV_LOG'];
 });
 
@@ -137,7 +137,7 @@ posixOnly('repo routes, launch and chat refuse a missing folder by name (409), s
     chmodSync(exe, 0o755);
     argvLog = join(dir, 'argv.log');
     writeFileSync(argvLog, '');
-    process.env['WICKED_ESTATE_EXE'] = exe;
+    process.env['WICKED_ESTATE_BIN'] = exe;
     process.env['STUB_ARGV_LOG'] = argvLog;
     gone = join(dir, 'lanes', 'e2e', 'target');
     const r = repo('tiny-math', gone);

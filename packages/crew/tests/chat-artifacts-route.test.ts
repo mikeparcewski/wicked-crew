@@ -144,17 +144,17 @@ describe('chat sees artifacts and runs (server, A1)', () => {
     await app.ready();
     authed = await createServer(makeAdapter(), { ...opts, auth: { mode: 'required', tokensPath: tokens }, auditPath: join(scratch, 'audit-authed.log') });
     await authed.ready();
-    const mikes = ensureProjectInteractiveRoot('mikes', undefined, process.env, home);
+    const mikes = ensureProjectInteractiveRoot('mikes', undefined, home);
     const deck = join(mikes, 'coverage-deck');
     mkdirSync(deck, { recursive: true });
     writeFileSync(join(deck, '_v1.html'), DECK);
     writeFileSync(join(deck, '_v2.html'), DECK.replace('Intro', 'Introduction'));
     writeFileSync(join(deck, 'versions.json'), JSON.stringify({ head: 2, versions: [{ version: 1, html_file: '_v1.html' }, { version: 2, html_file: '_v2.html' }] }));
-    const other = ensureProjectInteractiveRoot('other', undefined, process.env, home);
+    const other = ensureProjectInteractiveRoot('other', undefined, home);
     mkdirSync(join(other, 'their-deck'), { recursive: true });
     writeFileSync(join(other, 'their-deck', '_v1.html'), '<h1>THEIRS</h1>');
     writeFileSync(join(other, 'their-deck', 'versions.json'), JSON.stringify({ head: 1, versions: [{ version: 1 }] }));
-    const unfiled = ensureProjectInteractiveRoot(undefined, undefined, process.env, home);
+    const unfiled = ensureProjectInteractiveRoot(undefined, undefined, home);
     mkdirSync(join(unfiled, 'release-note'), { recursive: true });
     writeFileSync(join(unfiled, 'release-note', '_v1.html'), '<h1>Release note</h1>');
     writeFileSync(join(unfiled, 'release-note', 'versions.json'), JSON.stringify({ head: 1, versions: [{ version: 1 }] }));
@@ -199,7 +199,7 @@ describe('chat sees artifacts and runs (server, A1)', () => {
   });
 
   it('a document at version 0 is a document: context at version 0 is sent and copied, and a chat can be seeded from it (crew#1273)', async () => {
-    const mikes = ensureProjectInteractiveRoot('mikes', undefined, process.env, home);
+    const mikes = ensureProjectInteractiveRoot('mikes', undefined, home);
     mkdirSync(join(mikes, 'first-draft'), { recursive: true });
     writeFileSync(join(mikes, 'first-draft', '_v0.html'), '<h1>No draft yet</h1><p>first</p>');
     writeFileSync(join(mikes, 'first-draft', 'versions.json'), JSON.stringify({ head: 0, versions: [{ version: 0, html_file: '_v0.html' }] }));
@@ -435,7 +435,7 @@ describe('chat sees artifacts and runs (server, A1)', () => {
   });
 
   it('seeds from the repositories the draft was grounded on, opens a seed over the copy cap, and refuses an agent', async () => {
-    const unfiled = ensureProjectInteractiveRoot(undefined, undefined, process.env, home);
+    const unfiled = ensureProjectInteractiveRoot(undefined, undefined, home);
     repos = [{ id: 'r-alpha', name: 'alpha', root_path: join(scratch, 'repo-alpha'), default_branch: 'main', registered_at: 1 }];
     mkdirSync(repos[0]!.root_path, { recursive: true });
     mkdirSync(join(unfiled, 'inferred'), { recursive: true });
@@ -452,7 +452,7 @@ describe('chat sees artifacts and runs (server, A1)', () => {
   });
 
   it('a seed keeps the repositories the draft was grounded on: an inferred one outside the project is refused, too many or an unreadable binding is said', async () => {
-    const mikes = ensureProjectInteractiveRoot('mikes', undefined, process.env, home);
+    const mikes = ensureProjectInteractiveRoot('mikes', undefined, home);
     repos = [{ id: 'r-in', name: 'alpha', root_path: join(scratch, 'repo-in'), default_branch: 'main', registered_at: 1 }];
     mkdirSync(repos[0]!.root_path, { recursive: true });
     const doc = (name: string, sidecar: unknown): void => {
@@ -477,7 +477,7 @@ describe('chat sees artifacts and runs (server, A1)', () => {
   });
 
   it('seeds a project chat with the document’s own repositories, and refuses one made about a repository outside the project', async () => {
-    const mikes = ensureProjectInteractiveRoot('mikes', undefined, process.env, home);
+    const mikes = ensureProjectInteractiveRoot('mikes', undefined, home);
     repos = [
       { id: 'r-in', name: 'alpha', root_path: join(scratch, 'repo-in'), default_branch: 'main', registered_at: 1 },
       { id: 'r-in-2', name: 'beta', root_path: join(scratch, 'repo-in-2'), default_branch: 'main', registered_at: 1 },

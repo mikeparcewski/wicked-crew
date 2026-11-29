@@ -163,7 +163,7 @@ describe.skipIf(!POSIX)('POST /graph/refresh under an isolated state home (crew#
     const exe = join(work, 'stub-estate');
     writeFileSync(exe, STUB);
     chmodSync(exe, 0o755);
-    process.env['WICKED_ESTATE_EXE'] = exe;
+    process.env['WICKED_ESTATE_BIN'] = exe;
     // The point of the test: the configured state home carries the graphs alone.
     setCrewStateHome(stateHomeOfDb(join(stateHome, 'core.db')));
 
@@ -202,7 +202,7 @@ describe.skipIf(!POSIX)('POST /graph/refresh under an isolated state home (crew#
 
   afterEach(async () => {
     await app?.close();
-    delete process.env['WICKED_ESTATE_EXE'];
+    delete process.env['WICKED_ESTATE_BIN'];
     setCrewStateHome(armedStateHome);
     removeScratch(work);
   });

@@ -46,7 +46,7 @@ describe('ProjectSettingsStore', () => {
     store.set('p-1', { interactiveRoot: null });
     expect(store.get('p-1')).toEqual({});
     // ...and the resolver then hands back the shared default, which is the point of the null.
-    expect(resolveInteractiveRoot(store.get('p-1'), {}, '/home/t')).toBe(defaultInteractiveRoot('/home/t'));
+    expect(resolveInteractiveRoot(store.get('p-1'), '/home/t')).toBe(defaultInteractiveRoot('/home/t'));
     expect(new ProjectSettingsStore(path).get('p-1')).toEqual({});
   });
 

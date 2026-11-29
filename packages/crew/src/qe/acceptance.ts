@@ -594,12 +594,8 @@ export function qeAttemptsFromEvents(events: RecordedEvent[], qeUnitOrds?: numbe
   return out;
 }
 
-/**
- * Assemble the acceptance view for one crew run: read the run's event log,
- * read the ledger SCOPED TO THIS RUN (a read-only canonical-JSON read — the
- * read that needs no bus) and resolve the gate.
- */
-export async function buildAcceptanceView(opts: {
+/** What {@link buildAcceptanceView} reads. */
+export interface AcceptanceViewOptions {
   runId: string;
   repo: RepoEntry | null;
   /**
@@ -643,7 +639,23 @@ export async function buildAcceptanceView(opts: {
   walkthroughs?: { gates: WalkthroughGate[]; steps: WalkthroughStepState[]; newest?: WalkthroughGate | null; ownedByYou?: boolean };
   /** IG1-crew-2: the run's binding and seat records — `conformance.enforcement.units`. */
   enforcementContext?: EnforcementContext;
-}): Promise<AcceptanceView> {
+}
+
+/**
+ * (crew#1950) The ledger half of {@link buildAcceptanceView}, and all a delivery's QE acceptance check reads
+ * (`qeAcceptanceFromView` reads `gate` and the verdict only): the run's event log, its ledger scoped to the run,
+ * and the gate. No conformance claims are read here; the view adds them.
+ */
+export interface AcceptanceLedgerRead {
+  eventRows: RecordedEvent[] | null;
+  state: QeAcceptanceState | null;
+  gate: AcceptanceGateResolution;
+}
+
+/** (crew#1950) Read the {@link AcceptanceLedgerRead} for one run: one event-log read, one ledger read. */
+export async function readAcceptanceLedger(
+  opts: Omit<AcceptanceViewOptions, 'claims' | 'enforcementContext'>,
+): Promise<AcceptanceLedgerRead> {
   const { phases, failClosed } = opts.requirement;
   const walkGates = opts.walkthroughs?.gates ?? [];
   const walkIds = new Set(walkGates.map((g) => g.stepId));
@@ -686,6 +698,18 @@ export async function buildAcceptanceView(opts: {
   // An unreadable repo ledger counts too: it cannot say whether it attributes a denial (Copilot on #759).
   const repoCounts = repoRequired || (walkIds.size > 0 && (state?.verdict != null || state?.error !== undefined));
   const gate = combineWalkthroughGates(resolveAcceptanceGate(repoCounts, state, failClosed), walkGates, opts.requirement.declared, failClosed);
+  return { eventRows, state, gate };
+}
+
+/**
+ * Assemble the acceptance view for one crew run: read the run's event log,
+ * read the ledger SCOPED TO THIS RUN (a read-only canonical-JSON read — the
+ * read that needs no bus) and resolve the gate ({@link readAcceptanceLedger}), then the conformance half.
+ */
+export async function buildAcceptanceView(opts: AcceptanceViewOptions): Promise<AcceptanceView> {
+  const { phases } = opts.requirement;
+  const walkGates = opts.walkthroughs?.gates ?? [];
+  const { eventRows, state, gate } = await readAcceptanceLedger(opts);
 
   // The conformance half. Loader failures are NAMED, not flattened into an empty list — the
   // section's own resolution turns "unreadable" into "not claimed clean" (deny-dominates).

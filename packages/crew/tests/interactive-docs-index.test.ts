@@ -17,6 +17,7 @@ import { ProjectSettingsStore } from '../src/projects/settings.js';
 import { DocRunIndex } from '../src/interactive/doc-run-index.js';
 import { DocGroundingStore, type GroundingRecord } from '../src/interactive/doc-grounding.js';
 import { listInteractiveDocs } from '../src/interactive/docs-index.js';
+import { defaultInteractiveRoot } from '../src/interactive/bridge-root.js';
 import { InteractiveHandoffLedger } from '../src/interactive/ledger.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 
@@ -34,7 +35,6 @@ describe('GET /interactive/docs — daemon-wide, non-spawning', () => {
   let app: FastifyInstance;
   let settings: ProjectSettingsStore;
   let docRuns: DocRunIndex;
-  const savedRoot = process.env['WICKED_INTERACTIVE_ROOT'];
   const projectList = vi.fn(async () => [
     { id: 'p1', name: 'P1', description: null, status: 'active', scope: 'project:p1', created_at: 1, updated_at: 1 },
     { id: 'p2', name: 'P2', description: null, status: 'active', scope: 'project:p2', created_at: 1, updated_at: 1 },
@@ -42,13 +42,13 @@ describe('GET /interactive/docs — daemon-wide, non-spawning', () => {
 
   beforeAll(async () => {
     base = mkdtempSync(join(tmpdir(), 'docs-index-'));
-    // The DEFAULT project's root comes from the env binding; p1 binds its OWN root; p2 has no
-    // binding of its own — it resolves to the same env root as default (a SHARED root, listed once).
-    defaultRoot = join(base, 'shared-docs');
+    // The DEFAULT project's root is the default docs root under the (hermetic) state home; p1 binds
+    // its OWN root; p2 has no binding of its own — it resolves to its partition under the default
+    // root, which holds nothing (a missing root is an empty project).
+    defaultRoot = defaultInteractiveRoot();
     p1Root = join(base, 'p1-docs');
     mkdirSync(defaultRoot, { recursive: true });
     mkdirSync(p1Root, { recursive: true });
-    process.env['WICKED_INTERACTIVE_ROOT'] = defaultRoot;
     writeDoc(defaultRoot, 'overview', { head: 1, versions: [v(0, '2026-09-10T10:00:00.000Z'), v(1, '2026-09-11T09:00:00.000Z')] });
     writeDoc(defaultRoot, 'old-demo', { kind: 'demo', head: 0, versions: [v(0, '2026-09-01T00:00:00.000Z')], retired_at: '2026-09-02T00:00:00.000Z' });
     writeDoc(defaultRoot, 'broken', {}); // valid JSON, but no lineage → head null, versions 0
@@ -95,8 +95,7 @@ describe('GET /interactive/docs — daemon-wide, non-spawning', () => {
 
   afterAll(async () => {
     await app.close();
-    if (savedRoot === undefined) delete process.env['WICKED_INTERACTIVE_ROOT'];
-    else process.env['WICKED_INTERACTIVE_ROOT'] = savedRoot;
+    rmSync(defaultRoot, { recursive: true, force: true });
     rmSync(base, { recursive: true, force: true });
   });
 
@@ -118,7 +117,7 @@ describe('GET /interactive/docs — daemon-wide, non-spawning', () => {
     expect(body.docs[2]).toMatchObject({ kind: 'doc', head: null, versions: 0, updatedAt: null, kinds: [], runs: [] });
     // Retired rows, the non-slug dir, the malformed manifest and the partitions dir are not rows.
     expect(body.docs.some((d) => d.name === 'old-demo' || d.name === 'Not-A-Slug' || d.name === 'malformed' || d.name === 'projects')).toBe(false);
-    // p2 shares the default root: listed ONCE (under default), not duplicated under p2.
+    // p2's partition is a separate (empty) root: the default root's docs are listed ONCE, under default.
     expect(body.docs.filter((d) => d.name === 'overview')).toHaveLength(1);
     expect(projectList).toHaveBeenCalled();
   });
@@ -144,7 +143,6 @@ describe('GET /interactive/docs — daemon-wide, non-spawning', () => {
         adapter: { projectList } as unknown as CoreAdapter,
         settings: s2,
         docRuns,
-        env: { WICKED_INTERACTIVE_ROOT: defaultRoot },
       });
       if (process.getuid?.() === 0) {
         expect(listing.docs.some((d) => d.name === 'secret')).toBe(true); // root reads everything
@@ -172,7 +170,6 @@ describe('GET /interactive/docs — daemon-wide, non-spawning', () => {
         settings,
         docRuns,
         groundingStore: store,
-        env: { WICKED_INTERACTIVE_ROOT: defaultRoot },
       });
       const brief = listing.docs.find((d) => d.name === 'brief');
       expect(brief).toMatchObject({ projectId: 'p1', style: 'web', grounding: record });
@@ -206,12 +203,21 @@ describe('GET /interactive/docs — daemon-wide, non-spawning', () => {
     }
   });
 
+  it('two projects bound to one root list its docs once (agy round 1: the dedup needs a shared root)', async () => {
+    settings.set('p2', { interactiveRoot: p1Root });
+    try {
+      const listing = await listInteractiveDocs({ adapter: { projectList } as unknown as CoreAdapter, settings, docRuns });
+      expect(listing.docs.filter((d) => d.name === 'brief')).toHaveLength(1);
+    } finally {
+      settings.set('p2', { interactiveRoot: null });
+    }
+  });
+
   it('an engine without the project bindings lists the default root alone', async () => {
     const listing = await listInteractiveDocs({
       adapter: {} as unknown as CoreAdapter, // no projectList
       settings,
       docRuns,
-      env: { WICKED_INTERACTIVE_ROOT: defaultRoot },
     });
     expect(listing.unreachable).toEqual([]);
     expect(listing.docs.map((d) => d.name)).toEqual(['overview', 'broken']);

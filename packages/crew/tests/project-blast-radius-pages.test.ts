@@ -33,7 +33,7 @@ process.stdout.write(JSON.stringify(pages[k]));
   );
   chmodSync(exe, 0o755);
   return {
-    env: { ...process.env, WICKED_ESTATE_EXE: exe },
+    env: { ...process.env, WICKED_ESTATE_BIN: exe },
     calls: () => readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]),
   };
 }
@@ -90,7 +90,7 @@ describe.skipIf(process.platform === 'win32')('projectBlastRadius follows estate
       { target: 'charge', unresolved: 1, dependents: [hit('api', 1)], truncated_dependents: 1, next_cursor: 'c1', page: { count: 1, from: 0, total: 2 } },
       { target: 'charge', unresolved: 1, dependents: [hit('api', 2)], truncated_dependents: 0, next_cursor: null, page: { count: 1, from: 1, total: 2 } },
     ]);
-    const out = await readBlastRadiusPages(env['WICKED_ESTATE_EXE']!, 'charge', q.dbPath, { timeout: 10_000 });
+    const out = await readBlastRadiusPages(env['WICKED_ESTATE_BIN']!, 'charge', q.dbPath, { timeout: 10_000 });
     expect((out['dependents'] as Array<{ name: string }>).map((d) => d.name)).toEqual(['f1', 'f2']);
     expect(out).toMatchObject({ unresolved: 1, truncated_dependents: 0, next_cursor: null, page: { count: 2, from: 0, total: 2 } });
   });
@@ -113,7 +113,7 @@ describe.skipIf(process.platform === 'win32')('blast freshness (crew#1555, crew#
         commits_behind: 3, unindexed_files: 2, indexing: ['api', 'web'], roots: ['last/root'],
       }) },
     ]);
-    const out = await readBlastRadiusPages(env['WICKED_ESTATE_EXE']!, 'charge', q.dbPath, { timeout: 10_000 });
+    const out = await readBlastRadiusPages(env['WICKED_ESTATE_BIN']!, 'charge', q.dbPath, { timeout: 10_000 });
     expect(out['freshness']).toEqual(freshness({
       stale_files: [{ file: 'api/src/f1.ts', status: 'modified' }], stale_files_total: 1,
       checked_files: 3, not_file_backed: 1, commits_behind: 3, unindexed_files: 7,
@@ -127,18 +127,18 @@ describe.skipIf(process.platform === 'win32')('blast freshness (crew#1555, crew#
       { next_cursor: 'c1', freshness: freshness({ commits_behind: null, stale_files: files.slice(0, 15), stale_files_total: 15 }) },
       { freshness: freshness({ stale_files: [{ file: 'api/f0.ts', status: 'deleted' }, ...files.slice(15)], stale_files_total: 8 }) },
     ]);
-    const out = await readBlastRadiusPages(env['WICKED_ESTATE_EXE']!, 'x', q.dbPath, { timeout: 10_000 });
+    const out = await readBlastRadiusPages(env['WICKED_ESTATE_BIN']!, 'x', q.dbPath, { timeout: 10_000 });
     expect(out['freshness']).toMatchObject({ commits_behind: null, stale_files: files.slice(0, 20), stale_files_total: 23, unindexed_files: null });
   });
 
   it('leaves a single page verbatim, skips absent blocks, and preserves all-absent freshness', async () => {
     const page = { target: 'x', dependents: [], freshness: freshness({ commits_behind: null }) };
     const one = pagedEstate([page]);
-    expect(await readBlastRadiusPages(one.env['WICKED_ESTATE_EXE']!, 'x', q.dbPath, { timeout: 10_000 })).toEqual(page);
+    expect(await readBlastRadiusPages(one.env['WICKED_ESTATE_BIN']!, 'x', q.dbPath, { timeout: 10_000 })).toEqual(page);
     const partial = pagedEstate([{ next_cursor: 'c1', freshness: page.freshness }, { dependents: [] }]);
-    expect((await readBlastRadiusPages(partial.env['WICKED_ESTATE_EXE']!, 'x', q.dbPath, { timeout: 10_000 }))['freshness']).toEqual(page.freshness);
+    expect((await readBlastRadiusPages(partial.env['WICKED_ESTATE_BIN']!, 'x', q.dbPath, { timeout: 10_000 }))['freshness']).toEqual(page.freshness);
     const absent = pagedEstate([{ next_cursor: 'c1' }, {}]);
-    expect(await readBlastRadiusPages(absent.env['WICKED_ESTATE_EXE']!, 'x', q.dbPath, { timeout: 10_000 })).not.toHaveProperty('freshness');
+    expect(await readBlastRadiusPages(absent.env['WICKED_ESTATE_BIN']!, 'x', q.dbPath, { timeout: 10_000 })).not.toHaveProperty('freshness');
   });
 
   it('attributes project drift, depth, resolved and coverage only to current members', async () => {

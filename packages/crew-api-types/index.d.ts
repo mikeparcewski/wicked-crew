@@ -2466,6 +2466,9 @@ export interface OpenPathBody {
  * file read contained against the SAME root set `POST /open` validates (run workdir + extra
  * write roots + registered repo roots). 404 unknown run / missing file; 400 non-absolute path;
  * 403 outside every allowed root (fail-closed, symlink-safe).
+ * (api-types 0.237.0, crew#2006) A finished run whose worktree was reaped is read from its run branch, the same
+ * branch `GET /runs/:id/diff` reads (`source: 'branch'`); a path in neither is still 404. A directory, a submodule or a
+ * symlink in the branch is 400.
  */
 export interface RunFileContent {
   /** The resolved absolute path that was served. */
@@ -2478,6 +2481,11 @@ export interface RunFileContent {
   truncated: boolean;
   /** NUL byte in the first 8 KB — render "binary file · open externally", never the content. */
   binary: boolean;
+  /** (api-types 0.237.0, crew#2006) Optional. `'branch'`: read from the run branch because the run's worktree is
+   *  gone (the run's committed work, not any uncommitted state it had). ABSENT: read from the file on disk. */
+  source?: 'branch';
+  /** (api-types 0.237.0, crew#2006) With `source: 'branch'`: the branch read, as `RunDiff.branch` names it. */
+  branch?: string;
 }
 
 /**
@@ -7922,6 +7930,75 @@ export interface SystemSettings {
    * 115fabdb: a codex review sat 30 min with no output and ~1 s of seat CPU; pi then did it in 2.
    */
   workerSilentTurnMinutes?: number;
+  // ── Advanced settings (crew#2013, api-types next) ─────────────────────────────────────────────
+  // Each key below is saved here and exported by the daemon as the environment variable named in
+  // its comment, at boot and after every save; the engine reads that variable where it uses it,
+  // so a change applies from the next helper start, turn, check or delivery (work already running
+  // keeps its value). A variable the daemon's host environment already sets wins: the key is then
+  // listed in `SettingsResponse.environment` and a `PUT` naming it is refused 409
+  // {@link SettingsEnvPinnedError}. In a `PUT`, `null` clears a key (its default applies); a
+  // `GET` never returns `null`. Only a person may change these keys (a worker's bearer gets 403).
+  /**
+   * Helpers use this computer's own CLI configs, MCP servers and signed-in accounts instead of
+   * their own separate copies (`WICKED_WORKER_INHERIT_OPERATOR_CONFIG`). Default off. Off deletes
+   * the variable: the engine treats any value, `0` included, as on.
+   */
+  inheritOperatorCliConfig?: boolean | null;
+  /** The longest one helper turn may run, seconds (`WICKED_UNIT_TIMEOUT_SECS`). Integer 300..86400; default 7200. */
+  unitTimeoutSecs?: number | null;
+  /** How long a helper's question waits for a person, seconds (`WICKED_ASK_TIMEOUT_SECS`). Integer 10..3600; default 600. */
+  askTimeoutSecs?: number | null;
+  /** How long a delivery waits for a pull request's required checks, seconds (`WICKED_DELIVER_CHECKS_TIMEOUT_SECS`). Integer 60..14400; default 2700. */
+  deliverChecksTimeoutSecs?: number | null;
+  /** How often a delivery re-reads those checks, seconds (`WICKED_DELIVER_CHECKS_POLL_SECS`). Integer 5..300; default 20. */
+  deliverChecksPollSecs?: number | null;
+  /** The time budget for one chat answer, seconds (`WICKED_CHAT_TURN_SECS`). Integer 60..3600; default 600. */
+  chatTurnSecs?: number | null;
+  /**
+   * Memory limit of each helper container (`WICKED_SEAT_MEMORY`): a whole number of megabytes or
+   * gigabytes, `"<n>m"` or `"<n>g"`, 1g..64g; default `3g`. A repository's own seat memory wins.
+   */
+  seatMemory?: string | null;
+  /** Memory limit of the checks container (`WICKED_FLOOR_MEMORY`): `"<n>m"` or `"<n>g"`, 2g..64g; default `6g`. */
+  floorMemory?: string | null;
+  /** Largest check cache one repository may keep, GB (`WICKED_REPO_CHECKS_CACHE_CAP_GB`). Integer 1..1000; default 20. */
+  checkCacheRepoCapGb?: number | null;
+  /** Largest check cache all repositories together may keep, GB (`WICKED_REPO_CHECKS_TOTAL_CAP_GB`). Integer 1..2000; default 40. */
+  checkCacheTotalCapGb?: number | null;
+  /**
+   * Free disk a check run needs before it starts, GB (`WICKED_FLOOR_MIN_FREE_GB`). Integer 1..500;
+   * default 15. Never 0 here: 0 turns the disk guard off, which only the host environment can do.
+   */
+  floorMinFreeGb?: number | null;
+  /** Days a finished job's worktree is kept (`WICKED_COMPLETED_WORKTREE_KEEP_DAYS`). Integer 0..365 (0 = removed when the job finishes); default 14. */
+  completedWorktreeKeepDays?: number | null;
+  /**
+   * What helpers may reach on the internet (`WICKED_SEAT_EGRESS_HOSTS`): `open` (the default; the
+   * variable is deleted), `allowlist` (only {@link seatEgressHosts}; an empty list reaches
+   * nothing) or `none` (nothing beyond the model gateway, `WICKED_SEAT_EGRESS_HOSTS=none`). Every
+   * choice only narrows the default. `WICKED_SEAT_NETWORK` is not a setting: set on the host it
+   * removes the model gateway too, and it pins this key read-only.
+   */
+  seatNetwork?: 'open' | 'allowlist' | 'none' | null;
+  /**
+   * The hosts an `allowlist` lets helpers reach: lowercase host names, a leading `*.` for a
+   * suffix (`*.crates.io`); at most 100, each at most 253 characters.
+   */
+  seatEgressHosts?: string[] | null;
+  /**
+   * Extra commit trailers on delivered commits (`WICKED_CREW_DELIVER_TRAILERS`, one per line):
+   * each `Token: value` (`Co-Authored-By: Name <address>`), at most 200 characters, no control
+   * characters; at most 10.
+   */
+  deliverTrailers?: string[] | null;
+  /**
+   * The public studio address a pull request links its run to (`WICKED_CREW_PUBLIC_ORIGIN`): an
+   * http(s) ORIGIN only (scheme, host, optional port; no path), not a loopback address. Unset, a
+   * pull request names the run id and carries no link.
+   */
+  publicOrigin?: string | null;
+  /** After-job learnings (`WICKED_CREW_RUN_LEARNINGS`): `off`, `extract` (no helper) or `distill` (the default; spends a helper). */
+  runLearnings?: 'off' | 'extract' | 'distill' | null;
   /**
    * SKIN-OWNED preference blobs (crew#323). The settings store is shared: alongside the
    * engine's keys it carries the studio's own state — `studio.appearance` (accent/logo/theme),
@@ -7977,6 +8054,49 @@ export interface VideoPaletteResponse {
 export interface SettingsResponse {
   settings: SystemSettings;
   path?: string;
+  /**
+   * (crew#2013, api-types next) The Advanced settings the daemon's host environment already sets:
+   * key → the variables found and the value (cut to 200 characters, control characters dropped).
+   * Such a key is read-only: the environment wins and a `PUT` naming it is refused 409. ABSENT on
+   * a daemon before the field; `{}` when nothing is pinned.
+   */
+  environment?: Partial<Record<EnvSettingKey, EnvSettingPin>>;
+}
+
+/** (crew#2013, api-types next) The {@link SystemSettings} keys exported as environment variables. */
+export type EnvSettingKey =
+  | 'inheritOperatorCliConfig'
+  | 'councilSize'
+  | 'councilSpawnStaggerMs'
+  | 'unitTimeoutSecs'
+  | 'askTimeoutSecs'
+  | 'deliverChecksTimeoutSecs'
+  | 'deliverChecksPollSecs'
+  | 'chatTurnSecs'
+  | 'seatMemory'
+  | 'floorMemory'
+  | 'checkCacheRepoCapGb'
+  | 'checkCacheTotalCapGb'
+  | 'floorMinFreeGb'
+  | 'completedWorktreeKeepDays'
+  | 'seatNetwork'
+  | 'seatEgressHosts'
+  | 'deliverTrailers'
+  | 'publicOrigin'
+  | 'runLearnings';
+
+/** (crew#2013, api-types next) A setting the host environment pins: the variables set, and the value. */
+export interface EnvSettingPin {
+  env: string[];
+  value: string;
+}
+
+/** (crew#2013, api-types next) `PUT /settings` → 409 when the patch names a key the host environment pins. */
+export interface SettingsEnvPinnedError {
+  error: string;
+  code: 'env_pinned';
+  key: EnvSettingKey;
+  env: string[];
 }
 
 // ── Requirements management (server-side search + overrides; crew api/requirements.ts) ──
@@ -9669,8 +9789,8 @@ export interface InteractiveDocSummary {
 /**
  * `GET /api/v1/interactive/docs` (api-types 0.36.0, studio #263) — every interactive document across
  * projects, listed by the DAEMON from disk WITHOUT spawning a bridge: each project's docs root
- * (the per-project `interactiveRoot` binding, else `WICKED_INTERACTIVE_ROOT`, else the default
- * root / its `projects/<id>` partition), each slug-named child carrying a `versions.json`, read by
+ * (the per-project `interactiveRoot` binding, else the default root / its `projects/<id>`
+ * partition; crew#2013 retired `WICKED_INTERACTIVE_ROOT`), each slug-named child carrying a `versions.json`, read by
  * the bridge's own `listDocs` rules — plus what only the daemon knows: the seams that answered
  * the document and the governed runs they launched (the handoff ledgers). The per-project
  * `GET /projects/:id/interactive/api/docs` spawns one bridge per project (≈60 s cold start) — a
@@ -9692,8 +9812,8 @@ export type InteractiveSeamKind = 'draft' | 'edit' | 'chat' | 'demo' | 'theme' |
 
 /** One document on the daemon-wide listing (api-types 0.36.0). */
 export interface InteractiveDocIndexRow {
-  /** The project whose docs root holds the document. A root SHARED by several projects (an
-   *  explicit `interactiveRoot` binding, or `WICKED_INTERACTIVE_ROOT` applying to all) lists once,
+  /** The project whose docs root holds the document. A root SHARED by several projects (the same
+   *  explicit `interactiveRoot` binding on each) lists once,
    *  under the first project in listing order (the synthesized `default` first). */
   projectId: string;
   /** The doc name (slug). */
@@ -13006,6 +13126,10 @@ export interface SystemRun {
   gate?: { interactionId: string | null; ord: number | null; kind: string | null; prompt: string | null; receivedAt?: string | null };
   /** ISO-8601 the run was launched, when known. */
   createdAt: string | null;
+  /** (api-types next, wicked-crew#2007) `true` while the run's seat prints nothing but its CLI's reconnect line
+   *  (it cannot reach its model): those lines are not output, so `lastEventAt` and the verdict ignore them and
+   *  `reason` quotes the line. ABSENT otherwise, and on a held or waiting run. */
+  reconnecting?: true;
 }
 
 // ── infra[] ──
@@ -15542,14 +15666,15 @@ export interface McpServer {
 }
 
 /**
- * A server configured in a CLI's own home, by name only (never its command, URL or env).
- * `origin: 'worker'` is a server in a seat's worker home, which no wicked-handed server may be.
+ * A server configured in a seat's own CLI root under the worker home, by name only (never its command, URL or env).
+ * No wicked-handed server may be there. Discovery reads only the seats' roots under the worker home, not the daemon
+ * user's own CLI config paths (crew#2009: the `'operator'` origin is gone; seats never load those configs).
  */
 export interface McpDiscoveredServer {
   name: string;
   cli: string;
-  origin: 'operator' | 'worker';
-  /** The config file, relative to `~` or `<worker home>`. */
+  origin: 'worker';
+  /** The config file, relative to `<worker home>`. */
   source: string;
   /** Whether a registered server has the same name. */
   managed: boolean;

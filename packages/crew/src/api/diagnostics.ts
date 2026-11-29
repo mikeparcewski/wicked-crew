@@ -539,7 +539,7 @@ type ExecLike = (
  *   - `wicked-core`: the standalone engine binary the adapter resolves at construction for the
  *     gate-hook command and publishes as `WICKED_CORE_EXE`. Env unset = crew never resolved
  *     one = `null`.
- *   - `wicked-estate`: the executable the repo/project indexer resolves — `WICKED_ESTATE_EXE`, else
+ *   - `wicked-estate`: the executable the repo/project indexer resolves — `WICKED_ESTATE_BIN`, else
  *     the bare name on PATH (`projects/graph.ts` `estateExe()`), exactly as the graph-view /
  *     blast-radius routes spawn it. crew#804: a bare `probe('wicked-estate')` reported whatever
  *     older build sat first on PATH while the daemon indexed and grounded with the override, so the

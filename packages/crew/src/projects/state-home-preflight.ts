@@ -75,9 +75,9 @@ export const STATE_HOME_BLOCKER_CODE = 'state_home_unregistered';
  * the variable unset, a `WICKED_HOME` that puts that dir inside the state home is refused the same way, naming
  * `WICKED_HOME`.
  *
- * `WICKED_INTERACTIVE_ROOT` is deliberately NOT listed since crew 0.7.35 (D-L7-1 / BC-49): the
- * interactive default now lives INSIDE the state home (`interactive/`, a registered join entry the
- * fence classifies), so the variable may name any path — inside the state home or out.
+ * The interactive docs root is not listed: its default lives INSIDE the state home (`interactive/`,
+ * a registered join entry the fence classifies, D-L7-1 / BC-49), and crew#2013 retired the
+ * `WICKED_INTERACTIVE_ROOT` variable that could move it.
  */
 export const STATE_HOME_ROOT_ENVS: ReadonlyArray<{ variable: string; creates: string; fenced: boolean; home?: string }> = [
   { variable: 'WICKED_WORKFLOWS_DIR', creates: 'the workflow overlay directory (crew seeds the interactive-* drop-in defs into it at boot)', fenced: true },

@@ -175,7 +175,6 @@ export function rewriteLocation(location: string, bridge: LiveBridge, prefix: st
 export interface InteractiveProxyDeps {
   settings: ProjectSettingsStore;
   pool: InteractiveBridgePool;
-  env?: NodeJS.ProcessEnv;
   /** The daemon state home the DEFAULT docs root hangs off (crew ≥ 0.7.35, D-L7-1; tests point it at a scratch dir). */
   stateHome?: string;
   /** The HOME a leading `~` in an EXPLICIT `interactiveRoot` expands against. */
@@ -957,7 +956,7 @@ function forwardCreate(
  */
 export async function createDocInProcess(
   adapter: CoreAdapter,
-  deps: Pick<InteractiveProxyDeps, 'settings' | 'pool' | 'grounding' | 'roster' | 'proposalGrant' | 'stateHome' | 'home' | 'env' | 'log'>,
+  deps: Pick<InteractiveProxyDeps, 'settings' | 'pool' | 'grounding' | 'roster' | 'proposalGrant' | 'stateHome' | 'home' | 'log'>,
   projectId: string,
   body: Record<string, unknown>,
   actorId: string,

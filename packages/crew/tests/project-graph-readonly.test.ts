@@ -71,13 +71,13 @@ describe('crew#1497: the owner migrates a graph before read-only seats read it',
       calls.push([file, ...args]);
       return { stdout: 'nodes=1', stderr: '' };
     });
-    expect(await prepareGraphForReaders(g, { WICKED_ESTATE_EXE: 'estate-x' }, ok as never)).toBeNull();
+    expect(await prepareGraphForReaders(g, { WICKED_ESTATE_BIN: 'estate-x' }, ok as never)).toBeNull();
     // Nothing but estate opens the graph: no Node SQLite child (coord ruling on #1597).
     expect(calls).toEqual([['estate-x', 'stats', '--db', g, '--journal', 'delete']]);
     const failing = vi.fn(async () => {
       throw new Error('writer lock: busy');
     });
-    expect(await prepareGraphForReaders(g, { WICKED_ESTATE_EXE: 'estate-x' }, failing as never)).toMatch(/--journal delete failed \(writer lock: busy\).*0\.35\.7/);
+    expect(await prepareGraphForReaders(g, { WICKED_ESTATE_BIN: 'estate-x' }, failing as never)).toMatch(/--journal delete failed \(writer lock: busy\).*0\.35\.7/);
     expect(failing).toHaveBeenCalledTimes(1);
     rmSync(gdir, { recursive: true, force: true });
   });
@@ -150,7 +150,7 @@ describe('crew#1497: the owner migrates a graph before read-only seats read it',
     const root = projectGraphRoot();
     mkdirSync(root);
     try {
-      const env = { WICKED_ESTATE_EXE: 'estate-x' };
+      const env = { WICKED_ESTATE_BIN: 'estate-x' };
       mkdirSync(join(root, 'p-fail'));
       writeFileSync(join(root, 'p-fail', 'code-graph.db'), '');
       const failing = vi.fn(async () => {
