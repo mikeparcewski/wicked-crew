@@ -344,6 +344,26 @@ describe('review fixes (xreview r1 on crew#1159)', () => {
     expect(cache.get('r')!.costUsd).toBe(3);
   });
 
+  it('crew#2024: a refresh the engine cannot vouch for leaves the cost unknown, never the old one; a later read has it', async () => {
+    const cache = new RunCostCache();
+    let cost = 1;
+    let failure: string | null = null;
+    const read = async () => {
+      // wicked-core src/event_log.rs `read_run_after`, through the NAPI `runEvents` rejection.
+      if (failure !== null) throw new Error(failure);
+      return [{ type: 'cliUsage', costUsd: cost }];
+    };
+    await cache.fill([{ id: 'r', final: true, stamp: 'failed:100' }], read);
+    expect(cache.get('r')!.costUsd).toBe(1);
+    cost = 3;
+    failure = "the event log writer did not drain in time; the run's history may be incomplete";
+    await cache.fill([{ id: 'r', final: true, stamp: 'failed:200' }], read);
+    expect(cache.get('r')).toBeUndefined();
+    failure = null;
+    await cache.fill([{ id: 'r', final: true, stamp: 'failed:200' }], read);
+    expect(cache.get('r')!.costUsd).toBe(3);
+  });
+
   const live = (id: string, extra: Partial<DumpRun>, gate: { ord: number; kind: string } | null): { view: SessionView; run: SystemRun } => {
     const g = gate === null ? null : { ...gate, receivedAt: iso(NOW - 2 * HOUR), prompt: 'p' };
     const view = viewOf({ ...base, id, status: 'awaiting_human', created_h_ago: 5, ...extra, gate: g });

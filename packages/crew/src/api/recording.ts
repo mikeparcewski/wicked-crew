@@ -91,6 +91,7 @@ import { API_PREFIX } from './api-prefix.js';
 import { coreUnitId } from './evidence.js';
 import { stepIdOf, WALKTHROUGH_AUTHOR_SUBDIR, walkthroughProofRoot } from '../core/walkthrough-root.js';
 import { LOCAL_ACTOR } from './auth.js';
+import { RunHistoryUnreadable } from '../core/run-history.js';
 import type { AuditLog } from './audit.js';
 import { pairRemovedByOverride, resolveWalkthroughGate, walkthroughCheckStates, type WalkthroughGate } from '../qe/walkthrough-acceptance.js';
 import type { WalkthroughStepState } from 'wicked-crew-api-types';
@@ -1818,7 +1819,14 @@ export function registerWalkthroughRoutes(app: FastifyInstance, adapter: CoreAda
       const noEscalation = (why: string) => reply.code(409).send({ error: `the storyline can be edited only while this walkthrough's escalation is open: ${why}`, code: 'no_open_escalation' });
       if (run.session.status !== 'awaiting_human') return noEscalation(`the run is ${run.session.status}`);
       if (deps.resolveOpenGate === undefined) return reply.code(503).send({ error: 'this daemon cannot resolve the open gate' });
-      const open = await deps.resolveOpenGate(id);
+      let open: Awaited<ReturnType<NonNullable<WalkthroughRouteDeps['resolveOpenGate']>>>;
+      try {
+        open = await deps.resolveOpenGate(id);
+      } catch (err) {
+        // crew#2024: the run's log cannot be read now, so the open gate is not known: retryable, nothing written.
+        if (err instanceof RunHistoryUnreadable) return reply.code(503).send({ error: `the open gate could not be read: ${err.message}`, code: 'gate_history_unreadable' });
+        throw err;
+      }
       if (open === 'no-log') return reply.code(503).send({ error: 'gate history is unavailable: this wicked-core build has no event-log read binding' });
       if (open === 'unstable') return reply.code(503).send({ error: 'the open gate could not be read: live gate events kept landing — retry', code: 'gate_unstable' });
       if (open === 'ambiguous') return reply.code(409).send({ error: 'the engine\'s record shows gates open before more than one unit on this run, so the escalation cannot be identified', code: 'gate_unknown' });
@@ -1841,7 +1849,17 @@ export function registerWalkthroughRoutes(app: FastifyInstance, adapter: CoreAda
       }
       // The escalation could have been answered while the file was written: say so, rather than a
       // 200 that implies the next recording uses it (codex on WT-W3).
-      const after = await deps.resolveOpenGate(id);
+      let after: Awaited<ReturnType<NonNullable<WalkthroughRouteDeps['resolveOpenGate']>>>;
+      try {
+        after = await deps.resolveOpenGate(id);
+      } catch (err) {
+        if (!(err instanceof RunHistoryUnreadable)) throw err;
+        // Written, but not verifiable now (crew#2024): not "answered meanwhile", which would be a guess.
+        return reply.code(503).send({
+          error: `the storyline was written, but the open gate could not be re-read (${err.message}) — open the walkthrough again before relying on it`,
+          code: 'gate_history_unreadable',
+        });
+      }
       if (after === 'unstable') {
         // Written, but not verifiable right now: live gate events kept landing while the gate was
         // re-read (crew#1083 round 4). Not "answered meanwhile" — that would be a guess.

@@ -46,6 +46,7 @@ import type {
   SystemInfraRow,
 } from '../core/types.js';
 import { resolveCursorUnit } from '../core/cursor.js';
+import { historyUnreadableBody, readRunHistory, RunHistoryUnreadable } from '../core/run-history.js';
 import type { InteractionRequest, Preset, WorkflowCatalogResponse } from '../core/types.js';
 
 /** Create `dir` (private) when missing and answer it — a read root must exist when a run launches. */
@@ -1966,6 +1967,16 @@ function pushedOnlyRefusal(runId: string, pushed: { branch: string; remote: stri
   );
 }
 
+/** crew#2024: the run is parked and its log cannot be read now, so the daemon cannot tell which gate is open. Retryable. */
+function gateHistoryUnreadableBody(err: RunHistoryUnreadable): { code: 'gate_history_unreadable'; error: string } {
+  return { code: 'gate_history_unreadable', error: `Gate history is unavailable now: ${err.message}` };
+}
+
+/** crew#2024: whether a gate-of-record refusal is "the log cannot be read now" (a 503 every reader passes on). */
+function isGateHistoryRefusal(held: { refusal: { code: number; body: unknown } } | object): held is { refusal: { code: 503; body: { code: 'gate_history_unreadable'; error: string } } } {
+  return 'refusal' in held && (held.refusal as { body?: { code?: unknown } }).body?.code === 'gate_history_unreadable';
+}
+
 /** B8: the editor-conformance browser runtime crew provisions when a host has none (one per process). */
 const editorConformanceRuntime = conformanceProvisioner(() => conformanceRuntimeRoot());
 
@@ -3096,7 +3107,8 @@ export function registerRoutes(
     return seatRecord(
       views,
       async (id) => {
-        const engine = await adapter.runEvents(id);
+        // crew#2024: a run whose log cannot be read stops the fold, naming it (503); the shared read is dropped.
+        const engine = await readRunHistory(id, (rid) => adapter.runEvents(rid));
         if (engine === null) return null;
         const daemon = runtime.stallFrames?.(id) ?? [];
         return daemon.length === 0 ? engine : [...engine, ...(daemon as unknown as RecordedEvent[])];
@@ -3149,7 +3161,13 @@ export function registerRoutes(
         );
         entry = started;
       }
-      const out = await entry.read;
+      let out: SeatRecordResponse | null;
+      try {
+        out = await entry.read;
+      } catch (err) {
+        if (err instanceof RunHistoryUnreadable) return reply.code(503).send({ code: err.code, error: `Seat records are unavailable now: ${err.message}` });
+        throw err;
+      }
       if (out === null) {
         return reply.code(503).send({ error: 'Seat records are unavailable: this wicked-core build has no event-log read binding' });
       }
@@ -5143,13 +5161,15 @@ export function registerRoutes(
   // is the run's open gate. Read-only.
   app.get(
     `${V}/governance/steering/author/:runId/draft`,
-    { config: { manifest: { responseType: 'SteeringDraftResponse', statusCodes: [200, 404, 500] } } },
+    { config: { manifest: { responseType: 'SteeringDraftResponse', statusCodes: [200, 404, 500, 503] } } },
     async (req, reply) => {
       const { runId } = req.params as { runId: string };
       const run = await adapter.runView(runId);
       if (!run) return reply.code(404).send({ error: 'Run not found' });
       if (!isSteeringAuthorRun(run)) return reply.code(404).send({ error: `run ${runId} is not a steering-author run`, code: 'not_steering_author' });
       const open = run.session.status === 'awaiting_human' ? await gateOfRecord(run, undefined) : null;
+      // crew#2024: whether the run waits at its propose gate cannot be told now: 503, never `ready: false`.
+      if (open !== null && isGateHistoryRefusal(open)) return reply.code(503).send(open.refusal.body);
       const prompt = open !== null && !('refusal' in open) ? open.prompt : undefined;
       const draft = await draftedSteeringRules(adapter, run, prompt);
       if (draft !== null && 'unreadable' in draft) return reply.code(500).send({ error: draft.unreadable });
@@ -6233,6 +6253,8 @@ export function registerRoutes(
     if (run === undefined) return { refusal: { code: 404, body: { error: 'Run not found' } } };
     if (run.session.status !== 'awaiting_human') return after('is not waiting at its plan');
     const held = await gateOfRecord(run, undefined);
+    // crew#2024: the run's log cannot be read now, so whether it waits at its plan is not known: 503, not "after work".
+    if (isGateHistoryRefusal(held)) return { refusal: held.refusal };
     if ('refusal' in held || held.gateKind !== 'plan_approval' || held.gated === undefined) return after('is not waiting at its plan');
     const rows = await busRows(adapter.busDbPath, runId);
     if (workPlanAccepted(rows)) return after('is past its first plan approval');
@@ -6369,6 +6391,8 @@ export function registerRoutes(
       if (['completed', 'failed', 'cancelled'].includes(String(run.session.status))) return { state: 'ended' };
       if (run.session.status !== 'awaiting_human') return { state: 'running' };
       const held = await gateOfRecord(run, undefined);
+      // crew#2024: not known now, so neither "held" nor "running" is said: the readers take a throw as no answer.
+      if (isGateHistoryRefusal(held)) throw new Error(held.refusal.body.error);
       if ('refusal' in held || held.gateKind !== 'plan_approval' || held.gated === undefined) return { state: 'running' };
       const rows = await busRows(adapter.busDbPath, runId);
       const planRev = openPlanGateRev(rows);
@@ -6982,7 +7006,7 @@ export function registerRoutes(
   );
   app.post(
     `${V}/chats/:id/proposals/:pid`,
-    { config: { manifest: { requestType: 'ChatProposalDecisionBody', responseType: 'ChatProposalDecisionResponse', statusCodes: [200, 400, 403, 404, 409, 422, 502] } } },
+    { config: { manifest: { requestType: 'ChatProposalDecisionBody', responseType: 'ChatProposalDecisionResponse', statusCodes: [200, 400, 403, 404, 409, 422, 502, 503] } } },
     async (req, reply) => {
       const { id, pid } = req.params as { id: string; pid: string };
       if (!chatArtifactFlags.proposals) return reply.code(404).send({ error: 'this daemon does not answer chat proposals' });
@@ -7476,7 +7500,15 @@ export function registerRoutes(
     const output = await adapter.workOutput(coreUnitId(id, unit));
     // crew#848: which attempt those bytes are. The engine keeps one transcript per unit (the last
     // attempt that folded ok); the durable log has one `unitOutputCaptured` per attempt.
-    const events = typeof adapter.runEvents === 'function' ? await adapter.runEvents(id).catch(() => null) : null;
+    let unreadable: unknown;
+    const events = typeof adapter.runEvents === 'function'
+      ? await adapter.runEvents(id).catch((err: unknown) => {
+        unreadable = err ?? new Error('unknown');
+        return null;
+      })
+      : null;
+    // crew#2024: a named attempt cannot be looked up in a log the engine cannot vouch for: "cannot tell", not a 404.
+    if (wanted !== undefined && unreadable !== undefined) return reply.code(503).send(historyUnreadableBody(id, unreadable));
     const attempts = capturedAttempts((events ?? []) as unknown as Record<string, unknown>[], unit.ord);
     const served = output !== null ? storedAttempt(attempts, output) : null;
     const latest = attempts[attempts.length - 1];
@@ -7845,7 +7877,11 @@ export function registerRoutes(
         })(),
       };
     }
-    const events = await time('events', () => adapter.runEvents(id));
+    // A partial-stub adapter (tests) without the reader is an engine that cannot read the log.
+    if (typeof adapter.runEvents !== 'function') return 'no-log';
+    // crew#2024: a log the engine cannot vouch for THROWS (`RunHistoryUnreadable`): the cache adopts nothing, and each
+    // reader answers "cannot tell" (GET 503, a decision refused), never "no gate".
+    const events = await time('events', () => readRunHistory(id, (rid) => adapter.runEvents(rid)));
     if (events === null) return 'no-log';
     return replayOpenGate(id, events) ?? null;
   }
@@ -7967,7 +8003,14 @@ export function registerRoutes(
         + `${recorded === null ? 'keeps no durable gate row' : 'shows no open gate'} for this run, so the daemon cannot confirm the named one`,
       );
     }
-    const open = await resolveOpenGate(id).catch(() => null);
+    let open: GateResolution | null;
+    try {
+      open = await resolveOpenGate(id);
+    } catch (err) {
+      // crew#2024: the log cannot be read now, so the cursor unit below would be a guess: refused, retryable.
+      if (err instanceof RunHistoryUnreadable) return { refusal: { code: 503, body: gateHistoryUnreadableBody(err) } };
+      open = null;
+    }
     if (isOpenGate(open)) {
       // (crew#1698, codex delta) No open durable row: no opening is bound (only a row the addon wrote numbers one, and
       // only an addon that writes `gate_seq` takes the expectation), whatever a cached or logged frame says.
@@ -8502,7 +8545,7 @@ export function registerRoutes(
   }).refine((b) => (b.ord === undefined) === (b.planRev === undefined), { message: 'send `ord` and `planRev` together (the plan version the offer was made on)' });
   app.post(
     `${V}/runs/:id/reshape`,
-    { config: { manifest: { requestType: 'ReshapeRunBody', responseType: 'ReshapeRunResponse', statusCodes: [200, 400, 403, 404, 409, 502] } } },
+    { config: { manifest: { requestType: 'ReshapeRunBody', responseType: 'ReshapeRunResponse', statusCodes: [200, 400, 403, 404, 409, 502, 503] } } },
     async (req, reply) => {
       const { id } = req.params as { id: string };
       if (!chatJobProposalsOn) return reply.code(404).send({ error: 'this daemon does not start runs again from a chat' });
@@ -9068,7 +9111,7 @@ export function registerRoutes(
   // executing run has a cursor unit to reassign.
   app.post(
     `${V}/runs/:id/reassign`,
-    { config: { manifest: { requestType: 'ReassignRequest', statusCodes: [200, 400, 404, 409] } } },
+    { config: { manifest: { requestType: 'ReassignRequest', statusCodes: [200, 400, 404, 409, 503] } } },
     async (req, reply) => {
     const { id } = req.params as { id: string };
     const parsed = ReassignSchema.safeParse(req.body ?? {});
@@ -9452,7 +9495,14 @@ export function registerRoutes(
     // daemon restart reads it back instead of replaying the log; the replay stays the FALLBACK for
     // runs parked before the engine grew the table. `resolveOpenGate` is that one resolution, shared
     // with the POST route's `ord` check.
-    let open = await timer.time('resolve', () => resolveOpenGate(id, timer));
+    let open: GateResolution;
+    try {
+      open = await timer.time('resolve', () => resolveOpenGate(id, timer));
+    } catch (err) {
+      // crew#2024: this run is parked and its log cannot be read now: "cannot tell", retryable, never "no gate".
+      if (err instanceof RunHistoryUnreadable) return reply.code(503).send(gateHistoryUnreadableBody(err));
+      throw err;
+    }
     // The record judges what the resolver returns too (crew#1083 final review): a stale frame folded
     // into the cache after GET's record read — during the status read, before any hydration began,
     // so no revision guard ran — is a cache hit for the resolver. When the answer disagrees with
@@ -9470,7 +9520,12 @@ export function registerRoutes(
       const matchesNow = (o: GateResolution): boolean => sameOpening(o, now);
       if (!matchesNow(open)) {
         gateCache.forget(id);
-        open = await timer.time('resolve', () => resolveOpenGate(id, timer));
+        try {
+          open = await timer.time('resolve', () => resolveOpenGate(id, timer));
+        } catch (err) {
+          if (err instanceof RunHistoryUnreadable) return reply.code(503).send(gateHistoryUnreadableBody(err));
+          throw err;
+        }
         if (isOpenGate(open) && !matchesNow(open)) open = 'unstable';
       }
     }
@@ -9699,7 +9754,13 @@ export function registerRoutes(
       return reply.code(404).send({ error: 'Run not found' });
     }
 
-    const engineEvents = await adapter.runEvents(id);
+    // crew#2024: a read the engine cannot vouch for (wicked-core#2052) is "cannot tell now", never a 500.
+    let engineEvents: RecordedEvent[] | null;
+    try {
+      engineEvents = await adapter.runEvents(id);
+    } catch (err) {
+      return reply.code(503).send(historyUnreadableBody(id, err));
+    }
     if (engineEvents === null) {
       // Same shape as the gate route's 503, and for the same reason: "no events" would report a
       // missing binding as a fact about the run. The run may well have a rich history.

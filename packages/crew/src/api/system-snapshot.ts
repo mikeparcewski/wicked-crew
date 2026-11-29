@@ -56,6 +56,7 @@ import { childEnvWithBootEstateDb } from '../core/governance-store.js';
 import { runTouchesWindow } from './seat-record.js';
 import { GARDEN_INSTALL_COMMAND, GARDEN_NOT_PUBLISHED, GARDEN_UPDATE_COMMAND } from '../skills/plugin-source.js';
 import { repoFolderMissing } from '../core/repoPaths.js';
+import { RunHistoryUnreadable } from '../core/run-history.js';
 
 // ── Bounds ──────────────────────────────────────────────────────────────────
 
@@ -1052,8 +1053,11 @@ export async function readWeek(
   let skipped = 0;
   for (const view of read) {
     const got = await settleWithin(() => readEvents(view.session.id), opts.runReadTimeoutMs ?? RUN_READ_TIMEOUT_MS);
+    // crew#2024: a log the engine cannot vouch for fails the fold whole (the snapshot says "the 7-day fold failed", the
+    // cache keeps nothing): left out, its run would read as "no floor ran" / "no QE gate" in the governance cards.
+    if (got.kind === 'error') throw new RunHistoryUnreadable(view.session.id, got.full);
     if (got.kind !== 'ok') {
-      skipped += 1; // a hung or failed read never wedges the fold: the run is left out, and said so
+      skipped += 1; // a hung read never wedges the fold: the run is left out, and said so
       continue;
     }
     if (got.value === null) return null;

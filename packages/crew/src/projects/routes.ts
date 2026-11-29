@@ -71,6 +71,7 @@ import { writeCharter } from './charter.js';
 import { AuditLog } from '../api/audit.js';
 import { LOCAL_ACTOR } from '../api/auth.js';
 import type { Actor } from '../core/types.js';
+import { RunHistoryUnreadable } from '../core/run-history.js';
 
 const V = API_PREFIX;
 
@@ -537,6 +538,7 @@ export function registerProjectRoutes(
       );
       return { projectId: id, entries, nextCursor };
     } catch (err) {
+      if (err instanceof RunHistoryUnreadable) return reply.code(503).send({ code: err.code, error: err.message });
       return reply.code(engineErrorStatus(err)).send({ error: message(err) });
     }
   });
