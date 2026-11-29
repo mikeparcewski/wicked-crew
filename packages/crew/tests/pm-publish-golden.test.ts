@@ -3,6 +3,9 @@
 // and every journal line it writes, for GitHub and Jira. Recorded on the code before publish moved onto the profile
 // (crew-2011-p2-verbs at 822a0afc, whose product-publish.ts is main's); a profile-driven publish must send, answer and
 // journal exactly this. tests/product-publish.test.ts and tests/product-publish-jira.test.ts stay as they are.
+// (crew#1999) The golden was re-recorded once for that issue's wire addition: `site` on each Jira target and Jira
+// publication (13 lines). With `site` taken out, every line equals the 822a0afc recording; GitHub's targets and
+// publications are unchanged.
 //
 // The vendor is a stateful stub PmGate: issues it is asked to create are kept and read back in the real servers'
 // shapes (tests/fixtures/pm/recorded-shapes.ts: GitHub's MinimalIssue, Atlassian v2's `{data: {key, fields}}`). The
