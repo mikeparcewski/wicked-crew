@@ -18,6 +18,7 @@
 
 import { readBus } from '../core/bus.js';
 import type { CoreAdapter } from '../core/adapter.js';
+import { readRunHistory } from '../core/run-history.js';
 import type { ActivityEntry } from '../core/types.js';
 
 /** One-line human summary of a core frame (best-effort; `raw` carries the whole frame). */
@@ -83,7 +84,9 @@ function olderThan(entry: ActivityEntry, cur: { ts: number; id: string }): boole
 async function crewEntries(adapter: CoreAdapter, refs: string[]): Promise<ActivityEntry[]> {
   const entries: ActivityEntry[] = [];
   for (const ref of refs) {
-    const events = await adapter.runEvents(ref);
+    // crew#2024: one member whose log cannot be read fails the page (503): a cursor must never page past entries it
+    // was not shown, and a missing run is not a quiet one.
+    const events = await readRunHistory(ref, (id) => adapter.runEvents(id));
     if (events === null) break; // no event-log binding on this addon — the crew half is empty
     for (const event of events) {
       const frame = event as unknown as Record<string, unknown>;

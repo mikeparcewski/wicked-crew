@@ -46,6 +46,7 @@ import type {
   SystemInfraRow,
 } from '../core/types.js';
 import { resolveCursorUnit } from '../core/cursor.js';
+import { historyUnreadableBody, readRunHistory, RunHistoryUnreadable } from '../core/run-history.js';
 import type { InteractionRequest, Preset, WorkflowCatalogResponse } from '../core/types.js';
 
 /** Create `dir` (private) when missing and answer it — a read root must exist when a run launches. */
@@ -1966,6 +1967,11 @@ function pushedOnlyRefusal(runId: string, pushed: { branch: string; remote: stri
   );
 }
 
+/** crew#2024: the run is parked and its log cannot be read now, so the daemon cannot tell which gate is open. Retryable. */
+function gateHistoryUnreadableBody(err: RunHistoryUnreadable): { code: 'gate_history_unreadable'; error: string } {
+  return { code: 'gate_history_unreadable', error: `Gate history is unavailable now: ${err.message}` };
+}
+
 /** B8: the editor-conformance browser runtime crew provisions when a host has none (one per process). */
 const editorConformanceRuntime = conformanceProvisioner(() => conformanceRuntimeRoot());
 
@@ -3096,7 +3102,8 @@ export function registerRoutes(
     return seatRecord(
       views,
       async (id) => {
-        const engine = await adapter.runEvents(id);
+        // crew#2024: a run whose log cannot be read stops the fold, naming it (503); the shared read is dropped.
+        const engine = await readRunHistory(id, (rid) => adapter.runEvents(rid));
         if (engine === null) return null;
         const daemon = runtime.stallFrames?.(id) ?? [];
         return daemon.length === 0 ? engine : [...engine, ...(daemon as unknown as RecordedEvent[])];
@@ -3149,7 +3156,13 @@ export function registerRoutes(
         );
         entry = started;
       }
-      const out = await entry.read;
+      let out: SeatRecordResponse | null;
+      try {
+        out = await entry.read;
+      } catch (err) {
+        if (err instanceof RunHistoryUnreadable) return reply.code(503).send({ code: err.code, error: `Seat records are unavailable now: ${err.message}` });
+        throw err;
+      }
       if (out === null) {
         return reply.code(503).send({ error: 'Seat records are unavailable: this wicked-core build has no event-log read binding' });
       }
@@ -7476,7 +7489,15 @@ export function registerRoutes(
     const output = await adapter.workOutput(coreUnitId(id, unit));
     // crew#848: which attempt those bytes are. The engine keeps one transcript per unit (the last
     // attempt that folded ok); the durable log has one `unitOutputCaptured` per attempt.
-    const events = typeof adapter.runEvents === 'function' ? await adapter.runEvents(id).catch(() => null) : null;
+    let unreadable: unknown;
+    const events = typeof adapter.runEvents === 'function'
+      ? await adapter.runEvents(id).catch((err: unknown) => {
+        unreadable = err ?? new Error('unknown');
+        return null;
+      })
+      : null;
+    // crew#2024: a named attempt cannot be looked up in a log the engine cannot vouch for: "cannot tell", not a 404.
+    if (wanted !== undefined && unreadable !== undefined) return reply.code(503).send(historyUnreadableBody(id, unreadable));
     const attempts = capturedAttempts((events ?? []) as unknown as Record<string, unknown>[], unit.ord);
     const served = output !== null ? storedAttempt(attempts, output) : null;
     const latest = attempts[attempts.length - 1];
@@ -7845,7 +7866,11 @@ export function registerRoutes(
         })(),
       };
     }
-    const events = await time('events', () => adapter.runEvents(id));
+    // A partial-stub adapter (tests) without the reader is an engine that cannot read the log.
+    if (typeof adapter.runEvents !== 'function') return 'no-log';
+    // crew#2024: a log the engine cannot vouch for THROWS (`RunHistoryUnreadable`): the cache adopts nothing, and each
+    // reader answers "cannot tell" (GET 503, a decision refused), never "no gate".
+    const events = await time('events', () => readRunHistory(id, (rid) => adapter.runEvents(rid)));
     if (events === null) return 'no-log';
     return replayOpenGate(id, events) ?? null;
   }
@@ -7967,7 +7992,14 @@ export function registerRoutes(
         + `${recorded === null ? 'keeps no durable gate row' : 'shows no open gate'} for this run, so the daemon cannot confirm the named one`,
       );
     }
-    const open = await resolveOpenGate(id).catch(() => null);
+    let open: GateResolution | null;
+    try {
+      open = await resolveOpenGate(id);
+    } catch (err) {
+      // crew#2024: the log cannot be read now, so the cursor unit below would be a guess: refused, retryable.
+      if (err instanceof RunHistoryUnreadable) return { refusal: { code: 503, body: gateHistoryUnreadableBody(err) } };
+      open = null;
+    }
     if (isOpenGate(open)) {
       // (crew#1698, codex delta) No open durable row: no opening is bound (only a row the addon wrote numbers one, and
       // only an addon that writes `gate_seq` takes the expectation), whatever a cached or logged frame says.
@@ -9452,7 +9484,14 @@ export function registerRoutes(
     // daemon restart reads it back instead of replaying the log; the replay stays the FALLBACK for
     // runs parked before the engine grew the table. `resolveOpenGate` is that one resolution, shared
     // with the POST route's `ord` check.
-    let open = await timer.time('resolve', () => resolveOpenGate(id, timer));
+    let open: GateResolution;
+    try {
+      open = await timer.time('resolve', () => resolveOpenGate(id, timer));
+    } catch (err) {
+      // crew#2024: this run is parked and its log cannot be read now: "cannot tell", retryable, never "no gate".
+      if (err instanceof RunHistoryUnreadable) return reply.code(503).send(gateHistoryUnreadableBody(err));
+      throw err;
+    }
     // The record judges what the resolver returns too (crew#1083 final review): a stale frame folded
     // into the cache after GET's record read — during the status read, before any hydration began,
     // so no revision guard ran — is a cache hit for the resolver. When the answer disagrees with
@@ -9470,7 +9509,12 @@ export function registerRoutes(
       const matchesNow = (o: GateResolution): boolean => sameOpening(o, now);
       if (!matchesNow(open)) {
         gateCache.forget(id);
-        open = await timer.time('resolve', () => resolveOpenGate(id, timer));
+        try {
+          open = await timer.time('resolve', () => resolveOpenGate(id, timer));
+        } catch (err) {
+          if (err instanceof RunHistoryUnreadable) return reply.code(503).send(gateHistoryUnreadableBody(err));
+          throw err;
+        }
         if (isOpenGate(open) && !matchesNow(open)) open = 'unstable';
       }
     }
@@ -9699,7 +9743,13 @@ export function registerRoutes(
       return reply.code(404).send({ error: 'Run not found' });
     }
 
-    const engineEvents = await adapter.runEvents(id);
+    // crew#2024: a read the engine cannot vouch for (wicked-core#2052) is "cannot tell now", never a 500.
+    let engineEvents: RecordedEvent[] | null;
+    try {
+      engineEvents = await adapter.runEvents(id);
+    } catch (err) {
+      return reply.code(503).send(historyUnreadableBody(id, err));
+    }
     if (engineEvents === null) {
       // Same shape as the gate route's 503, and for the same reason: "no events" would report a
       // missing binding as a fact about the run. The run may well have a rich history.

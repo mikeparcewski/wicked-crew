@@ -29,6 +29,7 @@ import { fileURLToPath } from 'node:url';
 import type { SessionView } from 'wicked-crew-api-types';
 import type { LaunchRunInput, WorkflowDef } from '../core/types.js';
 import { wickedHomeDir } from '../core/wicked-home.js';
+import { historyUnreadableMessage } from '../core/run-history.js';
 import type { LooseEvent } from '../insights/run-facts.js';
 import { creatorSeats, extractLearnings, normalizeLearning, projectOf, repoOf, type LearningCandidate, type LearningKind, type PersonContextSection } from './extract.js';
 
@@ -343,15 +344,22 @@ export class RunLearningsService {
     if (NO_LEARNINGS_WORKFLOWS.has(workflow)) return;
     const dir = this.dirOf(runId);
     if (phase === 'end' && (existsSync(join(dir, FILED_FILE)) || this.distillOf(runId) !== null)) return;
-    const events = (await this.deps.adapter.runEvents(runId)) ?? [];
+    // The end is on disk before anything is awaited for it: a daemon that dies mid-read, or a log the engine cannot
+    // vouch for (crew#2024), is found by the next start's recovery, which ends it again (review r2).
+    if (phase === 'end') mkdirSync(dir, { recursive: true });
+    let events: LooseEvent[];
+    try {
+      events = (await this.deps.adapter.runEvents(runId)) ?? [];
+    } catch (err) {
+      // crew#2024: nothing is filed from a history the engine cannot vouch for; a checkpoint waits for the next one.
+      this.deps.log(`[learnings] ${runId}: ${historyUnreadableMessage(runId, err)}${phase === 'end' ? ' Its end is tried again at the next start.' : ''}`);
+      return;
+    }
     // Only the end hands material to the distil seat: the person's context is read then (crew#1408). Not known yet (the
     // document cannot be read, a write is still settling): the end waits, unfiled, for the next start's recovery,
     // rather than file or distil without it.
     let context: readonly PersonContextSection[] = [];
     let contextUnknown = false;
-    // The end is on disk before anything is awaited for it: a daemon that dies mid-read is found by the next start's
-    // recovery, which ends it again (review r2).
-    if (phase === 'end') mkdirSync(dir, { recursive: true });
     if (phase === 'end' && this.deps.personContext !== undefined) {
       try {
         context = await this.deps.personContext(runId);
