@@ -2073,22 +2073,22 @@ export class CoreAdapter {
    */
   private async resolveDeliverIdentity(
     repoRef: string | null | undefined,
-  ): Promise<{ login: string; source: 'repo' | 'setting'; authorNoreply: boolean; forgeHosts: ForgeHost[] }> {
+  ): Promise<{ login: string; source: 'repo' | 'setting'; authorNoreply: boolean; forgeHosts: ForgeHost[] | null }> {
     let login = '';
     let authorNoreply = false;
     let source: 'repo' | 'setting' = 'setting';
-    // (crew#2011) The declared forge hosts, read in the same settings read: they decide the origin's adapter.
-    let forgeHosts: ForgeHost[] = [];
     try {
       const settings = await this.getSettings();
       ({ login, source } = deliverIdentityFor(settings, repoRef));
       authorNoreply = settings.deliverAuthorNoreply === true;
-      forgeHosts = settings.forgeHosts ?? [];
     } catch {
       // A settings file that cannot be read leaves the identity unconfigured rather than
       // failing the launch — the deliver script still cross-checks gh against git's credential.
       login = '';
     }
+    // (crew#2011) The declared forge hosts decide the origin's adapter. (crew#2032) A read that cannot establish them
+    // answers `null` (unknown), never "none declared": a delivery to a host that is not built in then refuses.
+    const forgeHosts = await this.declaredForgeHosts();
     return { login, source, authorNoreply, forgeHosts };
   }
 
@@ -2149,7 +2149,7 @@ export class CoreAdapter {
     /** (F2) The origin this launch resolved — launch-local, never adapter state. */
     originUrl: string | null,
     /** (crew#737) The identity this launch resolved — launch-local, never adapter state. */
-    identity: { login: string; source: 'repo' | 'setting'; authorNoreply: boolean; forgeHosts: ForgeHost[] },
+    identity: { login: string; source: 'repo' | 'setting'; authorNoreply: boolean; forgeHosts: ForgeHost[] | null },
     /** (crew#720) The provider credential preflight this launch read. */
     credentials: DeliverCredentials | null,
     commitIdents: { author: GitIdent; committer: GitIdent } | null | undefined,
@@ -4559,9 +4559,24 @@ export class CoreAdapter {
     }
   }
 
+  /**
+   * (crew#2032) The operator-declared forge hosts (`forgeHosts`), or `null` when they cannot be established: settings.json
+   * could not be read or parsed, or holds a `forgeHosts` value the validator refuses. No settings file at all is a known
+   * "none declared" (`[]`). A delivery to a host the built-in table does not name refuses on `null` (providers.ts
+   * `unknownForgeHostOf`).
+   */
+  async declaredForgeHosts(): Promise<ForgeHost[] | null> {
+    const read = await this.readSettings();
+    if (!read.ok) return read.absent === true ? [] : null;
+    return read.forgeHostsRefused === true ? null : (read.settings.forgeHosts ?? []);
+  }
+
   /** The settings as read, and whether the read succeeded: a file that could not be read, parsed or
-   *  validated serves the defaults (`ok: false`), which the engine's QE mirror reads as a failure. */
-  private async readSettings(): Promise<{ settings: CrewSystemSettings; ok: boolean; kept?: Partial<CrewSystemSettings> }> {
+   *  validated serves the defaults (`ok: false`), which the engine's QE mirror reads as a failure.
+   *  (crew#2032) `absent`: the read failed only because there is no settings file. `forgeHostsRefused`: a `forgeHosts`
+   *  value was dropped by its validator. */
+  private async readSettings(): Promise<{ settings: CrewSystemSettings; ok: boolean; kept?: Partial<CrewSystemSettings>; absent?: true; forgeHostsRefused?: true }> {
+    let forgeHostsRefused = false;
     try {
       await seedStateHomeSettings(settingsFilePath());
       const raw = await readFile(settingsFilePath(), 'utf8');
@@ -4603,7 +4618,10 @@ export class CoreAdapter {
       if ('forgeHosts' in parsed) {
         const hosts = forgeHostsFrom(parsed.forgeHosts);
         if (hosts.ok) parsed.forgeHosts = hosts.value;
-        else delete parsed.forgeHosts;
+        else {
+          delete parsed.forgeHosts;
+          forgeHostsRefused = true;
+        }
       }
       // workerStallMinutes (crew#287): positive minutes; a hand-edited zero/negative/NaN would
       // make the stall watchdog fire on every sweep, so drop it and fall back to the default.
@@ -4747,9 +4765,9 @@ export class CoreAdapter {
           );
         }
       }
-      return { settings: { ...DEFAULT_SETTINGS, ...parsed }, ok: true, ...(kept !== undefined ? { kept } : {}) };
-    } catch {
-      return { settings: { ...DEFAULT_SETTINGS }, ok: false };
+      return { settings: { ...DEFAULT_SETTINGS, ...parsed }, ok: true, ...(kept !== undefined ? { kept } : {}), ...(forgeHostsRefused ? { forgeHostsRefused: true as const } : {}) };
+    } catch (err) {
+      return { settings: { ...DEFAULT_SETTINGS }, ok: false, ...((err as NodeJS.ErrnoException | null)?.code === 'ENOENT' ? { absent: true as const } : {}) };
     }
   }
 

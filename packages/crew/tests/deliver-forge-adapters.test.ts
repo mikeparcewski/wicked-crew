@@ -432,7 +432,7 @@ describe('crew#2011 C1 forgeHosts setting: PUT/GET /settings and the settings.js
 // forgeHosts value the validator refuses), a delivery whose origin is on a host the built-in table does not name
 // REFUSES ("settings unreadable, declared hosts unknown") instead of composing as if nothing were declared. Fail
 // closed, no fallback. A built-in host and a local path are unaffected, byte for byte.
-const UNKNOWN = null as unknown as ForgeHost[];
+const UNKNOWN = null;
 const UNREADABLE = /settings unreadable, declared hosts unknown/;
 
 describe('crew#2032 declared forge hosts unknown: a delivery to a host that is not built in refuses', () => {
@@ -522,8 +522,7 @@ describe('crew#2032 declared forge hosts unknown: a delivery to a host that is n
     });
     const declared = async (body: string | null): Promise<ForgeHost[] | null> => {
       if (body !== null) writeFileSync(settingsFilePath(), body);
-      const adapter = Object.create(CoreAdapter.prototype) as { declaredForgeHosts(): Promise<ForgeHost[] | null> };
-      return adapter.declaredForgeHosts();
+      return (Object.create(CoreAdapter.prototype) as CoreAdapter).declaredForgeHosts();
     };
 
     it('a readable file answers its list; no file at all is a known "none declared"', async () => {

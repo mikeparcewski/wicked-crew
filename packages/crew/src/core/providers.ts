@@ -115,6 +115,19 @@ export interface CodeHalf {
 }
 
 /**
+ * crew#2032: the origin's host when the declared forge hosts are UNKNOWN (`forgeHosts === null`: settings.json could not
+ * be read or parsed, or held a `forgeHosts` value the validator refuses) and the built-in table does not name that host,
+ * so whether it is a declared forge cannot be told. A delivery there refuses ("settings unreadable, declared hosts
+ * unknown") rather than compose as undeclared. `null` = nothing to refuse: the hosts are known, the host is built in, or
+ * the origin names no host (a local path, an unread origin).
+ */
+export function unknownForgeHostOf(originUrl: string | null | undefined, forgeHosts: readonly ForgeHost[] | null): string | null {
+  if (forgeHosts !== null) return null;
+  const host = originRemoteHost((originUrl ?? '').trim());
+  return host !== null && builtInProviderOf(host) === null ? host : null;
+}
+
+/**
  * The code half of `originUrl`: the built-in host table first, then `forgeHosts`; `null` = no code half (a local path,
  * an unread origin, a host neither names, or a provider whose adapter has not landed). Run at launch for the card and
  * the credential preflight; the script re-checks the origin's host before staging (DES-2011 §3.2).
