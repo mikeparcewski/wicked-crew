@@ -232,8 +232,8 @@ export function registerTeamRoutes(
           requestType: 'EditPlanBody',
           responseType: 'EditPlanResponse',
           // 409: the engine refused the edit (its reason); 501: the addon lacks the gate edit or
-          // Core.proposePlan.
-          statusCodes: [200, 400, 404, 409, 501],
+          // Core.proposePlan; 503: the open gate cannot be told now (its run's log is unreadable, crew#2024).
+          statusCodes: [200, 400, 404, 409, 501, 503],
         },
       },
     },

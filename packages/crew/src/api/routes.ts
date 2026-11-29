@@ -7006,7 +7006,7 @@ export function registerRoutes(
   );
   app.post(
     `${V}/chats/:id/proposals/:pid`,
-    { config: { manifest: { requestType: 'ChatProposalDecisionBody', responseType: 'ChatProposalDecisionResponse', statusCodes: [200, 400, 403, 404, 409, 422, 502] } } },
+    { config: { manifest: { requestType: 'ChatProposalDecisionBody', responseType: 'ChatProposalDecisionResponse', statusCodes: [200, 400, 403, 404, 409, 422, 502, 503] } } },
     async (req, reply) => {
       const { id, pid } = req.params as { id: string; pid: string };
       if (!chatArtifactFlags.proposals) return reply.code(404).send({ error: 'this daemon does not answer chat proposals' });
@@ -8545,7 +8545,7 @@ export function registerRoutes(
   }).refine((b) => (b.ord === undefined) === (b.planRev === undefined), { message: 'send `ord` and `planRev` together (the plan version the offer was made on)' });
   app.post(
     `${V}/runs/:id/reshape`,
-    { config: { manifest: { requestType: 'ReshapeRunBody', responseType: 'ReshapeRunResponse', statusCodes: [200, 400, 403, 404, 409, 502] } } },
+    { config: { manifest: { requestType: 'ReshapeRunBody', responseType: 'ReshapeRunResponse', statusCodes: [200, 400, 403, 404, 409, 502, 503] } } },
     async (req, reply) => {
       const { id } = req.params as { id: string };
       if (!chatJobProposalsOn) return reply.code(404).send({ error: 'this daemon does not start runs again from a chat' });
@@ -9111,7 +9111,7 @@ export function registerRoutes(
   // executing run has a cursor unit to reassign.
   app.post(
     `${V}/runs/:id/reassign`,
-    { config: { manifest: { requestType: 'ReassignRequest', statusCodes: [200, 400, 404, 409] } } },
+    { config: { manifest: { requestType: 'ReassignRequest', statusCodes: [200, 400, 404, 409, 503] } } },
     async (req, reply) => {
     const { id } = req.params as { id: string };
     const parsed = ReassignSchema.safeParse(req.body ?? {});

@@ -852,7 +852,9 @@ export class RunCostCache {
           const events = await read(r.id);
           if (events !== null) this.done.set(r.id, { at: this.now(), cost: foldRunCost(events), final: r.final, stamp: r.stamp ?? '' });
         } catch {
-          // unreadable: stays unknown, retried next read
+          // unreadable: unknown until a read succeeds, retried next read. A cost the refresh was for (a new end, an
+          // open run past its TTL) is dropped, never served as known spend (crew#2024).
+          this.done.delete(r.id);
         }
       }
     })().finally(() => {
