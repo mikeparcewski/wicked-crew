@@ -16,6 +16,7 @@ import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 
 import type { RecordedEvent } from './types.js';
+import { lostFrom } from './run-history.js';
 
 /** The engine's terminal frames (the same set `RunTimingIndex` dates a run from). */
 export const TERMINAL_EVENTS: ReadonlySet<string> = new Set(['sessionCompleted', 'sessionFailed', 'runCancelled']);
@@ -28,10 +29,16 @@ export interface LogFacts {
 }
 
 export function factsFromEvents(events: readonly RecordedEvent[]): LogFacts {
-  const started = events.find((e) => e.type === 'sessionStarted') as Record<string, unknown> | undefined;
+  // crew#2044: each fact is the FIRST of its frame kind, so records lost BEFORE the frame found (a gap ahead of it in the
+  // log; records lost after it lie after it) may have held an earlier one: that fact is not known (as with no frame).
+  const firstUnlessLost = (match: (e: RecordedEvent) => boolean): RecordedEvent | undefined => {
+    const at = events.findIndex(match);
+    return at >= 0 && lostFrom(events.slice(0, at)).length === 0 ? events[at] : undefined;
+  };
+  const started = firstUnlessLost((e) => e.type === 'sessionStarted') as Record<string, unknown> | undefined;
   // The engine spells it `workflowId` on the frame (core-ts `CoreEventJson`).
   const raw = started?.['workflowId'];
-  const terminal = events.find((e) => TERMINAL_EVENTS.has(e.type) && typeof e.ts === 'number' && e.ts > 0);
+  const terminal = firstUnlessLost((e) => TERMINAL_EVENTS.has(e.type) && typeof e.ts === 'number' && e.ts > 0);
   return {
     launched: started === undefined ? undefined : typeof raw === 'string' ? raw : null,
     endedAt: terminal !== undefined ? (terminal.ts as number) : null,

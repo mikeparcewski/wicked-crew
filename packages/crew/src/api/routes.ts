@@ -46,7 +46,7 @@ import type {
   SystemInfraRow,
 } from '../core/types.js';
 import { resolveCursorUnit } from '../core/cursor.js';
-import { historyUnreadableBody, readRunHistory, RunHistoryUnreadable } from '../core/run-history.js';
+import { HISTORY_UNREADABLE, historyUnreadableBody, lastIndexOf, lostAfter, lostFrom, readRunHistory, RunHistoryLost, RunHistoryUnreadable, wholeFrom } from '../core/run-history.js';
 import type { InteractionRequest, Preset, WorkflowCatalogResponse } from '../core/types.js';
 
 /** Create `dir` (private) when missing and answer it — a read root must exist when a run launches. */
@@ -7515,14 +7515,21 @@ export function registerRoutes(
     // crew#848: which attempt those bytes are. The engine keeps one transcript per unit (the last
     // attempt that folded ok); the durable log has one `unitOutputCaptured` per attempt.
     let unreadable: unknown;
-    const events = typeof adapter.runEvents === 'function'
+    const read = typeof adapter.runEvents === 'function'
       ? await adapter.runEvents(id).catch((err: unknown) => {
         unreadable = err ?? new Error('unknown');
         return null;
       })
       : null;
+    // crew#2044: a log that lost records cannot say which attempt the stored bytes are, nor which attempts ran: the
+    // same answer as an unreadable log (a named attempt is 503; the output is served without attempt metadata).
+    const lost = lostFrom(read);
+    if (lost.length > 0) unreadable = new RunHistoryLost(id, lost);
+    const events = lost.length > 0 ? null : read;
     // crew#2024: a named attempt cannot be looked up in a log the engine cannot vouch for: "cannot tell", not a 404.
-    if (wanted !== undefined && unreadable !== undefined) return reply.code(503).send(historyUnreadableBody(id, unreadable));
+    if (wanted !== undefined && unreadable !== undefined) {
+      return reply.code(503).send(unreadable instanceof RunHistoryLost ? { code: HISTORY_UNREADABLE, error: unreadable.message } : historyUnreadableBody(id, unreadable));
+    }
     const attempts = capturedAttempts((events ?? []) as unknown as Record<string, unknown>[], unit.ord);
     const served = output !== null ? storedAttempt(attempts, output) : null;
     const latest = attempts[attempts.length - 1];
@@ -7874,7 +7881,9 @@ export function registerRoutes(
       // `awaitingHuman` for this ord in the event log. A log this build cannot read (null, or a read
       // that throws) leaves both out — the gate is still served, just without the offered answers.
       const events = await time('events', () => adapter.runEvents(id)).catch(() => null);
-      const frame = events?.filter((e) => e.type === 'awaitingHuman' && e.session === id && e.ord === ord).at(-1);
+      const at = lastIndexOf(events, (e) => e.type === 'awaitingHuman' && e.session === id && e.ord === ord);
+      // crew#2044: records lost after that frame may hold a newer opening with other answers: they are left out too.
+      const frame = at >= 0 && lostAfter(events, at).length === 0 ? events![at] : undefined;
       return {
         ord,
         prompt: durableGate.prompt,
@@ -7897,6 +7906,9 @@ export function registerRoutes(
     // reader answers "cannot tell" (GET 503, a decision refused), never "no gate".
     const events = await time('events', () => readRunHistory(id, (rid) => adapter.runEvents(rid)));
     if (events === null) return 'no-log';
+    // crew#2044: records lost after the newest gate frame (the whole log when there is none) may be the open gate or its
+    // answer: "cannot tell" (`RunHistoryLost`, the same path as an unreadable log), never a replayed guess.
+    wholeFrom(id, events, lostAfter(events, lastIndexOf(events, (e) => e.type === 'awaitingHuman')));
     return replayOpenGate(id, events) ?? null;
   }
 

@@ -70,6 +70,7 @@ import type { RunConformance } from './conformance.js';
 import { resolveConformance, type EnforcementContext } from './conformance.js';
 import type { RunAcceptanceSummary, RunAcceptanceWalkthrough, WalkthroughStepState } from 'wicked-crew-api-types';
 import type { WalkthroughGate } from './walkthrough-acceptance.js';
+import { lostFrom, lostRecordsMessage } from '../core/run-history.js';
 
 /**
  * Verdict → run-status, 1:1 with garden's qe `accept` action (VERDICT_TO_STATUS)
@@ -531,6 +532,9 @@ export function runWindowFromEvents(
 ): RunLinkage {
   if (unreadable !== undefined) return { runId, startedAt: null, finishedAt: null, logUnreadable: unreadable };
   if (events === null || events.length === 0) return { runId, startedAt: null, finishedAt: null };
+  // crew#2044: records the log lost may be a bound, a reopening or a QE attempt: the window is unknown (links nothing).
+  const lost = lostFrom(events);
+  if (lost.length > 0) return { runId, startedAt: null, finishedAt: null, logUnreadable: lostRecordsMessage(runId, lost) };
   const at = (e: RecordedEvent): number | null =>
     typeof e.ts === 'number' && Number.isFinite(e.ts) ? e.ts : null;
   const started = events.find((e) => e.type === 'sessionStarted');

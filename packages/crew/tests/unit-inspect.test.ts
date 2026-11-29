@@ -418,6 +418,19 @@ describe('xreview on #1233', () => {
     expect(r.service.list(RUN)).toEqual([]);
   });
 
+  it('crew#2044: records lost after the step\'s first dispatch refuse the check (503): no reading from a part', async () => {
+    // wicked-core's record for lost records (src/event_log.rs): written right before the next record that lands.
+    const fx = loopFixture();
+    const gapRec = { type: 'eventLogGap', session: RUN, reason: 'writeFailed', dropped: 3, seq: 9_000, ts: T0 + 20_000 } as unknown as Ev;
+    const r = rig({ events: [...fx.slice(0, 3), gapRec, ...fx.slice(3)] });
+    const err = await r.service.start(RUN, 2, 'human-1').then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(InspectError);
+    expect(err).toMatchObject({ status: 503, code: 'history_unreadable' });
+    expect(String((err as Error).message)).toContain('lost 3 records (eventLogGap)');
+    expect(r.launches).toHaveLength(0);
+    expect(r.service.list(RUN)).toEqual([]);
+  });
+
   it('at boot, a check a restart interrupted is cancelled and answered with crew\'s reading', async () => {
     const r = rig();
     const rec = await r.service.start(RUN, 2, 'human-1');
