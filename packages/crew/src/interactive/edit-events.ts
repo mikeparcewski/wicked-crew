@@ -297,8 +297,7 @@ export interface InteractiveEditOptions {
    *  fragment edit would change the chapter list, not the recording). A doc this daemon
    *  cannot see (missing/unreadable manifest) stays THIS seam's, exactly as before CREW-UX-9
    *  — and the demo seam requires a readable `kind: "demo"` manifest, so exactly one seam
-   *  answers any handoff. Default: the shared-default resolution
-   *  (`WICKED_INTERACTIVE_ROOT` › `~/wicked-interactive/docs`); the server wires the
+   *  answers any handoff. Default: the shared default docs root under the state home; the server wires the
    *  per-project `interactiveRoot` setting through here. */
   resolveDocsRoot?: (projectId: string | undefined) => string;
   /** Called after a launch that FILED the run into a project (the handoff carried

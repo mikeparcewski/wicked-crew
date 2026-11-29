@@ -10,7 +10,7 @@
 //   - a stats spawn that FAILS (exit 1) ⇒ `totals` ABSENT, the slice still 200 — the tile keeps
 //     working on an estate whose `stats` predates or post-dates the line.
 //
-// POSIX-only: the stub is a `#!/usr/bin/env node` script behind `WICKED_ESTATE_EXE` (the seam
+// POSIX-only: the stub is a `#!/usr/bin/env node` script behind `WICKED_ESTATE_BIN` (the seam
 // `projects/graph.ts` publishes and its refresh test already uses). Skipped on Windows rather than
 // silently vacuous.
 
@@ -80,7 +80,7 @@ posixOnly('GET /repos/:id/graph — totals beside the served slice (crew#505)', 
     writeFileSync(argvLog, '');
     const dbPath = join(dir, 'estate.db');
     writeFileSync(dbPath, ''); // the route only stats it for existence
-    process.env['WICKED_ESTATE_EXE'] = exe;
+    process.env['WICKED_ESTATE_BIN'] = exe;
     process.env['STUB_ARGV_LOG'] = argvLog;
     delete process.env['STUB_STATS_MODE'];
     const repo: RepoEntry = {
@@ -109,7 +109,7 @@ posixOnly('GET /repos/:id/graph — totals beside the served slice (crew#505)', 
 
   afterEach(async () => {
     await app.close();
-    delete process.env['WICKED_ESTATE_EXE'];
+    delete process.env['WICKED_ESTATE_BIN'];
     delete process.env['STUB_ARGV_LOG'];
     delete process.env['STUB_STATS_MODE'];
     removeScratch(dir);

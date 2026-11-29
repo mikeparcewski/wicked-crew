@@ -7727,6 +7727,14 @@ export interface StartOnLoginStatus {
 }
 
 /** Daemon-persisted system settings (~/.config/wicked-core/settings.json). */
+/** (crew#2011, api-types next) One operator-declared forge host (`SystemSettings.forgeHosts`): a lowercase host
+ *  name as the origin URL's host reads (no scheme, port, path or userinfo), and the provider it is. */
+export interface ForgeHost {
+  host: string;
+  /** The providers crew can deliver to on a host of the operator's own. */
+  kind: 'github';
+}
+
 export interface SystemSettings {
   /** Max nodes returned by wicked-estate graph-view (default 150). */
   graphNodeLimit: number;
@@ -7881,6 +7889,17 @@ export interface SystemSettings {
    * token. `PUT /settings` replaces the whole map; `{}` clears it.
    */
   deliverIdentityByRepo?: Record<string, string>;
+  /**
+   * (crew#2011, api-types next) FORGE HOSTS THE OPERATOR DECLARES: a self-hosted forge is never guessed from a
+   * URL's shape. A repository whose origin is on a declared host delivers through that kind's adapter: for `github`
+   * (a GitHub Enterprise Server), the deliver gate's credential preflight asks gh about that host, the card names the
+   * repository there, the pull request opens on it with gh's sign-in for it, and gh failing to resolve it is a refusal,
+   * never a push-only delivery. A host neither the built-in table (github.com, Azure DevOps, gitlab.com,
+   * bitbucket.org) nor this list names keeps the default: gh is tried, and a branch gh cannot open a pull request for
+   * is delivered push-only. `PUT /settings` refuses (400) a built-in host, a duplicate, a value that is not a bare host
+   * name, and a kind crew has no adapter for; it replaces the whole list, `[]` clears it.
+   */
+  forgeHosts?: ForgeHost[];
   /**
    * The stall watchdog's DETECTION threshold (crew#287; api-types 0.18.0 — previously a
    * daemon-local extension): minutes a run in `executing` may go without ANY engine event on the
@@ -9789,8 +9808,8 @@ export interface InteractiveDocSummary {
 /**
  * `GET /api/v1/interactive/docs` (api-types 0.36.0, studio #263) — every interactive document across
  * projects, listed by the DAEMON from disk WITHOUT spawning a bridge: each project's docs root
- * (the per-project `interactiveRoot` binding, else `WICKED_INTERACTIVE_ROOT`, else the default
- * root / its `projects/<id>` partition), each slug-named child carrying a `versions.json`, read by
+ * (the per-project `interactiveRoot` binding, else the default root / its `projects/<id>`
+ * partition; crew#2013 retired `WICKED_INTERACTIVE_ROOT`), each slug-named child carrying a `versions.json`, read by
  * the bridge's own `listDocs` rules — plus what only the daemon knows: the seams that answered
  * the document and the governed runs they launched (the handoff ledgers). The per-project
  * `GET /projects/:id/interactive/api/docs` spawns one bridge per project (≈60 s cold start) — a
@@ -9812,8 +9831,8 @@ export type InteractiveSeamKind = 'draft' | 'edit' | 'chat' | 'demo' | 'theme' |
 
 /** One document on the daemon-wide listing (api-types 0.36.0). */
 export interface InteractiveDocIndexRow {
-  /** The project whose docs root holds the document. A root SHARED by several projects (an
-   *  explicit `interactiveRoot` binding, or `WICKED_INTERACTIVE_ROOT` applying to all) lists once,
+  /** The project whose docs root holds the document. A root SHARED by several projects (the same
+   *  explicit `interactiveRoot` binding on each) lists once,
    *  under the first project in listing order (the synthesized `default` first). */
   projectId: string;
   /** The doc name (slug). */
