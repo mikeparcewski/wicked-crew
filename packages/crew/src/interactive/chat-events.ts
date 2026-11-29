@@ -357,8 +357,8 @@ export interface InteractiveChatOptions {
   skillHeld?: SkillHeld;
   /** crew#1145: the daemon's background skills ladder — the arm line waits for it. Absent = say it now. */
   skillsSettled?: Promise<unknown>;
-  /** The docs root an ask's doc is read from. Default: the shared-default resolution
-   *  (`WICKED_INTERACTIVE_ROOT` › `~/wicked-interactive/docs`); the server wires the
+  /** The docs root an ask's doc is read from. Default: the shared default docs root under the
+   *  state home; the server wires the
    *  per-project `interactiveRoot` setting through here so a project on its own root
    *  resolves correctly. */
   resolveDocsRoot?: (projectId: string | undefined) => string;

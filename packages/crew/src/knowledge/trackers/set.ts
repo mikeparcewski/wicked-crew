@@ -18,6 +18,7 @@ import type { McpRegistryFile, McpServerRecord } from '../../mcp/registry-store.
 import { agentMay } from '../gate/access.js';
 import { agentAccessOf, pmOf, type PmSystem, type SourceAgentAccess, type StoredTracker, trackersOf } from '../registry/entry.js';
 import type { LinkedTracker } from './bindings.js';
+import type { PmProfile, PmPublish, PublishSel } from './profiles/types.js';
 
 /** A PM entry as the tracker set reads it. */
 export interface PmEntry {
@@ -106,88 +107,33 @@ export function linkedSetOf(set: readonly TrackerSetEntry[], sourceId: string): 
   return set.filter((t) => t.sourceId === sourceId).map((t) => ({ trackerId: t.trackerId, tenant: t.tenant, key: t.key, siteHost: t.siteHost }));
 }
 
-/** A GitHub repository a person names for a project's act: `owner/repo`, or `<source>:owner/repo` to pick the source. */
-export interface RepoSelector {
-  source: string | null;
-  /** `owner/repo`, lower-cased. */
-  repo: string;
-}
-
-/** `owner/repo` or `<source>:owner/repo`, or `null` when it is neither. */
-export function parseRepoSelector(raw: string): RepoSelector | null {
-  const m = /^(?:([^\s:/]{1,100}):)?([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})$/.exec(raw.trim());
-  return m === null ? null : { source: m[1] ?? null, repo: `${m[2]}/${m[3]}`.toLowerCase() };
-}
-
 /**
- * (crew#372) The ONE GitHub tracker a project's own act may use for `sel`: from {@link trackerSetOf} over the project
- * alone (no unit repositories, so the source-visibility policy is the set's own), a GitHub tracker linked to the
- * project ITSELF (a link inherited through a repository does not count) for that repository, of the named source when
- * one is named. Product publish's card, its confirm and every dispatch re-check go through this.
+ * (crew#372, crew#1901; crew#2011 P3) The ONE tracker a project's own act may publish to for `sel`, as `p`'s publish
+ * names it: from {@link trackerSetOf} over the project alone (no unit repositories, so the source-visibility policy is
+ * the set's own), a tracker of the system that publish reaches, linked to the project ITSELF (a link inherited through
+ * a repository does not count), the one `sel` names, of the named source when one is named. Product publish's card,
+ * its confirm, every dispatch re-check and every read go through this.
  */
-export function projectGithubTracker(
+export function projectPublishTracker(
   entries: readonly PmEntry[],
   projectId: string,
-  sel: RepoSelector,
+  p: PmProfile & { publish: PmPublish },
+  sel: PublishSel,
 ): { ok: true; t: TrackerSetEntry; e: PmEntry } | { ok: false; code: 'repo_not_linked' | 'ambiguous'; error: string } {
-  const hits = trackerSetOf(entries, projectId, []).filter(
-    (t) => t.system === 'github' && t.tenant === 'github.com' && t.via.some((v) => v.kind === 'project') && t.key.toLowerCase() === sel.repo && (sel.source === null || t.source === sel.source),
-  );
-  if (hits.length === 0) return { ok: false, code: 'repo_not_linked', error: `${sel.source !== null ? `${sel.source}:` : ''}${sel.repo} is not a GitHub repository linked to this project as a tracker` };
-  if (hits.length > 1) return { ok: false, code: 'ambiguous', error: `${hits.length} GitHub sources link ${sel.repo} to this project: name it as <source>:${sel.repo} (${hits.map((h) => `${h.source}:${sel.repo}`).join(', ')})` };
+  const named = p.publish.target.name(sel.key, sel.tenant);
+  const hits = projectPublishSet(entries, projectId, p).filter((t) => p.publish.target.matches(t, sel) && (sel.source === null || t.source === sel.source));
+  if (hits.length === 0) return { ok: false, code: 'repo_not_linked', error: `${sel.source !== null ? `${sel.source}:` : ''}${named} is not a ${p.publish.words.noun} linked to this project as a tracker` };
+  if (hits.length > 1) return { ok: false, code: 'ambiguous', error: `${hits.length} ${p.publish.words.vendor} sources link ${named} to this project: name it as <source>:${named} (${hits.map((h) => `${h.source}:${named}`).join(', ')})` };
   const t = hits[0]!;
   return { ok: true, t, e: entries.find((x) => x.id === t.sourceId)! };
 }
 
-/** The GitHub repositories linked to `projectId` itself, as {@link projectGithubTracker} admits them. */
-export function projectGithubTargets(entries: readonly PmEntry[], projectId: string): Array<{ repo: string; source: string }> {
-  return trackerSetOf(entries, projectId, [])
-    .filter((t) => t.system === 'github' && t.tenant === 'github.com' && t.via.some((v) => v.kind === 'project'))
-    .map((t) => ({ repo: t.key.toLowerCase(), source: t.source }));
+/** The trackers of `p`'s system linked to `projectId` itself that its publish reaches. */
+function projectPublishSet(entries: readonly PmEntry[], projectId: string, p: PmProfile & { publish: PmPublish }): TrackerSetEntry[] {
+  return trackerSetOf(entries, projectId, []).filter((t) => t.system === p.system && p.publish.target.reaches(t) && t.via.some((v) => v.kind === 'project'));
 }
 
-/** (crew#1901) A Jira project a person names for a project's act: `KEY@<cloudId>`, or `<source>:KEY@<cloudId>`. */
-export interface JiraSelector {
-  source: string | null;
-  /** The project key (`PROJA`). */
-  key: string;
-  /** The site's `cloudId`: a key names one project on one site only. */
-  tenant: string;
-}
-
-/** `KEY@<cloudId>` or `<source>:KEY@<cloudId>`, or `null` when it is neither (an `owner/repo` never is one). */
-export function parseJiraSelector(raw: string): JiraSelector | null {
-  const m = /^(?:([^\s:/@]{1,100}):)?([A-Z][A-Z0-9_]{0,19})@([A-Za-z0-9-]{1,64})$/.exec(raw.trim());
-  return m === null ? null : { source: m[1] ?? null, key: m[2]!, tenant: m[3]! };
-}
-
-/** The one string a Jira target is named by, on the wire and in a publication's id: `KEY@<cloudId>`. */
-export const jiraTargetOf = (key: string, tenant: string): string => `${key}@${tenant}`;
-
-/**
- * (crew#1901) The ONE Jira tracker a project's own act may use for `sel`, as {@link projectGithubTracker} admits a
- * repository: a Jira tracker linked to the project ITSELF, for that key on that site, of the named source when one is
- * named. Product publish's card, its confirm, every dispatch re-check and every read go through this.
- */
-export function projectJiraTracker(
-  entries: readonly PmEntry[],
-  projectId: string,
-  sel: JiraSelector,
-): { ok: true; t: TrackerSetEntry; e: PmEntry } | { ok: false; code: 'repo_not_linked' | 'ambiguous'; error: string } {
-  const named = jiraTargetOf(sel.key, sel.tenant);
-  const hits = trackerSetOf(entries, projectId, []).filter(
-    (t) => t.system === 'jira' && t.via.some((v) => v.kind === 'project') && t.key === sel.key && t.tenant === sel.tenant && (sel.source === null || t.source === sel.source),
-  );
-  if (hits.length === 0) return { ok: false, code: 'repo_not_linked', error: `${sel.source !== null ? `${sel.source}:` : ''}${named} is not a Jira project linked to this project as a tracker` };
-  if (hits.length > 1) return { ok: false, code: 'ambiguous', error: `${hits.length} Jira sources link ${named} to this project: name it as <source>:${named} (${hits.map((h) => `${h.source}:${named}`).join(', ')})` };
-  const t = hits[0]!;
-  return { ok: true, t, e: entries.find((x) => x.id === t.sourceId)! };
-}
-
-/** The Jira projects linked to `projectId` itself, as {@link projectJiraTracker} admits them, each with its site. */
-export function projectJiraTargets(entries: readonly PmEntry[], projectId: string): Array<{ repo: string; source: string; system: 'jira'; label: string }> {
-  return trackerSetOf(entries, projectId, [])
-    .filter((t) => t.system === 'jira' && t.via.some((v) => v.kind === 'project'))
-    // Named by the host link time confirmed, or the cloudId: never the site's label, which is the vendor's text.
-    .map((t) => ({ repo: jiraTargetOf(t.key, t.tenant), source: t.source, system: 'jira' as const, label: `${t.key} on ${t.siteHost !== null && /^[a-z0-9.-]{1,253}$/i.test(t.siteHost) ? t.siteHost : `site ${t.tenant}`}` }));
+/** The publish targets of `p` linked to `projectId` itself, as {@link projectPublishTracker} admits them. */
+export function projectPublishTargets(entries: readonly PmEntry[], projectId: string, p: PmProfile & { publish: PmPublish }): Array<{ repo: string; source: string } & Record<string, unknown>> {
+  return projectPublishSet(entries, projectId, p).map((t) => ({ repo: p.publish.target.name(t.key, t.tenant), source: t.source, ...p.publish.target.listed(t) }));
 }

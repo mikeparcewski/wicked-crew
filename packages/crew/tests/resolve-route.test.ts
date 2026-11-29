@@ -16,7 +16,7 @@ import { createServer } from '../src/api/server.js';
 import { removeScratch } from './setup/scratch.js';
 import { withRunViews } from './support/run-views.js';
 
-const ENV_KEYS = ['WICKED_SEAT_FLOOR', 'WICKED_MEMORY_DB', 'WICKED_ESTATE_EXE', 'LOG_LEVEL'] as const;
+const ENV_KEYS = ['WICKED_SEAT_FLOOR', 'WICKED_MEMORY_DB', 'WICKED_ESTATE_BIN', 'LOG_LEVEL'] as const;
 const saved: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>> = {};
 const SESSION = {
   entity_mode: 'none', collection_scope: null, clis: ['claude', 'codex'], human_confirm: 'all',
@@ -41,7 +41,7 @@ beforeAll(async () => {
   mkdirSync(join(home, 'core.db.events'));
   process.env['WICKED_SEAT_FLOOR'] = 'host';
   process.env['WICKED_MEMORY_DB'] = join(scratch, 'memory.db');
-  process.env['WICKED_ESTATE_EXE'] = join(scratch, 'no-such-estate');
+  process.env['WICKED_ESTATE_BIN'] = join(scratch, 'no-such-estate');
   process.env['LOG_LEVEL'] = 'error';
 
   views = [
