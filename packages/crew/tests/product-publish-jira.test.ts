@@ -632,35 +632,73 @@ describe('crew#1999: the GET names each Jira target\'s and publication\'s site, 
     expect(g.publications[0]!.items.map((i) => i.url)).toEqual(['PROJA-100', 'PROJA-101', 'PROJA-102', 'PROJA-103'].map((k) => `https://acme-new.atlassian.net/browse/${k}`));
   });
 
-  // R-G (DES-1999-RG; final R-B on wicked-studio#1527, W12): with no reader, the site and every page come from one
-  // source, the journal (the confirmed card's site and the create-time pages), never a fresh read-back memo.
-  it('relinked, read back, then unlinked inside the read-back window: the journal\'s site and its create-time pages', async () => {
+  // Rule E (DES-1999-RG addendum, coord after the capped check): with no reader (the tracker unlinked), crew names no
+  // site and the answer is exactly main's: each page is its fresh read-back address, else the journal's.
+  const pages = (host: string, keys = ['PROJA-100', 'PROJA-101', 'PROJA-102', 'PROJA-103']) => keys.map((k) => `https://${host}/browse/${k}`);
+  const unsited = (g: { publications: Paged[] }) => g.publications.map((p) => 'site' in p);
+
+  it('relinked, read back, then unlinked inside the read-back window: no site, and main\'s pages (the fresh read-back)', async () => {
     await publish();
     world({ host: 'acme-new.atlassian.net' });
     nowMs += READ_BACK_FRESH_MS + 1;
     const moved = (await getPub()).json() as { publications: Paged[] };
-    expect(moved.publications[0]!.items.map((i) => i.url)).toEqual(['PROJA-100', 'PROJA-101', 'PROJA-102', 'PROJA-103'].map((k) => `https://acme-new.atlassian.net/browse/${k}`));
+    expect(moved.publications[0]!.items.map((i) => i.url)).toEqual(pages('acme-new.atlassian.net'));
     world({ links: [] });
     const g = (await getPub()).json() as { publications: Paged[] };
-    expect(g.publications.map((p) => p.site)).toEqual(['acme.atlassian.net']);
-    expect(g.publications[0]!.items.map((i) => i.url)).toEqual(['PROJA-100', 'PROJA-101', 'PROJA-102', 'PROJA-103'].map((k) => `https://acme.atlassian.net/browse/${k}`));
+    expect(unsited(g)).toEqual([false]);
+    expect(g.publications[0]!.items.map((i) => i.url)).toEqual(pages('acme-new.atlassian.net'));
   });
 
-  it('relinked without a host, read back, then unlinked: still the journal\'s site and create-time pages', async () => {
+  it('relinked without a host, read back, then unlinked: no site, and main\'s pages (the journal\'s, since the read-back has none)', async () => {
     await publish();
     world({ hostless: 'acme' });
     nowMs += READ_BACK_FRESH_MS + 1;
     await getPub();
     world({ links: [] });
     const g = (await getPub()).json() as { publications: Paged[] };
-    expect(g.publications.map((p) => p.site)).toEqual(['acme.atlassian.net']);
-    expect(g.publications[0]!.items.map((i) => i.url)).toEqual(['PROJA-100', 'PROJA-101', 'PROJA-102', 'PROJA-103'].map((k) => `https://acme.atlassian.net/browse/${k}`));
+    expect(unsited(g)).toEqual([false]);
+    expect(g.publications[0]!.items.map((i) => i.url)).toEqual(pages('acme.atlassian.net'));
   });
 
-  it('a publication crew can no longer read through its tracker names the site its card was confirmed on', async () => {
+  it('a publication crew can no longer read through its tracker names no site', async () => {
     await publish();
     world({ links: [] });
     const g = (await getPub()).json() as { publications: Paged[] };
-    expect(g.publications.map((p) => p.site)).toEqual(['acme.atlassian.net']);
+    expect(unsited(g)).toEqual([false]);
+    expect(g.publications[0]!.items.map((i) => i.url)).toEqual(pages('acme.atlassian.net'));
+  });
+
+  // The capped check on #2049 (W12): published on a site linked without a host (no page recorded), relinked with a
+  // host and read back there, then unlinked inside the read-back window. Main keeps the read-back pages, and so does E.
+  it('capped #2049: hostless publish, relinked with a host and read back, unlinked: no site, all four pages on the host', async () => {
+    world({ hostless: 'acme' });
+    await publish();
+    expect(journal().filter((l) => l['kind'] === 'created').map((l) => l['url'] ?? null)).toEqual([null, null, null, null]);
+    world({ host: 'acme-new.atlassian.net' });
+    nowMs += READ_BACK_FRESH_MS + 1;
+    await getPub();
+    world({ links: [] });
+    const g = (await getPub()).json() as { publications: Paged[] };
+    expect(unsited(g)).toEqual([false]);
+    expect(g.publications[0]!.items.map((i) => i.url)).toEqual(pages('acme-new.atlassian.net'));
+  });
+
+  // The capped check on #1527 (W12): the first create fails and is resolved absent, the tracker is relinked under
+  // another host, a confirm creates all four there, then the tracker is unlinked. crew must not name the first
+  // approval's site (old host) beside pages on the new one.
+  it('capped #1527: create fails, resolved absent, relinked, confirmed on the new host, unlinked: no site, all four on the new host', async () => {
+    sw('createexit', true);
+    expect(states((await publish()).body)).toEqual(['unsure', 'missing', 'missing', 'missing']);
+    sw('createexit', false);
+    expect((await post({ resolve: { key: 'e1', issue: null } })).json()).toMatchObject({ done: true });
+    world({ host: 'acme-new.atlassian.net' });
+    const done = await publish();
+    expect(done.body).toMatchObject({ done: true, publication: { published: true, site: 'acme-new.atlassian.net' } });
+    const keys = items(done.body).map((i) => i.ref!);
+    expect(journal().find((l) => l['kind'] === 'approved')!['card']).toMatchObject({ site: 'acme.atlassian.net' });
+    world({ links: [] });
+    const g = (await getPub()).json() as { publications: Paged[] };
+    expect(unsited(g)).toEqual([false]);
+    expect(g.publications[0]!.items.map((i) => i.url)).toEqual(pages('acme-new.atlassian.net', keys));
   });
 });
