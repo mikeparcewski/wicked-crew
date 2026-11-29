@@ -31,7 +31,7 @@ import { mcpStateDir, type McpRegistryStore } from '../../mcp/registry-store.js'
 import { bindingInForce } from './bindings.js';
 import type { TrackerAddresses } from './addresses.js';
 import { type PmGate, projectOptsVia } from './gate-pm.js';
-import { candidatesFor, githubRef, jiraRefs, pmRegistered, takenRef, type PmRef } from './issues.js';
+import { adoRef, candidatesFor, githubRef, jiraRefs, pmRegistered, takenRef, type PmRef } from './issues.js';
 import { profileFor, readPayload, toolArgs } from './bindings.js';
 import { linkedSetOf, type PmEntry, pmEntriesOf, type TrackerSetEntry, trackerSetOf, unitRepos } from './set.js';
 
@@ -87,7 +87,7 @@ export function parseActionIssue(raw: string, jiraKeys: ReadonlySet<string>): Pm
   const t = raw.trim();
   const j = jiraRefs(t, jiraKeys);
   if (j.length === 1 && j[0]!.ref === t) return j[0]!;
-  return githubRef(t);
+  return adoRef(t) ?? githubRef(t);
 }
 
 /** The run's tracker set and the one tracker an issue reference names in it, or why there is none. */
@@ -104,7 +104,7 @@ async function admit(
   const set = trackerSetOf(entries, scope.projectId, await unitRepos(scope, deps.members));
   const cands = candidatesFor(ref, set, scope.repoId);
   if (cands.length === 0) return { ok: false, status: 404, code: 'issue_not_in_tracker_set', error: `${issue} is not in this run's tracker set (its project's links and its repositories'), so it has no card` };
-  if (cands.length > 1) return { ok: false, status: 409, code: 'ambiguous', error: ref.system === 'jira' ? `${cands.length} linked trackers have ${issue}: name it as <source>:${issue} or <source>@<site>:${issue}` : `${cands.length} GitHub sources link this repository: a person unlinks it from all but one` };
+  if (cands.length > 1) return { ok: false, status: 409, code: 'ambiguous', error: ref.system === 'jira' ? `${cands.length} linked trackers have ${issue}: name it as <source>:${issue} or <source>@<site>:${issue}` : ref.system === 'ado' ? `${cands.length} Azure DevOps projects are linked to this run's project and repositories: a person unlinks all but one` : `${cands.length} GitHub sources link this repository: a person unlinks it from all but one` };
   const t = cands[0]!;
   const e = entries.find((x) => x.id === t.sourceId)!;
   return { ok: true, entries, set, t, e, ref, scope };
@@ -126,6 +126,9 @@ async function plan(deps: TrackerActionDeps, runId: string, body: z.infer<typeof
   const pm = deps.pm!;
   const { e, t, ref } = a;
   const profile = profileFor(e.system)!;
+  // (crew#2011 A2) A system whose server names no signed-in account (Azure DevOps) offers no card: none could say who posts.
+  const account = profile.tools.account;
+  if (account === undefined) return { ok: false, status: 409, code: 'pm_writes_unavailable', error: `${e.name}: its MCP server names no signed-in account, so no card can say who would post: crew offers no governed comment or transition on it yet` };
   const key = profile.issue.key(ref.number, t);
   const linked = linkedSetOf(a.set, e.id);
   // The issue's title and state, through the bound read and its projector (the same reading an agent gets).
@@ -151,8 +154,8 @@ async function plan(deps: TrackerActionDeps, runId: string, body: z.infer<typeof
     }
   }
   // Who the tracker will say did it.
-  const whoArgs = toolArgs(profile.tools.account, {});
-  const who = whoArgs.ok ? await pm.vendorRead(e, profile.tools.account.tool, whoArgs.args, 'person') : null;
+  const whoArgs = toolArgs(account, {});
+  const who = whoArgs.ok ? await pm.vendorRead(e, account.tool, whoArgs.args, 'person') : null;
   const me = who !== null && who.ok ? payload(who.result) : null;
   const { identity, principal } = accountOf(me);
   // The credential the posting account was read with: the write is sent only with the same one.

@@ -17,7 +17,7 @@
 import type { LinkedIssue, PmSystem } from '../../core/types.js';
 import { agentMay } from '../gate/access.js';
 import { configOf, pmDescriptorHash } from '../../mcp/registry.js';
-import { bindingInForce, GITHUB_TENANT, type PmItem, profileFor, toolArgs } from './bindings.js';
+import { bindingInForce, GITHUB_TENANT, type PmItem, profileFor, readPayload, toolArgs } from './bindings.js';
 import { liveTool, type PmGate, projectOptsVia } from './gate-pm.js';
 import { effectiveDisclosure } from '../registry/entry.js';
 import { linkedSetOf, type PmEntry, type TrackerScope, type TrackerSetEntry, trackerSetOf, unitRepos } from './set.js';
@@ -25,7 +25,8 @@ import { linkedSetOf, type PmEntry, type TrackerScope, type TrackerSetEntry, tra
 /** One issue reference of a PM system, as parsed from an intent. */
 export type PmRef =
   | { system: 'github'; ref: string; repo: string | null; number: number; source: null }
-  | { system: 'jira'; ref: string; key: string; number: number; source: string | null; tenant?: string | null };
+  | { system: 'jira'; ref: string; key: string; number: number; source: string | null; tenant?: string | null }
+  | { system: 'ado'; ref: string; number: number; source: null };
 
 /** What a PM read of one reference gives the linked-issues block. */
 export interface PmIssueRead {
@@ -64,6 +65,12 @@ export function githubRef(ref: string): PmRef | null {
   const m = /^(?:([\w.-]+\/[\w.-]+))?#([1-9][0-9]{0,9})$/.exec(ref);
   if (m === null) return null;
   return { system: 'github', ref, repo: m[1] === undefined ? null : m[1].toLowerCase(), number: Number(m[2]), source: null };
+}
+
+/** (crew#2011 A2) An Azure Boards reference as `issueRefs` normalized it (`AB#12`), or `null`. */
+export function adoRef(ref: string): PmRef | null {
+  const m = /^AB#([1-9][0-9]{0,9})$/.exec(ref);
+  return m === null ? null : { system: 'ado', ref, number: Number(m[1]), source: null };
 }
 
 /**
@@ -109,6 +116,8 @@ export const titleKeyed = (system: PmSystem): boolean => profileFor(system)?.lin
 export function candidatesFor(r: PmRef, set: readonly TrackerSetEntry[], repoRef: string | null): TrackerSetEntry[] {
   // A key reference: every key-family tracker with that key, so two families sharing one is `ambiguous`, never a guess.
   if (r.system === 'jira') return set.filter((t) => keyFamily(t.system) && t.key === r.key && (r.source === null || t.source === r.source) && (r.tenant == null || t.tenant === r.tenant));
+  // `AB#N`: an id of one organization, so the run's Azure DevOps trackers (two are `ambiguous`: crew reads one project).
+  if (r.system === 'ado') return set.filter((t) => t.system === 'ado');
   if (r.repo !== null) return set.filter((t) => t.system === 'github' && t.tenant === GITHUB_TENANT && t.key.toLowerCase() === r.repo);
   // `#N`: the GitHub tracker(s) linked to the run's own repo.
   if (repoRef === null) return [];
@@ -128,6 +137,7 @@ function render(ref: string, system: PmSystem, item: PmItem): { title: string; t
     lines.push('', `Comments (${comments.length}):`);
     for (const c of comments) lines.push('', `- ${typeof c['author'] === 'string' ? c['author'] : 'unknown'}: ${String(c['body'] ?? '').replace(/\n/g, '\n  ')}`);
   }
+  if (v['commentsRead'] === false) lines.push('', '_(its comments could not be read)_');
   return { title, text: lines.join('\n') };
 }
 
@@ -154,12 +164,12 @@ export async function readPmIssues(
     if (cands.length === 0) {
       const linked = candidatesFor(r, linkedOnly, scope.repoId);
       if (linked.length > 0) out.push(fail(r.ref, 'hidden', `${linked[0]!.source}'s Agents switches keep this project out, so it is not read`));
-      else out.push(fail(r.ref, 'not_linked', r.system === 'github' && r.repo === null ? "no GitHub tracker is linked to this run's repository" : 'no tracker of this project or its repositories has it: link it on the Projects or Repositories page'));
+      else out.push(fail(r.ref, 'not_linked', r.system === 'github' && r.repo === null ? "no GitHub tracker is linked to this run's repository" : r.system === 'ado' ? "no Azure DevOps project is linked to this run's project or repositories: link one on the Projects or Repositories page" : 'no tracker of this project or its repositories has it: link it on the Projects or Repositories page'));
       continue;
     }
     if (cands.length > 1) {
       out.push(
-        fail(r.ref, 'ambiguous', r.system === 'jira' ? `${cands.length} linked trackers have it: pick one (write ${new Set(cands.map((c) => c.source)).size === cands.length ? '<source>' : '<source>@<site>'}:${r.key}-${r.number})` : `${cands.length} GitHub sources link this repository: a person unlinks it from all but one`, {
+        fail(r.ref, 'ambiguous', r.system === 'jira' ? `${cands.length} linked trackers have it: pick one (write ${new Set(cands.map((c) => c.source)).size === cands.length ? '<source>' : '<source>@<site>'}:${r.key}-${r.number})` : r.system === 'ado' ? `${cands.length} Azure DevOps projects are linked to this run's project and repositories, and crew reads AB# through one: a person unlinks all but one` : `${cands.length} GitHub sources link this repository: a person unlinks it from all but one`, {
           candidates: cands.map((c) => ({ source: c.source, tenant: c.tenant, ...(c.tenantLabel !== null ? { tenantLabel: c.tenantLabel } : {}), key: c.key, trackerId: c.trackerId })),
         }),
       );
@@ -203,6 +213,18 @@ export async function readPmIssues(
       continue;
     }
     const item = projected.items[0]!;
+    // (crew#2011 A2) A read that carries no comments (Azure DevOps): they are read now, for THIS admitted item only, with
+    // the same tracker's arguments; a failed read says so in the block, never drops them silently.
+    const comments = profile.tools.comments;
+    if (comments !== undefined && profile.issue.commentsArgs !== undefined && profile.issue.commentsOf !== undefined) {
+      const ctool = e.record.tools.find((x) => x.name === comments.tool && x.present);
+      const cargs = toolArgs(comments, profile.issue.commentsArgs(r.number, t));
+      const cr = ctool !== undefined && liveTool(ctool) && cargs.ok ? await pm.vendorRead(e, comments.tool, cargs.args, 'person') : null;
+      const cp = cr !== null && cr.ok && cr.credential === read.credential ? readPayload(cr.result, e.name, e.system) : null;
+      const list = cp !== null && cp.ok ? profile.issue.commentsOf(cp.payload, r.number) : null;
+      if (list === null) item.value['commentsRead'] = false;
+      else item.value['comments'] = list;
+    }
     const shown = render(item.ref, e.system, item);
     if (shown.title === '') {
       out.push(fail(r.ref, 'not_found', 'the tracker answered no title'));

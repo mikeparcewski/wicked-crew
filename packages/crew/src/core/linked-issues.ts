@@ -24,10 +24,10 @@
  */
 
 import { issueRefs } from './deliver-text.js';
-import { adoRepoOf, ADO_PAT_ENV, ADO_SP_ENV, type AdoRepo } from './deliver-credentials.js';
-import { defaultAdoHelperExec, defaultGhExec, readDeliverOriginUrl, type AdoHelperExec, type GhExec } from './deliver.js';
+import { adoRepoOf } from './deliver-credentials.js';
+import { defaultGhExec, readDeliverOriginUrl, type GhExec } from './deliver.js';
 import type { RunAddress } from '../knowledge/trackers/addresses.js';
-import { githubRef, jiraRefs, titleKeyed, type PmIssueRead, type PmRef } from '../knowledge/trackers/issues.js';
+import { adoRef, githubRef, jiraRefs, titleKeyed, type PmIssueRead, type PmRef } from '../knowledge/trackers/issues.js';
 
 export const LINKED_ISSUES_OPEN = '<!-- wicked-crew:linked-issues -->';
 export const LINKED_ISSUES_CLOSE = '<!-- /wicked-crew:linked-issues -->';
@@ -169,8 +169,6 @@ function workItemRef(ref: string): string | null {
   const m = WORK_ITEM_REF.exec(ref);
   return m === null ? null : `AB#${Number(m[1])}`;
 }
-/** Per-read bound for a work item: the helper may mint an Entra token, then reads the item and its comments. */
-export const LINKED_WORK_ITEM_TIMEOUT_MS = 15_000;
 
 /**
  * (crew#1838, the W2 of crew#1840) The `#N` the intent names only as a pull request (`PR #1`, `pull request #1`,
@@ -189,97 +187,11 @@ function pullRequestOnlyRefs(intent: string): Set<string> {
   return new Set([...asPr].filter(([ref, n]) => all.get(ref) === n).map(([ref]) => ref));
 }
 
-/** HTML (an Azure Boards description, repro steps or comment) as readable text: blocks become lines, tags go, the
- *  common entities are decoded. The caller makes the result inert ({@link inertIssueText}). */
-export function htmlText(html: string): string {
-  return html
-    .replace(/<\s*br\s*\/?>/gi, '\n')
-    .replace(/<\s*li\b[^>]*>/gi, '\n- ')
-    .replace(/<\s*\/\s*li\s*>/gi, '')
-    .replace(/<\s*\/\s*(?:p|div|ul|ol|h[1-6]|tr|table|pre|blockquote)\s*>/gi, '\n')
-    .replace(/<[^>]*>/g, '')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#(\d+);/g, (_, n: string) => String.fromCodePoint(Math.min(Number(n), 0x10ffff)))
-    .replace(/&#x([0-9a-f]+);/gi, (_, n: string) => String.fromCodePoint(Math.min(Number.parseInt(n, 16), 0x10ffff)))
-    .replace(/&amp;/g, '&')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-}
-
-interface AdoWorkItem {
-  title?: unknown;
-  state?: unknown;
-  type?: unknown;
-  description?: unknown;
-  reproSteps?: unknown;
-  url?: unknown;
-  comments?: Array<{ author?: unknown; text?: unknown }> | null;
-  commentsRead?: unknown;
-}
-
-/** The helper's refusals by exit code, in Azure DevOps terms (the helper prints its own redacted line too). */
-// A function, not a constant: deliver-credentials.ts is still evaluating when this module first loads (an import cycle
-// through deliver.ts), so its names are read at call time.
-const noAdoCredential = (): string => `this daemon holds no Azure DevOps credential: set ${ADO_PAT_ENV}, or ${ADO_SP_ENV.join(', ')}, in its environment and restart it`;
-
-/** (crew#1838) Read one Azure Boards work item with the daemon's Azure DevOps credential (the deliver helper's
- *  `workitem`, which mints its own header: the credential never leaves the helper's environment). */
-async function readWorkItem(ref: string, ado: AdoRepo, exec: AdoHelperExec): Promise<{ issue: LinkedIssue; text: string }> {
-  const id = ref.slice('AB#'.length);
-  const fail = (error: string): { issue: LinkedIssue; text: string } => ({
-    issue: { ref, resolved: false, error },
-    text: inertIssueText(`### ${ref}: could not be read (${error})`),
-  });
-  const projectBase = ado.webUrl.replace(/\/_git\/[^/]+$/, '');
-  let out: { stdout: string; stderr: string; code: number | null };
-  try {
-    out = await exec(['workitem', ado.loginBase, projectBase, id], { timeoutMs: LINKED_WORK_ITEM_TIMEOUT_MS });
-  } catch (err) {
-    return fail(`Azure DevOps: ${err instanceof Error ? err.message : String(err)}`);
-  }
-  if (out.code === 4) return fail(noAdoCredential());
-  if (out.code !== 0) {
-    const why = (out.stderr || out.stdout).trim().split('\n').slice(-1)[0]?.replace(/^deliver: /, '').slice(0, 200) ?? '';
-    return fail(why !== '' ? why : `Azure DevOps ${out.code === null ? 'did not answer in time' : `could not read work item ${id}`}`);
-  }
-  let parsed: AdoWorkItem;
-  try {
-    parsed = JSON.parse(out.stdout) as AdoWorkItem;
-  } catch {
-    return fail('Azure DevOps did not answer the JSON asked for');
-  }
-  const str = (x: unknown): string => (typeof x === 'string' ? x : '');
-  const title = str(parsed.title).replace(/\s+/g, ' ').trim();
-  if (title === '') return fail('Azure DevOps answered no title');
-  const facts = [str(parsed.type), str(parsed.state)].filter((x) => x !== '').join(', ');
-  const description = htmlText(str(parsed.description));
-  const repro = htmlText(str(parsed.reproSteps));
-  const lines = [`### ${ref}: ${title}${facts !== '' ? ` (${facts})` : ''}`];
-  if (str(parsed.url) !== '') lines.push(str(parsed.url));
-  lines.push('', description !== '' ? capped(description, BODY_CAP) : '_(no description)_');
-  if (repro !== '') lines.push('', 'Repro steps:', '', capped(repro, BODY_CAP));
-  const comments = Array.isArray(parsed.comments) ? parsed.comments : [];
-  if (comments.length > 0) {
-    lines.push('', `Comments (${comments.length}${comments.length > MAX_COMMENTS ? `, the last ${MAX_COMMENTS} shown` : ''}):`);
-    for (const c of comments.slice(-MAX_COMMENTS)) {
-      const who = str(c?.author) !== '' ? str(c?.author) : 'unknown';
-      lines.push('', `- ${who}: ${capped(htmlText(str(c?.text)), COMMENT_CAP).replace(/\n/g, '\n  ')}`);
-    }
-  }
-  if (parsed.commentsRead === false) lines.push('', '_(its comments could not be read)_');
-  const text = inertIssueText(lines.join('\n'));
-  return { issue: { ref, resolved: true, title, chars: text.length }, text };
-}
-
-/** (crew#1838) How a launch reaches Azure DevOps: the repository's origin and the helper seam. Injectable for tests;
- *  production reads `git remote get-url --push origin` and runs the deliver helper. */
+/** (crew#1838) Where a launch's repository lives: its origin, read only to refuse a bare `#N` on Azure DevOps (gh cannot
+ *  read it). Injectable for tests; production reads `git remote get-url --push origin`. (crew#2011 A2) An `AB#<id>` is
+ *  no longer read here: it resolves through the registered Azure DevOps PM source, like every tracker reference. */
 export interface AdoLinkedIssueReader {
   origin?: (repoRoot: string) => Promise<string | null>;
-  exec?: AdoHelperExec;
 }
 
 /** crew#825: an exclusion as a caller may spell it — `541`, `#541`, `repo#541`, `owner/repo#541` —
@@ -326,10 +238,10 @@ export async function resolveLinkedIssues(
   const jira = pm !== undefined ? jiraRefs(intent, pm.jiraKeys) : [];
   const named = [...fixes, ...refs, ...jira.map((r) => r.ref)];
   if (named.length === 0) return { issues: [], block: null };
-  // (crew#1838) Where the run's repository lives decides who reads what: on Azure DevOps an `AB#<id>` is read through
-  // its REST API with the daemon's Azure DevOps credential and a bare `#N` is never handed to gh (gh cannot read Azure
-  // DevOps); elsewhere an `AB#<id>` is not read (gh has no Azure Boards). The origin is read only when it decides.
-  const needsOrigin = repoRoot !== undefined && named.some((r) => workItemRef(r) !== null || !r.includes('/'));
+  // (crew#1838) On an Azure DevOps repository a bare `#N` is never handed to gh (gh cannot read Azure DevOps): the origin
+  // is read only when the intent names one. (crew#2011 A2) An `AB#<id>` reads through the registered Azure DevOps PM
+  // source on any repository (Azure Boards beside GitHub code too), or is reported as not read: never by the origin.
+  const needsOrigin = repoRoot !== undefined && named.some((r) => workItemRef(r) === null && !r.includes('/'));
   const adoRepo = needsOrigin ? adoRepoOf(await (ado.origin ?? readDeliverOriginUrl)(repoRoot!).catch(() => null)) : null;
   const leftOut = new Set(exclude.map((r) => (jira.some((j) => j.ref === r.trim()) ? r.trim() : normalizeIssueRef(r, repoRef))).filter((r): r is string => r !== null));
   const excluded: LinkedIssue[] = named
@@ -337,26 +249,29 @@ export async function resolveLinkedIssues(
     .map((ref) => ({ ref, resolved: false, excluded: true as const, error: 'left out by the launch (excludeLinkedIssues)' }));
   const all = named.filter((ref) => !leftOut.has(ref));
   if (all.length === 0) return { issues: excluded, block: null };
-  // (Q-PM5) With a GitHub source registered, no GitHub reference is read through `gh`: an unlinked one is reported.
-  const viaPm = (ref: string): boolean => pm !== undefined && workItemRef(ref) === null && !(adoRepo !== null && !ref.includes('/') && !jira.some((j) => j.ref === ref)) && (jira.some((j) => j.ref === ref) || (pm.systems.has('github') && !ref.includes(':')));
+  // (Q-PM5) With a GitHub source registered, no GitHub reference is read through `gh`: an unlinked one is reported. An
+  // `AB#<id>` reads only through a registered Azure DevOps source (crew#2011 A2, DES-2011 §4.4).
+  const viaPm = (ref: string): boolean =>
+    pm !== undefined && (workItemRef(ref) !== null ? pm.systems.has('ado') : !(adoRepo !== null && !ref.includes('/') && !jira.some((j) => j.ref === ref)) && (jira.some((j) => j.ref === ref) || (pm.systems.has('github') && !ref.includes(':'))));
   const reading = all.slice(0, MAX_LINKED_ISSUES);
-  const pmRefs = reading.filter(viaPm).map((ref) => jira.find((j) => j.ref === ref) ?? githubRef(ref) ?? ref);
+  const pmRefs = reading.filter(viaPm).map((ref) => jira.find((j) => j.ref === ref) ?? adoRef(ref) ?? githubRef(ref) ?? ref);
   const pmRead = pm === undefined || pmRefs.length === 0 ? [] : await pm.read(pmRefs.filter((r): r is PmRef => typeof r !== 'string'));
   const pmByRef = new Map(pmRead.map((r) => [r.issue.ref, r]));
   const read: Array<{ issue: LinkedIssue; text: string; address?: RunAddress }> = await Promise.all(
     reading.map(async (ref): Promise<{ issue: LinkedIssue; text: string; address?: RunAddress }> => {
-      if (workItemRef(ref) !== null) {
-        if (adoRepo !== null) return readWorkItem(ref, adoRepo, ado.exec ?? defaultAdoHelperExec);
-        const why = "an Azure Boards work item, and this run's repository is not on Azure DevOps";
-        return { issue: { ref, resolved: false, error: why }, text: `### ${ref}: not read (${why})` };
+      if (workItemRef(ref) !== null && !viaPm(ref)) {
+        // (Q-PM5 wording) No Azure DevOps source is registered: said, never read another way.
+        const why = 'not read: connect Azure DevOps in Data sources';
+        return { issue: { ref, resolved: false, code: 'not_linked' as const, error: why }, text: `### ${ref}: ${why}` };
       }
-      if (adoRepo !== null && !ref.includes('/') && !jira.some((j) => j.ref === ref)) {
+      if (adoRepo !== null && workItemRef(ref) === null && !ref.includes('/') && !jira.some((j) => j.ref === ref)) {
         const why = 'this repository is on Azure DevOps: name a work item as AB#<id>';
         return { issue: { ref, resolved: false, error: why }, text: `### ${ref}: not read (${why})` };
       }
       if (!viaPm(ref)) return readOne(ref, repoRoot, exec);
       const hit = pmByRef.get(ref);
       if (hit !== undefined) return hit;
+      if (workItemRef(ref) !== null) return { issue: { ref, resolved: false, code: 'not_found' as const, error: 'not a work item id' }, text: `### ${ref}: not read (not a work item id)` };
       // A GitHub reference PM cannot name (an owner-less `repo#N` of another repo): reported, never read by `gh`.
       return { issue: { ref, resolved: false, code: 'not_linked' as const, error: 'name it as owner/repo#N of a linked GitHub tracker' }, text: `### ${ref}: not read (name it as owner/repo#N of a linked GitHub tracker)` };
     }),

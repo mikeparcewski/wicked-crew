@@ -14,6 +14,7 @@
  * file <- ../bindings.ts.
  */
 
+import { adoProfile } from './ado.js';
 import { githubProfile } from './github.js';
 import { gitlabProfile } from './gitlab.js';
 import { jiraProfile } from './jira.js';
@@ -34,6 +35,7 @@ export function checkProfiles(list: readonly PmProfile[]): void {
     if (!Number.isSafeInteger(p.version) || p.version < 1) throw new Error(`PM profiles: ${p.system} has no valid version`);
     if (p.tenant.proof === 'origin' && p.tenant.host !== undefined && !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(p.tenant.host)) throw new Error(`PM profiles: ${p.system}'s tenant host is not a host`);
     if (p.tenant.proof === 'arg' && (p.tenant.arg === '' || p.tenant.vendorOrigins.some((o) => !o.startsWith('https://')))) throw new Error(`PM profiles: ${p.system}'s tenant argument or vendor origins are not valid`);
+    if (p.tenant.proof === 'launch' && typeof p.tenant.of !== 'function') throw new Error(`PM profiles: ${p.system} proves its tenant at launch with no way to read it`);
     const tools = new Set<string>();
     for (const b of p.bindings) {
       if (b.system !== p.system) throw new Error(`PM profiles: ${p.system} holds a binding of ${b.system}`);
@@ -41,11 +43,20 @@ export function checkProfiles(list: readonly PmProfile[]): void {
       tools.add(b.tool);
     }
     // Every verb crew uses names a tool; only the transitions list may be an `op`.
-    for (const verb of ['read', 'search', 'account', 'comment', 'transition'] as const) {
+    for (const verb of ['read', 'search', 'comment', 'transition'] as const) {
       const use = p.tools?.[verb];
       if (use === undefined || typeof use.tool !== 'string' || use.tool === '') throw new Error(`PM profiles: ${p.system} names no ${verb} tool`);
       if ('via' in use) throw new Error(`PM profiles: ${p.system}'s ${verb} tool is always called by name`);
     }
+    // (crew#2011 A2) The optional account (no account: no governed write, nor a publish) and comments reads, by name.
+    for (const verb of ['account', 'comments'] as const) {
+      const use = p.tools?.[verb];
+      if (use === undefined) continue;
+      if (typeof use.tool !== 'string' || use.tool === '') throw new Error(`PM profiles: ${p.system} names no ${verb} tool`);
+      if ('via' in use) throw new Error(`PM profiles: ${p.system}'s ${verb} tool is always called by name`);
+    }
+    if (p.publish !== undefined && p.tools.account === undefined) throw new Error(`PM profiles: ${p.system} publishes with no account to say who posts`);
+    if ((p.tools.comments !== undefined) !== (p.issue?.commentsArgs !== undefined) || (p.tools.comments !== undefined) !== (p.issue?.commentsOf !== undefined)) throw new Error(`PM profiles: ${p.system} reads comments with no arguments for them, or has arguments with no read`);
     const list = p.tools.transitions;
     if (list !== undefined && (typeof list.tool !== 'string' || list.tool === '')) throw new Error(`PM profiles: ${p.system} names no transitions tool`);
     if ((list !== undefined) !== (p.actions?.transitionsArgs !== undefined)) throw new Error(`PM profiles: ${p.system} lists transitions with no arguments for them, or has arguments with no list`);
@@ -58,7 +69,7 @@ export function checkProfiles(list: readonly PmProfile[]): void {
     if (p.publish !== undefined && (typeof p.publish.write?.tool !== 'string' || p.publish.write.tool === '')) throw new Error(`PM profiles: ${p.system} publishes with no create tool`);
     const writes = new Set([p.tools.comment.tool, p.tools.transition.tool, ...(p.publish !== undefined ? [p.publish.write.tool] : [])]);
     for (const w of writes) if (tools.has(w)) throw new Error(`PM profiles: ${p.system}'s write tool ${w} is bound for agents`);
-    for (const [verb, use] of [['read', p.tools.read], ['search', p.tools.search], ['account', p.tools.account], ['transitions', list]] as const) {
+    for (const [verb, use] of [['read', p.tools.read], ['comments', p.tools.comments], ['search', p.tools.search], ['account', p.tools.account], ['transitions', list]] as const) {
       if (use !== undefined && writes.has(use.tool)) throw new Error(`PM profiles: ${p.system}'s ${verb} tool ${use.tool} is a write tool`);
     }
     // Publish's issue types are read while a card is only shown: a read, never a write. A create proven by reading it
@@ -86,7 +97,7 @@ function deepFrozen<T>(v: T): T {
   return Object.freeze(v);
 }
 
-const LIST: readonly PmProfile[] = [githubProfile, jiraProfile, gitlabProfile];
+const LIST: readonly PmProfile[] = [githubProfile, jiraProfile, gitlabProfile, adoProfile];
 checkProfiles(LIST);
 
 export const PROFILES: readonly PmProfile[] = Object.freeze(LIST.map(deepFrozen));
