@@ -6,9 +6,8 @@
  * - The tracker key is the project's full path, lower-cased, subgroups kept (`group/sub/project`).
  * - An item is admitted only by its own `webUrl`: `https://<tenant>/<key>/-/(issues|work_items)/<iid>`.
  *
- * Tool arguments follow GitLab's MCP server tool reference (docs.gitlab.com, "GitLab MCP server tools", 19.x). The
- * answer readers marked REPLACE-WITH-CAPTURE are written against the documented fields and replaced by the shapes
- * captured from a live GitLab.com project through crew's own route before this profile is READY.
+ * Tool arguments follow the server's own tools/list schemas, captured live on GitLab.com through crew's MCP inspector
+ * (tests/fixtures/pm/gitlab/), and the answer readers follow its captured answers.
  */
 
 import { isObj, type LinkedTracker, listOf, payloadOf, PICKER_PAGE, pickerCursor, type PickerIo, type PmItem, PM_COMMENTS_MAX, PM_PAGE_MAX, type PmToolBinding, type ProjectOpts, readPayloadWith, refuse, str, trackerLabel, unknownShape, vendorText } from '../binding-kit.js';
@@ -71,23 +70,26 @@ function hostProven(opts: ProjectOpts | undefined, tracker: LinkedTracker): bool
   return typeof opts?.tenantHost === 'string' && opts.tenantHost === tracker.tenant.toLowerCase();
 }
 
-// REPLACE-WITH-CAPTURE: the field names below (webUrl, iid, title, state, description, author.username, labels,
-// assignees, createdAt, updatedAt, closedAt, notes) are GitLab's GraphQL WorkItem names; the captured answer of
-// get_work_item and list_work_items replaces them.
+// The work item as GitLab's MCP server answers get_work_item (captured live on GitLab.com 2026-11-29 through crew's MCP
+// inspector; tests/fixtures/pm/gitlab/get_work_item.json): one JSON text block (equal to structuredContent) with
+// `iid` as a string, `state` OPEN/CLOSED, `webUrl` `/-/work_items/<iid>`, `description` and `author` at the top, and
+// labels, assignees and notes inside `widgets[]` by `type` (LABELS, ASSIGNEES, NOTES), each a `nodes` connection.
 const nodes = (v: unknown): unknown[] => (Array.isArray(v) ? v : isObj(v) && Array.isArray(v['nodes']) ? (v['nodes'] as unknown[]) : []);
 const username = (v: unknown): string | null => (isObj(v) ? str(v['username']) : null);
+/** The work item's widget of `type` (`LABELS`, `ASSIGNEES`, `NOTES`), or `{}`. */
+const widget = (i: Record<string, unknown>, type: string): Record<string, unknown> => (Array.isArray(i['widgets']) ? ((i['widgets'] as unknown[]).find((w) => isObj(w) && w['type'] === type) as Record<string, unknown> | undefined) : undefined) ?? {};
 
 function gitlabItemValue(i: Record<string, unknown>, iid: number): Record<string, unknown> {
-  const labels = nodes(i['labels']).map((l) => (isObj(l) ? str(l['title']) ?? str(l['name']) : str(l))).filter((l): l is string => l !== null).slice(0, 20);
+  const labels = nodes(widget(i, 'LABELS')['labels']).map((l) => (isObj(l) ? str(l['title']) : null)).filter((l): l is string => l !== null).slice(0, 20);
   const state = str(i['state']);
   return {
     iid,
     title: vendorText(i['title'], 400),
     state: state === null ? null : state.toLowerCase(),
-    type: isObj(i['workItemType']) ? str(i['workItemType']['name']) : str(i['type']),
+    type: isObj(i['workItemType']) ? str(i['workItemType']['name']) : null,
     author: username(i['author']),
     labels,
-    assignees: nodes(i['assignees']).map(username).filter((x): x is string => x !== null).slice(0, 20),
+    assignees: nodes(widget(i, 'ASSIGNEES')['assignees']).map(username).filter((x): x is string => x !== null).slice(0, 20),
     created: str(i['createdAt']),
     updated: str(i['updatedAt']),
     closed: str(i['closedAt']),
@@ -132,15 +134,14 @@ const gitlabGetWorkItem: PmToolBinding = {
   project(result, prepared, opts) {
     const p = payloadOf(result, GITLAB_ERRORS);
     if (!p.ok) return p;
-    // REPLACE-WITH-CAPTURE: the work item may be the payload itself or under `workItem`.
-    const w = isObj(p.payload) && isObj(p.payload['workItem']) ? p.payload['workItem'] : p.payload;
-    if (!isObj(w)) return unknownShape('the tracker', 'the work item', p.payload);
+    const w = p.payload;
+    if (!isObj(w) || typeof w['webUrl'] !== 'string') return unknownShape('the tracker', 'the work item', w);
     const t = prepared.trackers[0]!;
     const item = gitlabAdmit(w, prepared.trackers, opts, { key: t.key.toLowerCase(), iid: prepared.args['work_item_iid'] as number });
     if (item === null) return refuse('outside_linked_set', 'the tracker answered a work item outside the projects linked to this step, or from a server that is not its host, so nothing is shown');
     if (prepared.args['include'] !== undefined) {
-      // REPLACE-WITH-CAPTURE: notes as a GraphQL connection (`notes.nodes[]` {body, author.username, createdAt, system}).
-      const notes = nodes(w['notes']).filter(isObj).filter((n) => n['system'] !== true).slice(0, PM_COMMENTS_MAX);
+      // The NOTES widget's connection: system notes ("assigned to …") are activity, not comments.
+      const notes = nodes(widget(w, 'NOTES')['notes']).filter(isObj).filter((n) => n['system'] !== true).slice(0, PM_COMMENTS_MAX);
       item.value['comments'] = notes.map((n) => ({ author: username(n['author']), created: str(n['createdAt']), body: vendorText(n['body'], 1_500) }));
     }
     return { ok: true, items: [item], next: null };
@@ -254,8 +255,7 @@ export const gitlabProfile: PmProfile = {
   },
   actions: {
     commentArgs: (n, t, body) => ({ ...projectOf(t), work_item_iid: n, body }),
-    // REPLACE-WITH-CAPTURE (coord 02:43Z): `state` with `closed`/`opened` per the docs; the captured tools/list
-    // schema of save_work_item settles the argument name and values.
+    // save_work_item's captured tools/list schema: `state` enum [opened, closed], update only.
     transitionArgs: (n, t, id) => ({ ...projectOf(t), work_item_iid: n, state: id }),
     pickTransition(want) {
       const to = want.toLowerCase();

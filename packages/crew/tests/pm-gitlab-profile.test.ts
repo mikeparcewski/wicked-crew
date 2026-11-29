@@ -3,9 +3,14 @@
 // The tenant is the host and the entry's own server proves it (`ProjectOpts.tenantHost`, set by the gate); the tracker
 // key is the project's full path with its subgroups; an item is admitted only by its own webUrl.
 //
-// REPLACE-WITH-CAPTURE: the answers below follow GitLab's GraphQL WorkItem field names. They are replaced by the
-// answers captured from a live GitLab.com project through crew's own route (the MCP inspector on the registered
-// source, lanes/tracker-ado/scripts/gitlab_capture.py) before this PR is READY.
+// The answers are GitLab's own, captured live on GitLab.com (2026-11-29) through crew's MCP inspector on the registered
+// source (lanes/tracker-ado/scripts/gitlab_capture.py): tests/fixtures/pm/gitlab/get_work_item.json (the tool result as
+// crew received it), access_denied.json (list_work_items refused for a token without Namespace: Read) and
+// tools-list-subset.json (the server's input schemas for the tools this profile names).
+
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
@@ -13,28 +18,20 @@ import { bindingFor, profileFor, tenantHostOf } from '../src/knowledge/trackers/
 import type { LinkedTracker, Prepared, ProjectOpts } from '../src/knowledge/trackers/binding-kit.js';
 import { gitlabProjectKey, gitlabUrlIdentity } from '../src/knowledge/trackers/profiles/gitlab.js';
 
+const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pm', 'gitlab');
+const fixture = (name: string): Record<string, unknown> => JSON.parse(readFileSync(join(FIXTURES, name), 'utf8')) as Record<string, unknown>;
+const CAPTURED = fixture('get_work_item.json');
+const CAPTURED_ITEM = JSON.parse((CAPTURED['content'] as Array<{ text: string }>)[0]!.text) as Record<string, unknown>;
+const SCHEMAS = new Map((fixture('tools-list-subset.json')['tools'] as Array<{ name: string; inputSchema: { properties: Record<string, { enum?: unknown[] }> } }>).map((t) => [t.name, t.inputSchema]));
+
 const HOST = 'gitlab.com';
-const SUB: LinkedTracker = { trackerId: 'trk_sub', tenant: HOST, key: 'made-up-group/sub/tracker' };
-const OTHER_HOST: LinkedTracker = { trackerId: 'trk_self', tenant: 'gitlab.example.org', key: 'made-up-group/sub/tracker' };
+const KEY = 'wicked-gl-fixture/sub/tracker';
+const SUB: LinkedTracker = { trackerId: 'trk_sub', tenant: HOST, key: KEY };
+const OTHER_HOST: LinkedTracker = { trackerId: 'trk_self', tenant: 'gitlab.example.org', key: KEY };
 const PROVEN: ProjectOpts = { vendorBindsTenant: false, soleSite: null, tenantHost: HOST };
 const text = (payload: unknown): Record<string, unknown> => ({ content: [{ type: 'text', text: JSON.stringify(payload) }] });
-
-// REPLACE-WITH-CAPTURE
-const item = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
-  iid: '7',
-  title: 'Made-up issue',
-  state: 'OPEN',
-  webUrl: 'https://gitlab.com/made-up-group/sub/tracker/-/issues/7',
-  description: 'Made-up body',
-  author: { username: 'made-up-author' },
-  labels: { nodes: [{ title: 'made-up-label' }] },
-  assignees: { nodes: [{ username: 'made-up-assignee' }] },
-  createdAt: '2026-11-29T00:00:00Z',
-  updatedAt: '2026-11-29T00:00:00Z',
-  closedAt: null,
-  notes: { nodes: [{ body: 'first', author: { username: 'a' }, createdAt: '2026-11-29T00:00:00Z', system: false }, { body: 'changed the label', system: true }, { body: 'second', author: { username: 'b' }, createdAt: '2026-11-29T00:01:00Z', system: false }] },
-  ...over,
-});
+/** The captured work item, with fields changed. */
+const item = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ ...CAPTURED_ITEM, ...over });
 
 const get = bindingFor('gitlab', 'get_work_item')!;
 const list = bindingFor('gitlab', 'list_work_items')!;
@@ -46,15 +43,15 @@ const prep = (b: typeof get, args: Record<string, unknown>, linked: readonly Lin
 
 describe('crew#2011 G1: GitLab references keep their subgroups', () => {
   it('a project key is the whole path, lower-cased, with every subgroup', () => {
-    expect(gitlabProjectKey('Made-Up-Group/Sub/Tracker')).toBe('made-up-group/sub/tracker');
+    expect(gitlabProjectKey('Wicked-GL-Fixture/Sub/Tracker')).toBe('wicked-gl-fixture/sub/tracker');
     expect(gitlabProjectKey('only-one-segment')).toBeNull();
     expect(gitlabProjectKey('g/p.git')).toBeNull();
     expect(gitlabProjectKey('g/../p')).toBeNull();
   });
 
   it('a work item URL names its host, its whole project path and its iid (never sub/project)', () => {
-    expect(gitlabUrlIdentity('https://gitlab.com/made-up-group/sub/tracker/-/issues/42')).toEqual({ host: HOST, key: 'made-up-group/sub/tracker', iid: 42 });
-    expect(gitlabUrlIdentity('https://gitlab.com/made-up-group/sub/tracker/-/work_items/42#note_1')).toEqual({ host: HOST, key: 'made-up-group/sub/tracker', iid: 42 });
+    expect(gitlabUrlIdentity('https://gitlab.com/wicked-gl-fixture/sub/tracker/-/issues/42')).toEqual({ host: HOST, key: 'wicked-gl-fixture/sub/tracker', iid: 42 });
+    expect(gitlabUrlIdentity('https://gitlab.com/wicked-gl-fixture/sub/tracker/-/work_items/42#note_1')).toEqual({ host: HOST, key: 'wicked-gl-fixture/sub/tracker', iid: 42 });
     expect(gitlabUrlIdentity('http://gitlab.com/g/p/-/issues/1')).toBeNull();
     expect(gitlabUrlIdentity('https://user:pw@gitlab.com/g/p/-/issues/1')).toBeNull();
     expect(gitlabUrlIdentity('https://gitlab.com/g/p/-/merge_requests/1')).toBeNull();
@@ -75,16 +72,16 @@ describe('crew#2011 G1: the origin proves the tenant (one mechanism, ProjectOpts
   });
 
   it("an answer is shown only when the entry's server is the tracker's host", () => {
-    const p = prep(get, { project_id: SUB.key, work_item_iid: 7 });
-    expect(get.project(text(item()), p, PROVEN)).toMatchObject({ ok: true, items: [{ trackerId: 'trk_sub', ref: 'made-up-group/sub/tracker#7' }] });
+    const p = prep(get, { project_id: SUB.key, work_item_iid: 1 });
+    expect(get.project(text(item()), p, PROVEN)).toMatchObject({ ok: true, items: [{ trackerId: 'trk_sub', ref: `${KEY}#1` }] });
     for (const opts of [undefined, {}, { tenantHost: null }, { tenantHost: 'gitlab.example.org' }] as Array<ProjectOpts | undefined>) {
       expect(get.project(text(item()), p, opts)).toMatchObject({ ok: false, code: 'outside_linked_set' });
     }
   });
 
   it('a self-managed tracker is proven by its own host, never by gitlab.com', () => {
-    const p = prep(get, { project_id: OTHER_HOST.key, work_item_iid: 7 }, [OTHER_HOST]);
-    const self = item({ webUrl: 'https://gitlab.example.org/made-up-group/sub/tracker/-/issues/7' });
+    const p = prep(get, { project_id: OTHER_HOST.key, work_item_iid: 1 }, [OTHER_HOST]);
+    const self = item({ webUrl: 'https://gitlab.example.org/wicked-gl-fixture/sub/tracker/-/work_items/1' });
     expect(get.project(text(self), p, { tenantHost: 'gitlab.example.org' })).toMatchObject({ ok: true });
     expect(get.project(text(self), p, PROVEN)).toMatchObject({ ok: false, code: 'outside_linked_set' });
     expect(get.project(text(item()), p, { tenantHost: 'gitlab.example.org' })).toMatchObject({ ok: false, code: 'outside_linked_set' });
@@ -102,19 +99,50 @@ describe('crew#2011 G1: get_work_item is bound to one linked project', () => {
   });
 
   it('include names notes only, capped; other facets and unknown arguments are refused', () => {
-    expect(prep(get, { project_id: 'Made-Up-Group/Sub/Tracker', work_item_iid: 7, include: ['notes'], notes_first: 500 }).args).toEqual({ project_id: SUB.key, work_item_iid: 7, include: ['notes'], notes_first: 20 });
-    expect(get.bindArgs({ project_id: SUB.key, work_item_iid: 7, include: ['related_merge_requests'] }, [SUB])).toMatchObject({ ok: false, code: 'bad_request' });
-    expect(get.bindArgs({ project_id: SUB.key, work_item_iid: 7, include: ['discussions'] }, [SUB])).toMatchObject({ ok: false, code: 'bad_request' });
-    expect(get.bindArgs({ project_id: SUB.key, work_item_iid: 7, related_merge_requests_first: 5 }, [SUB])).toMatchObject({ ok: false, code: 'bad_request' });
+    expect(prep(get, { project_id: 'Wicked-GL-Fixture/Sub/Tracker', work_item_iid: 1, include: ['notes'], notes_first: 500 }).args).toEqual({ project_id: SUB.key, work_item_iid: 1, include: ['notes'], notes_first: 20 });
+    expect(get.bindArgs({ project_id: SUB.key, work_item_iid: 1, include: ['related_merge_requests'] }, [SUB])).toMatchObject({ ok: false, code: 'bad_request' });
+    expect(get.bindArgs({ project_id: SUB.key, work_item_iid: 1, include: ['discussions'] }, [SUB])).toMatchObject({ ok: false, code: 'bad_request' });
+    expect(get.bindArgs({ project_id: SUB.key, work_item_iid: 1, related_merge_requests_first: 5 }, [SUB])).toMatchObject({ ok: false, code: 'bad_request' });
   });
 
-  it('an item from another project or iid is refused; notes keep comments only', () => {
-    const p = prep(get, { project_id: SUB.key, work_item_iid: 7, include: ['notes'] });
-    const ok = get.project(text(item()), p, PROVEN);
-    expect(ok).toMatchObject({ ok: true, items: [{ value: { iid: 7, state: 'open', labels: ['made-up-label'], assignees: ['made-up-assignee'], comments: [{ body: 'first' }, { body: 'second' }] } }] });
-    expect(get.project(text(item({ webUrl: 'https://gitlab.com/made-up-group/unlinked/-/issues/7' })), p, PROVEN)).toMatchObject({ ok: false, code: 'outside_linked_set' });
-    expect(get.project(text(item({ webUrl: 'https://gitlab.com/made-up-group/sub/tracker/-/issues/8', iid: '8' })), p, PROVEN)).toMatchObject({ ok: false, code: 'outside_linked_set' });
+  it('reads the captured answer as GitLab sent it; another project or iid is refused; system notes are not comments', () => {
+    const p = prep(get, { project_id: SUB.key, work_item_iid: 1, include: ['notes'] });
+    const ok = get.project(CAPTURED, p, PROVEN);
+    expect(ok).toMatchObject({ ok: true, items: [{ trackerId: 'trk_sub', ref: `${KEY}#1`, value: { iid: 1, state: 'open', type: 'Issue', title: 'Fixture issue for delivery tests', url: `https://gitlab.com/${KEY}/-/work_items/1` } }] });
+    const value = (ok as { items: Array<{ value: Record<string, unknown> }> }).items[0]!.value;
+    // Three notes: one system note ("assigned to …"), then the two comments.
+    expect(value['comments']).toEqual([{ author: null, created: '2026-11-29T03:04:24Z', body: 'First fixture comment.' }, { author: null, created: '2026-11-29T03:04:25Z', body: 'Second fixture comment.' }]);
+    expect(get.project(text(item({ webUrl: 'https://gitlab.com/wicked-gl-fixture/unlinked/-/work_items/1' })), p, PROVEN)).toMatchObject({ ok: false, code: 'outside_linked_set' });
+    expect(get.project(text(item({ webUrl: `https://gitlab.com/${KEY}/-/work_items/8`, iid: '8' })), p, PROVEN)).toMatchObject({ ok: false, code: 'outside_linked_set' });
     expect(get.project(text(item({ iid: '9' })), p, PROVEN)).toMatchObject({ ok: false, code: 'outside_linked_set' });
+    expect(get.project(text({ data: 'not a work item' }), p, PROVEN)).toMatchObject({ ok: false, code: 'unknown_shape' });
+  });
+
+  it("a refusal for a missing token permission is a vendor error, without GitLab's words (captured)", () => {
+    const p = prep(list, { project_id: SUB.key });
+    const r = list.project(fixture('access_denied.json'), p, PROVEN);
+    expect(r).toMatchObject({ ok: false, code: 'vendor_error' });
+    expect(JSON.stringify(r)).not.toContain('Namespace');
+  });
+
+  it("every argument object crew sends fits the server's own captured input schema", () => {
+    const gl = profileFor('gitlab')!;
+    const t = { tenant: HOST, key: KEY };
+    const sent: Array<[string, Record<string, unknown>]> = [
+      ['get_work_item', prep(get, gl.issue.readArgs(1, t)).args],
+      ['list_work_items', prep(list, gl.issue.searchArgs('fixture', t)).args],
+      ['save_note', gl.actions.commentArgs(1, t, 'a comment')],
+      ['save_work_item', gl.actions.transitionArgs(1, t, 'closed')],
+      ['save_work_item', gl.actions.transitionArgs(1, t, 'opened')],
+    ];
+    for (const [tool, args] of sent) {
+      const props = SCHEMAS.get(tool)!.properties;
+      for (const [k, v] of Object.entries(args)) {
+        expect([tool, k, k in props]).toEqual([tool, k, true]);
+        const allowed = props[k]!.enum;
+        if (allowed !== undefined) expect(allowed).toContain(v);
+      }
+    }
   });
 });
 
@@ -123,8 +151,8 @@ describe('crew#2011 G1: list_work_items lists one linked project', () => {
     const p = prep(list, { project_id: SUB.key, first: 500, search: 'made-up', state: 'opened', group_id: undefined });
     expect(p.args).toEqual({ project_id: SUB.key, first: 50, search: 'made-up', state: 'opened' });
     expect(list.bindArgs({ group_id: 'made-up-group' }, [SUB])).toMatchObject({ ok: false, code: 'outside_linked_set' });
-    const answer = { nodes: [item(), item({ webUrl: 'https://gitlab.com/made-up-group/unlinked/-/issues/3', iid: '3' }), item({ webUrl: 'https://evil.example/made-up-group/sub/tracker/-/issues/4', iid: '4' })], pageInfo: { hasNextPage: true, endCursor: 'c1' } };
-    expect(list.project(text(answer), p, PROVEN)).toMatchObject({ ok: true, items: [{ ref: 'made-up-group/sub/tracker#7' }], next: 'c1' });
+    const answer = { nodes: [item(), item({ webUrl: 'https://gitlab.com/wicked-gl-fixture/unlinked/-/work_items/3', iid: '3' }), item({ webUrl: `https://evil.example/${KEY}/-/work_items/4`, iid: '4' })], pageInfo: { hasNextPage: true, endCursor: 'c1' } };
+    expect(list.project(text(answer), p, PROVEN)).toMatchObject({ ok: true, items: [{ ref: `${KEY}#1` }], next: 'c1' });
     expect(list.project(text({ unexpected: 1 }), p, PROVEN)).toMatchObject({ ok: false, code: 'unknown_shape' });
   });
 });
@@ -134,14 +162,14 @@ describe("crew#2011 G1: crew's own verbs and the picker", () => {
   const t = { tenant: HOST, key: SUB.key };
   it('names the documented tools, and a transition moves to closed or opened', () => {
     expect(gl.tools).toEqual({ read: { tool: 'get_work_item' }, search: { tool: 'list_work_items' }, account: { tool: 'get_user' }, comment: { tool: 'save_note' }, transition: { tool: 'save_work_item' } });
-    expect(gl.issue.key(7, t)).toBe('made-up-group/sub/tracker#7');
+    expect(gl.issue.key(1, t)).toBe(`${KEY}#1`);
     expect(get.bindArgs(gl.issue.readArgs(7, t), [SUB])).toMatchObject({ ok: true });
     expect(list.bindArgs(gl.issue.searchArgs('made-up', t), [SUB])).toMatchObject({ ok: true });
     expect(gl.actions.pickTransition('Done', undefined, { issue: 'x', source: 's' })).toEqual({ ok: true, to: 'closed', category: 'done', id: 'closed' });
     expect(gl.actions.pickTransition('reopen', undefined, { issue: 'x', source: 's' })).toEqual({ ok: true, to: 'opened', category: 'todo', id: 'opened' });
     expect(gl.actions.pickTransition('In review', undefined, { issue: 'x', source: 's' })).toMatchObject({ ok: false, code: 'transition_unavailable' });
     expect(gl.picker.tools).toEqual(['list_projects', 'get_project']);
-    expect(gl.picker.validKey('made-up-group/sub/tracker')).toBe(true);
+    expect(gl.picker.validKey('wicked-gl-fixture/sub/tracker')).toBe(true);
     expect(gl.picker.validKey('made-up-group')).toBe(false);
   });
 });
