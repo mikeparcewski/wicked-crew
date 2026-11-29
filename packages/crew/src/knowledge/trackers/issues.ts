@@ -145,7 +145,7 @@ export async function readPmIssues(
       continue;
     }
     const profile = profileFor(e.system)!;
-    const tool = profile.tools.read?.tool ?? '';
+    const tool = profile.tools.read.tool;
     const stored = e.record.tools.find((x) => x.name === tool && x.present);
     // The same tool a unit's read needs: saved as seen, switched on, a reviewed class, crew's binding in force.
     const binding = stored === undefined || !liveTool(stored) || effectiveDisclosure(stored) === null ? null : bindingInForce(e.system, stored);
@@ -154,8 +154,13 @@ export async function readPmIssues(
       continue;
     }
     const linked = linkedSetOf(set, e.id);
-    const args = toolArgs(profile.tools.read!, profile.issue.readArgs(r.number, t));
-    const prepared = args.ok ? binding.bindArgs(args.args, linked) : args;
+    const args = toolArgs(profile.tools.read, profile.issue.readArgs(r.number, t));
+    if (!args.ok) {
+      // The profile's own arguments disagree with its fixed ones: crew's fault, not the link's.
+      out.push(fail(r.ref, 'unavailable', args.reason));
+      continue;
+    }
+    const prepared = binding.bindArgs(args.args, linked);
     if (!prepared.ok) {
       out.push(fail(r.ref, 'not_linked', prepared.reason));
       continue;
@@ -191,7 +196,7 @@ export async function readPmIssues(
     const t = again.find((x) => x.trackerId === r.address!.trackerId);
     const e = t === undefined ? undefined : now.find((x) => x.id === t.sourceId);
     const was = entries.find((x) => x.id === t?.sourceId);
-    const tool = e === undefined ? '' : (profileFor(e.system)?.tools.read?.tool ?? '');
+    const tool = e === undefined ? '' : (profileFor(e.system)?.tools.read.tool ?? '');
     const nt = e?.record.tools.find((x) => x.name === tool && x.present);
     // The same conditions the read was admitted under, read again: the link, the switch, the source's descriptor,
     // and the read tool saved as seen, switched on, reviewed and bound.

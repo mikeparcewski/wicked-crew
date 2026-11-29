@@ -14,14 +14,21 @@ import type { PickerIo, PmErrorWords, PmToolBinding } from '../binding-kit.js';
 export type PmVerb = 'read' | 'search' | 'account' | 'comment' | 'transition' | 'transitions';
 
 /**
- * The tool a verb calls. `via: 'op'` names an operation the vendor's server may list directly or only through its
- * read meta-tool (Atlassian's `executeRead`), with the tenant as its own argument; `call` (the default) calls the
- * tool by name. `fixed` arguments are set last: a built argument object that names one of them otherwise is refused.
+ * The tool a verb calls, by name. `fixed` arguments are set last: a built argument object that names one of them
+ * otherwise is refused.
  */
 export interface ToolUse {
   tool: string;
-  via?: 'call' | 'op';
   fixed?: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * The transitions list's tool. `via: 'op'` names an operation the vendor's server may list directly or only through
+ * its read meta-tool (Atlassian's `executeRead`), with the tenant as its own argument; `call` (the default) calls the
+ * tool by name. Only this verb has a `via`: the others are always called by name.
+ */
+export interface ListUse extends ToolUse {
+  via?: 'call' | 'op';
 }
 
 /** The tracker a verb acts on: its tenant (Jira's cloudId, GitHub's host) and key (`PROJA`, `owner/repo`). */
@@ -91,8 +98,11 @@ export interface PmProfile {
    * projector. A tool not named here is unavailable to agents.
    */
   bindings: readonly PmToolBinding[];
-  /** The tool each of crew's own verbs calls (read and search through their bindings above). */
-  tools: Readonly<Partial<Record<PmVerb, ToolUse>>>;
+  /**
+   * The tool each of crew's own verbs calls: read and search through their bindings above; account, comment and
+   * transition as a person's own act; transitions (optional) lists the moves an issue has now.
+   */
+  tools: Readonly<Record<Exclude<PmVerb, 'transitions'>, ToolUse> & { transitions?: ListUse }>;
   issue: {
     /** The vendor's own name for issue `n` of tracker `t`: `PROJA-12`, `owner/repo#42`. */
     key(n: number, t: PmTrackerRef): string;
@@ -105,7 +115,7 @@ export interface PmProfile {
   actions: {
     commentArgs(n: number, t: PmTrackerRef, body: string): Record<string, unknown>;
     transitionArgs(n: number, t: PmTrackerRef, id: string): Record<string, unknown>;
-    /** With `tools.transitions`: the arguments that list issue `n`'s transitions now. */
+    /** With `tools.transitions` (and only with it): the arguments that list issue `n`'s transitions now. */
     transitionsArgs?(n: number, t: PmTrackerRef): Record<string, unknown>;
     /**
      * The transition to `want`, from the list `tools.transitions` answered (`undefined`: the profile has none; `null`:

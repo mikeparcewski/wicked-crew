@@ -475,8 +475,10 @@ export class PmGate {
  * its credential, scrubbing, error classes), limited to the tools the profile's `picker.tools` names. Any other tool
  * is refused `pm_tool_not_allowed` before anything is sent. The io holds no credential, env, URL or client.
  *
- * A person's only: called by the person-only tracker routes (routes.ts), never by the gate's agent path, which has no
- * linked set for it and no binding for these tools (pinned by tests/pm-picker-io.test.ts). `null`: no profile.
+ * A person's only: called by the person-only tracker routes (routes.ts), never by the gate's agent path. An agent
+ * cannot obtain a picker io or run a picker flow; a tool that is also bound for agents (Jira's
+ * `getAccessibleAtlassianResources`) reaches an agent only through its binding and projector, under the agent's rules
+ * (pinned by tests/pm-picker-io.test.ts). `null`: no profile.
  */
 export function pickerIo(pm: Pick<PmGate, 'personCall' | 'personOp'>, e: PmEntry): PickerIo | null {
   const profile = profileFor(e.system);

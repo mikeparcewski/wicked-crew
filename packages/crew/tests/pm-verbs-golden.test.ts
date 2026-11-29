@@ -171,6 +171,18 @@ async function trackerRoutes(): Promise<void> {
     await run(`structure ${label} jira`, (pm) => readStructure(pm, jira, SITE_ID, 'SQR'), answers);
     await run(`structure ${label} github`, (pm) => readStructure(pm, github, 'github.com', 'owner/app'), answers);
   }
+  // The cursors the picker WRITES (a next page of one site, the next site, GitHub's next page), and a projects answer
+  // crew cannot read after the sites were read (review r1 of crew#2029).
+  const twoSites = text({ data: { resources: [{ cloudId: SITE_ID, url: `https://${SITE_HOST}`, products: [{ id: 'jira', access: 'read-write' }] }, { cloudId: 'c2', url: 'https://second.atlassian.net', products: [{ id: 'jira', access: 'read-write' }] }] } });
+  const more = { ...ANSWERS, listJiraProjects: text({ values: [{ key: 'SQR', name: 'SQR project' }], total: 120, isLast: false, startAt: 0 }), search_repositories: text({ total_count: 120, incomplete_results: false, items: [{ full_name: 'owner/app' }] }) };
+  await run('list more jira next page', (pm) => listSourceTrackers(pm, jira, '', {}, null), more);
+  await run('list more jira next site', (pm) => listSourceTrackers(pm, jira, '', {}, null), { ...ANSWERS, getAccessibleAtlassianResources: twoSites });
+  await run('list more jira last site', (pm) => listSourceTrackers(pm, jira, '', { t: 1, s: 0 }, null), { ...ANSWERS, getAccessibleAtlassianResources: twoSites });
+  await run('list more github next page', (pm) => listSourceTrackers(pm, github, '', {}, null), more);
+  await run('list more github page 3', (pm) => listSourceTrackers(pm, github, 'app', { p: 3 }, null), more);
+  await run('lookup more jira paged', (pm) => lookupTracker(pm, jira, SITE_ID, 'PROJA'), more);
+  await run('list projects-unreadable jira', (pm) => listSourceTrackers(pm, jira, '', {}, null), { ...ANSWERS, listJiraProjects: text({ wrong: [] }) });
+  await run('lookup projects-unreadable jira', (pm) => lookupTracker(pm, jira, SITE_ID, 'SQR'), { ...ANSWERS, listJiraProjects: text({ wrong: [] }) });
 }
 
 async function issueSearch(): Promise<void> {
@@ -229,6 +241,9 @@ describe('crew#2011 P2: the tracker routes, actions and issue reads send and ans
     expect(has('list answers github me', '"key":"owner/app"')).toBe(true);
     expect(has('lookup answers jira\t', '"ok":true')).toBe(true);
     expect(has('lookup answers github\t', '"ok":true')).toBe(true);
+    // Each cursor the picker writes is in the golden, non-null.
+    for (const k of ['list more jira next page', 'list more jira next site', 'list more github next page']) expect([k, has(`${k}\t`, '"next":"')]).toEqual([k, true]);
+    expect(has('list projects-unreadable jira', '"code":"unknown_shape"')).toBe(true);
     expect(has('issues repo', '"resolved":true,"title":"Security questionnaire (synthetic)"')).toBe(true);
     expect(has('issues repo', '"resolved":true,"title":"Bug"')).toBe(true);
     expect(has('search answers', '"key":"SQR-1"')).toBe(true);

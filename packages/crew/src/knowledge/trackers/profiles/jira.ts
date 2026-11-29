@@ -548,12 +548,6 @@ async function pickerLookup(io: PickerIo, tenant: string, key: string): Promise<
   return { ok: false, status: 503, code: 'source_unavailable', reason: `${site.label} answered more projects matching ${key} than crew reads at once; try again with the exact key` };
 }
 
-/** A Jira status category key, as todo/doing/done. */
-const statusCategory = (v: unknown): 'todo' | 'doing' | 'done' | null => {
-  const k = String(isObj(v) ? (v['key'] ?? '') : (v ?? '')).toLowerCase();
-  return k === 'new' || k === 'todo' || k === 'to_do' ? 'todo' : k === 'indeterminate' || k === 'in_progress' ? 'doing' : k === 'done' ? 'done' : null;
-};
-
 /** A best-effort answer's payload (a refusal or a failed call is `null`: that part of the structure stays empty). */
 const answered = (r: Awaited<ReturnType<PickerIo['op']>> | null): unknown => {
   if (r === null || !r.ok) return null;
@@ -613,7 +607,7 @@ export const jiraProfile: PmProfile = {
       const f = first === undefined ? null : await io.op('getJiraIssueTypeMetaWithFields', tenant, { projectIdOrKey: key, issueTypeId: first['id'] }).catch(() => null);
       return {
         issueTypes: types.map((x) => trackerLabel(x['name'], '?')),
-        states: st !== null && st.ok ? listOf(answered(st), 'values', 'statuses').map((x) => ({ name: trackerLabel(x['name'], '?'), category: statusCategory(x['statusCategory']) })) : [],
+        states: st !== null && st.ok ? listOf(answered(st), 'values', 'statuses').map((x) => ({ name: trackerLabel(x['name'], '?'), category: jiraCategory(x['statusCategory']) })) : [],
         fields:
           f !== null && f.ok
             ? listOf(answered(f), 'fields', 'values').map((x) => ({ id: trackerLabel(x['fieldId'] ?? x['key'] ?? x['id'], '?'), name: trackerLabel(x['name'], '?'), type: isObj(x['schema']) ? trackerLabel(x['schema']['type'], '?') : null }))

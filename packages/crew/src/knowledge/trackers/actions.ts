@@ -118,14 +118,14 @@ async function plan(deps: TrackerActionDeps, runId: string, body: z.infer<typeof
   const key = profile.issue.key(ref.number, t);
   const linked = linkedSetOf(a.set, e.id);
   // The issue's title and state, through the bound read and its projector (the same reading an agent gets).
-  const readTool = profile.tools.read?.tool ?? '';
+  const readTool = profile.tools.read.tool;
   const stored = e.record.tools.find((x) => x.name === readTool && x.present);
   const binding = stored === undefined ? null : bindingInForce(e.system, stored);
   let title: string | null = null;
   let state: string | null = null;
   let category: 'todo' | 'doing' | 'done' | null = null;
-  const readArgs = profile.tools.read === undefined ? null : toolArgs(profile.tools.read, profile.issue.readArgs(ref.number, t));
-  if (binding !== null && readArgs !== null && readArgs.ok) {
+  const readArgs = toolArgs(profile.tools.read, profile.issue.readArgs(ref.number, t));
+  if (binding !== null && readArgs.ok) {
     const prepared = binding.bindArgs(readArgs.args, linked);
     if (prepared.ok) {
       const r = await pm.vendorRead(e, readTool, prepared.args, 'person');
@@ -140,7 +140,8 @@ async function plan(deps: TrackerActionDeps, runId: string, body: z.infer<typeof
     }
   }
   // Who the tracker will say did it.
-  const who = profile.tools.account === undefined ? null : await pm.vendorRead(e, profile.tools.account.tool, {}, 'person');
+  const whoArgs = toolArgs(profile.tools.account, {});
+  const who = whoArgs.ok ? await pm.vendorRead(e, profile.tools.account.tool, whoArgs.args, 'person') : null;
   const me = who !== null && who.ok ? payload(who.result) : null;
   // GitHub `get_me`: {login}; Atlassian v2 `atlassianUserInfo`: {accountId} (the older shape: {account_id, name}).
   const identity = isObj(me) ? String(me['login'] ?? me['name'] ?? me['displayName'] ?? me['nickname'] ?? me['account_id'] ?? me['accountId'] ?? '') || null : null;
@@ -203,8 +204,8 @@ async function act(deps: TrackerActionDeps, runId: string, issue: string, p: Pla
   const results: Array<{ part: 'comment' | 'transition'; ok: boolean; error?: string }> = [];
   const send = async (part: 'comment' | 'transition', built: Record<string, unknown>): Promise<void> => {
     const use = profile.tools[part];
-    const tool = use?.tool ?? '';
-    if (use === undefined || !registered(e, tool)) {
+    const tool = use.tool;
+    if (!registered(e, tool)) {
       results.push({ part, ok: false, error: `${e.name} has no saved, switched-on ${tool} tool: a person grants it on the source's sheet` });
       return;
     }

@@ -234,14 +234,14 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
           continue;
         }
         const profile = profileFor(e.system)!;
-        const tool = profile.tools.search?.tool ?? '';
+        const tool = profile.tools.search.tool;
         const stored = e.record.tools.find((x) => x.name === tool && x.present);
         const binding = stored === undefined ? null : bindingInForce(e.system, stored);
         if (binding === null) {
           row.error = 'tool_unbound';
           continue;
         }
-        const args = toolArgs(profile.tools.search!, profile.issue.searchArgs(text, t));
+        const args = toolArgs(profile.tools.search, profile.issue.searchArgs(text, t));
         const prepared = args.ok ? binding.bindArgs(args.args, [{ trackerId: t.trackerId, tenant: t.tenant, key: t.key, siteHost: t.siteHost }]) : args;
         if (!prepared.ok) {
           row.error = prepared.code;

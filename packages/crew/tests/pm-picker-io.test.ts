@@ -17,8 +17,8 @@ import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { Actor } from '../src/core/types.js';
+import { trackerIdOf, trackerLinkIdOf } from '../src/knowledge/registry/entry.js';
 import { PmGate, pickerIo } from '../src/knowledge/trackers/gate-pm.js';
-import { PROFILES } from '../src/knowledge/trackers/profiles/index.js';
 import { listSourceTrackers, lookupTracker, readStructure, registerTrackerRoutes } from '../src/knowledge/trackers/routes.js';
 import { type PmEntry, pmEntriesOf } from '../src/knowledge/trackers/set.js';
 import type { McpRegistryFile } from '../src/mcp/registry-store.js';
@@ -52,6 +52,32 @@ function registry(): McpRegistryFile {
 }
 
 const entry = (system: string): PmEntry => pmEntriesOf(registry()).find((e) => e.system === system)!;
+
+const P = 'proj_p';
+const SITE = '11111111-2222-4333-8444-555555555555';
+/** The tools each real profile's picker calls that no profile binds for agents (the real GitHub list: its profile is mocked here). */
+const PICKER_ONLY: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ['jira', ['listJiraProjects', 'listJiraProjectIssueTypesMetadata', 'listJiraStatuses', 'getJiraIssueTypeMetaWithFields']],
+  ['github', ['get_me', 'search_repositories', 'list_issue_types']],
+];
+
+/** The registry main saved, with agents on for P, a tracker linked to P, and every picker tool saved, reviewed and on. */
+function agentRegistry(): McpRegistryFile {
+  const file = registry() as unknown as { servers: Array<Record<string, unknown>> };
+  for (const s of file.servers) {
+    const tools = s['tools'] as Array<Record<string, unknown>>;
+    const only = PICKER_ONLY.find(([sys]) => sys === s['name'])![1];
+    for (const name of only) {
+      const h = `h-${name}`;
+      tools.push({ name, description: name, inputSchema: { type: 'object' }, outputSchema: null, annotations: { readOnlyHint: true }, classOverride: null, enabled: true, schemaHash: h, observedSchemaHash: h, present: true, disclosure: { class: 'rows', schemaHash: h }, readAccepted: null });
+    }
+    s['agents'] = { see: true, query: true, projects: [P], everyProject: false };
+    const [tenant, key] = s['name'] === 'jira' ? [SITE, 'SQR'] : ['github.com', 'owner/app'];
+    const id = trackerIdOf(String(s['id']), tenant, key);
+    s['trackers'] = [{ id, tenant, tenantLabel: null, siteHost: null, key, label: key, links: [{ id: trackerLinkIdOf(id, { kind: 'project', id: P }), target: { kind: 'project', id: P }, linkedAt: '2026-11-28T00:00:00.000Z', linkedBy: 'local' }] }];
+  }
+  return file as unknown as McpRegistryFile;
+}
 
 /** A person-read stub that records what reached it; its answers carry a gate-only field the io must not pass on. */
 function stubPm() {
@@ -102,14 +128,6 @@ describe('crew#2011 P2: the gate refuses a picker tool outside the profile allow
     expect(Object.keys(io).sort()).toEqual(['call', 'op', 'source']);
     expect(io.source).toBe('jira');
   });
-
-  it("each real profile's picker names reads only: never its comment or transition tool", () => {
-    const real = PROFILES.filter((p) => p.system === 'jira');
-    for (const p of real) {
-      expect(p.picker.tools).not.toContain(p.tools.comment?.tool);
-      expect(p.picker.tools).not.toContain(p.tools.transition?.tool);
-    }
-  });
 });
 
 /** Every .ts file under src, by path relative to src. */
@@ -135,10 +153,53 @@ describe('crew#2011 P2: no agent context can obtain a picker io (person-only inv
 
   it('a profile imports no gate, registry store, secret or network module: it can only use the io it is given', () => {
     for (const f of sources().filter((x) => x.startsWith('knowledge/trackers/profiles/'))) {
-      const imports = [...readFileSync(join(SRC, f), 'utf8').matchAll(/from '([^']+)'/g)].map((m) => m[1]!);
-      const allowed = (i: string): boolean => /^\.\/[a-z]+\.js$/.test(i) || i === '../binding-kit.js' || i === '../../registry/entry.js';
-      expect(imports.filter((i) => !allowed(i)).map((i) => `${f}: ${i}`)).toEqual([]);
+      const text = readFileSync(join(SRC, f), 'utf8');
+      // Every import form: `import … from`, `export … from`, a bare `import '…'`, a dynamic `import(…)`, either quote.
+      const found = [...text.matchAll(/^\s*(import|export)\s+(type\s+)?[^;]*?\bfrom\s+['"]([^'"]+)['"]|^\s*import\s+['"]([^'"]+)['"]|\bimport\s*\(\s*([^)]*)\)/gm)].map((m) => ({
+        kind: m[1] ?? (m[4] !== undefined ? 'bare' : 'dynamic'),
+        typeOnly: m[2] !== undefined,
+        from: m[3] ?? m[4] ?? m[5] ?? '',
+      }));
+      expect(found.length).toBeGreaterThan(0);
+      // Siblings and the leaf kit by value; the registry's types only (a value import of it is a module cycle).
+      const allowed = (i: { kind: string; typeOnly: boolean; from: string }): boolean =>
+        (i.kind === 'import' || i.kind === 'export') && (/^\.\/[a-z]+\.js$/.test(i.from) || i.from === '../binding-kit.js' || (i.typeOnly && i.from === '../../registry/entry.js'));
+      expect(found.filter((i) => !allowed(i)).map((i) => `${f}: ${i.kind}${i.typeOnly ? ' type' : ''} ${i.from}`)).toEqual([]);
     }
+  });
+
+  it("the agent path (a governed unit's or chat answer step's call: broker -> DataGate -> PmGate.unitCall) refuses every picker-only tool and never reaches the person-read path", async () => {
+    const file = agentRegistry();
+    const sent: string[] = [];
+    const gate = new PmGate({
+      store: { read: async () => file },
+      secret: async () => 'not-a-real-credential',
+      record: { append: async () => undefined },
+      audit: { record: () => undefined },
+      schedulers: { for: () => ({ admit: async () => ({ done: () => undefined }) }) } as never,
+      invoke: (async (_c: unknown, _s: unknown, tool: string) => (sent.push(tool), { content: [{ type: 'text', text: '{}' }] })) as never,
+    });
+    const personCall = vi.spyOn(gate, 'personCall');
+    const personOp = vi.spyOn(gate, 'personOp');
+    const scope = { unit: { runId: 'run-x', ord: 1, attempt: 1, phase: 'build', seat: 'claude' }, projectId: P, repoId: null };
+    const entries = pmEntriesOf(file);
+    for (const [system, tools] of PICKER_ONLY) {
+      const e = entries.find((x) => x.system === system)!;
+      for (const tool of tools) {
+        const r = await gate.unitCall(scope, e, tool, { cloudId: SITE, owner: 'owner', projectIdOrKey: 'SQR', query: 'x' }, `call-${tool}`);
+        // A refusal is data for the agent (`isError`), never a vendor call.
+        expect([tool, r.ok && r.isError, r.ok ? r.answer['refused'] : null]).toEqual([tool, true, 'tool_unbound']);
+      }
+    }
+    expect(sent).toEqual([]);
+    expect(personCall).not.toHaveBeenCalled();
+    expect(personOp).not.toHaveBeenCalled();
+    // Control: a bound read on the same gate does reach the vendor, so the refusals above are the binding's.
+    const jira = entries.find((x) => x.system === 'jira')!;
+    await gate.unitCall(scope, jira, 'getJiraIssue', { cloudId: SITE, issueIdOrKey: 'SQR-1' }, 'call-bound');
+    expect(sent).toContain('getJiraIssue');
+    expect(personCall).not.toHaveBeenCalled();
+    expect(personOp).not.toHaveBeenCalled();
   });
 
   it('every non-human actor is refused by each picker route before any vendor read', async () => {
