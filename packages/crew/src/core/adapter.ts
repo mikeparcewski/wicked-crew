@@ -3032,10 +3032,12 @@ export class CoreAdapter {
     const read = (async () => {
       const events = await this.runEvents(id);
       if (events === null) return null;
-      // crew#2044: a log that lost records may have lost the first launch or terminal frame: its facts never settle
-      // (not kept final, not written beside the store); they are read as a live run's are.
-      const final = terminal && lostFrom(events).length === 0;
-      const facts = { ...factsFromEvents(events), final };
+      // crew#2044: `factsFromEvents` leaves a fact unknown when lost records could hide an earlier frame of its kind. A
+      // terminal log that lost records settles only when both facts are still known (positive facts, each with no gap
+      // ahead of it); otherwise its facts are not kept final nor written beside the store, and are read as a live run's.
+      const found = factsFromEvents(events);
+      const final = terminal && (lostFrom(events).length === 0 || (found.launched !== undefined && found.endedAt !== null));
+      const facts = { ...found, final };
       if (final) {
         this.runFactsMemo.set(id, facts);
         this.runFactsFile?.put(id, runFingerprint(view.session.problem, view.session.finished_at), facts);

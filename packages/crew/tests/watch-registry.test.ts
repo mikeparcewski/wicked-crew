@@ -649,6 +649,24 @@ describe('restart (test 7)', () => {
     expect(r.health().replay).toEqual({ core_gap: true });
     expect(r.coverage('run-g')).toEqual([{ entry_id: 'point', state: 'not_checked', reason: 'the daemon was down' }]);
   });
+
+  it('crew#2044: a live run whose log lost records is replayed as unknown (core_gap), never in part', async () => {
+    // wicked-core's record for lost records (src/event_log.rs), right before the next record that lands.
+    const r = makeRegistry({
+      entriesDir: entriesDir([entry('point')]),
+      liveRuns: async () => ['run-g'],
+      runEvents: async () => [
+        { ...point('run-g', 1, 1), ts: 1000, seq: 1 } as unknown as RecordedEvent,
+        { type: 'eventLogGap', session: 'run-g', reason: 'writeFailed', dropped: 1, seq: 2, ts: 2000 } as unknown as RecordedEvent,
+        { ...point('run-g', 3, 1), ts: 3000, seq: 3 } as unknown as RecordedEvent,
+      ],
+    });
+    await r.arm();
+    await r.flush();
+    expect(r.health().replay).toEqual({ core_gap: true });
+    expect(r.coverage('run-g')).toEqual([{ entry_id: 'point', state: 'not_checked', reason: 'the daemon was down' }]);
+    expect((await watchRows()).filter((x) => x.event_type === WATCH_FINDING_RAISED && x.payload['run_id'] === 'run-g')).toHaveLength(0);
+  });
 });
 
 describe('Copilot round 1', () => {

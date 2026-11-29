@@ -37,7 +37,7 @@ import {
 } from '../core/deliver.js';
 import { runIdentityOf, runWorkflowDef } from '../core/run-identity.js';
 import { coreUnitId } from './evidence.js';
-import { lostFrom } from '../core/run-history.js';
+import { lastIndexOf, lostAfter } from '../core/run-history.js';
 
 /** What `AgentSession.delivery` + `deliverUrl` spell on the wire (api-types 0.18.0, crew#393). */
 export interface DeliveryState {
@@ -600,9 +600,7 @@ export function noUnitDispatchedAfterDeliver(view: SessionView, events: readonly
   const runId = view.session.id;
   // (crew#2024 item 1) Records lost in the run's current life (after its last `sessionStarted`) may include a later
   // dispatch: the log cannot tell "nothing ran after Deliver", so no commit is recorded (fail-closed).
-  let lifeStart = Number.NEGATIVE_INFINITY;
-  for (const e of events) if (e.type === 'sessionStarted' && typeof e.ts === 'number') lifeStart = e.ts;
-  if (lostFrom(events, lifeStart).length > 0) return false;
+  if (lostAfter(events, lastIndexOf(events, (e) => e.type === 'sessionStarted')).length > 0) return false;
   // Walk in the reader's order (emission order): after the deliver unit's LAST dispatch, no other unit dispatched.
   // (crew#2016) Any other ord counts, an earlier one too: a rewind that re-runs an earlier phase after the push can
   // commit on the branch as well.

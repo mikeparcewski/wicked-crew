@@ -236,7 +236,7 @@ describe('GET /runs/:id/gate serves the offered choices (issue #969)', () => {
         if (id === 'run-durable-other-ord') return [disputeFrame(id, { ord: 2 })];
         // crew#2044 (D5): records were lost after the newest frame for the ord (core's eventLogGap shape): a newer
         // opening, with other answers, may be among them.
-        if (id === 'run-durable-gapped') return [disputeFrame(id, {}, 1), { type: 'eventLogGap', session: id, reason: 'writeFailed', dropped: 1, seq: 2, ts: 2 }];
+        if (id === 'run-durable-gapped') return [disputeFrame(id, {}, 1), { type: 'eventLogGap', session: id, reason: 'writeFailed', dropped: 1, seq: 2, ts: 2 }, { type: 'cliUsage', session: id, ord: 3, seq: 3, ts: 3 }];
         if (id === 'run-durable') {
           // An older gate on the same ord offered different answers; the NEWEST one is served.
           return [

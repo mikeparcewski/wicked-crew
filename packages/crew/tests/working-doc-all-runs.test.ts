@@ -479,6 +479,25 @@ describe('xreview r3 folds', () => {
   });
 });
 
+// crew#2044: a log that lost records may have lost a newer plan gate: the Approach is never written as approved from it.
+describe('crew#2044: lost records', () => {
+  it('a plan read from a log with an eventLogGap is not written as the approved plan', async () => {
+    const approved = phasedRun();
+    // wicked-core's record for lost records (src/event_log.rs: session, reason, dropped, the last lost record's seq/ts),
+    // written right before the next record that lands; the replan's newest gate is among the lost.
+    const gapped = [...approved, ev('eventLogGap', min(30), { reason: 'writeFailed', dropped: 1 }), ev('unitDispatched', min(31), { ord: 5 })];
+    const backend = new FakeBackend();
+    const service = new WorkingDocService({
+      store: new WorkingDocStore({ stateHome: home() }), backend,
+      engine: { injectWorkerMessage: async () => 'q' },
+      run: async () => ({ title: 'x', problem: 'p', projectId: 'default', terminal: false, stepOf: () => null, steps: [...W12_STEPS, { ord: 5, name: 'parity', seat: 'codex' }] }),
+      events: async () => gapped,
+    });
+    await service.syncLines('run-1', { create: true });
+    expect(sectionsOf(backend.latest('run-1')!.html).approach).toBe('');
+  });
+});
+
 // xreview r5 (codex): crew's older note lines, whose notes left the index, read as a person's and blocked newer ones.
 describe('xreview r5 folds', () => {
   it('crew’s own older lines stay crew’s when their notes are gone: trimmed first, a person’s line kept, the newest shown', async () => {

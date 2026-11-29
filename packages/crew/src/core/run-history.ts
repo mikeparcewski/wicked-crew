@@ -81,6 +81,22 @@ export function lostFrom(events: ReadonlyArray<unknown> | null | undefined, from
   return out;
 }
 
+/** The gaps after the record at `anchor` (an index into `events`), in log order: the records a reader anchored on a
+ *  record of the log rests on. A gap lies in the file right before the next record that lands, so records lost after
+ *  the anchor have their gap after it, and records lost before it have theirs before it. Position, not `ts`: two
+ *  records of one transition share a millisecond, and the clock can step back. `anchor < 0` (no anchor record) is the
+ *  whole log. */
+export function lostAfter(events: ReadonlyArray<unknown> | null | undefined, anchor: number): LostRecords[] {
+  return lostFrom((events ?? []).slice(anchor < 0 ? 0 : anchor + 1));
+}
+
+/** The index of the last record of `events` that `match` accepts, or -1. */
+export function lastIndexOf<T>(events: ReadonlyArray<T> | null | undefined, match: (e: T) => boolean): number {
+  const list = events ?? [];
+  for (let i = list.length - 1; i >= 0; i--) if (match(list[i]!)) return i;
+  return -1;
+}
+
 /** One wording for a gapped history: which run, how much was lost, and that it is permanent (no "retry"). */
 export function lostRecordsMessage(runId: string, gaps: readonly LostRecords[]): string {
   const counted = gaps.every((g) => g.dropped !== null);
@@ -99,9 +115,9 @@ export class RunHistoryLost extends RunHistoryUnreadable {
   }
 }
 
-/** `events` unchanged, or a {@link RunHistoryLost} thrown when a gap could hide a record at or after `fromTs`. */
-export function wholeFrom<T extends ReadonlyArray<unknown> | null>(runId: string, events: T, fromTs?: number): T {
-  const gaps = lostFrom(events, fromTs);
+/** `events` unchanged, or a {@link RunHistoryLost} thrown when it holds `gaps` (from {@link lostFrom} or
+ *  {@link lostAfter}; the whole log when not given). */
+export function wholeFrom<T extends ReadonlyArray<unknown> | null>(runId: string, events: T, gaps: readonly LostRecords[] = lostFrom(events)): T {
   if (gaps.length > 0) throw new RunHistoryLost(runId, gaps);
   return events;
 }

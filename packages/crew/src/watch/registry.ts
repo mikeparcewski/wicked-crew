@@ -42,6 +42,7 @@ import { PushRing } from './ring.js';
 import { Router } from './router.js';
 import { replayBusRows, startBusPull, startWatchWsRelay, type BusPull, type WatchRelay } from './sources.js';
 import type { CheckCtx, DiscoverySnapshot, KeyPointInput, LoadedEntry, RunWatchState, WatchCheck, WatchRuleBrief } from './types.js';
+import { lostFrom } from '../core/run-history.js';
 
 /** Run states kept for coverage after a run ends (oldest dropped first). */
 const RUN_STATE_CAP = 500;
@@ -295,7 +296,10 @@ export class WatchRegistry {
     }
     const inputs: KeyPointInput[] = [];
     for (const runId of runs) {
-      const events = this.opts.runEvents === undefined ? null : await this.opts.runEvents(runId).catch(() => null);
+      const read = this.opts.runEvents === undefined ? null : await this.opts.runEvents(runId).catch(() => null);
+      // crew#2044: a log that lost records would let a check conclude an absence (or join stale state) across the hole:
+      // it is replayed as an unknown history, never in part.
+      const events = read !== null && lostFrom(read).length > 0 ? null : read;
       if (events === null) {
         this.gapRuns.add(runId);
         continue;

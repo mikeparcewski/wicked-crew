@@ -208,9 +208,10 @@ export async function seatRecord(
   for (const v of read) {
     const events = await readEvents(v.session.id);
     if (events === null) return null;
-    // crew#2044: records lost inside the window may be a seat's units: the week is "cannot tell" (its route answers 503,
-    // as for a log the engine cannot vouch for), never a tally without them. A gap before the window lost nothing in it.
-    wholeFrom(v.session.id, events, since);
+    // crew#2044: records a contributing log lost may be a seat's units, or (before the window) the hand-over that says
+    // whose they are (`foldRunIntoSeats` reads ownership from the whole log): the week is "cannot tell" (its route
+    // answers 503, as for a log the engine cannot vouch for), never a tally without them or credited to the wrong seat.
+    wholeFrom(v.session.id, events);
     foldRunIntoSeats(seats, v, events, since);
   }
   return {

@@ -5,7 +5,9 @@
 // file right before the next record that lands (its own test fixture has this shape). Unlike a rejection (crew#2024
 // item 2, run-history-unreadable.test.ts), a gap is permanent. Each reader whose answer rests on records a gap could
 // hide gives its existing "unknown" / "cannot tell" answer, and keeps nothing from it as final; a reader that only
-// shows the log passes the gap through. One test per reader class (DES-2044-widened D1-D14; D2, the 7-day fold, is in
+// shows the log passes the gap through. Since a gap is written right before the next record that lands, every fixture
+// has a landed record after its gap (a loss at the very end, not marked yet, is a rejection: item 2's tests).
+// One test per reader class (DES-2044-widened D1-D14; D2, the 7-day fold, is in
 // system-snapshot.test.ts, D5 in gate-cache.test.ts, D13 in apps-turns.test.ts).
 
 import Fastify from 'fastify';
@@ -27,6 +29,7 @@ import { gatherCases } from '../src/evals/routes.js';
 import { collectRunFacts } from '../src/insights/review-service.js';
 import { makeDiscoverySource } from '../src/api/discovery-source.js';
 import { runWindowFromEvents } from '../src/qe/acceptance.js';
+import { resolveEnforcement } from '../src/qe/conformance.js';
 import { resumeOrphanedRuns } from '../src/core/run-boot-resume.js';
 import { BUILTIN_WORKFLOWS } from './support/builtin-fixtures.js';
 import { removeScratch } from './setup/scratch.js';
@@ -90,8 +93,16 @@ describe('D1 (crew#2024 item 1): the deliver check cannot tell "nothing ran afte
   const dispatched = (ord: number, ts: number, seq: number) => ev('unitDispatched', 'run-a', ts, seq, { ord, attempt: 0 });
 
   it('a gap after the deliver unit\'s dispatch in the current life: no commit (false), it may have lost a later dispatch', () => {
-    const events = [ev('sessionStarted', 'run-a', 1, 1), dispatched(4, 2, 2), dispatched(5, 3, 3), gap('run-a', 4, 4)];
+    const events = [ev('sessionStarted', 'run-a', 1, 1), dispatched(4, 2, 2), dispatched(5, 3, 3), gap('run-a', 4, 4), ev('sessionCompleted', 'run-a', 5, 5)];
     expect(noUnitDispatchedAfterDeliver(view(), events)).toBe(false);
+  });
+
+  it('by log position, not ts: a gap ahead of the last sessionStarted in the same millisecond lost nothing in this life (xreview r1)', () => {
+    const sameMs = [gap('run-a', 7, 1), ev('sessionStarted', 'run-a', 7, 2), dispatched(4, 8, 3), dispatched(5, 9, 4)];
+    expect(noUnitDispatchedAfterDeliver(view(), sameMs)).toBe(true);
+    // A clock that stepped back: the gap's ts is older than the life's start, but it lies after it in the log.
+    const stepped = [ev('sessionStarted', 'run-a', 100, 1), dispatched(4, 101, 2), dispatched(5, 102, 3), gap('run-a', 50, 4), ev('sessionCompleted', 'run-a', 51, 5)];
+    expect(noUnitDispatchedAfterDeliver(view(), stepped)).toBe(false);
   });
 
   it('a gap anywhere in the current life counts (the issue\'s rule), but one before its last sessionStarted does not', () => {
@@ -111,8 +122,15 @@ describe('D3: GET /roster/record over a window a gap falls in is "cannot tell" (
     expect(res.json().error).toContain('run r lost 2 records (eventLogGap)');
   });
 
-  it('a gap before the window lost nothing in it: 200', async () => {
+  it('a gap before the window is "cannot tell" too: ownership is read from the whole log, so a lost hand-over before it moves credit (xreview r1)', async () => {
     const h = harness([gap('r', NOW - 9 * 86_400_000, 1), ...life().map((e, i) => ({ ...e, seq: i + 2 }))], { status: 'completed' });
+    const res = await h.app.inject({ method: 'GET', url: '/api/v1/roster/record?days=7' });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({ code: 'history_unreadable' });
+  });
+
+  it('a whole log: 200', async () => {
+    const h = harness(life(), { status: 'completed' });
     const res = await h.app.inject({ method: 'GET', url: '/api/v1/roster/record?days=7' });
     expect(res.statusCode).toBe(200);
     expect(res.json().runsRead).toBe(1);
@@ -122,7 +140,7 @@ describe('D3: GET /roster/record over a window a gap falls in is "cannot tell" (
 describe('D4: the gate of record is never replayed across a gap that could hide it', () => {
   // Parked, and the record keeps no gate row: the open gate is replayed from the log. A gap after the last gate frame
   // (here: no gate frame at all) may have lost the gate that is open now.
-  const parked = () => [...life(), gap('r', NOW - 30_000, 4)];
+  const parked = () => [...life(), gap('r', NOW - 30_000, 4), ev('cliUsage', 'r', NOW - 29_000, 5, { ord: 4, attempt: 1 })];
 
   it('GET /runs/:id/gate: 503 gate_history_unreadable, not 404 "no gate"', async () => {
     const h = harness(parked());
@@ -140,8 +158,8 @@ describe('D4: the gate of record is never replayed across a gap that could hide 
     expect(h.adapter.confirmGate).not.toHaveBeenCalled();
   });
 
-  it('a gap BEFORE the newest gate frame hides nothing after it: the gate is served', async () => {
-    const h = harness([...life(), gap('r', NOW - 35_000, 4), ev('awaitingHuman', 'r', NOW - 30_000, 5, { ord: 4, prompt: 'approve?', gateKind: 'run_level' })]);
+  it('a gap BEFORE the newest gate frame, even in its millisecond, hides nothing after it: the gate is served (xreview r1)', async () => {
+    const h = harness([...life(), gap('r', NOW - 30_000, 4), ev('awaitingHuman', 'r', NOW - 30_000, 5, { ord: 4, prompt: 'approve?', gateKind: 'run_level' })]);
     const res = await h.app.inject({ method: 'GET', url: '/api/v1/runs/r/gate' });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ ord: 4 });
@@ -149,18 +167,31 @@ describe('D4: the gate of record is never replayed across a gap that could hide 
 });
 
 describe('D6: GET /runs/:id/units/:key/output?attempt=N never says "no attempt N on record" across a gap', () => {
+  const gapped = () => [...life(), gap('r', NOW - 30_000, 4), ev('cliUsage', 'r', NOW - 29_000, 5, { ord: 4, attempt: 2 })];
   it('an attempt the gapped log does not show: 503 history_unreadable, not 404', async () => {
-    const h = harness([...life(), gap('r', NOW - 30_000, 4)], { status: 'executing' });
+    const h = harness(gapped(), { status: 'executing' });
     const res = await h.app.inject({ method: 'GET', url: '/api/v1/runs/r/units/u4/output?attempt=2' });
     expect(res.statusCode).toBe(503);
     expect(res.json()).toMatchObject({ code: 'history_unreadable' });
     expect(res.json().error).toContain('lost 1 record');
   });
 
-  it('an attempt the log does show is still served', async () => {
-    const h = harness([...life(), gap('r', NOW - 30_000, 4)], { status: 'executing' });
+  it('an attempt the log shows is 503 too: a lost later attempt may have overwritten the stored bytes (xreview r1)', async () => {
+    const h = harness(gapped(), { status: 'executing' });
     const res = await h.app.inject({ method: 'GET', url: '/api/v1/runs/r/units/u4/output?attempt=1' });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({ code: 'history_unreadable' });
+  });
+
+  it('without a named attempt the output is served with no attempt metadata (unknown, as for an unreadable log)', async () => {
+    const h = harness(gapped(), { status: 'executing' });
+    const res = await h.app.inject({ method: 'GET', url: '/api/v1/runs/r/units/u4/output' });
     expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ output: 'the build output' });
+    expect(res.json()).not.toHaveProperty('attempts');
+    expect(res.json()).not.toHaveProperty('attempt');
+    expect(res.json()).not.toHaveProperty('latestAttempt');
+    expect(res.headers['x-wicked-unit-attempt']).toBeUndefined();
   });
 });
 
@@ -191,6 +222,43 @@ describe('D7: run facts from a gapped log are never final (crew#1880: nothing fr
       removeScratch(dir);
     }
   });
+
+  it('a launch frame with lost records ahead of it is not the first launch: unknown, on both read paths (xreview r1)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'crew-2044-launch-'));
+    const adapter = new CoreAdapter({ dbPath: join(dir, 'core.db'), stub: true });
+    try {
+      (adapter as unknown as { core: Record<string, unknown> })['core']['runEvents'] = async () =>
+        JSON.stringify([gap('run-gap-8', 1_000, 1), ev('sessionStarted', 'run-gap-8', 2_000, 2, { workflowId: 'later-life' }), ev('unitDispatched', 'run-gap-8', 3_000, 3, { ord: 1 })]);
+      expect(await adapter.launchedWorkflowOfRun('run-gap-8')).toBeUndefined();
+    } finally {
+      adapter.close();
+      removeScratch(dir);
+    }
+  });
+
+  it('facts found with no gap ahead of them are known and settle, so a terminal gapped log is not re-read for ever', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'crew-2044-settle-'));
+    const adapter = new CoreAdapter({ dbPath: join(dir, 'core.db'), stub: true });
+    let reads = 0;
+    try {
+      (adapter as unknown as { core: Record<string, unknown> })['core']['runEvents'] = async () => {
+        reads += 1;
+        return JSON.stringify([
+          ev('sessionStarted', 'run-gap-9', 1_000, 1, { workflowId: 'bug' }),
+          ev('sessionCompleted', 'run-gap-9', 2_000, 2),
+          gap('run-gap-9', 2_500, 3),
+          ev('learningsProposed', 'run-gap-9', 3_000, 4),
+        ]);
+      };
+      const view = { session: { id: 'run-gap-9', status: 'completed', problem: 'p', finished_at: 2_000 }, units: [] } as unknown as SessionView;
+      expect(await adapter.runEndedFact(view)).toBe(2_000);
+      expect(await adapter.runEndedFact(view)).toBe(2_000);
+      expect(reads).toBe(1);
+    } finally {
+      adapter.close();
+      removeScratch(dir);
+    }
+  });
 });
 
 describe('D8: a cost from a gapped log is unknown, never an undercount', () => {
@@ -199,17 +267,17 @@ describe('D8: a cost from a gapped log is unknown, never an undercount', () => {
 
   it('runCostFromEvents (proposal cards, detect): null', () => {
     expect(runCostFromEvents(view, priced as unknown as Array<Record<string, unknown>>)).toBe(0.5);
-    expect(runCostFromEvents(view, [...priced, gap('r', 3, 3)] as unknown as Array<Record<string, unknown>>)).toBeNull();
+    expect(runCostFromEvents(view, [...priced, gap('r', 3, 3), ev('sessionCompleted', 'r', 4, 4)] as unknown as Array<Record<string, unknown>>)).toBeNull();
   });
 
   it('foldRunCost (the needs fold\'s run costs): unknown cost and tokens', () => {
     expect(foldRunCost(priced as never)).toMatchObject({ costUsd: 0.5 });
-    expect(foldRunCost([...priced, gap('r', 3, 3)] as never)).toEqual({ costUsd: null, tokens: null });
+    expect(foldRunCost([...priced, gap('r', 3, 3), ev('sessionCompleted', 'r', 4, 4)] as never)).toEqual({ costUsd: null, tokens: null });
   });
 
   it('runUsageCost (GET /runs/:id cost fields): null, so the fields stay absent', () => {
     expect(runUsageCost(view, priced as never)).toMatchObject({ cost_usd: 0.5 });
-    expect(runUsageCost(view, [...priced, gap('r', 3, 3)] as never)).toBeNull();
+    expect(runUsageCost(view, [...priced, gap('r', 3, 3), ev('sessionCompleted', 'r', 4, 4)] as never)).toBeNull();
   });
 });
 
@@ -230,6 +298,8 @@ describe('D9: default evals take no case from a gapped run\'s log', () => {
       { baseline: false },
     );
     expect(cases.filter((c) => c.id.startsWith('floor-class:r:'))).toEqual([]);
+    // The run takes no part at all (xreview r1): no case of any kind names it.
+    expect(cases.filter((c) => c.id.includes(':r:') || c.id.endsWith(':r'))).toEqual([]);
   });
 });
 
@@ -275,21 +345,29 @@ describe('D12: the QE acceptance window of a gapped log is unknown (links nothin
   });
 });
 
-describe('D14: boot resume never resumes on a guess (already right; a lost tail makes the gap the tail)', () => {
-  it('a log whose last record by seq is a gap is not resumed', async () => {
+describe('D12b: QE conformance never verifies enforcement across a gap (xreview r1)', () => {
+  it('a clean fold of the rest is "unverifiable", never "enforced"', () => {
+    const armed = ev('governanceContextArmed', 'r', 1, 1, { ord: 1, attempt: 0 });
+    expect(resolveEnforcement([armed, gap('r', 2, 2), ev('unitCompleted', 'r', 3, 3, { ord: 1 })]).status).toBe('unverifiable');
+  });
+});
+
+describe('D14: boot resume rests on the tail only (already right)', () => {
+  // A lost tail is not marked until the next record lands: the read REJECTS (item 2: not resumed, logged). A gap ahead
+  // of a landed runOrphaned lost nothing after the tail, so the run is resumed.
+  it('a gap ahead of a landed runOrphaned: resumed', async () => {
     const resumeRun = vi.fn(async () => 'executing');
     const result = await resumeOrphanedRuns(
       {
         sessionsDetail: async () => [{ session: { id: 'r', status: 'executing' }, units: [] }] as never,
-        // The runOrphaned record (seq 3) was lost: the gap carries its seq.
-        runEvents: async () => [ev('sessionStarted', 'r', 1, 1), ev('unitDispatched', 'r', 2, 2, { ord: 1 }), gap('r', 3, 3)],
+        runEvents: async () => [ev('sessionStarted', 'r', 1, 1), gap('r', 2, 2), ev('runOrphaned', 'r', 3, 3, { ord: 1 })],
         resumeRun,
       } as never,
       { record: vi.fn() } as never,
       { id: 'boot', kind: 'system', trust: 'operator' } as never,
       () => undefined,
     );
-    expect(resumeRun).not.toHaveBeenCalled();
-    expect(result.resumed).toEqual([]);
+    expect(resumeRun).toHaveBeenCalledWith('r');
+    expect(result.resumed).toHaveLength(1);
   });
 });
