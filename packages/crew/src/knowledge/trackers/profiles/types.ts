@@ -145,7 +145,11 @@ export interface PmPublish {
     fields: string;
   };
   target: {
-    /** `owner/repo` or `<source>:owner/repo`; `KEY@<cloudId>` or `<source>:KEY@<cloudId>`; `null` when it is not one. */
+    /**
+     * `owner/repo` or `<source>:owner/repo`; `KEY@<cloudId>` or `<source>:KEY@<cloudId>`; `null` when it is not one.
+     * Publish asks the profiles in the registry's order and takes the first that reads `raw`, so no two publishers'
+     * target forms may overlap.
+     */
     parse(raw: string): PublishSel | null;
     /** The one string the target is named by: on the wire, in a card and in a publication's id. */
     name(key: string, tenant: string): string;
@@ -161,7 +165,7 @@ export interface PmPublish {
     box: string;
     /** The end of "… has an invisible character (U+…) that …". */
     invisible: string;
-    /** Why a title would not read back as written, or `null` (an invisible character included). */
+    /** Why a title would not read back as written, or `null`, beyond an invisible character (publish checks that first). */
     title(t: string): string | null;
     /** Why a line of text would not, beyond an invisible character, or `null`: the words after the item's key. */
     line(t: string): string | null;
@@ -183,7 +187,7 @@ export interface PmPublish {
     args(t: PublishTracker, it: PublishDraft, parent: PublishRef | null, w: Readonly<Record<string, unknown>> | null): Record<string, unknown>;
     /** The new issue an answer names, or why crew cannot take it as this tracker's (crew's own words). */
     created(result: Record<string, unknown>, who: string, t: PublishTracker): { ok: true; ref: PublishRef; url: string | null } | { ok: false; why: string };
-    /** Read the answered issue back, and see it is THIS item, before it is journaled as created. */
+    /** Read the answered issue back, and see it is THIS item, before it is journaled as created (needs `needsRead`). */
     prove: boolean;
   };
   /** The issue type each level of the plan is created as, read from the tracker now (Jira). Absent: no types. */
@@ -199,8 +203,11 @@ export interface PmPublish {
   };
   /** Who the account answer says posts: shown on the card, and the principal the hash pins. */
   identity(payload: unknown): { identity: string; principal: string } | null;
-  /** What a card carries beside the common fields. */
-  card(t: PublishTracker): Record<string, unknown>;
+  /**
+   * What a card carries beside the common fields: the site it names (Jira's). Publish sets the card's `system` itself,
+   * for a `named` profile, and takes nothing else from here.
+   */
+  card(t: PublishTracker): { site?: string };
   read: {
     /** The issue number `tools.read` takes for `ref`, or `null` when `ref` is not an issue of `t`. */
     number(ref: PublishRef, t: PmTrackerRef): number | null;

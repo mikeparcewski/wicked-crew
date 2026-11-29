@@ -746,7 +746,7 @@ const jiraPublish: PmPublish = {
     const acct = m === null ? null : (m['accountId'] ?? m['account_id']);
     return typeof acct === 'string' && /^[A-Za-z0-9:_-]{1,128}$/.test(acct) ? { identity: acct, principal: acct } : null;
   },
-  card: (t) => ({ system: 'jira', site: jiraSiteOf(t) }),
+  card: (t) => ({ site: jiraSiteOf(t) }),
   read: {
     number(ref, t) {
       const m = typeof ref === 'string' ? JIRA_ISSUE_KEY.exec(ref) : null;

@@ -170,6 +170,13 @@ async function daemon(file: McpRegistryFile, calls: Call[], v: Vendor = {}) {
   const app = Fastify({ logger: false });
   registerProductPublishRoutes(app, deps);
   await app.ready();
+  /** The same daemon state (journal, vendor, clock) under a new route instance: a restart, with no read-back memo. */
+  const restart = async () => {
+    const again = Fastify({ logger: false });
+    registerProductPublishRoutes(again, deps);
+    await again.ready();
+    return again;
+  };
   const journal = (): unknown[] => {
     const root = join(journalDir, 'product-publish');
     const out: unknown[] = [];
@@ -182,7 +189,7 @@ async function daemon(file: McpRegistryFile, calls: Call[], v: Vendor = {}) {
     for (const d of ds) for (const f of readdirSync(join(root, d)).sort()) for (const l of readFileSync(join(root, d, f), 'utf8').split('\n')) if (l.trim() !== '') out.push(JSON.parse(l));
     return out;
   };
-  return { app, journal };
+  return { app, journal, restart };
 }
 
 const url = `/api/v1/projects/${PID}/product/publish`;
@@ -193,7 +200,7 @@ async function flows(): Promise<void> {
     // The whole path: card, confirm, the GET after, a second confirm of the same card (nothing more is sent).
     {
       const calls: Call[] = [];
-      const { app, journal } = await daemon(registry(), calls);
+      const { app, journal, restart } = await daemon(registry(), calls);
       const step = async (label: string, f: () => Promise<{ statusCode: number; json: () => unknown }>) => {
         calls.length = 0;
         const r = await f();
@@ -208,7 +215,12 @@ async function flows(): Promise<void> {
       await step('get after', () => app.inject({ method: 'GET', url: `${url}/${RUN}` }));
       await step('confirm again', () => app.inject({ method: 'POST', url, payload: { runId: RUN, repo: target, confirm: hash } }));
       await step('stale hash', () => app.inject({ method: 'POST', url, payload: { runId: RUN, repo: target, confirm: '0'.repeat(64) } }));
+      line(`${sys} final journal`, journal());
       await app.close();
+      // A restarted daemon reads the publication from its journal alone (its target from the card), with no memo.
+      const fresh = await restart();
+      await step('get after restart', () => fresh.inject({ method: 'GET', url: `${url}/${RUN}` }));
+      await fresh.close();
     }
     // An outcome crew cannot prove (the second create answers an error), then a person resolves it both ways.
     {
@@ -235,12 +247,13 @@ async function flows(): Promise<void> {
     // A person resolves an unsure item as never created.
     {
       const calls: Call[] = [];
-      const { app } = await daemon(registry(), calls, { failCreate: 1 });
+      const { app, journal } = await daemon(registry(), calls, { failCreate: 1 });
       const c = await app.inject({ method: 'POST', url, payload: { runId: RUN, repo: target } });
       await app.inject({ method: 'POST', url, payload: { runId: RUN, repo: target, confirm: (c.json() as { publishHash: string }).publishHash } });
       calls.length = 0;
       const x = await app.inject({ method: 'POST', url, payload: { runId: RUN, repo: target, resolve: { key: 'e1', issue: null } } });
       line(`${sys} resolve absent`, { status: x.statusCode, body: x.json(), calls });
+      line(`${sys} resolve absent journal`, journal());
       await app.close();
     }
     // Refusals before anything is sent.
@@ -251,7 +264,7 @@ async function flows(): Promise<void> {
       ['wrong key', registry(), { wrongKey: true }],
     ] as const) {
       const calls: Call[] = [];
-      const { app } = await daemon(file, calls, v);
+      const { app, journal } = await daemon(file, calls, v);
       const c = await app.inject({ method: 'POST', url, payload: { runId: RUN, repo: target } });
       line(`${sys} ${label} card`, { status: c.statusCode, body: c.json(), calls });
       const hash = (c.json() as { publishHash?: string }).publishHash;
@@ -260,6 +273,7 @@ async function flows(): Promise<void> {
         const r = await app.inject({ method: 'POST', url, payload: { runId: RUN, repo: target, confirm: hash } });
         line(`${sys} ${label} confirm`, { status: r.statusCode, body: r.json(), calls });
       }
+      line(`${sys} ${label} journal`, journal());
       await app.close();
     }
   }
@@ -281,7 +295,8 @@ describe('crew#2011 P3: product publish sends, answers and journals exactly what
     await expect(`${lines.join('\n')}\n`).toMatchFileSnapshot('./fixtures/pm/publish-golden-822a0afc.txt');
   });
 
-  it('the golden is not vacuous: each system created every item, read each back ok, and refused what it should', () => {
+  it('the golden is not vacuous: each system created every item, read each back ok, and refused what it should', async () => {
+    if (lines.length === 0) await flows(); // run alone
     const has = (prefix: string, needle: string): boolean => lines.some((l) => l.startsWith(`${prefix}\t`) && l.includes(needle));
     for (const sys of ['github', 'jira']) {
       expect([sys, has(`${sys} confirm`, '"published":true')]).toEqual([sys, true]);
@@ -294,5 +309,13 @@ describe('crew#2011 P3: product publish sends, answers and journals exactly what
     expect(has('jira write shape card', '"code":"write_tool_shape"')).toBe(true);
     expect(has('github confirm', '"readBack":"ok"')).toBe(true);
     expect(has('jira confirm', '"readBack":"ok"')).toBe(true);
+    // A restarted daemon finds each publication from its journal, read back ok by the profile's read.
+    for (const sys of ['github', 'jira']) {
+      expect([sys, has(`${sys} get after restart`, '"published":true')]).toEqual([sys, true]);
+      expect([sys, has(`${sys} final journal`, '"kind":"created"')]).toEqual([sys, true]);
+      expect([sys, has(`${sys} resolve absent journal`, '"kind":"resolved"')]).toEqual([sys, true]);
+    }
+    expect(has('jira get after restart', '"system":"jira"')).toBe(true);
+    expect(has('jira wrong key confirm', '"state":"unsure"')).toBe(true);
   });
 });

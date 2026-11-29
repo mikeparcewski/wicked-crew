@@ -59,6 +59,12 @@ export function checkProfiles(list: readonly PmProfile[]): void {
     for (const [verb, use] of [['read', p.tools.read], ['search', p.tools.search], ['account', p.tools.account], ['transitions', list]] as const) {
       if (use !== undefined && writes.has(use.tool)) throw new Error(`PM profiles: ${p.system}'s ${verb} tool ${use.tool} is a write tool`);
     }
+    // Publish's issue types are read while a card is only shown: a read, never a write. A create proven by reading it
+    // back needs the read checked before the card is offered.
+    const types = p.publish?.types;
+    if (types !== undefined && (typeof types.tool !== 'string' || types.tool === '')) throw new Error(`PM profiles: ${p.system} reads publish types with no tool`);
+    if (types !== undefined && writes.has(types.tool)) throw new Error(`PM profiles: ${p.system}'s publish types tool ${types.tool} is a write tool`);
+    if (p.publish !== undefined && p.publish.write.prove && !p.publish.write.needsRead) throw new Error(`PM profiles: ${p.system} proves a create by a read it does not check`);
     // The picker reads: named tools, each once, none of them a write verb's.
     const picks = p.picker?.tools;
     if (!Array.isArray(picks) || picks.length === 0 || picks.some((t) => typeof t !== 'string' || t === '') || new Set(picks).size !== picks.length) throw new Error(`PM profiles: ${p.system}'s picker tools are not a list of distinct tool names`);

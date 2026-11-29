@@ -92,6 +92,14 @@ describe('crew#2011 P1: the profile registry', () => {
     const ado = (named: boolean) => p({ system: 'ado', bindings: [b('ado', 't'), b('ado', 'find')], ...publish('create', named) });
     expect(() => checkProfiles([p(publish('create', false)), ado(false)])).toThrow(/two profiles publish without naming their system/);
     expect(() => checkProfiles([p(publish('create', false)), ado(true)])).not.toThrow();
+    // Its issue types are a read, and a create it proves by reading it back needs that read checked first.
+    const typed = (tool: string) => p({ publish: { named: true, write: { tool: 'create' }, types: { tool } } });
+    expect(() => checkProfiles([typed('types')])).not.toThrow();
+    expect(() => checkProfiles([typed('')])).toThrow(/publish types with no tool/);
+    expect(() => checkProfiles([typed('create')])).toThrow(/publish types tool create is a write tool/);
+    expect(() => checkProfiles([typed('note')])).toThrow(/publish types tool note is a write tool/);
+    expect(() => checkProfiles([p({ publish: { named: true, write: { tool: 'create', prove: true, needsRead: false } } })])).toThrow(/proves a create by a read it does not check/);
+    expect(() => checkProfiles([p({ publish: { named: true, write: { tool: 'create', prove: true, needsRead: true } } })])).not.toThrow();
   });
 
   it("each real profile's picker and reads name no write tool, and every verb names a tool", () => {

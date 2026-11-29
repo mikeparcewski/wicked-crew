@@ -421,7 +421,8 @@ const LineSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...Envelope, kind: z.literal('approved'), publishHash: z.string(), contentSha: z.string(), card: CardSchema, sourceId: z.string(), trackerId: z.string(), descriptor: z.string(), principal: z.string() }),
   z.strictObject({ ...Envelope, kind: z.literal('sending'), key: z.string() }),
   // An issue named by number (GitHub) is `number`; one named by key (Jira, crew#1901) is `ref`, with no number.
-  z.strictObject({ ...Envelope, kind: z.literal('created'), key: z.string(), number: z.number().int().positive().optional(), ref: JiraKey.optional(), url: z.string().nullable() }).refine((l) => (l.number === undefined) !== (l.ref === undefined) && (l.url !== null || l.ref !== undefined)),
+  // An address is a profile's to give or not (a Jira site linked with no host has none), for either kind of issue.
+  z.strictObject({ ...Envelope, kind: z.literal('created'), key: z.string(), number: z.number().int().positive().optional(), ref: JiraKey.optional(), url: z.string().nullable() }).refine((l) => (l.number === undefined) !== (l.ref === undefined)),
   z.strictObject({ ...Envelope, kind: z.literal('not_sent'), key: z.string(), reason: z.string() }),
   z.strictObject({ ...Envelope, kind: z.literal('unsure'), key: z.string(), why: z.string() }),
   z.strictObject({ ...Envelope, kind: z.literal('resolved'), key: z.string(), number: z.number().int().positive().nullable(), ref: JiraKey.optional(), url: z.string().nullable() }).refine((l) => l.ref === undefined || l.number === null),
@@ -783,7 +784,19 @@ export function registerProductPublishRoutes(app: FastifyInstance, deps: Product
     if (who.credential === null) return refuse(409, 'credential_unpinned', `${e.name} has no credential of its own to pin, so crew cannot be sure which account would post; give the source its own credential`);
     // (crew#1902) An edited plan says so on the card, and so in the hash a person confirms. An unedited card is the same
     // object as before (no key), so its hash does not move; nor does a GitHub card's, whose profile adds nothing to it.
-    const card = { runId, projectId, repo: name, source: e.name, identity: id.identity, items, ...(plan.edited !== null ? { edited: plan.edited } : {}), ...pub.card(t) } as ProductPublishCard;
+    // A named profile's card says its system (crew's own word, never the profile's), then the site it names, if any.
+    const site = pub.card(t).site;
+    const card: ProductPublishCard = {
+      runId,
+      projectId,
+      repo: name,
+      source: e.name,
+      identity: id.identity,
+      items,
+      ...(plan.edited !== null ? { edited: plan.edited } : {}),
+      ...(pub.named ? { system: x.p.system as NonNullable<ProductPublishCard['system']> } : {}),
+      ...(typeof site === 'string' ? { site } : {}),
+    };
     const descriptor = pmDescriptorHash(configOf(e.record));
     const publishHash = sha256Hex(canonicalJson({ v: 1, card, contentSha, sourceId: e.id, trackerId: t.trackerId, descriptor, principal: id.principal, credential: who.credential, ...(shape.w !== null ? { write: shape.w } : {}) }));
     return { ok: true, b: { card, publishHash, contentSha, e, t, descriptor, principal: id.principal, credential: who.credential, es, f, publication, path, w: shape.w } };

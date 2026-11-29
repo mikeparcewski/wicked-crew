@@ -92,7 +92,8 @@ vi.mock('../src/knowledge/trackers/profiles/index.js', async (importOriginal) =>
         const p = payload as { username?: unknown; id?: unknown } | null;
         return p !== null && typeof p.username === 'string' ? { identity: p.username, principal: String(p.id) } : null;
       },
-      card: () => ({ system: 'gitlab' }),
+      // Publish names the system on the card itself; this profile's card adds nothing.
+      card: () => ({}),
       read: {
         number: (ref: number | string) => (typeof ref === 'number' ? ref : null),
         view: (v: Record<string, unknown>) => (typeof v['title'] === 'string' ? { title: v['title'], body: String(v['description'] ?? ''), url: String(v['web_url']), type: null, parent: v['parent_iid'] === undefined ? null : String(v['parent_iid']) } : null),
@@ -146,8 +147,8 @@ function registry(): McpRegistryFile {
   } as unknown as McpRegistryFile;
 }
 
-/** The fake GitLab: what it creates it keeps, and reads back. */
-function vendor(calls: Array<{ tool: string; args: Record<string, unknown> }>) {
+/** The fake GitLab: what it creates it keeps, and reads back. `lostAt`: that create is stored, then its answer lost. */
+function vendor(calls: Array<{ tool: string; args: Record<string, unknown> }>, lostAt: number | null = null) {
   const made = new Map<number, Record<string, unknown>>();
   const text = (v: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(v) }] });
   return {
@@ -158,6 +159,7 @@ function vendor(calls: Array<{ tool: string; args: Record<string, unknown> }>) {
       if (tool === 'create_work_item') {
         const iid = 10 + made.size;
         made.set(iid, { iid, project: args['project'], title: args['title'], description: args['description'], parent_iid: args['parent_iid'], web_url: `https://gitlab.example/${String(args['project'])}/-/work_items/${iid}` });
+        if (iid === lostAt) return { ok: false as const, code: 'unavailable', reason: 'the connection closed' };
         return { ok: true as const, result: text({ iid, project: args['project'] }), credential: 'cred' };
       }
       if (tool === 'get_work_item') {
@@ -230,6 +232,68 @@ describe('crew#2011 P3: a profile publishes with no product-publish edit', () =>
     const root = join(journalDir, 'product-publish');
     const lines = readdirSync(root).flatMap((d) => readdirSync(join(root, d)).flatMap((f) => readFileSync(join(root, d, f), 'utf8').trim().split('\n'))).map((l) => JSON.parse(l) as Record<string, unknown>);
     expect(lines.filter((l) => l['kind'] === 'created').map((l) => [l['key'], l['number'], l['ref'] ?? null])).toEqual([['e1', 10, null], ['e1.f1', 11, null], ['e1.f1.s1', 12, null]]);
+    // The GET lists the publication by the card's system.
+    const pubs = async (a: typeof app) => {
+      const r = await a.inject({ method: 'GET', url: `${url}/${RUN}` });
+      expect(r.statusCode, r.body).toBe(200);
+      return (r.json() as { publications: Array<{ system?: string; repo: string; published: boolean; items: Array<{ readBack: string | null }> }> }).publications.map((p) => [p.system, p.repo, p.published, p.items.map((i) => i.readBack)]);
+    };
+    expect(await pubs(app)).toEqual([['gitlab', KEY, true, ['ok', 'ok', 'ok']]]);
+    await app.close();
+    // A restarted daemon finds it from the journal alone (the target from the card's system) and reads each issue back
+    // through the profile's read, with no memo.
+    const fresh = Fastify({ logger: false });
+    registerProductPublishRoutes(fresh, deps);
+    await fresh.ready();
+    calls.length = 0;
+    expect(await pubs(fresh)).toEqual([['gitlab', KEY, true, ['ok', 'ok', 'ok']]]);
+    expect(calls.map((x) => [x.tool, x.args['iid']])).toEqual([['get_work_item', 10], ['get_work_item', 11], ['get_work_item', 12]]);
+    await fresh.close();
+  });
+
+  it('an answer lost after GitLab stored the item is unsure; a person resolves it by number and the rest goes under it', async () => {
+    const index = new RunTimingIndex();
+    index.noteLaunchFacts(RUN, { projectId: PID, compose: composeFactsOf(PID, REFS, 'stories', FIX.draft, FIX.review) });
+    const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const file = registry();
+    const deps: ProductPublishDeps = {
+      store: { read: async () => file },
+      pm: vendor(calls, 11) as never,
+      projectExists: async (id) => id === PID,
+      composeOf: (runId) => index.composeOf(runId),
+      runView: async (runId) => (runId === RUN ? FIX.view : undefined),
+      workOutput: async (unitId) => (unitId === `${RUN}:draft` ? `\`\`\`json\n${JSON.stringify(PLAN)}\n\`\`\`\n` : null),
+      audit: { record: () => undefined },
+      actorOf: () => ({ id: 'local', kind: 'human', trust: 'admin' }),
+      journalDir: join(base, 'resolve'),
+      syncJournalDirs: async () => undefined,
+      now: () => Date.parse(stamp),
+    };
+    const app = Fastify({ logger: false });
+    registerProductPublishRoutes(app, deps);
+    await app.ready();
+    const url = `/api/v1/projects/${PID}/product/publish`;
+    const states = (r: { json: () => unknown }) => (r.json() as { publication: { items: Array<{ key: string; state: string; number: number | null; why?: string }> } }).publication.items.map((i) => [i.key, i.state, i.number, i.why ?? null]);
+    const hash = ((await app.inject({ method: 'POST', url, payload: { runId: RUN, repo: KEY } })).json() as { publishHash: string }).publishHash;
+    const first = await app.inject({ method: 'POST', url, payload: { runId: RUN, repo: KEY, confirm: hash } });
+    expect(states(first)).toEqual([['e1', 'created', 10, null], ['e1.f1', 'unsure', null, 'the connection closed; GitLab may have created it'], ['e1.f1.s1', 'missing', null, null]]);
+    // Named the way this profile names an issue, or not at all.
+    const byKey = await app.inject({ method: 'POST', url, payload: { runId: RUN, repo: KEY, resolve: { key: 'e1.f1', issue: 'PROJA-11' } } });
+    expect([byKey.statusCode, (byKey.json() as { code: string; error: string }).error]).toEqual([409, `${KEY} is a GitLab project: name the issue by its number`]);
+    // Another item's issue is not this one: its title and description are not what was approved for e1.f1.
+    const other = await app.inject({ method: 'POST', url, payload: { runId: RUN, repo: KEY, resolve: { key: 'e1.f1', issue: 10 } } });
+    expect([other.statusCode, (other.json() as { error: string }).error]).toEqual([409, '#10 is not e1.f1: its title or description is not what was approved for it']);
+    calls.length = 0;
+    const resolved = await app.inject({ method: 'POST', url, payload: { runId: RUN, repo: KEY, resolve: { key: 'e1.f1', issue: 11 } } });
+    expect(resolved.statusCode, resolved.body).toBe(200);
+    expect(states(resolved)).toEqual([['e1', 'created', 10, null], ['e1.f1', 'created', 11, null], ['e1.f1.s1', 'missing', null, null]]);
+    // Read to prove it is e1.f1, then read back for the answer's state (as a GitHub resolve reads it).
+    expect(calls.map((x) => [x.tool, x.args['iid']])).toEqual([['get_work_item', 11], ['get_work_item', 11]]);
+    calls.length = 0;
+    const rest = await app.inject({ method: 'POST', url, payload: { runId: RUN, repo: KEY, confirm: hash } });
+    expect(states(rest)).toEqual([['e1', 'created', 10, null], ['e1.f1', 'created', 11, null], ['e1.f1.s1', 'created', 12, null]]);
+    expect((rest.json() as { publication: { published: boolean } }).publication.published).toBe(true);
+    expect(calls.filter((x) => x.tool === 'create_work_item').map((x) => x.args['parent_iid'])).toEqual([11]);
     await app.close();
   });
 });
