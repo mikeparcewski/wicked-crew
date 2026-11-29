@@ -265,7 +265,7 @@ function plainLine(raw: string): string {
 /** A line that is nothing but a URL (the benchmark runs' intents opened with the bare issue link). */
 const BARE_URL = /^<?https?:\/\/\S+>?$/i;
 /** `owner/repo#N` from a GitHub issue / pull URL. */
-export const GITHUB_ISSUE_URL = /https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/(?:issues|pull)\/(\d+)/i;
+const GITHUB_ISSUE_URL = /https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/(?:issues|pull)\/(\d+)/i;
 
 /**
  * A leading `Repository: <repo>` routing line (crew#1516): the key, ONE repository token (`name`,

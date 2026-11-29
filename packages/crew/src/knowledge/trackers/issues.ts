@@ -25,7 +25,7 @@ import { linkedSetOf, type PmEntry, type TrackerScope, type TrackerSetEntry, tra
 
 /** One issue reference of a PM system, as parsed from an intent. */
 export type PmRef =
-  /** `githubOnly`: (crew#2011 G1b) named by a github.com URL, so never a GitLab project of the same path. */
+  /** `githubOnly`: (crew#2011 G1b) named only inside a URL (a github.com issue URL), so never a GitLab project of that path. */
   | { system: 'github'; ref: string; repo: string | null; number: number; source: null; githubOnly?: true }
   | { system: 'jira'; ref: string; key: string; number: number; source: string | null; tenant?: string | null }
   /** (crew#2011 G1b) A GitLab issue: `key` is the project's full path, lower-cased; `host` is set when a URL named it. */
@@ -73,6 +73,11 @@ export function jiraRefs(intent: string, knownKeys: ReadonlySet<string>): PmRef[
  *   goes on to another page (`/-/issues/1/designs`) is none. A path inside any URL is never read as a bare reference,
  *   so another host's URL never names a linked project.
  */
+const URL_SPAN = /[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]+/gi;
+
+/** `text` with every URL (any scheme) blanked to spaces of its length, so a bare-reference scan never reads inside one. */
+export const withoutUrls = (text: string): string => text.replace(URL_SPAN, (u) => ' '.repeat(u.length));
+
 export function gitlabRefs(intent: string, knownKeys: ReadonlySet<string>): PmRef[] {
   const out: PmRef[] = [];
   const seen = new Set<string>();
@@ -81,12 +86,10 @@ export function gitlabRefs(intent: string, knownKeys: ReadonlySet<string>): PmRe
     seen.add(ref);
     out.push({ system: 'gitlab', ref, key, number, host, source: null });
   };
-  const urls = [...intent.matchAll(/[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]+/gi)];
-  const inUrl = (at: number): boolean => urls.some((u) => at >= u.index && at < u.index + u[0].length);
-  for (const m of intent.matchAll(/(?<![\w/#.:@-])((?:[A-Za-z0-9_][\w.-]{0,254}\/){2,20}[A-Za-z0-9_][\w.-]{0,254})#([1-9][0-9]{0,9})(?![\w-])/g)) {
-    if (!inUrl(m.index)) add(m[0], m[1]!.toLowerCase(), Number(m[2]), null);
+  for (const m of withoutUrls(intent).matchAll(/(?<![\w/#.:@-])((?:[A-Za-z0-9_][\w.-]{0,254}\/){2,20}[A-Za-z0-9_][\w.-]{0,254})#([1-9][0-9]{0,9})(?![\w-])/g)) {
+    add(m[0], m[1]!.toLowerCase(), Number(m[2]), null);
   }
-  for (const u of urls) {
+  for (const u of intent.matchAll(URL_SPAN)) {
     const url = u[0].replace(/[.,;:!?)\]}]+$/, '');
     const id = gitlabUrlIdentity(url);
     if (id !== null) add(url, id.key, id.iid, id.host);
@@ -178,7 +181,8 @@ export function candidatesFor(r: PmRef, set: readonly TrackerSetEntry[], repoRef
 export function ambiguousWords(cands: readonly TrackerSetEntry[]): string {
   if (cands.every((c) => c.system === 'github')) return `${cands.length} GitHub sources link this repository: a person unlinks it from all but one`;
   const names: Partial<Record<PmSystem, string>> = { github: 'GitHub', gitlab: 'GitLab' };
-  return `${cands.length} linked trackers have it (${[...new Set(cands.map((c) => names[c.system] ?? c.system))].join(', ')}): name a GitLab issue by its full path or URL, or a person unlinks all but one`;
+  const each = cands.map((c) => `${names[c.system] ?? c.system} on ${c.tenant} (source ${c.source})`);
+  return `${cands.length} linked trackers have it (${each.join('; ')}): name a GitLab issue by its full path or URL, or a person unlinks all but one`;
 }
 
 /** One issue rendered for the block (vendor text; the caller makes the whole block inert). */

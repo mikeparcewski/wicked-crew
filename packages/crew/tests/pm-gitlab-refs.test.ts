@@ -44,7 +44,7 @@ function stored(sourceId: string, t: Trk) {
 }
 
 /** main's saved registry, its GitHub entry given `github` trackers, plus a GitLab entry built from the same saved shape. */
-function registry(gitlab: Trk[], github: Trk[] = [], selfManaged: Trk[] = []): McpRegistryFile {
+function registry(gitlab: Trk[], github: Trk[] = [], selfManaged: Trk[] = [], smHost = 'gitlab.example.org'): McpRegistryFile {
   const file = JSON.parse(readFileSync(join(HERE, 'fixtures', 'pm', 'registry-main-2547289d.json'), 'utf8')) as { servers: Array<Record<string, unknown>> };
   const gh = file.servers.find((s) => s['name'] === 'github')!;
   gh['agents'] = { see: true, query: true, projects: [P], everyProject: false };
@@ -67,15 +67,15 @@ function registry(gitlab: Trk[], github: Trk[] = [], selfManaged: Trk[] = []): M
   };
   // A second GitLab source, on a self-managed host (a GitLab source's host is its server's own).
   const smId = '11111111-0000-4000-8000-0000000g1b02';
-  const sm = { ...gl, id: smId, name: 'gitlab-self', url: 'https://gitlab.example.org/api/v4/mcp', trackers: selfManaged.map((t) => stored(smId, t)) };
+  const sm = { ...gl, id: smId, name: 'gitlab-self', url: `https://${smHost}/api/v4/mcp`, trackers: selfManaged.map((t) => stored(smId, t)) };
   file.servers = selfManaged.length > 0 ? [gh, gl, sm] : [gh, gl];
   return file as unknown as McpRegistryFile;
 }
 
 const ANSWERS: Record<string, Record<string, unknown>> = { get_work_item: ITEM, get_user: ME, save_note: text({ ok: true }) };
 
-function stubPm(calls: Array<{ tool: string; args: Record<string, unknown> }>) {
-  const answer = (tool: string) => (ANSWERS[tool] === undefined ? { ok: false as const, code: 'tool_missing', reason: `no ${tool}` } : { ok: true as const, result: ANSWERS[tool]!, credential: 'cred' });
+function stubPm(calls: Array<{ tool: string; args: Record<string, unknown> }>, answers = ANSWERS) {
+  const answer = (tool: string) => (answers[tool] === undefined ? { ok: false as const, code: 'tool_missing', reason: `no ${tool}` } : { ok: true as const, result: answers[tool]!, credential: 'cred' });
   return {
     vendorRead: async (_e: PmEntry, tool: string, args: Record<string, unknown>) => {
       calls.push({ tool, args });
@@ -125,6 +125,18 @@ describe('crew#2011 G1b: a launch reads GitLab references through the GitLab pro
     expect(calls.map((c) => c.tool)).toEqual(['get_work_item']);
   });
 
+  it('an upper-case scheme URL is a reference, and the preview can leave it out as written (xreview round 2)', async () => {
+    const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const file = registry([{ tenant: HOST, key: KEY, links: [{ kind: 'project', id: P }] }]);
+    const url = `HTTPS://${HOST}/${KEY}/-/issues/1`;
+    const read = await resolveLinkedIssues(`see ${url}`, undefined, undefined, ghNever, [], reader(file, calls));
+    expect(read.issues).toEqual([expect.objectContaining({ ref: url, resolved: true, system: 'gitlab' })]);
+    calls.length = 0;
+    const left = await resolveLinkedIssues(`see ${url}`, undefined, undefined, ghNever, [url], reader(file, calls));
+    expect(left.issues).toEqual([expect.objectContaining({ ref: url, excluded: true })]);
+    expect(calls).toEqual([]);
+  });
+
   it('a URL on another host never reads the gitlab.com tracker of the same path', async () => {
     const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
     const file = registry([{ tenant: HOST, key: KEY, links: [{ kind: 'project', id: P }] }]);
@@ -156,17 +168,52 @@ describe('crew#2011 G1b: a launch reads GitLab references through the GitLab pro
   it('a github.com URL names GitHub: a GitLab project of the same path is never read for it', async () => {
     const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
     const file = registry([{ tenant: HOST, key: 'grp/app', links: [{ kind: 'project', id: P }] }]);
-    const r = await resolveLinkedIssues('see https://github.com/grp/app/issues/4', undefined, undefined, ghCounting().exec, [], reader(file, calls));
+    // In any case (xreview round 2): `issueRefs` keeps the URL's spelling, and a GitHub URL is matched case-blind.
+    for (const url of ['https://github.com/grp/app/issues/4', 'https://github.com/Grp/App/issues/4']) {
+      const gh = ghCounting();
+      const r = await resolveLinkedIssues(`see ${url}`, undefined, undefined, gh.exec, [], reader(file, calls));
+      expect(calls).toEqual([]);
+      expect(r.issues.every((i) => i.system !== 'gitlab')).toBe(true);
+      // main's registry has a GitHub source, so the GitHub issue is the PM reader's (not linked here), never gh's.
+      expect(r.issues).toEqual([expect.objectContaining({ resolved: false, code: 'not_linked' })]);
+      expect(gh.calls).toEqual([]);
+    }
+  });
+
+  it("a two-segment path inside another site's URL names no GitLab project (xreview round 2)", async () => {
+    const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const file = registry([{ tenant: HOST, key: 'grp/app', links: [{ kind: 'project', id: P }] }]);
+    const r = await resolveLinkedIssues('see https://other.example/?ref=grp/app#4', undefined, undefined, ghCounting().exec, [], reader(file, calls));
     expect(calls).toEqual([]);
     expect(r.issues.every((i) => i.system !== 'gitlab')).toBe(true);
+  });
+
+  it('a bare group/project#N next to a github.com URL of the same path: the bare one is still a reference (xreview round 2)', async () => {
+    const intent = 'Read grp/app#4 and https://github.com/grp/app/issues/4';
+    // GitLab alone has the path: the bare reference is read there (the URL's GitHub issue is the same ref once
+    // `issueRefs` dedupes it; see Known limits).
+    const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const gl = registry([{ tenant: HOST, key: 'grp/app', links: [{ kind: 'project', id: P }] }]);
+    const one = await resolveLinkedIssues(intent, undefined, undefined, ghNever, [], reader(gl, calls));
+    // Read through GitLab (the captured item is another project's, so the gate shows nothing: the route is the point).
+    expect(one.issues).toEqual([expect.objectContaining({ ref: 'grp/app#4', resolved: false, code: 'unavailable' })]);
+    expect(calls.map((c) => c.tool)).toEqual(['get_work_item']);
+    // Both systems have it: ambiguous, as the bare reference alone is; the URL never makes it GitHub's.
+    const both = registry([{ tenant: HOST, key: 'grp/app', links: [{ kind: 'project', id: P }] }], [{ tenant: 'github.com', key: 'grp/app', links: [{ kind: 'project', id: P }] }]);
+    const gh = ghCounting();
+    const two = await resolveLinkedIssues(intent, undefined, undefined, gh.exec, [], reader(both, []));
+    expect(two.issues).toEqual([expect.objectContaining({ ref: 'grp/app#4', resolved: false, code: 'ambiguous' })]);
+    expect(gh.calls).toEqual([]);
   });
 
   it('group/project#N with a GitHub and a GitLab tracker of that path is ambiguous at launch, and reads neither', async () => {
     const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
     const file = registry([{ tenant: HOST, key: 'grp/app', links: [{ kind: 'project', id: P }] }], [{ tenant: 'github.com', key: 'grp/app', links: [{ kind: 'project', id: P }] }]);
-    const r = await resolveLinkedIssues('see grp/app#4', undefined, undefined, ghCounting().exec, [], reader(file, calls));
+    const gh = ghCounting();
+    const r = await resolveLinkedIssues('see grp/app#4', undefined, undefined, gh.exec, [], reader(file, calls));
     expect(r.issues).toEqual([expect.objectContaining({ ref: 'grp/app#4', resolved: false, code: 'ambiguous' })]);
     expect(calls).toEqual([]);
+    expect(gh.calls).toEqual([]);
   });
 
   it('#N on an Azure DevOps repository a GitLab tracker links is read through it, not refused as a work item', async () => {
@@ -257,6 +304,36 @@ describe('crew#2011 G1b: a GitLab issue gets a governed comment card', () => {
     await app.ready();
     const bare = await app.inject({ method: 'POST', url: '/api/v1/runs/run-x/tracker-actions', payload: { issue: `${KEY}#1`, comment: 'shipped' } });
     expect(bare.statusCode).toBe(409);
+    // The 409 names each candidate's host and source (xreview round 2).
+    const why = String((bare.json() as { error: string }).error);
+    expect(why).toContain(`GitLab on ${HOST} (source gitlab)`);
+    expect(why).toContain('GitLab on gitlab.example.org (source gitlab-self)');
+    const card = await app.inject({ method: 'POST', url: '/api/v1/runs/run-x/tracker-actions', payload: { issue: taken, comment: 'shipped' } });
+    expect(card.statusCode).toBe(200);
+    await app.close();
+  });
+
+  it('a host-qualified action reference longer than 300 characters is a card the action endpoint takes (xreview round 2)', async () => {
+    // The longest key a link takes (201 characters, `CreateTrackerLinkSchema`) on a long self-managed host.
+    const longKey = `acme-group/${'a'.repeat(182)}/tracker`;
+    const longHost = `gitlab-${'h'.repeat(56)}.${'k'.repeat(20)}.example.org`;
+    expect(longKey.length).toBe(201);
+    const file = registry([{ tenant: HOST, key: longKey, links: [{ kind: 'project', id: P }] }], [], [{ tenant: longHost, key: longKey, links: [{ kind: 'project', id: P }] }], longHost);
+    const set = trackerSetOf(pmEntriesOf(file), P, []);
+    const taken = takenRef(set.find((x) => x.tenant === longHost)!, set, `${longKey}#1`);
+    expect(taken.length).toBeGreaterThan(300);
+    // The captured item, moved to the long project: only its host and path change.
+    const moved = JSON.parse(JSON.stringify(ITEM).replaceAll(`https://${HOST}/${KEY}`, `https://${longHost}/${longKey}`).replaceAll(KEY, longKey)) as Record<string, unknown>;
+    const app = Fastify({ logger: false });
+    registerTrackerActionRoutes(app, {
+      store: { read: async () => file },
+      pm: stubPm([], { ...ANSWERS, get_work_item: moved }) as never,
+      runScope: async () => ({ projectId: P, repoId: null }),
+      audit: { record: () => undefined },
+      actorOf: () => ({ id: 'local', kind: 'human', trust: 'admin' }),
+      recordDir: join(base, 'actions3'),
+    });
+    await app.ready();
     const card = await app.inject({ method: 'POST', url: '/api/v1/runs/run-x/tracker-actions', payload: { issue: taken, comment: 'shipped' } });
     expect(card.statusCode).toBe(200);
     await app.close();

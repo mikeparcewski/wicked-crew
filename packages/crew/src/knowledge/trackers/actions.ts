@@ -53,7 +53,8 @@ export interface TrackerActionDeps {
 }
 
 export const TrackerActionSchema = z.strictObject({
-  issue: z.string().min(2).max(300),
+  // (crew#2011 G1b) A GitLab work item URL `takenRef` answers can be as long as the URLs a launch preview takes.
+  issue: z.string().min(2).max(2048),
   comment: z.string().min(1).max(ACTION_COMMENT_MAX).optional(),
   transition: z.string().min(1).max(120).optional(),
   confirm: z.string().regex(/^[0-9a-f]{64}$/).optional(),

@@ -429,7 +429,7 @@ describe('crew#627 — a workflow launch reads the issues its intent links', () 
       seen.push(exclude);
       return { issues: [], block: null };
     });
-    const refs = ['acme-group/sub/tracker#1', 'https://gitlab.com/acme-group/sub/tracker/-/issues/1#note_2', 'https://gitlab.example.org/g/p/-/work_items/7'];
+    const refs = ['acme-group/sub/tracker#1', 'https://gitlab.com/acme-group/sub/tracker/-/issues/1#note_2', 'https://gitlab.example.org/g/p/-/work_items/7', 'HTTPS://gitlab.com/g/p/-/issues/4'];
     const res = await app.inject({ method: 'POST', url: '/api/v1/linked-issues/preview', payload: { problem: 'fix it', excludeLinkedIssues: refs } });
     expect(res.statusCode).toBe(200);
     expect(seen).toEqual([refs]);
