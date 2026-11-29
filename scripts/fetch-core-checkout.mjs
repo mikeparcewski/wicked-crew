@@ -22,7 +22,7 @@
  * deletes: a directory that exists but is not a usable checkout is reported, not removed, because
  * the destination on a developer machine is a working tree with uncommitted work in it.
  *
- * Cross-platform per CLAUDE.md: node rather than shell, `node:path` rather than path strings, and
+ * Cross-platform (macOS, Linux and Windows): node rather than shell, `node:path` rather than path strings, and
  * no shell builtins — `setup-node` runs before the install step in every workflow that calls this,
  * so the runtime is guaranteed.
  *
