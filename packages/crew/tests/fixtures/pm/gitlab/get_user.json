@@ -2,15 +2,15 @@
   "content": [
     {
       "type": "text",
-      "text": "{\"id\":14055822,\"username\":\"mikeparcewski\",\"name\":\"Mike Parcewski\",\"state\":\"active\",\"web_url\":\"https://gitlab.com/mikeparcewski\"}"
+      "text": "{\"id\":424242,\"username\":\"gl-user-a\",\"name\":\"GL User A\",\"state\":\"active\",\"web_url\":\"https://gitlab.com/gl-user-a\"}"
     }
   ],
   "structuredContent": {
-    "id": 14055822,
-    "username": "mikeparcewski",
-    "name": "Mike Parcewski",
+    "id": 424242,
+    "username": "gl-user-a",
+    "name": "GL User A",
     "state": "active",
-    "web_url": "https://gitlab.com/mikeparcewski"
+    "web_url": "https://gitlab.com/gl-user-a"
   },
   "isError": false
 }

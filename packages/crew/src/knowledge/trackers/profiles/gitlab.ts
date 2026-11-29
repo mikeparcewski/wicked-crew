@@ -191,7 +191,8 @@ const projectOf = (t: PmTrackerRef): { project_id: string } => ({ project_id: t.
 const validGitlabKey = (key: string): boolean => gitlabProjectKey(key) !== null;
 
 
-// REPLACE-WITH-CAPTURE: list_projects' and get_project's answers (fullPath, name, webUrl, pageInfo).
+// One project row from list_projects' `nodes[]` ({fullPath, name, webUrl}) or get_project's answer ({path_with_namespace,
+// web_url}; it has no name, so the label is the full path), as captured on GitLab.com 2026-11-29.
 function projectRow(x: Record<string, unknown>): { host: string; key: string; label: string } | null {
   const key = gitlabProjectKey(x['fullPath'] ?? x['path_with_namespace']);
   const web = str(x['webUrl'] ?? x['web_url']);
