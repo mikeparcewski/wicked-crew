@@ -72,8 +72,10 @@ describe('the Jira picker sends each operation the inputs the live v2 server nam
   });
 
   it("a project's structure asks listJiraStatuses in mode project, by projectKey", async () => {
-    const { io: x, ops } = io({});
+    // An issue type in the answer, so the fields read runs too and all three operations are checked.
+    const { io: x, ops } = io({ listJiraProjectIssueTypesMetadata: text({ issueTypes: [{ id: '10001', name: 'Task' }] }) });
     await jiraProfile.picker.structure(x, SITE_ID, 'KAN');
+    expect(ops.map((o) => o.name)).toEqual(['listJiraProjectIssueTypesMetadata', 'listJiraStatuses', 'getJiraIssueTypeMetaWithFields']);
     const st = ops.find((o) => o.name === 'listJiraStatuses');
     expect(st?.inputs).toEqual({ mode: 'project', projectKey: 'KAN' });
     for (const o of ops) expect(offSchema(o.name, o.inputs), o.name).toEqual({ unknown: [], missing: [] });
