@@ -75,6 +75,8 @@ test.describe('the reviewed messaging', () => {
     expect(await text('#build')).toContain('Your accounts, your plans: no billing, no reselling.');
     expect(await text('#review')).toContain('A failed check sends work back, waits for you or stops the job.');
     expect(await text('#review')).toContain('up to three hand-off attempts in all');
+    // one agent signed in: the stand-in question or reduced assurance, never "stops" alone (README v0.23.0:182-192)
+    expect(await text('#review')).toContain('the job asks you to pick a stand-in (a fresh session of a signed-in agent, never counted as an independent review) or “reduced assurance”; either is labelled');
     expect(await text('#gate')).toContain('a feature, bug fix, migration, MCP server or editor plugin pass QE acceptance first');
     expect(await text('#gate')).toContain('By default, a different agent reviews the work.');
     for (const label of ['approved by default, not verified', 'floor only', 'reduced assurance', 'QE acceptance skipped by operator']) {
@@ -83,29 +85,33 @@ test.describe('the reviewed messaging', () => {
     // each row is exactly "<name> <line>": the space between them is the guard
     const news = (await page.locator('.news-list li').allTextContents()).map((t) => t.replace(/\s+/g, ' ').trim());
     expect(news.length).toBe(6);
-    expect(news[0]).toMatch(/^01 Documents in Hand a job your PDFs, text or images\./);
-    expect(news[1]).toMatch(/^02 Reports with sources Research, Competitive, Due diligence/);
-    expect(news[2]).toMatch(/^03 Review a change \/review-change with a pull request/);
-    expect(news[3]).toMatch(/^04 Publish an app Publish builds an app’s container image on your machine/);
-    expect(news[4]).toBe('05 Phase plugins /plugin phase builds a plugin that adds a section to every job’s details, drawn from its events. Installing it asks you to approve each event topic it reads.');
-    // the scope qualifiers stay attached to their claims
-    expect(news[0]).toContain('A PDF with no readable text is set aside, with the reason');
-    expect(news[1]).toContain('A job names the data sources it may query, the public web included, and queries only those.');
-    expect(news[2]).toContain('judged by agents that wrote none of it');
-    expect(news[2]).toContain('Nothing is posted to the pull request.');
-    expect(news[3]).toContain('Signed-in viewers by default; a public app (every query public, no actions) gets an embed snippet.');
-    expect(news[5]).toMatch(/^06 Run cost Ask what 40 bug fixes a month would cost\./);
-    // crew 0.18.0's scope: plugins observe a job's events (no intercept hooks); publishing builds an image and
-    // deploys nothing; no Teams. None of these is ever named as shipped.
+    expect(news[0]).toMatch(/^01 GitLab merge requests A repository on gitlab\.com, or on a self-managed GitLab host you declare/);
+    expect(news[1]).toMatch(/^02 GitLab issues GitLab issues work as a tracker through GitLab’s own MCP server/);
+    expect(news[2]).toMatch(/^03 A token as user:token An MCP source’s secret can be sent as a user:token pair/);
+    expect(news[3]).toMatch(/^04 Publish to Jira A product plan publishes to a Jira project linked as a tracker/);
+    expect(news[4]).toMatch(/^05 Advanced settings Seventeen more settings/);
+    expect(news[5]).toMatch(/^06 Domain model, your rulings A domain model maps what you name/);
+    expect(news[0]).toContain('crew never reads or prints a GitLab token.');
+    expect(news[3]).toContain('including a plan you edited at its gate without a note.');
+    expect(news[3]).toContain('Nothing is sent until you confirm.');
+    expect(news[4]).toContain('A variable already set in the daemon’s environment wins, and is shown as pinned.');
+    expect(news[5]).toContain('There is no minimum share to reach');
+    // rulings are read on the next run from garden 12.69.0 (CHANGELOG [12.69.0]); crew's floor is 12.68.0
+    expect(news[5]).toContain('the next run reads your ruling (with wicked-garden 12.69 or later).');
+    // never named as shipped: plugin intercept hooks, Teams publishing, a deploy, anything "coming soon"
     expect(news.join(' ')).not.toMatch(/intercept|Teams|deploys? (it|your app)|coming soon|adds? an? (step|check|review|gate|approval)/i);
     // the counter names every card
     expect(await page.locator('[data-car-count]').textContent()).toBe('1 of 6');
     // the data gate's fact card, in the Deliver beat
     expect(await text('#deliver')).toContain('Your data, through one gate. Agents read a database only where you allow it');
-    // the garden floor is crew 0.18.0's REQUIRED_GARDEN_VERSION
+    // the garden floor is crew 0.23.0's REQUIRED_GARDEN_VERSION; Node, uv and two agents are README v0.23.0's needs
     expect(await text('#get')).toContain('wicked-garden 12.68.0 or later');
+    expect(await text('#get')).toContain('Node 22.12 or later');
+    expect(await text('#get')).toContain('to upload files as data sources), and uv');
+    expect(await text('#get')).toContain('Two coding-agent CLIs you can sign in, so a different one reviews the work');
+    expect(await text('#build')).toContain('on the Helpers page of studio');
     // seats run as pods since crew 0.18.11 (core-ts 0.15.40's Kubernetes runner): the prerequisite is a cluster, not a runtime
-    expect(await text('#get')).toContain('A local Kubernetes cluster: Rancher Desktop (Docker Desktop’s Kubernetes can’t set the pod process limit crew needs)');
+    expect(await text('#get')).toContain('A local Kubernetes cluster: Rancher Desktop, with the dockerd (moby) engine and a pod process limit of 4096 or less (Docker Desktop’s Kubernetes can’t set it)');
     expect(await text('#get')).not.toContain('or Docker Desktop');
     expect(await text('#build .lead')).toContain('(you need a local Kubernetes cluster: Rancher Desktop).');
     expect(await text('#build .lead')).not.toContain('or Docker Desktop');

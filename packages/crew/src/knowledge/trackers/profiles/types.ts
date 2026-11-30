@@ -12,7 +12,7 @@ import type { PmSystem, TrackerStructure } from '../../registry/entry.js';
 import type { PickerIo, PmErrorWords, PmToolBinding } from '../binding-kit.js';
 
 /** What crew itself does on a tracker (an agent's calls go through `bindings`, by tool name). */
-export type PmVerb = 'read' | 'search' | 'account' | 'comment' | 'transition' | 'transitions';
+export type PmVerb = 'read' | 'comments' | 'search' | 'account' | 'comment' | 'transition' | 'transitions';
 
 /**
  * The tool a verb calls, by name. `fixed` arguments are set last: a built argument object that names one of them
@@ -73,10 +73,17 @@ export type PickerFound =
  * How the vendor's server proves the tenant a call ran on:
  * - `origin`: the server's own host is the tenant (GitHub, GitLab);
  * - `arg`: a call argument the gate sets from the linked tracker (Jira's `cloudId`), trusted only on `vendorOrigins`;
- * - `launch`: fixed when the server starts (Azure DevOps' organization).
+ * - `launch`: fixed when the server starts (Azure DevOps' organization), read from the entry's own start arguments.
  */
 export type PmTenantProof =
-  | { proof: 'launch' }
+  | {
+      proof: 'launch';
+      /**
+       * (crew#2011 A2) The tenant the entry's server is started for, read from its execution descriptor (an `mcp-stdio`
+       * entry's command and arguments), lower-cased; `null` when it names none crew can read (it then proves none).
+       */
+      of(config: { kind: string; command?: string | null; args?: readonly string[] | null }): string | null;
+    }
   | {
       proof: 'origin';
       /** The one host every server of this system runs on (GitHub's `github.com`); absent: the entry URL's host. */
@@ -272,14 +279,21 @@ export interface PmProfile {
   bindings: readonly PmToolBinding[];
   /**
    * The tool each of crew's own verbs calls: read and search through their bindings above; account, comment and
-   * transition as a person's own act; transitions (optional) lists the moves an issue has now.
+   * transition as a person's own act; transitions (optional) lists the moves an issue has now. (crew#2011 A2) `comments`
+   * (optional) reads an issue's comments when the read does not carry them (Azure DevOps), through a bound tool;
+   * `account` (optional): a system whose server names no signed-in account offers no governed write (no card names who
+   * would post it).
    */
-  tools: Readonly<Record<Exclude<PmVerb, 'transitions'>, ToolUse> & { transitions?: ListUse }>;
+  tools: Readonly<Record<Exclude<PmVerb, 'transitions' | 'comments' | 'account'>, ToolUse> & { account?: ToolUse; comments?: ToolUse; transitions?: ListUse }>;
   issue: {
     /** The vendor's own name for issue `n` of tracker `t`: `PROJA-12`, `owner/repo#42`. */
     key(n: number, t: PmTrackerRef): string;
     /** The arguments `tools.read` takes for issue `n` (then bound by its binding). */
     readArgs(n: number, t: PmTrackerRef): Record<string, unknown>;
+    /** With `tools.comments` (and only with it): the arguments that read issue `n`'s comments (then bound). */
+    commentsArgs?(n: number, t: PmTrackerRef): Record<string, unknown>;
+    /** With `tools.comments`: issue `n`'s comments as an answer lists them (vendor text), or `null` for a shape crew does not know. */
+    commentsOf?(payload: unknown, n: number, t: PmTrackerRef): Array<{ author: string | null; created: string | null; body: string | null }> | null;
     /** The arguments `tools.search` takes for a person's search text (cleaned by the caller), at most 20 issues. */
     searchArgs(text: string, t: PmTrackerRef): Record<string, unknown>;
     view(value: Record<string, unknown>): PmIssueView;

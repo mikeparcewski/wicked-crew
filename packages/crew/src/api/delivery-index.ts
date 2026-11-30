@@ -580,7 +580,9 @@ export async function readDeliveredCommit(
  *
  * FALSE, so no commit is recorded, on every unknown: no log (`null`/`undefined`, an addon without the
  * binding), records lost in the run's current life (an `eventLogGap` after its last `sessionStarted`, crew#2024
- * item 1), no dispatch of the deliver unit in it, or no deliver unit at all.
+ * item 1), no dispatch of the deliver unit in it, no deliver unit at all, or a worker a reassign superseded
+ * (`unitReassigned.supersededAttempt`, in any life) with no matching `supersededWorkerExited` logged before
+ * Deliver's last dispatch, or a reassign frame whose `supersededAttempt` is missing (crew#2024 item 4).
  *
  * WHY it gates the terminal-frame commit read: the engine supports a deliver phase that is not the
  * last phase. If delivery pushes C1 and a LATER phase then commits C2 onto `wicked/<id>` before the
@@ -605,19 +607,43 @@ export function noUnitDispatchedAfterDeliver(view: SessionView, events: readonly
   // Walk in the reader's order (emission order): after the deliver unit's LAST dispatch, no other unit dispatched.
   // (crew#2016) Any other ord counts, an earlier one too: a rewind that re-runs an earlier phase after the push can
   // commit on the branch as well.
+  // (crew#2024 item 4) A reassign cancels the worker out on a unit but does not wait for it (wicked-core#2053): until its
+  // `supersededWorkerExited` is logged it may still commit. Each numeric `supersededAttempt` of this run, in ANY life,
+  // needs one matching exit logged before Deliver's last dispatch. Not only the current life: core never emits the exit
+  // for a worker superseded before a restart, and its shutdown does not reap wrapped workers (core src/event.rs:1587,
+  // src/actor.rs:5375, src/execute_wrapped.rs:3010), so such a worker is not known gone.
+  const deliverAt = lastIndexOf(events, (e) => {
+    const f = e as RecordedEvent & { session?: unknown; ord?: unknown };
+    return f.type === 'unitDispatched' && f.session === runId && f.ord === deliver.ord;
+  });
+  const notKnownGone = new Map<string, number>();
   let deliverSeen = false;
   let otherSinceDeliver = false;
-  for (const e of events) {
-    const f = e as RecordedEvent & { session?: unknown; ord?: unknown };
-    if (f.type !== 'unitDispatched' || f.session !== runId || typeof f.ord !== 'number') continue;
-    if (f.ord === deliver.ord) {
-      deliverSeen = true;
-      otherSinceDeliver = false;
-    } else {
-      otherSinceDeliver = true;
+  for (let i = 0; i < events.length; i += 1) {
+    const f = events[i] as RecordedEvent & { session?: unknown; ord?: unknown; attempt?: unknown; supersededAttempt?: unknown };
+    if (f.session !== runId) continue;
+    if (f.type === 'unitReassigned') {
+      if (f.supersededAttempt === null) continue; // no worker was out on the unit
+      // A missing or non-numeric field is a writer this crew cannot read: not known gone.
+      if (typeof f.supersededAttempt !== 'number' || typeof f.ord !== 'number') return false;
+      const key = `${f.ord}:${f.supersededAttempt}`;
+      notKnownGone.set(key, (notKnownGone.get(key) ?? 0) + 1);
+    } else if (f.type === 'supersededWorkerExited') {
+      if (i > deliverAt) continue; // gone only after Deliver dispatched: it could have committed after the push
+      const key = `${String(f.ord)}:${String(f.attempt)}`;
+      const n = notKnownGone.get(key) ?? 0;
+      if (n > 1) notKnownGone.set(key, n - 1);
+      else notKnownGone.delete(key);
+    } else if (f.type === 'unitDispatched' && typeof f.ord === 'number') {
+      if (f.ord === deliver.ord) {
+        deliverSeen = true;
+        otherSinceDeliver = false;
+      } else {
+        otherSinceDeliver = true;
+      }
     }
   }
-  return deliverSeen && !otherSinceDeliver;
+  return deliverSeen && !otherSinceDeliver && notKnownGone.size === 0;
 }
 
 /**

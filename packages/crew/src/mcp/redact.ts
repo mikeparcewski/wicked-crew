@@ -19,6 +19,7 @@
  * only the qualified credential keys are denied (`api_key`, `private-key`, `accessKey`, ...).
  */
 
+import { spotlightParts } from './spotlight.js';
 import { scrubSecrets } from './secrets.js';
 
 const REDACTED = (reason: string): string => `[REDACTED:${reason}]`;
@@ -116,6 +117,12 @@ function isJsonDocument(text: string): boolean {
  * Other text keeps the plain pass.
  */
 function redactTextBlock(text: string): string {
+  // (crew#2011 A2) A JSON answer inside a Spotlighting frame is that JSON document: redacted as one, inside the same frame.
+  const framed = spotlightParts(text);
+  if (framed !== null && isJsonDocument(framed.inner)) {
+    const inner = redactTextBlock(framed.inner);
+    if (isJsonDocument(inner)) return framed.head + inner + framed.tail;
+  }
   if (!isJsonDocument(text)) return redactString(text);
   const safe = redactString(text, JSON_TEXT_PATTERNS);
   return isJsonDocument(safe) ? safe : redactString(text);

@@ -17,7 +17,7 @@
 import type { LinkedIssue, PmSystem } from '../../core/types.js';
 import { agentMay } from '../gate/access.js';
 import { configOf, pmDescriptorHash } from '../../mcp/registry.js';
-import { bindingInForce, GITHUB_TENANT, type PmItem, profileFor, toolArgs } from './bindings.js';
+import { bindingInForce, GITHUB_TENANT, type PmItem, profileFor, readPayload, toolArgs } from './bindings.js';
 import { liveTool, type PmGate, projectOptsVia } from './gate-pm.js';
 import { effectiveDisclosure } from '../registry/entry.js';
 import { gitlabUrlIdentity } from './profiles/gitlab.js';
@@ -28,6 +28,8 @@ export type PmRef =
   /** `githubOnly`: (crew#2011 G1b) named only inside a URL (a github.com issue URL), so never a GitLab project of that path. */
   | { system: 'github'; ref: string; repo: string | null; number: number; source: null; githubOnly?: true }
   | { system: 'jira'; ref: string; key: string; number: number; source: string | null; tenant?: string | null }
+  /** `tenant`: the organization of the run's Azure DevOps repository, whose work item an `AB#` there names. */
+  | { system: 'ado'; ref: string; number: number; source: null; tenant?: string | null }
   /** (crew#2011 G1b) A GitLab issue: `key` is the project's full path, lower-cased; `host` is set when a URL named it. */
   | { system: 'gitlab'; ref: string; key: string; number: number; host: string | null; source: null };
 
@@ -104,6 +106,12 @@ export function githubRef(ref: string): Extract<PmRef, { system: 'github' }> | n
   return { system: 'github', ref, repo: m[1] === undefined ? null : m[1].toLowerCase(), number: Number(m[2]), source: null };
 }
 
+/** (crew#2011 A2) An Azure Boards reference as `issueRefs` normalized it (`AB#12`), or `null`. */
+export function adoRef(ref: string): PmRef | null {
+  const m = /^AB#([1-9][0-9]{0,9})$/.exec(ref);
+  return m === null ? null : { system: 'ado', ref, number: Number(m[1]), source: null };
+}
+
 /**
  * Whether a system's issues are named by a project key (`KEY-N`), as its profile's `link` says (crew#2011 P4). Every
  * key-family system reads the same `KEY-N`, so a key reference is read across all of them: the names `jiraRefs`,
@@ -174,6 +182,9 @@ export const titleKeyed = (system: PmSystem): boolean => profileFor(system)?.lin
 export function candidatesFor(r: PmRef, set: readonly TrackerSetEntry[], repoRef: string | null): TrackerSetEntry[] {
   // A key reference: every key-family tracker with that key, so two families sharing one is `ambiguous`, never a guess.
   if (r.system === 'jira') return set.filter((t) => keyFamily(t.system) && t.key === r.key && (r.source === null || t.source === r.source) && (r.tenant == null || t.tenant === r.tenant));
+  // `AB#N`: an id of one organization, so the run's Azure DevOps trackers (two are `ambiguous`: crew reads one project).
+  // On an Azure DevOps repository it is that organization's (the pull request links it there): only its trackers.
+  if (r.system === 'ado') return set.filter((t) => t.system === 'ado' && (r.tenant == null || t.tenant.toLowerCase() === r.tenant.toLowerCase()));
   // (crew#2011 G1b) A GitLab path or URL: the GitLab trackers of that project (on that host, when a URL named one).
   if (r.system === 'gitlab') return set.filter((t) => t.system === 'gitlab' && t.key.toLowerCase() === r.key && (r.host === null || t.tenant.toLowerCase() === r.host));
   // `owner/repo#N`: a GitHub tracker of that repository, or a GitLab tracker of that two-segment project; one of each
@@ -205,6 +216,7 @@ function render(ref: string, system: PmSystem, item: PmItem): { title: string; t
     lines.push('', `Comments (${comments.length}):`);
     for (const c of comments) lines.push('', `- ${typeof c['author'] === 'string' ? c['author'] : 'unknown'}: ${String(c['body'] ?? '').replace(/\n/g, '\n  ')}`);
   }
+  if (v['commentsRead'] === false) lines.push('', '_(its comments could not be read)_');
   return { title, text: lines.join('\n') };
 }
 
@@ -231,12 +243,12 @@ export async function readPmIssues(
     if (cands.length === 0) {
       const linked = candidatesFor(r, linkedOnly, scope.repoId);
       if (linked.length > 0) out.push(fail(r.ref, 'hidden', `${linked[0]!.source}'s Agents switches keep this project out, so it is not read`));
-      else out.push(fail(r.ref, 'not_linked', r.system === 'github' && r.repo === null ? "no GitHub tracker is linked to this run's repository" : 'no tracker of this project or its repositories has it: link it on the Projects or Repositories page'));
+      else out.push(fail(r.ref, 'not_linked', r.system === 'github' && r.repo === null ? "no GitHub tracker is linked to this run's repository" : r.system === 'ado' ? (r.tenant == null ? "no Azure DevOps project is linked to this run's project or repositories: link one on the Projects or Repositories page" : `this repository is in the Azure DevOps organization ${r.tenant}, and no project of ${r.tenant} is linked to this run's project or repositories: link one on the Projects or Repositories page`) : 'no tracker of this project or its repositories has it: link it on the Projects or Repositories page'));
       continue;
     }
     if (cands.length > 1) {
       out.push(
-        fail(r.ref, 'ambiguous', r.system === 'jira' ? `${cands.length} linked trackers have it: pick one (write ${new Set(cands.map((c) => c.source)).size === cands.length ? '<source>' : '<source>@<site>'}:${r.key}-${r.number})` : ambiguousWords(cands), {
+        fail(r.ref, 'ambiguous', r.system === 'jira' ? `${cands.length} linked trackers have it: pick one (write ${new Set(cands.map((c) => c.source)).size === cands.length ? '<source>' : '<source>@<site>'}:${r.key}-${r.number})` : r.system === 'ado' ? `${cands.length} Azure DevOps projects are linked to this run's project and repositories, and crew reads AB# through one: a person unlinks all but one` : ambiguousWords(cands), {
           candidates: cands.map((c) => ({ source: c.source, tenant: c.tenant, ...(c.tenantLabel !== null ? { tenantLabel: c.tenantLabel } : {}), key: c.key, trackerId: c.trackerId })),
         }),
       );
@@ -279,7 +291,22 @@ export async function readPmIssues(
       out.push(fail(r.ref, projected.ok ? 'not_found' : projected.code === 'vendor_error' ? 'not_found' : 'unavailable', projected.ok ? 'the tracker answered no such issue' : projected.reason));
       continue;
     }
-    const item = projected.items[0]!;
+    const item = read.scrub?.(projected.items[0]!) ?? projected.items[0]!;
+    // (crew#2011 A2) A read that carries no comments (Azure DevOps): they are read now, for THIS admitted item only, with
+    // the same tracker's arguments; a failed read says so in the block, never drops them silently.
+    const comments = profile.tools.comments;
+    if (comments !== undefined && profile.issue.commentsArgs !== undefined && profile.issue.commentsOf !== undefined) {
+      // The same tool rules as the read: saved as seen, switched on, a reviewed class, crew's binding in force.
+      const ctool = e.record.tools.find((x) => x.name === comments.tool && x.present);
+      const cbound = ctool !== undefined && liveTool(ctool) && effectiveDisclosure(ctool) !== null && bindingInForce(e.system, ctool) !== null;
+      const cargs = toolArgs(comments, profile.issue.commentsArgs(r.number, t));
+      const cr = cbound && cargs.ok ? await pm.vendorRead(e, comments.tool, cargs.args, 'person') : null;
+      const cp = cr !== null && cr.ok && cr.credential === read.credential ? readPayload(cr.result, e.name, e.system) : null;
+      const list = cp !== null && cp.ok ? profile.issue.commentsOf(cp.payload, r.number, t) : null;
+      const scrubbed = list === null || cr === null || !cr.ok ? list : (cr.scrub?.(list) ?? list);
+      if (scrubbed === null) item.value['commentsRead'] = false;
+      else item.value['comments'] = scrubbed;
+    }
     const shown = render(item.ref, e.system, item);
     if (shown.title === '') {
       out.push(fail(r.ref, 'not_found', 'the tracker answered no title'));
