@@ -830,7 +830,8 @@ export const jiraProfile: PmProfile = {
       const f = first === undefined ? null : await io.op('getJiraIssueTypeMetaWithFields', tenant, { projectIdOrKey: key, issueTypeId: first['id'] }).catch(() => null);
       return {
         issueTypes: types.map((x) => trackerLabel(x['name'], '?')),
-        states: st !== null && st.ok ? listOf(answered(st), 'values', 'statuses').map((x) => ({ name: trackerLabel(x['name'], '?'), category: jiraCategory(x['statusCategory']) })) : [],
+        // The live v2 answer names it `category` (crew#1901, t21); Jira's REST statuses, `statusCategory`.
+        states: st !== null && st.ok ? listOf(answered(st), 'values', 'statuses').map((x) => ({ name: trackerLabel(x['name'], '?'), category: jiraCategory(x['statusCategory'] ?? x['category']) })) : [],
         fields:
           f !== null && f.ok
             ? listOf(answered(f), 'fields', 'values').map((x) => ({ id: trackerLabel(x['fieldId'] ?? x['key'] ?? x['id'], '?'), name: trackerLabel(x['name'], '?'), type: isObj(x['schema']) ? trackerLabel(x['schema']['type'], '?') : null }))
