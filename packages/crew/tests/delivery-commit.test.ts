@@ -643,3 +643,76 @@ describe('crew#2016 — the resolver re-reads the run after the commit and drops
     }
   });
 });
+
+// crew#2024 item 4: a reassign cancels the worker out on a unit but does not wait for it (core#2053), so it can keep
+// writing to the worktree, and commit on `wicked/<id>` after Deliver pushed. The deliver check records the local tip
+// only when every superseded worker of the run is known gone before Deliver's last dispatch.
+// Frames copy wicked-core's writer (`event_to_json`, src/event.rs:2695-2724 at core fd3a714): `unitReassigned` carries
+// `supersededAttempt` (`Option<u32>`, so a number or null), `supersededWorkerExited` is `{type, session, ord, attempt}`.
+// The values follow core's own pin (crates/wicked-core-ts/src/lib.rs:4943-4964): reassign ord 1 attempt 1 superseding
+// attempt 0, then the exit of ord 1 attempt 0. The reader adds `ts`/`seq`; order is log position (as crew#2016).
+describe('crew#2024 item 4: noUnitDispatchedAfterDeliver waits for a superseded worker to exit', () => {
+  let seq = 0;
+  const stamp = <T extends object>(f: T) => ({ ...f, ts: seq, seq: seq++ }) as unknown as RecordedEvent;
+  const started = (session = 'run-a') =>
+    stamp({ type: 'sessionStarted', session, problem: 'p', workflowId: 'feature', cliCount: 1, governed: false, entityMode: 'shared', assurance: null });
+  const dispatched = (ord: number, attempt = 0, session = 'run-a') =>
+    stamp({ type: 'unitDispatched', session, ord, attempt, baseSkill: null });
+  const reassigned = (ord: number, attempt: number, supersededAttempt: number | null, session = 'run-a') =>
+    stamp({ type: 'unitReassigned', session, ord, attempt, previousCli: 'stub', newCli: 'stub2', previousAttemptReaped: false, distinctnessFallback: null, supersededAttempt });
+  const exited = (ord: number, attempt: number, session = 'run-a') =>
+    stamp({ type: 'supersededWorkerExited', session, ord, attempt });
+
+  it('R1: false when a superseded worker has no exit frame (it may still commit after the push)', () => {
+    const log = [started(), dispatched(4), reassigned(4, 1, 0), dispatched(4, 1), dispatched(5)];
+    expect(noUnitDispatchedAfterDeliver(view('run-a'), log)).toBe(false);
+  });
+
+  it('R2: false when the exit is logged only after Deliver\'s last dispatch', () => {
+    const log = [started(), dispatched(4), reassigned(4, 1, 0), dispatched(4, 1), dispatched(5), exited(4, 0)];
+    expect(noUnitDispatchedAfterDeliver(view('run-a'), log)).toBe(false);
+  });
+
+  it('R3: false when a reassign frame has no supersededAttempt (a writer this crew cannot read)', () => {
+    const noField = { ...reassigned(4, 1, 0) } as Record<string, unknown>;
+    delete noField.supersededAttempt;
+    const log = [started(), dispatched(4), noField as unknown as RecordedEvent, dispatched(4, 1), dispatched(5)];
+    expect(noUnitDispatchedAfterDeliver(view('run-a'), log)).toBe(false);
+    const garbled = { ...reassigned(4, 1, 0), supersededAttempt: '0' } as unknown as RecordedEvent;
+    expect(noUnitDispatchedAfterDeliver(view('run-a'), [started(), dispatched(4), garbled, dispatched(4, 1), dispatched(5)])).toBe(false);
+  });
+
+  it('G1: true when the superseded worker\'s exit is logged before Deliver\'s last dispatch', () => {
+    const log = [started(), dispatched(4), reassigned(4, 1, 0), exited(4, 0), dispatched(4, 1), dispatched(5)];
+    expect(noUnitDispatchedAfterDeliver(view('run-a'), log)).toBe(true);
+  });
+
+  it('G1b: one exit answers one reassign: two supersedes of the same key need two exits', () => {
+    const one = [started(), dispatched(4), reassigned(4, 1, 0), exited(4, 0), reassigned(4, 1, 0), dispatched(4, 1), dispatched(5)];
+    expect(noUnitDispatchedAfterDeliver(view('run-a'), one)).toBe(false);
+    const both = [...one.slice(0, 5), exited(4, 0), ...one.slice(5)];
+    expect(noUnitDispatchedAfterDeliver(view('run-a'), both)).toBe(true);
+  });
+
+  it('G2: true when the reassign superseded no worker (supersededAttempt null)', () => {
+    const log = [started(), dispatched(4), reassigned(4, 1, null), dispatched(4, 1), dispatched(5)];
+    expect(noUnitDispatchedAfterDeliver(view('run-a'), log)).toBe(true);
+  });
+
+  it('G3 (restart ruling, fail-closed): a worker superseded in an earlier life with no exit still returns false', () => {
+    // core never emits the exit for a worker superseded before a daemon restart (src/event.rs:1587-1588,
+    // src/actor/superseded.rs:31-33), and its shutdown does not reap wrapped workers (src/actor.rs:5375-5405,
+    // src/execute_wrapped.rs:3010): the worker is not known gone, in any life.
+    const noExit = [started(), dispatched(4), reassigned(4, 1, 0), started(), dispatched(4, 1), dispatched(5)];
+    expect(noUnitDispatchedAfterDeliver(view('run-a'), noExit)).toBe(false);
+    const exitedThen = [started(), dispatched(4), reassigned(4, 1, 0), exited(4, 0), started(), dispatched(4, 1), dispatched(5)];
+    expect(noUnitDispatchedAfterDeliver(view('run-a'), exitedThen)).toBe(true);
+  });
+
+  it('G4: another run\'s reassign and exit frames are ignored', () => {
+    const otherReassign = [started(), dispatched(4), reassigned(4, 1, 0, 'run-b'), dispatched(5)];
+    expect(noUnitDispatchedAfterDeliver(view('run-a'), otherReassign)).toBe(true);
+    const otherExit = [started(), dispatched(4), reassigned(4, 1, 0), exited(4, 0, 'run-b'), dispatched(4, 1), dispatched(5)];
+    expect(noUnitDispatchedAfterDeliver(view('run-a'), otherExit)).toBe(false);
+  });
+});
