@@ -27,7 +27,7 @@ import { issueRefs } from './deliver-text.js';
 import { adoRepoOf, ADO_PAT_ENV, ADO_SP_ENV, type AdoRepo } from './deliver-credentials.js';
 import { defaultAdoHelperExec, defaultGhExec, readDeliverOriginUrl, type AdoHelperExec, type GhExec } from './deliver.js';
 import type { RunAddress } from '../knowledge/trackers/addresses.js';
-import { githubRef, jiraRefs, titleKeyed, type PmIssueRead, type PmRef } from '../knowledge/trackers/issues.js';
+import { githubRef, gitlabRefs, jiraRefs, titleKeyed, withoutUrls, type PmIssueRead, type PmRef } from '../knowledge/trackers/issues.js';
 
 export const LINKED_ISSUES_OPEN = '<!-- wicked-crew:linked-issues -->';
 export const LINKED_ISSUES_CLOSE = '<!-- /wicked-crew:linked-issues -->';
@@ -83,6 +83,10 @@ export interface PmLinkedIssueReader {
   systems: ReadonlySet<string>;
   /** Every key a registered key-family tracker (Jira's) has: only these are key references (so `UTF-8` is not one). */
   jiraKeys: ReadonlySet<string>;
+  /** (crew#2011 G1b) Every registered GitLab tracker's project path (lower-cased): only these are GitLab references. */
+  gitlabKeys?: ReadonlySet<string>;
+  /** (crew#2011 G1b) Every repository a GitLab tracker is linked to: its `#N` is that tracker's, never gh's. */
+  gitlabRepos?: ReadonlySet<string>;
   read(refs: readonly PmRef[]): Promise<PmIssueRead[]>;
 }
 
@@ -324,23 +328,43 @@ export async function resolveLinkedIssues(
   // (DES-PM-001) Key references (`PROJ-12`) exist only for the keys of a registered key-family tracker (Jira's, or any
   // profile whose `link.family` is `key`, crew#2011 P4): with none registered, `jiraKeys` is empty and none is read.
   const jira = pm !== undefined ? jiraRefs(intent, pm.jiraKeys) : [];
-  const named = [...fixes, ...refs, ...jira.map((r) => r.ref)];
+  // (crew#2011 G1b) A GitLab path (`group/sub/project#N`) or work item URL of a registered GitLab tracker's project.
+  const gitlab = pm?.gitlabKeys !== undefined ? gitlabRefs(intent, pm.gitlabKeys) : [];
+  const keyed = [...jira, ...gitlab];
+  const named = [...fixes, ...refs, ...keyed.map((r) => r.ref)];
   if (named.length === 0) return { issues: [], block: null };
   // (crew#1838) Where the run's repository lives decides who reads what: on Azure DevOps an `AB#<id>` is read through
   // its REST API with the daemon's Azure DevOps credential and a bare `#N` is never handed to gh (gh cannot read Azure
   // DevOps); elsewhere an `AB#<id>` is not read (gh has no Azure Boards). The origin is read only when it decides.
   const needsOrigin = repoRoot !== undefined && named.some((r) => workItemRef(r) !== null || !r.includes('/'));
   const adoRepo = needsOrigin ? adoRepoOf(await (ado.origin ?? readDeliverOriginUrl)(repoRoot!).catch(() => null)) : null;
-  const leftOut = new Set(exclude.map((r) => (jira.some((j) => j.ref === r.trim()) ? r.trim() : normalizeIssueRef(r, repoRef))).filter((r): r is string => r !== null));
+  const leftOut = new Set(exclude.map((r) => (keyed.some((j) => j.ref === r.trim()) ? r.trim() : normalizeIssueRef(r, repoRef))).filter((r): r is string => r !== null));
   const excluded: LinkedIssue[] = named
     .filter((ref) => leftOut.has(ref))
     .map((ref) => ({ ref, resolved: false, excluded: true as const, error: 'left out by the launch (excludeLinkedIssues)' }));
   const all = named.filter((ref) => !leftOut.has(ref));
   if (all.length === 0) return { issues: excluded, block: null };
   // (Q-PM5) With a GitHub source registered, no GitHub reference is read through `gh`: an unlinked one is reported.
-  const viaPm = (ref: string): boolean => pm !== undefined && workItemRef(ref) === null && !(adoRepo !== null && !ref.includes('/') && !jira.some((j) => j.ref === ref)) && (jira.some((j) => j.ref === ref) || (pm.systems.has('github') && !ref.includes(':')));
+  // (crew#2011 G1b) A GitLab reference always does; `group/project#N` of a registered GitLab project and `#N` on a
+  // repository a GitLab tracker links do too (GitHub's and GitLab's candidates are then one set, so two are ambiguous).
+  // Only a reference written outside every URL is GitLab's: one `issueRefs` took from a URL (a github.com issue URL, or
+  // a path in another site's query) names no GitLab project, so it is GitHub's alone (`githubOnly`).
+  const bare = issueRefs(withoutUrls(intent), repoRef ?? null);
+  const namedBare = new Set([...bare.fixes, ...bare.refs].map((r) => r.toLowerCase()));
+  const gitlabOwns = (ref: string): boolean =>
+    namedBare.has(ref.toLowerCase()) &&
+    (ref.includes('/') ? (pm?.gitlabKeys?.has(ref.slice(0, ref.lastIndexOf('#')).toLowerCase()) ?? false) : repoRef !== undefined && (pm?.gitlabRepos?.has(repoRef) ?? false));
+  // On Azure DevOps a bare `#N` is a work item's job, unless a GitLab tracker linked to the repository claims it.
+  const adoBare = (ref: string): boolean => adoRepo !== null && !ref.includes('/') && !keyed.some((j) => j.ref === ref) && !gitlabOwns(ref);
+  const viaPm = (ref: string): boolean => pm !== undefined && workItemRef(ref) === null && !adoBare(ref) && (keyed.some((j) => j.ref === ref) || ((pm.systems.has('github') || gitlabOwns(ref)) && !ref.includes(':')));
   const reading = all.slice(0, MAX_LINKED_ISSUES);
-  const pmRefs = reading.filter(viaPm).map((ref) => jira.find((j) => j.ref === ref) ?? githubRef(ref) ?? ref);
+  const asPm = (ref: string): PmRef | string => {
+    const k = keyed.find((j) => j.ref === ref);
+    if (k !== undefined) return k;
+    const g = githubRef(ref);
+    return g === null ? ref : namedBare.has(ref.toLowerCase()) ? g : { ...g, githubOnly: true };
+  };
+  const pmRefs = reading.filter(viaPm).map(asPm);
   const pmRead = pm === undefined || pmRefs.length === 0 ? [] : await pm.read(pmRefs.filter((r): r is PmRef => typeof r !== 'string'));
   const pmByRef = new Map(pmRead.map((r) => [r.issue.ref, r]));
   const read: Array<{ issue: LinkedIssue; text: string; address?: RunAddress }> = await Promise.all(
@@ -350,7 +374,7 @@ export async function resolveLinkedIssues(
         const why = "an Azure Boards work item, and this run's repository is not on Azure DevOps";
         return { issue: { ref, resolved: false, error: why }, text: `### ${ref}: not read (${why})` };
       }
-      if (adoRepo !== null && !ref.includes('/') && !jira.some((j) => j.ref === ref)) {
+      if (adoBare(ref)) {
         const why = 'this repository is on Azure DevOps: name a work item as AB#<id>';
         return { issue: { ref, resolved: false, error: why }, text: `### ${ref}: not read (${why})` };
       }

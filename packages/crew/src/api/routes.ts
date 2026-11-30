@@ -871,7 +871,8 @@ export { PlanSchema };
 
 /** crew#825: the issue refs a launch leaves out of the linked-issue expansion. */
 const ExcludeLinkedIssuesSchema = z
-  .array(z.string().regex(/^\s*(?:\d+|(?:(?:[\w.-]+\/)?[\w.-]+)?#\d+)\s*$/, 'an issue ref: 541, #541, repo#541 or owner/repo#541'))
+  // (crew#2011 G1b) A GitLab issue as a preview answers it: `group/sub/project#541`, or its work item URL.
+  .array(z.string().max(2048).regex(/^\s*(?:\d+|(?:(?:[\w.-]+\/){0,20}[\w.-]+)?#\d+|https:\/\/\S+\/-\/(?:issues|work_items)\/\d+\S*)\s*$/i, 'an issue ref: 541, #541, repo#541, owner/repo#541, group/sub/project#541 or a GitLab issue URL'))
   .max(50)
   .optional();
 
@@ -2429,8 +2430,7 @@ export function registerRoutes(
     if (gate === undefined) return undefined;
     const entries = await gate.pm.entries();
     if (entries.length === 0) return undefined;
-    const { systems, jiraKeys } = pmRegistered(entries);
-    return { systems, jiraKeys, read: (refs) => readPmIssues(gate.pm, entries, { projectId, repoId: repoRef }, repoMembersOf, refs, () => gate.pm.entries()) };
+    return { ...pmRegistered(entries), read: (refs) => readPmIssues(gate.pm, entries, { projectId, repoId: repoRef }, repoMembersOf, refs, () => gate.pm.entries()) };
   };
   const readLinkedIssues =
     runtime.resolveLinkedIssues ??
