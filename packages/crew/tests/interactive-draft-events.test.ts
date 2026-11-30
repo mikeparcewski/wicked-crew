@@ -2212,7 +2212,7 @@ describe('startInteractiveDraftSubscriber (real bus, fake engine)', () => {
 
   // ── DES-CHAT-ARTIFACTS-001 §5.2-§6.2 (A3): a proposal-bound draft ──────────────────────────────────────────────────
 
-  async function boundWorld(doc: string): Promise<{ bindings: DocBindingStore; spec: BoundDraft; repoRoot: string }> {
+  async function boundWorld(doc: string, opts: { chat?: boolean } = {}): Promise<{ bindings: DocBindingStore; spec: BoundDraft; repoRoot: string }> {
     const repoRoot = seedRepoFixture(`repo-${doc}`);
     const bindings = new DocBindingStore(join(dir, 'bindings'));
     const ref = `_unfiled/${doc}`;
@@ -2227,7 +2227,11 @@ describe('startInteractiveDraftSubscriber (real bus, fake engine)', () => {
         resolution: {
           pid: 'c1:t2', chatId: 'c1', turnId: 't2', kind: 'create', seat: 'claude',
           what: { entry: 'document-static', title: 'Release note', label: 'Document · Release note', outcome: null },
-          brief: 'a release note', reason: null, sources: [{ token: 'run:run-src', label: 'run', status: 'ok', projectId: null }],
+          brief: 'a release note', reason: null,
+          sources: [
+            ...(opts.chat === true ? [{ token: 'chat', label: 'this chat', status: 'ok' as const, projectId: null }] : []),
+            { token: 'run:run-src', label: 'run', status: 'ok', projectId: null },
+          ],
           repos: ['wicked-crew'], repoRefs: ['repo-crew'], helpers: { seats: ['claude', 'codex'], label: '' }, time: null, stops: null,
           filedIn: { projectId: null, label: 'Not in a project · this chat' }, blocked: null,
         },
@@ -2336,6 +2340,24 @@ describe('startInteractiveDraftSubscriber (real bus, fake engine)', () => {
     expect(bindings.get('_unfiled/bound-note')?.attempts[0]?.launchedAt).toBeDefined();
     // The same document cannot get a second live draft.
     await expect(sub!.launchBound({ ...spec, runId: 'run-other' })).rejects.toThrow(/already running/);
+  });
+
+  it('crew#2070: a bound draft with a brief and a chat names those exact source tokens for notes.json, so its review can account for each', async () => {
+    // Every Document/Slides/Page job's first review failed: notes.json listed the repository files, not the manifest's
+    // `brief` and `chat` tokens, because the task said "each source token you were given" and never named one.
+    const { bindings, spec, repoRoot } = await boundWorld('tokens-note', { chat: true });
+    expect(spec.packet.manifest.files.map((e) => e.token)).toEqual(['brief', 'chat', 'run:run-src']);
+    const engine = fakeAdapter({ repos: [{ id: 'repo-crew', root_path: repoRoot }] });
+    const sub = await startInteractiveDraftSubscriber(engine.asAdapter(), {
+      dbPath: busDb, pollIntervalMs: 25, heartbeatMs: 60_000, ledgerPath: join(dir, 'ledger.json'),
+      draftDir: join(dir, 'drafts'), clisJson: SEATS, bindings, chatIdOf: (id: string) => id, log: () => {},
+    });
+    subs.push(sub!);
+    await sub!.launchBound(spec);
+    const problem = engine.launches[0]!.problem;
+    const named = /source tokens are ((?:`[^`]+`(?:, | and )?)+)/.exec(problem)?.[1]?.match(/`[^`]+`/g);
+    expect(named).toEqual(['`brief`', '`chat`', '`run:run-src`']);
+    expect(problem).toMatch(/source tokens are [^;]*notes\.json/);
   });
 
   it('W24: a bound launch sends projectGraph only with its projectId: an Unfiled chat document starts without the project graph field, a filed one keeps it', async () => {
