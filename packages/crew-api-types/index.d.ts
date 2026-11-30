@@ -15561,9 +15561,10 @@ export interface McpServerConfigBody {
    * system's own MCP server (GitHub's `github-mcp-server`, the Atlassian remote server). Its calls then go through
    * crew's data gate with resource bindings (§3.1), and trackers of it can be linked to projects and repos. A
    * human operator's only, at the preview and at the save (else 403 `pm_source_human_only`). PM-1 registers `github`
-   * and `jira`; a re-save of a PM source must name the same system (409 `pm_marker_fixed`).
+   * and `jira`; crew#2011 adds `gitlab` (G1) and `ado` (A2: Microsoft's `@azure-devops/mcp` over `mcp-stdio`, the
+   * organization named in its start arguments). A re-save of a PM source must name the same system (409 `pm_marker_fixed`).
    */
-  pm?: { system: 'github' | 'jira' };
+  pm?: { system: PmSystem };
   /**
    * (api-types 0.209.0, wicked-crew#1547) `mcp-stdio` only (a 400 on every other kind): non-secret environment variables for the server's process,
    * at most 16 names (`^[A-Z_][A-Z0-9_]{0,63}$`, compared without case), each value at most 1024 characters.
@@ -17139,12 +17140,14 @@ export interface TrackerIssuesResponse {
  * `POST /runs/:id/tracker-actions` (human-only). Without `confirm` it does NOTHING and answers the card (exactly what
  * would be posted, as whom, from and to which state, and the link that admits the issue) and its `actionHash`; with
  * `confirm` equal to that hash it does exactly that. An issue outside the run's tracker set has no card: 404
- * `issue_not_in_tracker_set`. Recorded against the run and audited `knowledge.tracker.action`.
+ * `issue_not_in_tracker_set`. A tracker whose MCP server names no signed-in account (Azure DevOps, crew#2011 A2) has
+ * no card either: 409 `pm_writes_unavailable`, since no card could say who would post. Recorded against the run and
+ * audited `knowledge.tracker.action`.
  */
 export interface TrackerActionBody {
   /**
    * Jira `PROJA-1` (`<source>:PROJA-1` or `<source>@<cloudId>:PROJA-1` picks one of several trackers with that key);
-   * GitHub `owner/repo#42` (or `#42` for the run's own repo).
+   * GitHub `owner/repo#42` (or `#42` for the run's own repo); Azure DevOps `AB#42`.
    */
   issue: string;
   /** The exact comment text (at most 8,000 characters). */

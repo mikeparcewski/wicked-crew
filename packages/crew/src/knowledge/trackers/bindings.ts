@@ -93,6 +93,16 @@ export function tenantHostOf(config: { kind: string; url?: string | null }, syst
   }
 }
 
+/**
+ * (crew#2011 A2) The tenant an entry's server is started for, for a profile whose tenant is fixed at launch
+ * (`proof: 'launch'`, Azure DevOps' organization): read by the profile from the entry's own command and arguments.
+ * `null` for any other profile, or a descriptor that names none crew can read (it then proves none).
+ */
+export function launchTenantOf(config: { kind: string; command?: string | null; args?: readonly string[] | null }, system: PmSystem): string | null {
+  const tenant = profileFor(system)?.tenant;
+  return tenant === undefined || tenant.proof !== 'launch' ? null : tenant.of(config);
+}
+
 /** The profile of a PM system, or `null`: a system with no profile is no PM system. */
 export function profileFor(system: PmSystem): PmProfile | null {
   return PROFILES.find((p) => p.system === system) ?? null;

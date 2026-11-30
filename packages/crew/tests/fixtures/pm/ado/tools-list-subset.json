@@ -1,0 +1,543 @@
+{
+  "serverInfo": {
+    "name": "Azure DevOps MCP Server",
+    "version": "2.11.1"
+  },
+  "tools": [
+    {
+      "name": "core_list_projects",
+      "description": "Retrieve a list of projects in your Azure DevOps organization.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "stateFilter": {
+            "default": "wellFormed",
+            "description": "Filter projects by their state. Defaults to 'wellFormed'.",
+            "type": "string",
+            "enum": [
+              "all",
+              "wellFormed",
+              "createPending",
+              "deleted"
+            ]
+          },
+          "top": {
+            "description": "The maximum number of projects to return. Defaults to 100.",
+            "type": "number"
+          },
+          "skip": {
+            "description": "The number of projects to skip for pagination. Defaults to 0.",
+            "type": "number"
+          },
+          "continuationToken": {
+            "description": "Continuation token for pagination. Used to fetch the next set of results if available.",
+            "type": "number"
+          },
+          "projectNameFilter": {
+            "description": "Filter projects by name. Supports partial matches.",
+            "type": "string"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "core_get_identity_ids",
+      "description": "Retrieve Azure DevOps identity IDs for a provided search filter.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "searchFilter": {
+            "type": "string",
+            "description": "Search filter (unique name, display name, email) to retrieve identity IDs for."
+          }
+        },
+        "required": [
+          "searchFilter"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "wit_work_item",
+      "description": "Retrieve work item data. Use the action parameter to specify the operation.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "get",
+              "get_batch",
+              "list_comments",
+              "my",
+              "list_revisions",
+              "list_for_iteration",
+              "get_type"
+            ],
+            "description": "The action to perform. Options: get (get a single work item by ID), get_batch (get multiple work items by IDs), list_comments (list comments on a work item), my (get work items relevant to the authenticated user), list_revisions (list revisions of a work item), list_for_iteration (list work items for a team iteration), get_type (get metadata for a work item type)."
+          },
+          "project": {
+            "description": "The name or ID of the Azure DevOps project. Optional for get; when omitted, the work item is retrieved at organization scope. For other actions, a project selection prompt will be shown if omitted.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Work item ID. Required for: get.",
+            "type": "number",
+            "minimum": 1
+          },
+          "ids": {
+            "description": "Work item IDs. Required for: get_batch.",
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": 1
+            }
+          },
+          "workItemId": {
+            "description": "Work item ID. Required for: list_comments, list_revisions.",
+            "type": "number",
+            "minimum": 1
+          },
+          "fields": {
+            "description": "Field names to include in the response. Used for: get, get_batch. For get, cannot be combined with expand.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "asOf": {
+            "description": "Retrieve the work item as of a specific date. Used for: get.",
+            "type": "string",
+            "format": "date-time"
+          },
+          "expand": {
+            "description": "Expand options (None, Fields, Relations, Links, All). Used for: get, list_revisions. For get, cannot be combined with fields.",
+            "type": "string",
+            "enum": [
+              "None",
+              "Relations",
+              "Fields",
+              "Links",
+              "All"
+            ]
+          },
+          "top": {
+            "description": "Maximum number of results to return. Used for: list_comments, my, list_revisions. Defaults vary by action.",
+            "type": "number"
+          },
+          "continuationToken": {
+            "description": "Token for continuing paged results. Used for: list_comments.",
+            "type": "string"
+          },
+          "includeCompleted": {
+            "default": false,
+            "description": "Include completed work items. Used for: my. Defaults to false.",
+            "type": "boolean"
+          },
+          "type": {
+            "description": "Type of work items to retrieve. Used for: my. Defaults to 'assignedtome'.",
+            "type": "string",
+            "enum": [
+              "assignedtome",
+              "myactivity"
+            ]
+          },
+          "skip": {
+            "description": "Number of results to skip for pagination. Used for: list_revisions.",
+            "type": "number"
+          },
+          "team": {
+            "description": "Team name or ID. Used for: list_for_iteration.",
+            "type": "string"
+          },
+          "iterationId": {
+            "description": "Iteration ID. Required for: list_for_iteration.",
+            "type": "string"
+          },
+          "workItemType": {
+            "description": "Work item type name. Required for: get_type.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "wit_work_item_write",
+      "description": "Write operations for work items. Use the action parameter to specify the operation.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "create",
+              "update",
+              "update_batch",
+              "add_child"
+            ],
+            "description": "The action to perform. Options: create (create a new work item), update (update fields on a single work item), update_batch (update multiple work items in one call), add_child (create child work items under a parent)."
+          },
+          "project": {
+            "description": "The name or ID of the Azure DevOps project. Reuse from prior context if already known. If not provided, a project selection prompt will be shown.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Work item ID to update. Required for: update.",
+            "type": "number",
+            "minimum": 1
+          },
+          "workItemType": {
+            "description": "The type of work item. Required for: create, add_child.",
+            "type": "string"
+          },
+          "fields": {
+            "description": "Field values to set on the work item. Required for: create.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "The field name, e.g. 'System.Title'."
+                },
+                "value": {
+                  "type": "string",
+                  "description": "The field value."
+                },
+                "format": {
+                  "description": "Format for large text fields. Optional.",
+                  "type": "string",
+                  "enum": [
+                    "Html",
+                    "Markdown"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "value"
+              ]
+            }
+          },
+          "updates": {
+            "description": "JSON Patch operations for fields and relations on a single work item. Required for: update. For a safe read-modify-write, prepend a test operation on \"/rev\" with value set to the numeric revision returned by the preceding read; Azure DevOps rejects the entire update if the current revision differs.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "op": {
+                  "description": "The operation to perform. Use 'test' with path '/rev' to enforce optimistic concurrency.",
+                  "default": "add",
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string",
+                  "description": "The path to operate on, e.g. '/fields/System.Title' or '/rev' for a revision test."
+                },
+                "value": {
+                  "description": "The JSON operation value, including objects and arrays. Required for add, replace, and test; omit for remove. Pass relation objects directly, not as JSON strings. For a test on '/rev', pass the numeric revision previously read.",
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema0"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "batchUpdates": {
+            "description": "Updates for multiple work items. Required for: update_batch.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "op": {
+                  "default": "Add",
+                  "description": "The operation to perform.",
+                  "type": "string",
+                  "enum": [
+                    "Add",
+                    "Replace",
+                    "Remove"
+                  ]
+                },
+                "id": {
+                  "type": "number",
+                  "minimum": 1,
+                  "description": "The work item ID to update."
+                },
+                "path": {
+                  "type": "string",
+                  "description": "The field path, e.g. '/fields/System.Title'."
+                },
+                "value": {
+                  "type": "string",
+                  "description": "The new value for the field."
+                },
+                "format": {
+                  "description": "Format for large text fields. Optional.",
+                  "type": "string",
+                  "enum": [
+                    "Html",
+                    "Markdown"
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "path",
+                "value"
+              ]
+            }
+          },
+          "parentId": {
+            "description": "The ID of the parent work item. Required for: add_child.",
+            "type": "number",
+            "minimum": 1
+          },
+          "items": {
+            "description": "Child work items to create. Required for: add_child.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string",
+                  "description": "The title of the child work item."
+                },
+                "description": {
+                  "type": "string",
+                  "description": "The description of the child work item."
+                },
+                "format": {
+                  "default": "Markdown",
+                  "description": "Format for the description. Defaults to 'Markdown'.",
+                  "type": "string",
+                  "enum": [
+                    "Markdown",
+                    "Html"
+                  ]
+                },
+                "areaPath": {
+                  "description": "Optional area path for the child work item.",
+                  "type": "string"
+                },
+                "iterationPath": {
+                  "description": "Optional iteration path for the child work item.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "title",
+                "description"
+              ]
+            }
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "__schema0": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/definitions/__schema0"
+                }
+              },
+              {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "$ref": "#/definitions/__schema0"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "wit_work_item_comment_write",
+      "description": "Write operations for work item comments. Use the action parameter to specify the operation.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "add",
+              "update"
+            ],
+            "description": "The action to perform. Options: add (add a comment to a work item), update (update an existing comment on a work item)."
+          },
+          "project": {
+            "description": "The name or ID of the Azure DevOps project. Reuse from prior context if already known. If not provided, a project selection prompt will be shown.",
+            "type": "string"
+          },
+          "workItemId": {
+            "description": "The ID of the work item. Required for: add, update.",
+            "type": "number",
+            "minimum": 1
+          },
+          "text": {
+            "description": "The comment text. Required for: add, update.",
+            "type": "string"
+          },
+          "commentId": {
+            "description": "The ID of the comment to update. Required for: update.",
+            "type": "number",
+            "minimum": 1
+          },
+          "format": {
+            "default": "Markdown",
+            "description": "Format of the comment text. Optional, defaults to 'Markdown'.",
+            "type": "string",
+            "enum": [
+              "Markdown",
+              "Html"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "search_workitem",
+      "description": "Get Azure DevOps Work Item search results for a given search text",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "searchText": {
+            "type": "string",
+            "description": "Search text to find in work items"
+          },
+          "project": {
+            "description": "Filter by projects",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "areaPath": {
+            "description": "Filter by area paths",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "workItemType": {
+            "description": "Filter by work item types",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "state": {
+            "description": "Filter by work item states",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "assignedTo": {
+            "description": "Filter by assigned to users",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "includeFacets": {
+            "default": false,
+            "description": "Include facets in the search results",
+            "type": "boolean"
+          },
+          "skip": {
+            "default": 0,
+            "description": "Number of results to skip for pagination",
+            "type": "number"
+          },
+          "top": {
+            "default": 10,
+            "description": "Number of results to return",
+            "type": "number"
+          }
+        },
+        "required": [
+          "searchText"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    }
+  ]
+}
+
