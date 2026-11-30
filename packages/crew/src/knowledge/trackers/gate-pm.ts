@@ -39,7 +39,7 @@ import { injectedSecret } from '../../mcp/inject.js';
 import { ghCliErrorOf } from '../../mcp/secrets.js';
 import { GateBusyError, type GateSchedulers, DEFAULT_LIMITS } from '../gate/scheduler.js';
 import { effectiveDisclosure } from '../registry/entry.js';
-import { atlassianSiteIdsOf, bindingInForce, type PersonRead, type PickerIo, type PmItem, profileFor, type ProjectOpts, readPayload, tenantHostOf, vendorBindsTenant } from './bindings.js';
+import { atlassianSiteIdsOf, bindingInForce, launchTenantOf, type PersonRead, type PickerIo, type PmItem, profileFor, type ProjectOpts, readPayload, tenantHostOf, vendorBindsTenant } from './bindings.js';
 import { linkedSetOf, type PmEntry, pmEntriesOf, type TrackerScope, type TrackerSetEntry, trackerSetOf, unitRepos } from './set.js';
 
 export interface PmGateDeps {
@@ -171,6 +171,8 @@ export class PmGate {
     // (crew#2011 G1) Set only for a profile whose tenant is its server's host, so the other profiles' opts are unchanged.
     const host = tenantHostOf(configOf(e.record), e.system);
     if (host !== null) return { vendorBindsTenant: false, soleSite: null, tenantHost: host };
+    // (crew#2011 A2) Set only for a profile whose tenant is fixed when its server starts: what its start arguments name.
+    if (profileFor(e.system)?.tenant.proof === 'launch') return { vendorBindsTenant: false, soleSite: null, launchTenant: launchTenantOf(configOf(e.record), e.system) };
     if (!vendorBindsTenant(configOf(e.record), e.system)) return { vendorBindsTenant: false, soleSite: null };
     const k = `${e.id}\u0000${pmDescriptorHash(configOf(e.record))}`;
     const hit = this.soleSites.get(k);
@@ -288,11 +290,12 @@ export class PmGate {
       return refusal(read.code, read.reason);
     }
     await this.deps.afterRead?.();
-    const projected = binding.project(read.result, prepared, await this.projectOpts(e, read.credential, 'unit'));
-    if (!projected.ok) {
-      await settle(entry(projected.code));
-      return refusal(projected.code, projected.reason);
+    const answered = binding.project(read.result, prepared, await this.projectOpts(e, read.credential, 'unit'));
+    if (!answered.ok) {
+      await settle(entry(answered.code));
+      return refusal(answered.code, answered.reason);
     }
+    const projected = read.scrub === undefined ? answered : { ...answered, items: read.scrub(answered.items) };
     const at = new Date(this.now()).toISOString();
     const envelope = this.envelope(e, tool, projected.items, projected.next, at, callId, argsHash);
     // The unit's answer bound (the SQL path's 64 KB of rows): items are left out from the end, and it says so.
@@ -391,7 +394,7 @@ export class PmGate {
     beforeDispatch?: () => Promise<PmEntry | null>,
     /** sha256 of the credential a governed write was approved under: another one now sends nothing. */
     expectCredential?: string,
-  ): Promise<{ ok: true; result: Record<string, unknown>; credential: string | null } | { ok: false; code: string; reason: string }> {
+  ): Promise<{ ok: true; result: Record<string, unknown>; credential: string | null; scrub?: <T>(v: T) => T } | { ok: false; code: string; reason: string }> {
     if (!e.enabled) return { ok: false, code: 'source_off', reason: `${e.name} is switched off` };
     const sched = this.deps.schedulers.for(e.id, e.name, { ...DEFAULT_LIMITS, perMinute: { ...DEFAULT_LIMITS.perMinute } });
     let lease;
@@ -441,7 +444,10 @@ export class PmGate {
       const sent = secret === null ? null : injectedSecret(config.auth, secret);
       const result = await this.invoke(config, sent, tool, args, this.deps.deadlineMs ?? MCP_CALL_TIMEOUT_MS, null, undefined, beforeCall);
       lease.done({ outcome: 'ok' });
-      return { ok: true, result: scrubDecoded(result, sent), credential };
+      // (crew#2011 A2, xreview r2) A projector turns vendor text into crew's (HTML to text, entities decoded, tags
+      // dropped), which can put back together a credential the answer's scrub saw only in pieces: what a projector
+      // releases is scrubbed again with the same value (`scrub`), after every transformation.
+      return { ok: true, result: scrubDecoded(result, sent), credential, scrub: <T>(v: T): T => (sent === null ? v : scrubSecrets(v, [sent])) };
     } catch (err) {
       lease.done({ outcome: 'error' });
       if (err instanceof DispatchRevokedError || (err instanceof Error && err.message.includes(DispatchRevokedError.MARK))) {
@@ -496,6 +502,7 @@ export function pickerIo(pm: Pick<PmGate, 'personCall' | 'personOp'>, e: PmEntry
   const only = (r: PersonRead): PersonRead => (r.ok ? { ok: true, result: r.result } : { ok: false, code: r.code, reason: r.reason });
   return Object.freeze({
     source: e.name,
+    ...(profile.tenant.proof === 'launch' ? { launchTenant: launchTenantOf(configOf(e.record), e.system) } : {}),
     call: async (tool: string, args: Record<string, unknown>): Promise<PersonRead> => (allowed.has(tool) ? only(await pm.personCall(e, tool, args)) : refused(tool)),
     op: async (tool: string, tenant: string, inputs: Record<string, unknown>): Promise<PersonRead> => (allowed.has(tool) ? only(await pm.personOp(e, tool, tenant, inputs)) : refused(tool)),
   });

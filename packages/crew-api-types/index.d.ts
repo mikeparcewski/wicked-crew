@@ -3091,7 +3091,7 @@ export interface CoreEvent {
    *  (`runEvents` / `GET /runs/:id/events`); live `/ws` frames are not stamped, because for those
    *  the arrival IS the time. */
   ts?: number;
-  /** (api-types next, wicked-studio#1522) On a live `/ws` frame, the daemon's relay time, epoch
+  /** (api-types 0.238.0, wicked-studio#1522) On a live `/ws` frame, the daemon's relay time, epoch
    *  millis: read once per frame and handed to its stall watchdog too, so it is on the same clock as
    *  a `/system` run's `lastEventAt`. Compare a live frame with crew's evidence on this server time,
    *  never on a browser's arrival time. Absent on a replayed entry, which has `ts` (the engine's
@@ -3410,7 +3410,7 @@ export type WorkerStallEscalatedFrame = {
 };
 
 /** One record of a run's event history (`runEvents`). Lost records show as an {@link EventLogGapEntry} in place
- *  (api-types next, crew#2024). */
+ *  (api-types 0.238.0, crew#2024). */
 export interface RecordedEvent extends CoreEvent {
   /** Capture time, epoch millis — when core emitted the frame, not when it was read. */
   ts: number;
@@ -3439,7 +3439,7 @@ export interface RecordedEvent extends CoreEvent {
 }
 
 /**
- * (api-types next, crew#2024) The record wicked-core's event-log writer puts in a run's history in place of records
+ * (api-types 0.238.0, crew#2024) The record wicked-core's event-log writer puts in a run's history in place of records
  * it failed to write (core src/event_log.rs `gap_record`, core#2051): written right before the next record that
  * lands, with the `seq` and `ts` of the LAST lost record (the clock can step back, so its `ts` bounds nothing; its
  * position in the history does). A gap is permanent: reading the history again never fills it. While the engine
@@ -7280,7 +7280,7 @@ export interface SetGuidanceResult {
  *    (`'gh_login'`); gh absent or signed out is `missing` (`missing: ['gh auth login', 'GH_TOKEN']`).
  *  - Azure DevOps: the service principal `CREW_ADO_TENANT_ID` + `CREW_ADO_CLIENT_ID` +
  *    `CREW_ADO_CLIENT_SECRET` (`'service_principal'`), else `AZURE_DEVOPS_EXT_PAT` (`'pat'`).
- *  - GitLab (crew#2011 C2, api-types next): glab's own sign-in for the origin's host (`'glab_login'`); glab absent or
+ *  - GitLab (crew#2011 C2, api-types 0.238.0): glab's own sign-in for the origin's host (`'glab_login'`); glab absent or
  *    signed out is `missing` (`missing: ['glab auth login --hostname <host>']`).
  * `unknown` = the probe could not answer (gh or glab timed out) — never read it as missing.
  */
@@ -7764,12 +7764,12 @@ export interface StartOnLoginStatus {
 }
 
 /** Daemon-persisted system settings (~/.config/wicked-core/settings.json). */
-/** (crew#2011, api-types next) One operator-declared forge host (`SystemSettings.forgeHosts`): a lowercase host
+/** (crew#2011, api-types 0.238.0) One operator-declared forge host (`SystemSettings.forgeHosts`): a lowercase host
  *  name as the origin URL's host reads (no scheme, port, path or userinfo), and the provider it is. */
 export interface ForgeHost {
   host: string;
   /** The providers crew can deliver to on a host of the operator's own: a GitHub Enterprise Server, or (crew#2011 C2,
-   *  api-types next) a self-managed GitLab. */
+   *  api-types 0.238.0) a self-managed GitLab. */
   kind: 'github' | 'gitlab';
 }
 
@@ -7928,7 +7928,7 @@ export interface SystemSettings {
    */
   deliverIdentityByRepo?: Record<string, string>;
   /**
-   * (crew#2011, api-types next) FORGE HOSTS THE OPERATOR DECLARES: a self-hosted forge is never guessed from a
+   * (crew#2011, api-types 0.238.0) FORGE HOSTS THE OPERATOR DECLARES: a self-hosted forge is never guessed from a
    * URL's shape. A repository whose origin is on a declared host delivers through that kind's adapter: for `github`
    * (a GitHub Enterprise Server), the deliver gate's credential preflight asks gh about that host, the card names the
    * repository there, the pull request opens on it with gh's sign-in for it, and gh failing to resolve it is a refusal,
@@ -13136,7 +13136,7 @@ export interface SystemCliStats {
   runsRead: number;
   truncated: boolean;
   /**
-   * (api-types next, crew#2050) Of `runsRead`, the runs whose event log marks lost records (`eventLogGap`, see
+   * (api-types 0.238.0, crew#2050) Of `runsRead`, the runs whose event log marks lost records (`eventLogGap`, see
    * {@link EventLogGapEntry}; a hole an engine crash left unmarked is not counted). Above 0, the stats are over what
    * the logs hold: a count, token total or cost may miss what was lost, and `passPct` / `medianUnitMs` may be off
    * either way. Fold-wide, like `truncated`: a lost record can be the hand-over that says which seat ran a unit, so
@@ -13178,7 +13178,7 @@ export interface SystemRun {
   /** The seat on the cursor unit; `null` when none. */
   seat: string | null;
   /** ISO-8601 of the newest evidence of life (an event or a busy process); `null` when none is on
-   *  record. (api-types next, wicked-studio#1522) When a relayed frame is the evidence, this is
+   *  record. (api-types 0.238.0, wicked-studio#1522) When a relayed frame is the evidence, this is
    *  exactly that live frame's `relayAt`. Before the first frame of a run reaches the daemon, a
    *  `relay` value is when the daemon started the run's clock. */
   lastEventAt: string | null;
@@ -15561,9 +15561,10 @@ export interface McpServerConfigBody {
    * system's own MCP server (GitHub's `github-mcp-server`, the Atlassian remote server). Its calls then go through
    * crew's data gate with resource bindings (§3.1), and trackers of it can be linked to projects and repos. A
    * human operator's only, at the preview and at the save (else 403 `pm_source_human_only`). PM-1 registers `github`
-   * and `jira`; a re-save of a PM source must name the same system (409 `pm_marker_fixed`).
+   * and `jira`; crew#2011 adds `gitlab` (G1) and `ado` (A2: Microsoft's `@azure-devops/mcp` over `mcp-stdio`, the
+   * organization named in its start arguments). A re-save of a PM source must name the same system (409 `pm_marker_fixed`).
    */
-  pm?: { system: 'github' | 'jira' };
+  pm?: { system: PmSystem };
   /**
    * (api-types 0.209.0, wicked-crew#1547) `mcp-stdio` only (a 400 on every other kind): non-secret environment variables for the server's process,
    * at most 16 names (`^[A-Z_][A-Z0-9_]{0,63}$`, compared without case), each value at most 1024 characters.
@@ -17139,12 +17140,14 @@ export interface TrackerIssuesResponse {
  * `POST /runs/:id/tracker-actions` (human-only). Without `confirm` it does NOTHING and answers the card (exactly what
  * would be posted, as whom, from and to which state, and the link that admits the issue) and its `actionHash`; with
  * `confirm` equal to that hash it does exactly that. An issue outside the run's tracker set has no card: 404
- * `issue_not_in_tracker_set`. Recorded against the run and audited `knowledge.tracker.action`.
+ * `issue_not_in_tracker_set`. A tracker whose MCP server names no signed-in account (Azure DevOps, crew#2011 A2) has
+ * no card either: 409 `pm_writes_unavailable`, since no card could say who would post. Recorded against the run and
+ * audited `knowledge.tracker.action`.
  */
 export interface TrackerActionBody {
   /**
    * Jira `PROJA-1` (`<source>:PROJA-1` or `<source>@<cloudId>:PROJA-1` picks one of several trackers with that key);
-   * GitHub `owner/repo#42` (or `#42` for the run's own repo).
+   * GitHub `owner/repo#42` (or `#42` for the run's own repo); Azure DevOps `AB#42`.
    */
   issue: string;
   /** The exact comment text (at most 8,000 characters). */
@@ -18116,7 +18119,7 @@ export interface ProductPublishCard {
   /**
    * (api-types 0.237.0, wicked-crew#1901) `jira` for a Jira project: `repo` is then `KEY@<cloudId>`, `site` the site's host
    * (`acme.atlassian.net`, or its cloudId when it was linked without one) and `identity` the Atlassian account id it
-   * posts as. Absent for GitHub. (api-types next, wicked-crew#2011) The system of any publish target whose profile names
+   * posts as. Absent for GitHub. (api-types 0.238.0, wicked-crew#2011) The system of any publish target whose profile names
    * it (every one but GitHub); `site` is Jira's.
    */
   system?: Exclude<PmSystem, 'github'>;
@@ -18158,11 +18161,11 @@ export interface PublicationItemState {
 export interface PublicationState {
   /**
    * (api-types 0.237.0, wicked-crew#1901) `jira` for a Jira project (`repo` is `KEY@<cloudId>`); absent for GitHub.
-   * (api-types next, wicked-crew#2011) The card's `system`, for any target whose profile names it.
+   * (api-types 0.238.0, wicked-crew#2011) The card's `system`, for any target whose profile names it.
    */
   system?: Exclude<PmSystem, 'github'>;
   /**
-   * (api-types next, wicked-crew#1999) The site a client binds each issue page to (Jira's: the site's host, or its cloudId
+   * (api-types 0.238.0, wicked-crew#1999) The site a client binds each issue page to (Jira's: the site's host, or its cloudId
    * when it is linked without one): the site a card built now names, with every page addressed on it (none for a
    * cloudId). Absent for GitHub, and absent when crew can no longer read through the publication's tracker (it was
    * unlinked): that answer is the same as before #1999, and its target is not among the GET's `targets`.
@@ -18191,8 +18194,8 @@ export interface ProductPublicationsResponse {
   /**
    * (api-types 0.237.0, wicked-crew#1901) A Jira project has `system: 'jira'`, a `label` to show (`PROJA on
    * acme.atlassian.net`) and its own `publishable`: the plan judged by Jira's text rules (a summary of at most 255
-   * characters, for one). The top-level `publishable` is GitHub's, as before. (api-types next, wicked-crew#2011) Any
-   * target whose profile names its system lists as a Jira project does, after the GitHub repositories. (api-types next,
+   * characters, for one). The top-level `publishable` is GitHub's, as before. (api-types 0.238.0, wicked-crew#2011) Any
+   * target whose profile names its system lists as a Jira project does, after the GitHub repositories. (api-types 0.238.0,
    * wicked-crew#1999) `site` is the site its card would name (Jira's host, or its cloudId); absent for GitHub.
    */
   targets: Array<{ repo: string; source: string; system?: Exclude<PmSystem, 'github'>; label?: string; site?: string; publishable?: { ok: true; items: number } | { ok: false; code: string; error: string } }>;

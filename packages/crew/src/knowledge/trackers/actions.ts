@@ -31,7 +31,7 @@ import { mcpStateDir, type McpRegistryStore } from '../../mcp/registry-store.js'
 import { bindingInForce } from './bindings.js';
 import type { TrackerAddresses } from './addresses.js';
 import { type PmGate, projectOptsVia } from './gate-pm.js';
-import { candidatesFor, githubRef, jiraRefs, pmRegistered, takenRef, type PmRef } from './issues.js';
+import { adoRef, ambiguousWords, candidatesFor, githubRef, gitlabRefs, jiraRefs, pmRegistered, takenRef, type PmRef } from './issues.js';
 import { profileFor, readPayload, toolArgs } from './bindings.js';
 import { linkedSetOf, type PmEntry, pmEntriesOf, type TrackerSetEntry, trackerSetOf, unitRepos } from './set.js';
 
@@ -53,7 +53,8 @@ export interface TrackerActionDeps {
 }
 
 export const TrackerActionSchema = z.strictObject({
-  issue: z.string().min(2).max(300),
+  // (crew#2011 G1b) A GitLab work item URL `takenRef` answers can be as long as the URLs a launch preview takes.
+  issue: z.string().min(2).max(2048),
   comment: z.string().min(1).max(ACTION_COMMENT_MAX).optional(),
   transition: z.string().min(1).max(120).optional(),
   confirm: z.string().regex(/^[0-9a-f]{64}$/).optional(),
@@ -82,11 +83,21 @@ export function accountOf(me: unknown): { identity: string | null; principal: st
   return { identity, principal };
 }
 
-/** A reference as a card takes it: `PROJA-1`, `<source>:PROJA-1`, `owner/repo#42`, `#42`. */
-export function parseActionIssue(raw: string, jiraKeys: ReadonlySet<string>): PmRef | null {
+/**
+ * A reference as a card takes it: `PROJA-1`, `<source>:PROJA-1`, `owner/repo#42`, `#42`, and (crew#2011 G1b) a GitLab
+ * project's `group/sub/project#42` or work item URL.
+ */
+export function parseActionIssue(raw: string, jiraKeys: ReadonlySet<string>, gitlabKeys: ReadonlySet<string> = new Set()): PmRef | null {
   const t = raw.trim();
   const j = jiraRefs(t, jiraKeys);
   if (j.length === 1 && j[0]!.ref === t) return j[0]!;
+  const a = adoRef(t);
+  if (a !== null) return a;
+  const g = gitlabRefs(t, gitlabKeys);
+  if (g.length === 1 && g[0]!.ref === t) return g[0]!;
+  // (crew#2011 G1b) A github.com issue URL, the form `takenRef` answers for a GitHub issue whose path GitLab shares.
+  const u = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/([1-9][0-9]{0,9})$/i.exec(t);
+  if (u !== null) return { system: 'github', ref: t, repo: u[1]!.toLowerCase(), number: Number(u[2]), source: null, githubOnly: true };
   return githubRef(t);
 }
 
@@ -99,12 +110,13 @@ async function admit(
   const scope = await deps.runScope(runId);
   if (scope === null) return { ok: false, status: 404, code: 'run_not_found', error: `no run ${runId}` };
   const entries = pmEntriesOf(await deps.store!.read());
-  const ref = parseActionIssue(issue, pmRegistered(entries).jiraKeys);
+  const known = pmRegistered(entries);
+  const ref = parseActionIssue(issue, known.jiraKeys, known.gitlabKeys);
   if (ref === null) return { ok: false, status: 404, code: 'issue_not_in_tracker_set', error: `${issue} is not an issue of this run's trackers` };
   const set = trackerSetOf(entries, scope.projectId, await unitRepos(scope, deps.members));
   const cands = candidatesFor(ref, set, scope.repoId);
   if (cands.length === 0) return { ok: false, status: 404, code: 'issue_not_in_tracker_set', error: `${issue} is not in this run's tracker set (its project's links and its repositories'), so it has no card` };
-  if (cands.length > 1) return { ok: false, status: 409, code: 'ambiguous', error: ref.system === 'jira' ? `${cands.length} linked trackers have ${issue}: name it as <source>:${issue} or <source>@<site>:${issue}` : `${cands.length} GitHub sources link this repository: a person unlinks it from all but one` };
+  if (cands.length > 1) return { ok: false, status: 409, code: 'ambiguous', error: ref.system === 'jira' ? `${cands.length} linked trackers have ${issue}: name it as <source>:${issue} or <source>@<site>:${issue}` : ref.system === 'ado' ? `${cands.length} Azure DevOps projects are linked to this run's project and repositories: a person unlinks all but one` : ambiguousWords(cands) };
   const t = cands[0]!;
   const e = entries.find((x) => x.id === t.sourceId)!;
   return { ok: true, entries, set, t, e, ref, scope };
@@ -126,6 +138,9 @@ async function plan(deps: TrackerActionDeps, runId: string, body: z.infer<typeof
   const pm = deps.pm!;
   const { e, t, ref } = a;
   const profile = profileFor(e.system)!;
+  // (crew#2011 A2) A system whose server names no signed-in account (Azure DevOps) offers no card: none could say who posts.
+  const account = profile.tools.account;
+  if (account === undefined) return { ok: false, status: 409, code: 'pm_writes_unavailable', error: `${e.name}: its MCP server names no signed-in account, so no card can say who would post: crew offers no governed comment or transition on it yet` };
   const key = profile.issue.key(ref.number, t);
   const linked = linkedSetOf(a.set, e.id);
   // The issue's title and state, through the bound read and its projector (the same reading an agent gets).
@@ -141,7 +156,8 @@ async function plan(deps: TrackerActionDeps, runId: string, body: z.infer<typeof
     if (prepared.ok) {
       const r = await pm.vendorRead(e, readTool, prepared.args, 'person');
       const p = r.ok ? binding.project(r.result, prepared, await projectOptsVia(pm, e, r.credential)) : null;
-      const v = p !== null && p.ok && p.items.length === 1 ? p.items[0]!.value : null;
+      const one = p !== null && p.ok && p.items.length === 1 ? p.items[0]!.value : null;
+      const v = one !== null && r.ok ? (r.scrub?.(one) ?? one) : one;
       if (v !== null) {
         const shown = profile.issue.view(v);
         title = String(shown.title ?? '') || null;
@@ -151,8 +167,8 @@ async function plan(deps: TrackerActionDeps, runId: string, body: z.infer<typeof
     }
   }
   // Who the tracker will say did it.
-  const whoArgs = toolArgs(profile.tools.account, {});
-  const who = whoArgs.ok ? await pm.vendorRead(e, profile.tools.account.tool, whoArgs.args, 'person') : null;
+  const whoArgs = toolArgs(account, {});
+  const who = whoArgs.ok ? await pm.vendorRead(e, account.tool, whoArgs.args, 'person') : null;
   const me = who !== null && who.ok ? payload(who.result) : null;
   const { identity, principal } = accountOf(me);
   // The credential the posting account was read with: the write is sent only with the same one.

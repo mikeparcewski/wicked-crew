@@ -783,8 +783,10 @@ export function registerProductPublishRoutes(app: FastifyInstance, deps: Product
     if (f.first !== null && f.first.contentSha !== contentSha) {
       return refuse(409, 'publication_differs', `this run was already published to ${name} with other content; nothing more is sent to it`, { publication: await stateOf(f, projectId, x, es, holding ? 'owner' : 'observer') });
     }
-    const account = toolArgs(x.p.tools.account, {});
-    const who = account.ok ? await deps.pm!.vendorRead(e, x.p.tools.account.tool, account.args, 'person') : null;
+    // A publishing profile names its account (checkProfiles).
+    const use = x.p.tools.account!;
+    const account = toolArgs(use, {});
+    const who = account.ok ? await deps.pm!.vendorRead(e, use.tool, account.args, 'person') : null;
     const me = who !== null && who.ok ? readPayload(who.result, e.name, x.p.system) : null;
     // Who posts, as the profile reads it (GitHub's login, the Atlassian account id): never a display name.
     const id = me !== null && me.ok ? pub.identity(me.payload) : null;

@@ -252,11 +252,12 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
           continue;
         }
         const r = await pm.vendorRead(e, tool, prepared.args, 'person');
-        const p = r.ok ? binding.project(r.result, prepared, await projectOptsVia(pm, e, r.credential)) : null;
-        if (p === null || !p.ok) {
+        const answered = r.ok ? binding.project(r.result, prepared, await projectOptsVia(pm, e, r.credential)) : null;
+        if (answered === null || !answered.ok) {
           row.error = 'unavailable';
           continue;
         }
+        const p = r.ok && r.scrub !== undefined ? { ...answered, items: r.scrub(answered.items) } : answered;
         // A key two trackers of this set share is qualified, so the reference a launch takes is never ambiguous.
         row.issues = p.items.map((i) => {
           const shown = profile.issue.view(i.value);

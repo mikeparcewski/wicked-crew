@@ -4,6 +4,7 @@
  * profiles (./profiles/*) import it with no module cycle, in any import order. bindings.ts re-exports all of it.
  */
 
+import { spotlit } from '../../mcp/spotlight.js';
 import type { PmSystem } from '../registry/entry.js';
 
 /** One tracker of L(u, S): a linked (tenant, key) of one source. */
@@ -48,6 +49,11 @@ export interface ProjectOpts {
    * server proves, the profile's fixed `tenant.host` or the https server URL's host (`null`: it proves none).
    */
   tenantHost?: string | null;
+  /**
+   * (crew#2011 A2) For a profile whose tenant is fixed when its server starts (`tenant.proof: 'launch'`): the tenant the
+   * entry's own start arguments name (Azure DevOps' organization, lower-cased; `null`: they name none).
+   */
+  launchTenant?: string | null;
 }
 
 /** Whether an item without an address may be admitted on the tenant crew bound (both conditions of {@link ProjectOpts}). */
@@ -96,6 +102,27 @@ export function adfText(doc: unknown, max = PM_TEXT_MAX): string | null {
   };
   walk(doc, 0);
   return vendorText(out.join('').replace(/\n{3,}/g, '\n\n').trim(), max);
+}
+
+/** HTML (an Azure Boards description, repro steps or comment) as readable text: blocks become lines, tags go, the
+ *  common entities are decoded. Still vendor text: the caller keeps it inert (core/linked-issues.ts `inertIssueText`). */
+export function htmlText(html: string): string {
+  return html
+    .replace(/<\s*br\s*\/?>/gi, '\n')
+    .replace(/<\s*li\b[^>]*>/gi, '\n- ')
+    .replace(/<\s*\/\s*li\s*>/gi, '')
+    .replace(/<\s*\/\s*(?:p|div|ul|ol|h[1-6]|tr|table|pre|blockquote)\s*>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#(\d+);/g, (_, n: string) => String.fromCodePoint(Math.min(Number(n), 0x10ffff)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n: string) => String.fromCodePoint(Math.min(Number.parseInt(n, 16), 0x10ffff)))
+    .replace(/&amp;/g, '&')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 /**
@@ -162,7 +189,8 @@ export function resultOutline(result: unknown): string {
       const text = typeof c['text'] === 'string' ? c['text'] : null;
       if (text === null) return 'text without text';
       try {
-        return `text JSON ${outlineOf(JSON.parse(text) as unknown)}`;
+        const inner = spotlit(text);
+        return `text${inner !== null ? ' (spotlit)' : ''} JSON ${outlineOf(JSON.parse(inner ?? text) as unknown)}`;
       } catch {
         return `text, not JSON (${text.length} chars)`;
       }
@@ -231,6 +259,13 @@ function vendorErrorReason(who: string, p: unknown, words: PmErrorWords | null):
   return `${who} answered an error${status !== null ? ` (HTTP ${status})` : ''}${hint}; its other words are not shown`;
 }
 
+/**
+ * (crew#2011 A2) An answer in the Azure DevOps MCP server's Spotlighting frame (mcp/spotlight.ts) is read from inside
+ * it: only that exact frame is taken off, and what is inside must still be the one JSON value. Crew rebuilds every
+ * answer from the items it admits and keeps vendor text inert in its own envelope, so the frame carries nothing crew needs.
+ */
+export { spotlit };
+
 export type PayloadRead = { ok: true; payload: unknown } | { ok: false; code: string; reason: string };
 
 /**
@@ -246,7 +281,7 @@ export function readPayloadWith(result: Record<string, unknown>, who: string, wo
     for (const c of content) {
       if (!isObj(c) || c['type'] !== 'text' || typeof c['text'] !== 'string') continue;
       try {
-        jsons.push(JSON.parse(c['text']) as unknown);
+        jsons.push(JSON.parse(spotlit(c['text']) ?? c['text']) as unknown);
       } catch {
         // not JSON: left out
       }
@@ -298,6 +333,11 @@ export type PersonRead = { ok: true; result: Record<string, unknown> } | { ok: f
 export interface PickerIo {
   /** The PM source's name, for the picker's own words. */
   readonly source: string;
+  /**
+   * (crew#2011 A2) For a profile whose tenant is proven by the entry's own start arguments (`tenant.proof: 'launch'`):
+   * the tenant they name, or `null` when they name none crew can read. Absent for every other profile.
+   */
+  readonly launchTenant?: string | null;
   /** Calls `tool` by name. */
   call(tool: string, args: Record<string, unknown>): Promise<PersonRead>;
   /** An operation on `tenant` the vendor's server may list directly or only through its read meta-tool. */
