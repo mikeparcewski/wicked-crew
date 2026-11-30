@@ -485,7 +485,7 @@ const crewVersion = __WICKED_CREW_VERSION__;
           <h2>Install it with the family. Studio comes with it.</h2>
           <ul class="needs" role="list">
             <li>Node 22.12 or later (24.12, 25.1 or later to upload files as data sources), and uv</li>
-            <li>A local Kubernetes cluster: Rancher Desktop (Docker Desktop’s Kubernetes can’t set the pod process limit crew needs)</li>
+            <li>A local Kubernetes cluster: Rancher Desktop, with the dockerd (moby) engine and a pod process limit of 4096 or less (Docker Desktop’s Kubernetes can’t set it)</li>
             <li>Two coding-agent CLIs you can sign in, so a different one reviews the work</li>
             <li>wicked-garden 12.68.0 or later, for the skills every agent follows</li>
           </ul>

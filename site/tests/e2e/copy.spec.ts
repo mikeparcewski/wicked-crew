@@ -111,7 +111,7 @@ test.describe('the reviewed messaging', () => {
     expect(await text('#get')).toContain('Two coding-agent CLIs you can sign in, so a different one reviews the work');
     expect(await text('#build')).toContain('on the Helpers page of studio');
     // seats run as pods since crew 0.18.11 (core-ts 0.15.40's Kubernetes runner): the prerequisite is a cluster, not a runtime
-    expect(await text('#get')).toContain('A local Kubernetes cluster: Rancher Desktop (Docker Desktop’s Kubernetes can’t set the pod process limit crew needs)');
+    expect(await text('#get')).toContain('A local Kubernetes cluster: Rancher Desktop, with the dockerd (moby) engine and a pod process limit of 4096 or less (Docker Desktop’s Kubernetes can’t set it)');
     expect(await text('#get')).not.toContain('or Docker Desktop');
     expect(await text('#build .lead')).toContain('(you need a local Kubernetes cluster: Rancher Desktop).');
     expect(await text('#build .lead')).not.toContain('or Docker Desktop');
