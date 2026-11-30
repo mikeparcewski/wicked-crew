@@ -165,6 +165,12 @@ describe('the source packet (A3, §5.2-§5.3)', () => {
     expect(clause).toContain('data-source="<file>:<line>"');
     expect(clause).toContain('sources/ is not, so nothing there can be cited');
     expect(clause).toContain('A missing file or a different hash fails the review');
+    // crew#2070: the notes tokens are the manifest's own, each named; a token struck whole is pointed at, never echoed.
+    const named = /source tokens are ((?:`[^`]+`(?:, )?)+)/.exec(clause)?.[1]?.match(/`([^`]+)`/g)?.map((t) => t.slice(1, -1));
+    expect(named).toEqual(manifest.files.map((e) => e.token));
+    expect(named).toEqual(expect.arrayContaining(['brief', 'chat']));
+    expect(clause).toContain('each token the manifest lists as struck that is not named here, with "used" false');
+    expect(clause).not.toContain('deadbeef');
     // The canonical packet excludes this run's own brief and manifest.
     expect(p.canonical.map((f) => f.name)).not.toContain('brief-run-a.md');
     expect(p.canonical.map((f) => f.name)).not.toContain('MANIFEST-run-a.json');

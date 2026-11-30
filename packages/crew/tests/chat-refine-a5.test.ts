@@ -207,6 +207,8 @@ describe('A5: a refine of the open document', () => {
     expect(w.launches[0]!.problem).not.toContain('--repo');
     expect(w.launches[0]!.problem).not.toContain("records/ is one of the self-check's");
     expect(w.launches[0]!.problem).toContain('when the revision lands crew checks every citation against records/');
+    // crew#2070: the refine's writer gets the same named notes tokens as a Go.
+    expect(w.launches[0]!.problem).toContain("The packet's source tokens are `brief`, `run:evidence`: notes.json's \"sources\" lists each");
     expect(w.launches[0]!.projectGraph).toBeUndefined(); // Unfiled: its chat's repo graph is no project graph (W24)
     expect(w.launches[0]!.repoRef).toBeUndefined();
     if (tampered) writeFileSync(join(runDir, 'records', 'run-evidence-x.md'), 'Coverage 99%');
