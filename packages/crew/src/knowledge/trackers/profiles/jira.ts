@@ -23,6 +23,11 @@ const JIRA_ERRORS: PmErrorWords = {
     pattern: /^Failed to fetch accessible products\b/i,
     advice: ': Atlassian could not find the sites this API token reaches, which it checks on every site call. A scoped API token needs the read:account scope for that, beside its Jira scopes: create the token again with read:account and enter it again (if it has read:account, check that your organization allows API-token sign-in to its MCP server)',
   },
+  // crew#1901 (t21): recorded live (tests/fixtures/pm/atlassian-v2-live-2026-11-30.json): every Jira read, with no status.
+  orgRefused: {
+    pattern: /^You don't have permission to connect via API token\b/i,
+    advice: ': your Atlassian organization does not allow API-token sign-in to its MCP server. An organization admin turns it on in Atlassian Administration > Connectors > Atlassian MCP server > Authentication > API token; then try again with the same token',
+  },
   refused401: ": Atlassian refused this call for the credential, although the sign-in reached its server (check the token's scopes: a scoped API token needs read:account and its Jira scopes; that the token belongs to the account email; and that your organization allows API-token sign-in to its MCP server)",
 };
 
@@ -496,7 +501,7 @@ async function pickerSites(io: PickerIo): Promise<{ ok: true; sites: Array<{ id:
 /** One page of a Jira site's projects (`listJiraProjects`). */
 async function pickerProjects(io: PickerIo, cloudId: string, q: string, startAt: number): Promise<{ ok: true; rows: Array<{ key: string; label: string }>; more: boolean } | Fail> {
   // A non-primary operation on the Atlassian v2 server: by name, or through its executeRead meta-tool.
-  const r = await io.op('listJiraProjects', cloudId, { ...(q !== '' ? { searchString: q } : {}), startAt, maxResults: PICKER_PAGE });
+  const r = await io.op('listJiraProjects', cloudId, { ...(q !== '' ? { query: q } : {}), startAt, maxResults: PICKER_PAGE });
   if (!r.ok) return r;
   const pr = readPayloadWith(r.result, `${io.source} (listJiraProjects)`, JIRA_ERRORS);
   if (!pr.ok) return pr;
@@ -817,14 +822,16 @@ export const jiraProfile: PmProfile = {
     lookup: pickerLookup,
     async structure(io, tenant, key) {
       const t = await io.op('listJiraProjectIssueTypesMetadata', tenant, { projectIdOrKey: key }).catch(() => null);
-      const st = await io.op('listJiraStatuses', tenant, { projectIdOrKey: key }).catch(() => null);
+      // The live operation answers three questions; `project` is a project's statuses (crew#1901, t21).
+      const st = await io.op('listJiraStatuses', tenant, { mode: 'project', projectKey: key }).catch(() => null);
       const types = t !== null && t.ok ? listOf(answered(t), 'issueTypes', 'values') : [];
       // The fields of the first issue type: identifiers, names and value types only (never a value or a default).
       const first = types.find((x) => typeof x['id'] === 'string');
       const f = first === undefined ? null : await io.op('getJiraIssueTypeMetaWithFields', tenant, { projectIdOrKey: key, issueTypeId: first['id'] }).catch(() => null);
       return {
         issueTypes: types.map((x) => trackerLabel(x['name'], '?')),
-        states: st !== null && st.ok ? listOf(answered(st), 'values', 'statuses').map((x) => ({ name: trackerLabel(x['name'], '?'), category: jiraCategory(x['statusCategory']) })) : [],
+        // The live v2 answer names it `category` (crew#1901, t21); Jira's REST statuses, `statusCategory`.
+        states: st !== null && st.ok ? listOf(answered(st), 'values', 'statuses').map((x) => ({ name: trackerLabel(x['name'], '?'), category: jiraCategory(x['statusCategory'] ?? x['category']) })) : [],
         fields:
           f !== null && f.ok
             ? listOf(answered(f), 'fields', 'values').map((x) => ({ id: trackerLabel(x['fieldId'] ?? x['key'] ?? x['id'], '?'), name: trackerLabel(x['name'], '?'), type: isObj(x['schema']) ? trackerLabel(x['schema']['type'], '?') : null }))

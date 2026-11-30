@@ -229,6 +229,9 @@ export interface PmErrorWords {
   noSites?: { pattern: RegExp; advice: string };
   /** The advice for any other 401 (the sign-in reached the server, which refused the call). */
   refused401?: string;
+  /** The vendor's fixed words for "your organization does not allow this sign-in", at any status (the answer may carry
+   *  none), and the advice. */
+  orgRefused?: { pattern: RegExp; advice: string };
 }
 
 /**
@@ -247,6 +250,8 @@ function vendorErrorReason(who: string, p: unknown, words: PmErrorWords | null):
   const hint =
     named.length > 0
       ? `: it says the token needs the scope${named.length === 1 ? '' : 's'} ${named.join(', ')}`
+      : words?.orgRefused !== undefined && words.orgRefused.pattern.test(msg.trim())
+        ? words.orgRefused.advice
       : words?.noSites !== undefined && status === 401 && words.noSites.pattern.test(msg.trim())
         ? words.noSites.advice
         : status === 401

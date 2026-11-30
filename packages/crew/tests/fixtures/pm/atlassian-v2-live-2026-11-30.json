@@ -1,0 +1,245 @@
+{
+  "_source": "Atlassian remote MCP server https://mcp.atlassian.com/v2/mcp, recorded 2026-11-30 through crew 0.23.0's MCP inspector on a proof daemon (t21 Jira leg, crew#1901), with an API token on an organization whose admin had not turned API-token sign-in on. discoverOperations: each operation exactly as `discover` answered it (name, executeCall, inputs). executeReadInputSchema: the server's tools/list inputSchema for executeRead. refusal: the tool result of executeRead listJiraProjects (any inputs) and of searchJiraIssuesUsingJql, verbatim. Nothing here identifies the site, account or token. answers (recorded after the organization turned API-token sign-in on): the tool results of executeRead listJiraProjects {query:\"KAN\"} and listJiraStatuses {mode:\"project\", projectKey:\"KAN\"}, verbatim in structure, field names and status names/categories/scopes; ids and the project name are placeholders.",
+  "discoverOperations": {
+    "listJiraProjects": {
+      "executeCall": "executeRead({ name: \"listJiraProjects\", cloudId, inputs })",
+      "inputs": [
+        {
+          "name": "cloudId",
+          "type": "string",
+          "required": true,
+          "description": "The cloud ID of the Jira instance Prefer cloudId as a top-level argument beside name and inputs when calling executeRead. If omitted, inputs.cloudId is used as a fallback."
+        },
+        {
+          "name": "query",
+          "type": "string",
+          "required": false,
+          "description": "Filter results by a literal string matching project key or name (case insensitive)."
+        },
+        {
+          "name": "action",
+          "type": "string",
+          "required": false,
+          "description": "Filter by the action the user can perform on the project: view, browse, edit, or create. Defaults to view when omitted."
+        },
+        {
+          "name": "startAt",
+          "type": "number",
+          "required": false,
+          "description": "Index of the first result to return (page offset). Defaults to 0."
+        },
+        {
+          "name": "maxResults",
+          "type": "number",
+          "required": false,
+          "description": "Maximum results to return per page (max 100, default 50)."
+        },
+        {
+          "name": "expand",
+          "type": "string",
+          "required": false,
+          "description": "Comma-separated list of extra data to include per project. Options: description, url, projectKeys, lead (project lead account), issueTypes (issue types available in the project), insight (total issue count and last update time). Example: \"issueTypes,lead\"."
+        }
+      ]
+    },
+    "listJiraStatuses": {
+      "executeCall": "executeRead({ name: \"listJiraStatuses\", cloudId, inputs })",
+      "inputs": [
+        {
+          "name": "cloudId",
+          "type": "string",
+          "required": true,
+          "description": "Cloud ID, site prefix (e.g. \"acme\"), or any Jira URL Prefer cloudId as a top-level argument beside name and inputs when calling executeRead. If omitted, inputs.cloudId is used as a fallback."
+        },
+        {
+          "name": "mode",
+          "type": "string",
+          "required": true,
+          "description": "Which question to answer. \"project\" lists a project's statuses per work type (e.g. what statuses a Bug can be in for PROJ) — pass issueType to narrow to one work type. \"status\" resolves a single status you saw elsewhere (changelog, JQL, user phrasing) to its ID, name, and category. \"site\" searches statuses across the site by nameContains and/or statusCategory, returning ID and name only — use mode \"status\" for the full detail on any one of them.",
+          "enum": [
+            "project",
+            "status",
+            "site"
+          ],
+          "repairHint": "Pass mode as one of \"project\", \"status\", or \"site\"."
+        },
+        {
+          "name": "projectKey",
+          "type": "string",
+          "required": false,
+          "description": "Project key (e.g. PROJ) or numeric project ID — not an issue key. Required when mode is \"project\".",
+          "requiredWhen": "mode is \"project\""
+        },
+        {
+          "name": "issueType",
+          "type": "string",
+          "required": false,
+          "description": "Only with mode \"project\". Narrows the result to one work type, matched by name or ID (e.g. \"Bug\"), so the statuses returned are exactly that work type's. Omit to get every work type in the project."
+        },
+        {
+          "name": "statusIdOrName",
+          "type": "string",
+          "required": false,
+          "description": "Only with mode \"status\". Numeric status ID (preferred) or status name. Names are not unique in Jira, so a name returns one match with a warning — use mode \"site\" with nameContains to see every status sharing a name.",
+          "requiredWhen": "mode is \"status\""
+        },
+        {
+          "name": "nameContains",
+          "type": "string",
+          "required": false,
+          "description": "Only with mode \"site\". Case-insensitive substring match on the status name. Combine with statusCategory to narrow further. Omitting both filters returns a capped sample of the site's statuses rather than all of them."
+        },
+        {
+          "name": "statusCategory",
+          "type": "string",
+          "required": false,
+          "description": "Only with mode \"site\". Restricts results to one status category: \"new\" (not started), \"indeterminate\" (in progress), or \"done\".",
+          "enum": [
+            "new",
+            "indeterminate",
+            "done"
+          ],
+          "repairHint": "Pass statusCategory as one of \"new\", \"indeterminate\", or \"done\"."
+        }
+      ]
+    },
+    "listJiraProjectIssueTypesMetadata": {
+      "executeCall": "executeRead({ name: \"listJiraProjectIssueTypesMetadata\", cloudId, inputs })",
+      "inputs": [
+        {
+          "name": "cloudId",
+          "type": "string",
+          "required": true,
+          "description": "The cloud ID of the Jira instance Prefer cloudId as a top-level argument beside name and inputs when calling executeRead. If omitted, inputs.cloudId is used as a fallback."
+        },
+        {
+          "name": "projectIdOrKey",
+          "type": "string",
+          "required": true,
+          "description": "Project ID or key (e.g. PROJ or 10000)"
+        },
+        {
+          "name": "startAt",
+          "type": "number",
+          "required": false,
+          "description": "Index of the first issue type to return (page offset). Defaults to 0."
+        },
+        {
+          "name": "maxResults",
+          "type": "number",
+          "required": false,
+          "description": "Maximum issue types to return per page (max 200, default 50)."
+        }
+      ]
+    },
+    "getJiraIssueTypeMetaWithFields": {
+      "executeCall": "executeRead({ name: \"getJiraIssueTypeMetaWithFields\", cloudId, inputs })",
+      "inputs": [
+        {
+          "name": "cloudId",
+          "type": "string",
+          "required": true,
+          "description": "The cloud ID of the Jira instance Prefer cloudId as a top-level argument beside name and inputs when calling executeRead. If omitted, inputs.cloudId is used as a fallback."
+        },
+        {
+          "name": "projectIdOrKey",
+          "type": "string",
+          "required": true,
+          "description": "Project ID or key (e.g. PROJ or 10000)"
+        },
+        {
+          "name": "issueTypeId",
+          "type": "string",
+          "required": true,
+          "description": "Issue type ID"
+        },
+        {
+          "name": "startAt",
+          "type": "number",
+          "required": false,
+          "description": "Index of the first field to return (page offset). Defaults to 0."
+        },
+        {
+          "name": "maxResults",
+          "type": "number",
+          "required": false,
+          "description": "Maximum fields to return per page (max 200, default 50)."
+        },
+        {
+          "name": "requiredFieldsOnly",
+          "type": "boolean",
+          "required": false,
+          "description": "When true (default), returns only the fields that are required to create an issue of this type, reducing response size. Set to false to return all available fields (both required and optional).",
+          "repairHint": "Use requiredFieldsOnly=true or requiredFieldsOnly=false (a real boolean, not a string)."
+        }
+      ]
+    }
+  },
+  "executeReadInputSchema": {
+    "type": "object",
+    "properties": {
+      "cloudId": {
+        "type": "string",
+        "description": "Atlassian site UUID, hostname, or URL. If unknown, list accessible resources."
+      },
+      "name": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512,
+        "description": "Operation name to run. Only use an operation name from discover results or one already in your tool list; never guess, assume, or invent a name — when unsure, call discover first."
+      },
+      "inputs": {
+        "type": "object",
+        "additionalProperties": {},
+        "description": "Flat operation parameters. Prefer cloudId beside name and inputs; inputs.cloudId is a fallback."
+      },
+      "responseFields": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "maxItems": 50,
+        "description": "Dot-notation fields to return, e.g. [\"key\",\"fields.summary\"]. Filters response."
+      },
+      "view": {
+        "type": "string",
+        "description": "Named output view preset (e.g. \"compact\", \"evidence\", \"full\"). Only applies when the operation declares views. Overridden by responseFields if both are supplied."
+      }
+    },
+    "required": [
+      "name"
+    ],
+    "additionalProperties": false,
+    "$schema": "http://json-schema.org/draft-07/schema#"
+  },
+  "refusal": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"error\":true,\"message\":\"You don't have permission to connect via API token. Please ask your organization admin for access.\"}"
+      }
+    ],
+    "isError": true
+  },
+  "answers": {
+    "listJiraProjects": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"data\":{\"values\":[{\"id\":\"10000\",\"key\":\"KAN\",\"name\":\"KAN project\",\"projectTypeKey\":\"software\",\"style\":\"next-gen\"}],\"isLast\":true,\"total\":1,\"startAt\":0,\"maxResults\":50}}"
+        }
+      ],
+      "isError": false
+    },
+    "listJiraStatuses": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"data\":{\"mode\":\"project\",\"statuses\":[{\"id\":\"20001\",\"name\":\"To Do\",\"category\":\"new\",\"scope\":\"PROJECT\"},{\"id\":\"20002\",\"name\":\"In Review\",\"category\":\"indeterminate\",\"scope\":\"PROJECT\"},{\"id\":\"20003\",\"name\":\"In Progress\",\"category\":\"indeterminate\",\"scope\":\"GLOBAL\"},{\"id\":\"20004\",\"name\":\"Done\",\"category\":\"done\",\"scope\":\"PROJECT\"}],\"workTypes\":[{\"id\":\"30001\",\"name\":\"Epic\",\"statusIds\":[\"20001\",\"20002\",\"20003\",\"20004\"]},{\"id\":\"30002\",\"name\":\"Subtask\",\"statusIds\":[\"20001\",\"20002\",\"20003\",\"20004\"]},{\"id\":\"30003\",\"name\":\"Task\",\"statusIds\":[\"20001\",\"20002\",\"20003\",\"20004\"]},{\"id\":\"30004\",\"name\":\"Story\",\"statusIds\":[\"20001\",\"20002\",\"20003\",\"20004\"]}]}}"
+        }
+      ],
+      "isError": false
+    }
+  }
+}
