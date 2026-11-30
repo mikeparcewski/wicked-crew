@@ -1,5 +1,5 @@
 {
-  "_source": "Atlassian remote MCP server https://mcp.atlassian.com/v2/mcp, recorded 2026-11-30 through crew 0.23.0's MCP inspector on a proof daemon (t21 Jira leg, crew#1901), with an API token on an organization whose admin had not turned API-token sign-in on. discoverOperations: each operation exactly as `discover` answered it (name, executeCall, inputs). executeReadInputSchema: the server's tools/list inputSchema for executeRead. refusal: the tool result of executeRead listJiraProjects (any inputs) and of searchJiraIssuesUsingJql, verbatim. Nothing here identifies the site, account or token.",
+  "_source": "Atlassian remote MCP server https://mcp.atlassian.com/v2/mcp, recorded 2026-11-30 through crew 0.23.0's MCP inspector on a proof daemon (t21 Jira leg, crew#1901), with an API token on an organization whose admin had not turned API-token sign-in on. discoverOperations: each operation exactly as `discover` answered it (name, executeCall, inputs). executeReadInputSchema: the server's tools/list inputSchema for executeRead. refusal: the tool result of executeRead listJiraProjects (any inputs) and of searchJiraIssuesUsingJql, verbatim. Nothing here identifies the site, account or token. answers (recorded after the organization turned API-token sign-in on): the tool results of executeRead listJiraProjects {query:\"KAN\"} and listJiraStatuses {mode:\"project\", projectKey:\"KAN\"}, verbatim in structure, field names and status names/categories/scopes; ids and the project name are placeholders.",
   "discoverOperations": {
     "listJiraProjects": {
       "executeCall": "executeRead({ name: \"listJiraProjects\", cloudId, inputs })",
@@ -221,5 +221,25 @@
       }
     ],
     "isError": true
+  },
+  "answers": {
+    "listJiraProjects": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"data\":{\"values\":[{\"id\":\"10000\",\"key\":\"KAN\",\"name\":\"KAN project\",\"projectTypeKey\":\"software\",\"style\":\"next-gen\"}],\"isLast\":true,\"total\":1,\"startAt\":0,\"maxResults\":50}}"
+        }
+      ],
+      "isError": false
+    },
+    "listJiraStatuses": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"data\":{\"mode\":\"project\",\"statuses\":[{\"id\":\"20001\",\"name\":\"To Do\",\"category\":\"new\",\"scope\":\"PROJECT\"},{\"id\":\"20002\",\"name\":\"In Review\",\"category\":\"indeterminate\",\"scope\":\"PROJECT\"},{\"id\":\"20003\",\"name\":\"In Progress\",\"category\":\"indeterminate\",\"scope\":\"GLOBAL\"},{\"id\":\"20004\",\"name\":\"Done\",\"category\":\"done\",\"scope\":\"PROJECT\"}],\"workTypes\":[{\"id\":\"30001\",\"name\":\"Epic\",\"statusIds\":[\"20001\",\"20002\",\"20003\",\"20004\"]},{\"id\":\"30002\",\"name\":\"Subtask\",\"statusIds\":[\"20001\",\"20002\",\"20003\",\"20004\"]},{\"id\":\"30003\",\"name\":\"Task\",\"statusIds\":[\"20001\",\"20002\",\"20003\",\"20004\"]},{\"id\":\"30004\",\"name\":\"Story\",\"statusIds\":[\"20001\",\"20002\",\"20003\",\"20004\"]}]}}"
+        }
+      ],
+      "isError": false
+    }
   }
 }

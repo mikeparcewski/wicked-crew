@@ -17,7 +17,7 @@ import { atlassianV2, SITE_ID } from './fixtures/pm/recorded-shapes.js';
 interface LiveOp { executeCall: string; inputs: Array<{ name: string; required: boolean }> }
 const LIVE = JSON.parse(
   readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pm', 'atlassian-v2-live-2026-11-30.json'), 'utf8'),
-) as { discoverOperations: Record<string, LiveOp>; refusal: Record<string, unknown> };
+) as { discoverOperations: Record<string, LiveOp>; refusal: Record<string, unknown>; answers: Record<'listJiraProjects' | 'listJiraStatuses', Record<string, unknown>> };
 
 const text = (v: unknown): Record<string, unknown> => ({ content: [{ type: 'text', text: JSON.stringify(v) }] });
 
@@ -77,6 +77,25 @@ describe('the Jira picker sends each operation the inputs the live v2 server nam
     const st = ops.find((o) => o.name === 'listJiraStatuses');
     expect(st?.inputs).toEqual({ mode: 'project', projectKey: 'KAN' });
     for (const o of ops) expect(offSchema(o.name, o.inputs), o.name).toEqual({ unknown: [], missing: [] });
+  });
+});
+
+describe('the live answers, after the organization turned API-token sign-in on, read as the picker shows them (crew#1901)', () => {
+  it("the project search's answer lists KAN", async () => {
+    const { io: x } = io({ listJiraProjects: LIVE.answers.listJiraProjects });
+    const page = await jiraProfile.picker.list(x, 'KAN', {}, null);
+    expect(page.ok && page.rows.map((r) => r.key)).toEqual(['KAN']);
+  });
+
+  it("a project's states carry the category the live answer gives (`category`, not `statusCategory`)", async () => {
+    const { io: x } = io({ listJiraStatuses: LIVE.answers.listJiraStatuses });
+    const s = await jiraProfile.picker.structure(x, SITE_ID, 'KAN');
+    expect(s.states).toEqual([
+      { name: 'To Do', category: 'todo' },
+      { name: 'In Review', category: 'doing' },
+      { name: 'In Progress', category: 'doing' },
+      { name: 'Done', category: 'done' },
+    ]);
   });
 });
 
