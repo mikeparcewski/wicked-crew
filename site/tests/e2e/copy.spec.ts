@@ -76,7 +76,7 @@ test.describe('the reviewed messaging', () => {
     expect(await text('#review')).toContain('A failed check sends work back, waits for you or stops the job.');
     expect(await text('#review')).toContain('up to three hand-off attempts in all');
     // one agent signed in: the stand-in question or reduced assurance, never "stops" alone (README v0.22.0:182-192)
-    expect(await text('#review')).toContain('before it starts, you pick a stand-in (a fresh session of a signed-in agent, never counted as an independent review) or “reduced assurance”; either is labelled');
+    expect(await text('#review')).toContain('the job asks you to pick a stand-in (a fresh session of a signed-in agent, never counted as an independent review) or “reduced assurance”; either is labelled');
     expect(await text('#gate')).toContain('a feature, bug fix, migration, MCP server or editor plugin pass QE acceptance first');
     expect(await text('#gate')).toContain('By default, a different agent reviews the work.');
     for (const label of ['approved by default, not verified', 'floor only', 'reduced assurance', 'QE acceptance skipped by operator']) {
@@ -92,6 +92,7 @@ test.describe('the reviewed messaging', () => {
     expect(news[4]).toMatch(/^05 Advanced settings Seventeen more settings/);
     expect(news[5]).toMatch(/^06 Domain model, your rulings A domain model maps what you name/);
     expect(news[0]).toContain('crew never reads or prints a GitLab token.');
+    expect(news[3]).toContain('including a plan you edited at its gate without a note.');
     expect(news[3]).toContain('Nothing is sent until you confirm.');
     expect(news[4]).toContain('A variable already set in the daemon’s environment wins, and is shown as pinned.');
     expect(news[5]).toContain('There is no minimum share to reach');
