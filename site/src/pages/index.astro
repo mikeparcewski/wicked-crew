@@ -27,7 +27,7 @@
  *    an evaluator on a distinct agent, a judge that can reject but never approve alone). An
  *    ungated phase reads "approved by default, not verified"; a gate with no distinct judge is
  *    "floor only"; a builder reviewing its own work only under explicit "reduced assurance"; on a short
- *    roster a launch answers 409 stand_in_choice (stand-in consent or reduced assurance; README v0.22.0:182-192).
+ *    roster a launch answers 409 stand_in_choice (stand-in consent or reduced assurance; README v0.23.0:182-192).
  *  - QE acceptance: feature / bug / migration / mcp-server (and editor-plugin) need a QE-ledger
  *    PASS attributed to the run before delivery (409 qe_acceptance_required); CONDITIONAL and a
  *    missing verdict deny. Waivable by the run's lowest-band score, skippable with a reason.
@@ -178,7 +178,7 @@ const NEW = [
   { name: 'A token as user:token', line: 'An MCP source’s secret can be sent as a user:token pair, the form the Azure DevOps MCP server reads in its PAT mode. You paste the raw token.' },
   { name: 'Publish to Jira', line: 'A product plan publishes to a Jira project linked as a tracker, as it does to a GitHub repository, including a plan you edited at its gate without a note. The card lists every issue crew would create, in order, and the site and account it posts as. Nothing is sent until you confirm.' },
   { name: 'Advanced settings', line: 'Seventeen more settings, among them the time limits for a step, a question, a chat turn and the delivery checks, each with its default. A variable already set in the daemon’s environment wins, and is shown as pinned.' },
-  { name: 'Domain model, your rulings', line: 'A domain model maps what you name, each rule checked against the lines it cites. There is no minimum share to reach: what the check could not confirm becomes a follow-up for you to rule on, and the next run reads your ruling.' },
+  { name: 'Domain model, your rulings', line: 'A domain model maps what you name, each rule checked against the lines it cites. There is no minimum share to reach: what the check could not confirm becomes a follow-up for you to rule on, and the next run reads your ruling (with wicked-garden 12.69 or later).' },
 ];
 
 // Injected at build time from packages/crew/package.json via astro.config.mjs (DT-7).

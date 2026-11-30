@@ -75,7 +75,7 @@ test.describe('the reviewed messaging', () => {
     expect(await text('#build')).toContain('Your accounts, your plans: no billing, no reselling.');
     expect(await text('#review')).toContain('A failed check sends work back, waits for you or stops the job.');
     expect(await text('#review')).toContain('up to three hand-off attempts in all');
-    // one agent signed in: the stand-in question or reduced assurance, never "stops" alone (README v0.22.0:182-192)
+    // one agent signed in: the stand-in question or reduced assurance, never "stops" alone (README v0.23.0:182-192)
     expect(await text('#review')).toContain('the job asks you to pick a stand-in (a fresh session of a signed-in agent, never counted as an independent review) or “reduced assurance”; either is labelled');
     expect(await text('#gate')).toContain('a feature, bug fix, migration, MCP server or editor plugin pass QE acceptance first');
     expect(await text('#gate')).toContain('By default, a different agent reviews the work.');
@@ -96,15 +96,18 @@ test.describe('the reviewed messaging', () => {
     expect(news[3]).toContain('Nothing is sent until you confirm.');
     expect(news[4]).toContain('A variable already set in the daemon’s environment wins, and is shown as pinned.');
     expect(news[5]).toContain('There is no minimum share to reach');
+    // rulings are read on the next run from garden 12.69.0 (CHANGELOG [12.69.0]); crew's floor is 12.68.0
+    expect(news[5]).toContain('the next run reads your ruling (with wicked-garden 12.69 or later).');
     // never named as shipped: plugin intercept hooks, Teams publishing, a deploy, anything "coming soon"
     expect(news.join(' ')).not.toMatch(/intercept|Teams|deploys? (it|your app)|coming soon|adds? an? (step|check|review|gate|approval)/i);
     // the counter names every card
     expect(await page.locator('[data-car-count]').textContent()).toBe('1 of 6');
     // the data gate's fact card, in the Deliver beat
     expect(await text('#deliver')).toContain('Your data, through one gate. Agents read a database only where you allow it');
-    // the garden floor is crew 0.22.0's REQUIRED_GARDEN_VERSION; Node, uv and two agents are README v0.22.0's needs
+    // the garden floor is crew 0.23.0's REQUIRED_GARDEN_VERSION; Node, uv and two agents are README v0.23.0's needs
     expect(await text('#get')).toContain('wicked-garden 12.68.0 or later');
     expect(await text('#get')).toContain('Node 22.12 or later');
+    expect(await text('#get')).toContain('to upload files as data sources), and uv');
     expect(await text('#get')).toContain('Two coding-agent CLIs you can sign in, so a different one reviews the work');
     expect(await text('#build')).toContain('on the Helpers page of studio');
     // seats run as pods since crew 0.18.11 (core-ts 0.15.40's Kubernetes runner): the prerequisite is a cluster, not a runtime
