@@ -10,6 +10,15 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+## [0.25.1] — 2026-12-01
+
+Patch release on the train-24 cut 189dafe4 (main has no commits since 0.25.0). It re-pins the two packages crew runs and bundles, so this release carries their train-24 changes: wicked-core-ts ^0.18.4 and wicked-studio ^0.22.1. Both are patches with no API change. Ships with wicked-crew-api-types 0.239.0, unchanged (no api-types change since 0.24.0).
+
+### Changed
+
+- **engine (wicked-core-ts 0.18.4)**: a gate read reuses the skills generation it verified and reads its record on a pooled connection (part of crew#1950, wicked-core#2073). On a run parked at an escalation gate on a step that names a skill, `GET /runs/:id/gate` re-loaded and re-verified the whole published skills generation on every read, and opened the store file for its record; under endpoint load that took seconds. The advisory gate read now keeps one verified generation per process (keyed by the generation path plus a stat of its root and `snapshot.json`; a failed load is never kept), and reads the record through the engine's read model. The decision paths (answering the gate, launch, spawn) still resolve the skills fresh. Side by side on two daemons under a release cargo build: reads of 2 s or more 26 -> 0, p95 3.664 -> 0.051 s. crew#1950 stays open until the train-24 re-sample on the certification daemon. Limits: a file edited in place under a generation whose index is untouched is not noticed by the gate read (crew never does that); a `judge_unavailable` gate still re-reads the run once (W6).
+- **bundled studio (wicked-studio 0.22.1)**: a tracker action card that crew refuses before sending anything says nothing was sent, for `pm_writes_unavailable` (the AB# card on an Azure DevOps work item), `registry_unavailable` and `bad_request` (part of wicked-studio#1538, wicked-studio#1539). See wicked-studio's CHANGELOG [0.22.1].
+
 ## [0.25.0] — 2026-11-30
 
 Minor release on the train-23 cut 47fb6c30 (main has no commits since 0.24.0). It re-pins the two packages crew runs and bundles, so this release carries their train-23 changes: wicked-core-ts ^0.18.2 and wicked-studio ^0.22.0. The minor bump is for the bundled studio's new Azure DevOps project-management source sheet (wicked-studio#1533), the page half of #2063 in 0.24.0. Ships with wicked-crew-api-types 0.239.0, unchanged (no api-types change since 0.24.0).
