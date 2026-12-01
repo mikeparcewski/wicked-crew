@@ -10,6 +10,15 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+## [0.25.0] — 2026-11-30
+
+Minor release on the train-23 cut 47fb6c30 (main has no commits since 0.24.0). It re-pins the two packages crew runs and bundles, so this release carries their train-23 changes: wicked-core-ts ^0.18.2 and wicked-studio ^0.22.0. The minor bump is for the bundled studio's new Azure DevOps project-management source sheet (wicked-studio#1533), the page half of #2063 in 0.24.0. Ships with wicked-crew-api-types 0.239.0, unchanged (no api-types change since 0.24.0).
+
+### Changed
+
+- **engine (wicked-core-ts 0.18.2)**: a gate read now scans the run's records a fixed 3 times instead of once per candidate answer (70 before), and reads the session and the skills tree once (26 and 6 before) (part of crew#1950, wicked-core#2063). `GET /runs/:id/gate` on a run parked at an escalation gate spent seconds in the engine's `gateActions` read under endpoint load; on a copy of a real escalation gate's records (debug build, stand-in references and output records) one read went from 917 ms to 66 ms, and the action list is unchanged. crew#1950 stays open until the train-23 sampler re-run with an escalation gate. Limit: a `judge_unavailable` gate with an eligible judge still re-reads the run once (W6).
+- **bundled studio (wicked-studio 0.22.0)**: a partial 7-day seat week says so on every `/system` surface (part of wicked-studio#1528, wicked-studio#1529; it reads `SystemCliStats.gapped` from #2054); the Data sources page can add an Azure DevOps project-management source (part of crew#2011 A2, wicked-studio#1533); Jira publish binds every issue page to the site crew names (part of crew#1999, wicked-studio#1527; the page half of #2049). See wicked-studio's CHANGELOG [0.22.0].
+
 ## [0.24.0] — 2026-11-30
 
 Minor release on the train-22 cut 41618ce2, carrying 8 PRs since 0.23.0: #2061, #2060, #2059, #2063, #2066, #2065, #2068 and #2071. The minor bump is for Azure DevOps work items as a PM profile (#2063) and GitLab references at launch and on action cards (#2060). The entries for the first seven were on main under [Unreleased], each from its PR, and this cut adds the PR numbers; #2071 came after the rule that crew PRs add no lines, so its entry is written here from its PR description. #2066 changes only the site and has no entry.
