@@ -323,9 +323,11 @@ export class McpRegistry {
       const ref = keychainRef(own !== undefined ? ownAccount(own) : config.name);
       if (config.auth.ref !== ref) throw new McpRegistryError(400, 'oauth_not_allowed', `a sign-in is kept in this server's own keychain entry, so auth.ref must be ${ref}`);
     }
+    // A sign-in's kept form comes from a finished sign-in only, never from a typed secret (which could carry any token).
+    if (config.auth?.oauth === true && stagedSecret !== null) throw new McpRegistryError(400, 'oauth_not_allowed', 'a sign-in is staged with `signin` (a finished sign-in), not typed as a secret');
     if (signin !== null) {
-      if (stagedSecret !== null) throw new McpRegistryError(400, 'invalid_body', 'a preview stages a secret or a sign-in, not both');
       if (config.auth?.oauth !== true) throw new McpRegistryError(400, 'oauth_not_allowed', 'a sign-in is staged for a server whose auth is a sign-in (auth.oauth true)');
+      if (!this.deps.secrets.available) throw new McpRegistryError(501, 'secret_store_unavailable', 'this platform has no OS secret store to keep a sign-in in');
       // Taken once: the sign-in's stored form is this preview's staged secret from here, committed by save as one is.
       stagedSecret = takeSignIn(this.oauth, signin, config.name, config.url ?? '', signInScopes(config.pm?.system ?? null));
     }
@@ -876,6 +878,8 @@ export class McpRegistry {
       if (removed.auth?.oauth === true) await this.oauth.signOut(account, addressPolicyOf(configOf(removed))).catch(() => undefined);
       try {
         await this.deps.secrets.delete(account);
+        // The stores do not report a failed delete: a sign-in left behind would outlive its entry (and its sign-out route).
+        if (removed.auth?.oauth === true && (await this.deps.secrets.has(account))) throw new Error('the keychain item is still there after the delete');
       } catch (err) {
         // (crew#719) The row is already gone, so the secret is now unreachable by any route. Say
         // so — the alternative is a silent orphan in the operator's keychain.
@@ -1132,6 +1136,8 @@ export class McpRegistry {
    * the caller confirmed, else nothing confirmed.
    */
   async startSignIn(name: string, url: string, redirectUri: string, address: AddressPolicy | null, system: PmSystem | null): Promise<{ id: string; authorizeUrl: string; host: string }> {
+    // Refused before the person signs in for nothing: there would be nowhere to keep it.
+    if (!this.deps.secrets.available) throw new McpRegistryError(501, 'secret_store_unavailable', 'this platform has no OS secret store to keep a sign-in in');
     const saved = (await this.readFile()).servers.find((x) => x.name === name);
     if (saved !== undefined && (saved.kind !== 'mcp-http' || saved.url === null || saved.url !== url)) {
       throw new McpRegistryError(409, 'oauth_signin_other', `${name} is saved for another server; sign in to the server it is saved for, or choose another name`);
@@ -1171,7 +1177,9 @@ export class McpRegistry {
       const s = this.find((await this.readFile()).servers, name);
       const config = configOf(s);
       if (config.auth?.oauth !== true) throw new McpRegistryError(409, 'oauth_not_signed_in', `${name} does not use a sign-in`);
-      const r = await this.oauth.signOut(ownAccount(s), addressPolicyOf(config));
+      const r = await this.oauth.signOut(ownAccount(s), addressPolicyOf(config)).catch((err: unknown) => {
+        throw oauthRefusal(err, name);
+      });
       await this.mutate((file) => {
         const x = file.servers.find((y) => y.name === name);
         if (x !== undefined) x.updatedAt = this.nextStamp(x.updatedAt);

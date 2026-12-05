@@ -167,6 +167,16 @@ describe('sign in to a remote MCP server through the routes', () => {
     expect(r.statusCode, r.body).toBe(200);
   });
 
+  it('a repeated parameter in the answer fails the sign-in (a repeated iss is not read as absent)', async () => {
+    const { id, authorizeUrl } = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS })).json() as { id: string; authorizeUrl: string };
+    const back = new URL(fake.approve(authorizeUrl));
+    const page = await call('GET', `${back.pathname}${back.search}&iss=https%3A%2F%2Felsewhere.example&iss=https%3A%2F%2Fother.example`);
+    expect(page.statusCode).toBe(400);
+    expect(page.body).toContain('repeated iss');
+    expect((await call('GET', `${V}/mcp/oauth/signins/${id}`)).json()).toMatchObject({ status: 'failed' });
+    expect(fake.seen.token).toBe(0);
+  });
+
   it('the browser coming back with a refusal shows the server\'s words, escaped', async () => {
     const { id, authorizeUrl } = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS })).json() as { id: string; authorizeUrl: string };
     const page = await browser(authorizeUrl, true);
@@ -222,6 +232,17 @@ describe('sign in to a remote MCP server through the routes', () => {
       expect(typed.json()).toMatchObject({ code: 'oauth_signed_in' });
       expect(other.seen.lastAuthHeader).toBeNull();
       expect(fake.seen.lastAuthHeader ?? '').not.toContain(parseOAuthStored(kept)?.refreshToken ?? 'none');
+      // A sign-in's kept form is never typed in: it comes from a finished sign-in only.
+      const forged = await call('POST', `${V}/mcp/servers/preview`, { ...jiraConfig(), secret: JSON.stringify({ v: 1, grant: 'g', issuer: 'i', tokenEndpoint: 't', clientId: 'c', resource: fake.mcpUrl, accessToken: 'forged-not-a-secret', accessExpiresAt: 9e15 }) });
+      expect(forged.statusCode).toBe(400);
+      expect(forged.json()).toMatchObject({ code: 'oauth_not_allowed' });
+      // A save over a signed-in server by an agent: refused.
+      actor = { id: 'w', kind: 'agent', trust: 'operator' } as Actor;
+      // (No address in the body: confirming one is a person's on its own.)
+      const over = await call('POST', `${V}/mcp/servers/preview`, { ...jiraConfig(), address: undefined, auth: null });
+      expect(over.statusCode).toBe(403);
+      expect(over.json()).toMatchObject({ code: 'oauth_human_only' });
+      actor = LOCAL_ACTOR;
       // A saved sign-in that asked the server's own scopes is not made a Jira source's: that needs a Jira sign-in.
       const promoted = await call('POST', `${V}/mcp/servers/preview`, jiraConfig({ pm: { system: 'jira' } }));
       expect(promoted.statusCode).toBe(409);
@@ -256,6 +277,20 @@ describe('sign in to a remote MCP server through the routes', () => {
     expect(secrets.values.has('jira')).toBe(false);
     const list = (await call('GET', `${V}/mcp/servers`)).json() as { servers: McpServer[] };
     expect(list.servers.find((x) => x.name === 'jira')?.authState).toBe('missing');
+  });
+
+  it('a keychain that keeps the item after a delete: sign-out says so (502), and removal reports the orphan', async () => {
+    const { id, authorizeUrl } = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS })).json() as { id: string; authorizeUrl: string };
+    await browser(authorizeUrl);
+    const p = (await call('POST', `${V}/mcp/servers/preview`, jiraConfig({ signin: id }))).json() as McpPreviewResponse;
+    expect((await call('POST', `${V}/mcp/servers`, { previewHash: p.previewHash })).statusCode).toBe(201);
+    secrets.delete = async () => undefined;
+    const out = await call('DELETE', `${V}/mcp/servers/jira/oauth`);
+    expect(out.statusCode).toBe(502);
+    expect(out.json()).toMatchObject({ code: 'oauth_signout_failed', error: expect.stringContaining('still kept') });
+    const removed = await call('DELETE', `${V}/mcp/servers/jira`);
+    expect(removed.statusCode).toBe(500);
+    expect(removed.json()).toMatchObject({ code: 'secret_orphaned' });
   });
 
   it('sign in again replaces the kept sign-in with a new grant', async () => {

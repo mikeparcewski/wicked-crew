@@ -43,6 +43,8 @@ const DEFAULT_ACCESS_TTL_MS = 15 * 60_000;
 const MAX_PENDING = 32;
 /** Every request a sign-in or a refresh makes ends by then, body included (a server that never finishes is cut off). */
 const OAUTH_DEADLINE_MS = 30_000;
+/** The most an OAuth answer may hold (metadata, registration, tokens are a few KB): counted before anything buffers it. */
+export const OAUTH_RESPONSE_MAX_BYTES = 1024 * 1024;
 const MCP_PROTOCOL_VERSION = '2025-06-18';
 
 /** The stored form: one keychain item. */
@@ -190,15 +192,28 @@ function asWords(err: unknown, secrets: ReadonlyArray<string | undefined>): stri
   return scrubbed(raw, secrets);
 }
 
-/** A page the person's browser is sent to: https, or http on a loopback host only (OAuth 2.1 §1.5 / RFC 8252 §8.3). */
-function browserSafe(url: string): boolean {
+const LOOPBACK_NAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+/**
+ * A page the person's browser is sent to: https; or plain http on a loopback host only from an authorization server that
+ * is itself plain http on that host (a local one the person confirmed). A remote https server never sends the browser to
+ * a local service.
+ */
+function browserSafe(url: string, issuer: string): boolean {
   try {
     const u = new URL(url);
     if (u.protocol === 'https:') return true;
-    return u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]');
+    const i = new URL(issuer);
+    return u.protocol === 'http:' && LOOPBACK_NAMES.has(u.hostname) && i.protocol === 'http:' && i.hostname === u.hostname;
   } catch {
     return false;
   }
+}
+
+/** Where a pending sign-in's tokens are revoked: RFC 8414's field (the SDK's OpenID-metadata branch does not name it). */
+function revocationOf(p: Pending): Pick<OAuthStored, 'revocationEndpoint' | 'clientId'> {
+  const r = (p.metadata as { revocation_endpoint?: unknown }).revocation_endpoint;
+  return { clientId: p.client.client_id, ...(typeof r === 'string' ? { revocationEndpoint: r } : {}) };
 }
 
 function isInvalidGrant(err: unknown): boolean {
@@ -225,7 +240,23 @@ export class McpOAuth {
     const deadline = this.deps.deadlineMs ?? OAUTH_DEADLINE_MS;
     // The SDK sends its form posts (token, refresh) as URLSearchParams; the dialer sends a string or bytes. Every request
     // carries the deadline (the dialer aborts the body read with it too).
-    return (url, init) => f(url, { ...init, ...(init?.body instanceof URLSearchParams ? { body: init.body.toString() } : {}), signal: init?.signal ?? AbortSignal.timeout(deadline) });
+    return async (url, init) => {
+      const r = await f(url, { ...init, ...(init?.body instanceof URLSearchParams ? { body: init.body.toString() } : {}), signal: init?.signal ?? AbortSignal.timeout(deadline) });
+      if (r.body === null) return r;
+      // Counted as it streams, before the SDK buffers it as JSON or text (as the MCP probe's transport is, crew#1297).
+      let bytes = 0;
+      const body = r.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          bytes += chunk.byteLength;
+          if (bytes > OAUTH_RESPONSE_MAX_BYTES) {
+            controller.error(new Error(`the answer from ${hostOf(String(url))} was over ${OAUTH_RESPONSE_MAX_BYTES} bytes`));
+            return;
+          }
+          controller.enqueue(chunk);
+        },
+      }));
+      return new Response(body, { status: r.status, statusText: r.statusText, headers: r.headers });
+    };
   }
 
   private sweep(): void {
@@ -303,7 +334,7 @@ export class McpOAuth {
     if (metadata === undefined) throw new McpOAuthError(409, 'oauth_not_offered', `${hostOf(issuer)} publishes no sign-in details; use an API token instead`);
     // RFC 8414 §3.3: the metadata is for the issuer it was fetched for, or it is not used.
     if (metadata.issuer !== issuer) throw new McpOAuthError(409, 'oauth_issuer_mismatch', `${hostOf(issuer)}'s sign-in details name another issuer (${metadata.issuer})`);
-    if (!browserSafe(String(metadata.authorization_endpoint))) {
+    if (!browserSafe(String(metadata.authorization_endpoint), issuer)) {
       throw new McpOAuthError(409, 'oauth_insecure_endpoint', `${hostOf(issuer)}'s sign-in page is not https, so crew will not send your browser there; use an API token instead`);
     }
     if (!(metadata.code_challenge_methods_supported ?? []).includes('S256')) {
@@ -396,21 +427,26 @@ export class McpOAuth {
       const granted = new Set(tokens.scope.split(' '));
       const missing = p.asked.split(' ').filter((x) => x !== 'offline_access' && !granted.has(x));
       if (missing.length > 0) {
+        await this.revoke(revocationOf(p), tokens.refresh_token ?? tokens.access_token, tokens.refresh_token !== undefined ? 'refresh_token' : 'access_token', p.policy);
         p.status = 'failed';
         p.words = `${hostOf(p.issuer)} signed you in without ${missing.join(', ')}, which crew's tools for this source need. Start it again and allow them, or use an API token instead.`;
         return { ok: false, host: p.host, words: p.words };
       }
     }
+    // The 10 minutes ran out while the code was exchanged (studio was told it expired): the grant is not kept.
+    if (p.status !== 'pending') {
+      await this.revoke(revocationOf(p), tokens.refresh_token ?? tokens.access_token, tokens.refresh_token !== undefined ? 'refresh_token' : 'access_token', p.policy);
+      return { ok: false, host: p.host, words: 'This sign-in took over 10 minutes. Start it again in studio.' };
+    }
     const grant = randomUUID();
-    // RFC 8414's field; the SDK's OpenID-metadata branch of the union does not name it.
-    const revocation = (p.metadata as { revocation_endpoint?: unknown }).revocation_endpoint;
+    const revocation = revocationOf(p).revocationEndpoint;
     const expiresAt = this.remember(grant, tokens);
     const stored: OAuthStored = {
       v: 1,
       grant,
       issuer: p.issuer,
       tokenEndpoint: String(p.metadata.token_endpoint),
-      ...(typeof revocation === 'string' ? { revocationEndpoint: revocation } : {}),
+      ...(revocation !== undefined ? { revocationEndpoint: revocation } : {}),
       clientId: p.client.client_id,
       resource: p.resource,
       ...(p.asked !== null ? { scope: p.asked } : {}),
@@ -477,9 +513,11 @@ export class McpOAuth {
     if (use.scopes !== undefined && s.scope !== use.scopes.join(' ')) throw new McpOAuthError(409, 'oauth_signin_other', `the sign-in kept here did not ask for what this source's tools need: sign in again`);
     if (this.ended.has(s.grant)) throw new McpOAuthError(409, 'oauth_signin_expired', `the sign-in to ${hostOf(s.resource)} was signed out: sign in again`);
     const cached = this.access.get(s.grant);
-    if (cached !== undefined && cached.expiresAt - REFRESH_MARGIN_MS > this.now()) return cached.token;
+    // A token that can be renewed is renewed a minute early; one that cannot is used to its last second.
+    const margin = s.refreshToken !== undefined ? REFRESH_MARGIN_MS : 0;
+    if (cached !== undefined && cached.expiresAt - margin > this.now()) return cached.token;
     // No refresh token was granted: the kept access token is the credential until it expires.
-    if (s.accessToken !== undefined && s.accessExpiresAt !== undefined && s.accessExpiresAt - REFRESH_MARGIN_MS > this.now()) return s.accessToken;
+    if (s.accessToken !== undefined && s.accessExpiresAt !== undefined && s.accessExpiresAt > this.now()) return s.accessToken;
     const inFlight = this.refreshing.get(s.grant);
     if (inFlight !== undefined) return inFlight;
     const run = this.refresh(account, s, policy, persist).finally(() => this.refreshing.delete(s.grant));
@@ -501,8 +539,9 @@ export class McpOAuth {
         fetchFn: this.fetchFor(policy),
       });
     } catch (err) {
+      // The server may echo any credential it holds for this grant, the access token still cached too.
+      const words = asWords(err, [latest.refreshToken, this.access.get(s.grant)?.token, s.accessToken]);
       this.access.delete(s.grant);
-      const words = asWords(err, [latest.refreshToken]);
       if (isInvalidGrant(err)) throw new McpOAuthError(409, 'oauth_signin_expired', `the sign-in to ${host} has ended or was revoked (${words}): sign in again`);
       throw new McpOAuthError(502, 'oauth_refresh_failed', `${hostOf(s.tokenEndpoint)} could not renew the sign-in to ${host} (${words})`);
     }
@@ -516,6 +555,8 @@ export class McpOAuth {
       const next = JSON.stringify({ ...latest, refreshToken: tokens.refresh_token } satisfies OAuthStored);
       this.latest.set(s.grant, next);
       if (persist) await this.writeBack(account, s.grant, next);
+      // The write-back waited behind the entry's lock, where a sign-out or a new sign-in may have ended this grant.
+      if (this.ended.has(s.grant)) throw new McpOAuthError(409, 'oauth_signin_expired', `the sign-in to ${host} was signed out: sign in again`);
     }
     this.remember(s.grant, tokens);
     return tokens.access_token;
@@ -536,7 +577,7 @@ export class McpOAuth {
   }
 
   /** Revoke `token` at the server where it offers revocation (RFC 7009, a public client). Answers whether it confirmed. */
-  private async revoke(s: OAuthStored, token: string, hint: 'refresh_token' | 'access_token', policy: AddressPolicy): Promise<boolean> {
+  private async revoke(s: Pick<OAuthStored, 'revocationEndpoint' | 'clientId'>, token: string, hint: 'refresh_token' | 'access_token', policy: AddressPolicy): Promise<boolean> {
     if (s.revocationEndpoint === undefined) return false;
     try {
       const body = new URLSearchParams({ token, token_type_hint: hint, client_id: s.clientId });

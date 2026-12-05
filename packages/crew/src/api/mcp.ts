@@ -681,6 +681,8 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
       // previews a save over one.
       const over = await r.get(parsed.data.name).catch(() => null);
       if ((parsed.data.pm !== undefined || over?.pm !== undefined) && !mayGrantWrite(actor)) return humanOperatorOnly(reply, actor, 'register a project-management source', 'pm_source_human_only');
+      // (DES-MCP-OAUTH) A save over a signed-in server replaces or drops its sign-in: a person's, as signing out is.
+      if (over?.auth?.oauth === true && !mayGrantWrite(actor)) return humanOperatorOnly(reply, actor, 'change a signed-in server', 'oauth_human_only');
       try {
         const full = await r.preview(toConfig(parsed.data), parsed.data.secret ?? null, parsed.data.signin ?? null);
         // (DES-KNOWLEDGE-DATA-001 §5.2) A source's structure reaches an agent only through estate and the gate.
@@ -1115,7 +1117,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
   // keeps. The sign-in comes back to this daemon's loopback address, the one the request arrived on.
   app.post(
     `${V}/mcp/oauth/signins`,
-    { config: { manifest: { requestType: 'StartMcpSignInBody', responseType: 'McpSignInStarted', statusCodes: [201, 400, 403, 409, 502, 503] } } },
+    { config: { manifest: { requestType: 'StartMcpSignInBody', responseType: 'McpSignInStarted', statusCodes: [201, 400, 403, 409, 501, 502, 503] } } },
     async (req, reply) => {
       const r = registry(reply);
       if (r === null) return reply;
@@ -1158,7 +1160,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
 
   app.post<{ Params: { name: string } }>(
     `${V}/mcp/servers/:name/oauth`,
-    { config: { manifest: { requestType: 'McpSignInAgainBody', responseType: '{ signedIn: true }', statusCodes: [200, 400, 403, 404, 409, 502, 503] } } },
+    { config: { manifest: { requestType: 'McpSignInAgainBody', responseType: '{ signedIn: true }', statusCodes: [200, 400, 403, 404, 409, 501, 502, 503] } } },
     async (req, reply) => {
       const r = registry(reply);
       if (r === null) return reply;
@@ -1211,7 +1213,11 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
         const v = req.query[k];
         return typeof v === 'string' ? v : undefined;
       };
-      const out = await r.oauth.callback({ state: one('state'), code: one('code'), error: one('error'), error_description: one('error_description'), iss: one('iss') });
+      // A repeated parameter is not read as absent (a repeated `iss` must not skip the issuer check): the answer fails.
+      const repeated = ['state', 'code', 'error', 'error_description', 'iss'].filter((k) => Array.isArray(req.query[k]));
+      const out = await r.oauth.callback(repeated.length > 0
+        ? { state: one('state'), error: 'invalid_request', error_description: `the answer repeated ${repeated.join(', ')}` }
+        : { state: one('state'), code: one('code'), error: one('error'), error_description: one('error_description'), iss: one('iss') });
       return reply
         .code(out.ok ? 200 : 400)
         .header('content-type', 'text/html; charset=utf-8')

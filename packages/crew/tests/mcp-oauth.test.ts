@@ -127,6 +127,12 @@ describe('McpOAuth.start: discovery from the 401, registration, the authorize UR
     for (const t of fake.minted.filter((x) => x.startsWith('secret-'))) expect(stored).not.toContain(t);
   });
 
+  it('a sign-in page over plain http on a loopback host is used only from an authorization server on that same host', async () => {
+    fake.opts.authorizeEndpoint = 'http://localhost:9/authorize';
+    await expect(oauth.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK })).rejects.toMatchObject({ code: 'oauth_insecure_endpoint' });
+    expect(fake.seen.register).toBe(0);
+  });
+
   it('refuses a server whose authorization server offers no registration, by name', async () => {
     fake.opts.dcr = false;
     await expect(oauth.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK })).rejects.toMatchObject({ code: 'oauth_no_registration' });
@@ -197,7 +203,15 @@ describe('McpOAuth.callback: the browser comes back', () => {
     expect(fake.seen.token).toBe(0);
   });
 
-  it('a PM sign-in granted less than its tools need fails, in words naming what is missing', async () => {
+  it('a server that says it names its issuer in the answer must name it', async () => {
+    fake.opts.issSupported = true;
+    const { authorizeUrl } = await oauth.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK });
+    const back = Object.fromEntries(new URL(fake.approve(authorizeUrl)).searchParams);
+    expect((await oauth.callback(back)).ok).toBe(false);
+    expect(fake.seen.token).toBe(0);
+  });
+
+  it('a PM sign-in granted less than its tools need fails, in words naming what is missing, and the grant is revoked', async () => {
     fake.opts.grantScope = 'read:jira:agent-interface read:me';
     const { id, authorizeUrl } = await oauth.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK, scopes: jiraProfile.oauthScopes! });
     const r = await oauth.callback(Object.fromEntries(new URL(fake.approve(authorizeUrl)).searchParams));
@@ -205,6 +219,7 @@ describe('McpOAuth.callback: the browser comes back', () => {
     expect(r.words).toContain('search:jira:agent-interface, write:jira:agent-interface, read:account');
     expect(r.words).not.toContain('offline_access');
     expect(() => oauth.take(id, 'jira', fake.mcpUrl, jiraProfile.oauthScopes)).toThrow(/did not finish/);
+    expect(fake.seen.lastRevoke?.['token']).toBe(fake.minted.find((t) => t.startsWith('refresh-')));
   });
 
   it('the server\'s words are scrubbed of the code as sent and as a form or a URL encodes it', async () => {
@@ -300,6 +315,44 @@ describe('McpOAuth.accessToken: refresh', () => {
     expect(secrets.values.has('jira')).toBe(false);
   });
 
+  it('a refresh that finishes behind the entry\'s lock, after a sign-out there, answers nothing', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const locked = new McpOAuth({ secrets, now: () => clock, serial: async (_account, fn) => { await gate; await fn(); } });
+    const { authorizeUrl } = await locked.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK });
+    const back = Object.fromEntries(new URL(fake.approve(authorizeUrl)).searchParams);
+    expect((await locked.callback(back)).ok).toBe(true);
+    const stored = (locked as unknown as { latest: Map<string, string> }).latest.values().next().value as string;
+    secrets.values.set('jira', stored);
+    clock += 3600_000;
+    const using = locked.accessToken('jira', stored, LOOPBACK, true, use());
+    // The refresh is back and waits at the write-back's lock; the sign-out lands first.
+    await new Promise((r) => setTimeout(r, 80));
+    locked.end(parseOAuthStored(stored)!.grant);
+    release();
+    await expect(using).rejects.toMatchObject({ code: 'oauth_signin_expired' });
+  });
+
+  it('a refresh refusal is scrubbed of the cached access token and the refresh token, as sent and encoded', async () => {
+    const { stored } = await signIn();
+    clock += 3600_000 - 30_000;
+    fake.opts.refreshError = 'invalid_request';
+    fake.opts.echoSecrets = true;
+    const err = await oauth.accessToken('jira', stored, LOOPBACK, false, use()).catch((e: unknown) => e as Error);
+    expect(err).toBeInstanceOf(McpOAuthError);
+    for (const t of fake.minted) {
+      expect((err as Error).message).not.toContain(t);
+      expect((err as Error).message).not.toContain(encodeURIComponent(t));
+    }
+  });
+
+  it('an answer over the size cap is cut off before anything buffers it', async () => {
+    const { stored } = await signIn();
+    clock += 3600_000;
+    fake.opts.hugeRefreshBytes = 2 * 1024 * 1024;
+    await expect(oauth.accessToken('jira', stored, LOOPBACK, false, use())).rejects.toMatchObject({ code: 'oauth_refresh_failed' });
+  });
+
   it('a token server that never answers is cut off at the deadline', async () => {
     const { stored } = await signIn();
     const quick = new McpOAuth({ secrets, now: () => clock, deadlineMs: 100 });
@@ -307,6 +360,18 @@ describe('McpOAuth.accessToken: refresh', () => {
     const t0 = Date.now();
     await expect(quick.accessToken('jira', stored, LOOPBACK, false, use())).rejects.toMatchObject({ code: 'oauth_refresh_failed' });
     expect(Date.now() - t0).toBeLessThan(1500);
+  });
+
+  it('a server that grants no refresh token: its access token is kept and used to its last second', async () => {
+    fake.opts.noRefresh = true;
+    const { stored } = await signIn();
+    expect(parseOAuthStored(stored)?.accessToken).toMatch(/^access-/);
+    const fresh = new McpOAuth({ secrets, now: () => clock });
+    clock += 3600_000 - 30_000;
+    expect(await fresh.accessToken('jira', stored, LOOPBACK, false, use())).toBe(parseOAuthStored(stored)?.accessToken);
+    clock += 30_000;
+    await expect(fresh.accessToken('jira', stored, LOOPBACK, false, use())).rejects.toMatchObject({ code: 'oauth_signin_expired' });
+    expect(fake.seen.refresh).toBe(0);
   });
 
   it('a staged sign-in is never written to the keychain', async () => {

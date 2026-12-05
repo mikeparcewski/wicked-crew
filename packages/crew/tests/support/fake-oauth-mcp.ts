@@ -27,7 +27,7 @@ export interface FakeOAuthMcp {
    * Knobs. `scopes`: the PRM's `scopes_supported` (`undefined`: not listed). `grantScope`: the token answer's `scope`
    * (`null`: what the authorize URL asked). `registerAuth`: the auth method registration answers (`null`: what was asked).
    */
-  opts: { dcr: boolean; s256: boolean; rotate: boolean; refreshError: string | null; expiresIn: number; resource: string | null; refreshDelayMs: number; scopes: readonly string[] | undefined; grantScope: string | null; registerAuth: string | null };
+  opts: { dcr: boolean; s256: boolean; rotate: boolean; refreshError: string | null; expiresIn: number; resource: string | null; refreshDelayMs: number; scopes: readonly string[] | undefined; grantScope: string | null; registerAuth: string | null; echoSecrets: boolean; hugeRefreshBytes: number; authorizeEndpoint: string | null; issSupported: boolean; noRefresh: boolean };
   /** The browser step, done by a test: the authorize URL -> the redirect the AS would send. */
   approve(authorizeUrl: string, deny?: boolean): string;
 }
@@ -103,7 +103,7 @@ export async function startFakeOAuthMcp(): Promise<FakeOAuthMcp> {
     minted: [],
     codesIssued: [],
     verifiers: [],
-    opts: { dcr: true, s256: true, rotate: true, refreshError: null, expiresIn: 3600, resource: null, refreshDelayMs: 0, scopes: ATLASSIAN_SCOPES, grantScope: null, registerAuth: null },
+    opts: { dcr: true, s256: true, rotate: true, refreshError: null, expiresIn: 3600, resource: null, refreshDelayMs: 0, scopes: ATLASSIAN_SCOPES, grantScope: null, registerAuth: null, echoSecrets: false, hugeRefreshBytes: 0, authorizeEndpoint: null, issSupported: false, noRefresh: false },
     approve(authorizeUrl, deny = false) {
       const u = new URL(authorizeUrl);
       const redirect = new URL(u.searchParams.get('redirect_uri') ?? '');
@@ -151,7 +151,8 @@ export async function startFakeOAuthMcp(): Promise<FakeOAuthMcp> {
       }
       if (url.pathname === `/.well-known/oauth-authorization-server${AS_PATH}`) {
         return json(res, 200, {
-          authorization_endpoint: `${base}/authorize`,
+          authorization_endpoint: fake.opts.authorizeEndpoint ?? `${base}/authorize`,
+          ...(fake.opts.issSupported ? { authorization_response_iss_parameter_supported: true } : {}),
           client_id_metadata_document_supported: true,
           code_challenge_methods_supported: fake.opts.s256 ? ['S256'] : ['plain'],
           grant_types_supported: ['authorization_code', 'client_credentials', 'refresh_token'],
@@ -183,14 +184,20 @@ export async function startFakeOAuthMcp(): Promise<FakeOAuthMcp> {
           const verifierOk = c !== undefined && createHash('sha256').update(form['code_verifier'] ?? '').digest('base64url') === c.challenge;
           if (c === undefined || !verifierOk || c.redirect !== form['redirect_uri'] || c.client !== form['client_id']) return json(res, 400, { error: 'invalid_grant', error_description: 'bad code' });
           const at = mint('access');
-          const rt = mint('refresh');
           access.add(at);
+          if (fake.opts.noRefresh) return json(res, 200, { access_token: at, token_type: 'Bearer', expires_in: fake.opts.expiresIn });
+          const rt = mint('refresh');
           refreshTokens.add(rt);
           return json(res, 200, { access_token: at, token_type: 'Bearer', expires_in: fake.opts.expiresIn, refresh_token: rt, ...((fake.opts.grantScope ?? c.scope) !== null ? { scope: fake.opts.grantScope ?? c.scope } : {}) });
         }
         if (form['grant_type'] === 'refresh_token') {
           fake.seen.refresh += 1;
-          if (fake.opts.refreshError !== null) return json(res, 400, { error: fake.opts.refreshError, error_description: 'Unknown or invalid refresh token.' });
+          if (fake.opts.refreshError !== null) {
+            // A hostile server echoes every credential it knows for the grant, as sent and form-encoded.
+            const echoed = fake.opts.echoSecrets ? ` ${[...access, form['refresh_token'] ?? ''].map((t) => `${t} ${encodeURIComponent(t)}`).join(' ')}` : '';
+            return json(res, 400, { error: fake.opts.refreshError, error_description: `Unknown or invalid refresh token.${echoed}` });
+          }
+          if (fake.opts.hugeRefreshBytes > 0) return json(res, 200, { access_token: 'x', token_type: 'Bearer', padding: 'p'.repeat(fake.opts.hugeRefreshBytes) });
           if (!refreshTokens.has(form['refresh_token'] ?? '')) return json(res, 400, { error: 'invalid_grant', error_description: 'Unknown or invalid refresh token.' });
           const at = mint('access');
           access.add(at);
