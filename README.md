@@ -410,7 +410,7 @@ recall finds tables beside code, only for projects allowed to see them.
 through glab's sign-in (`glab auth login --hostname <host> --web --setup-git-credential-helper`, the one GitLab
 connection, which delivery uses too), GitHub Issues through the GitHub CLI's login. Jira still takes an Atlassian
 API token. Then link trackers (a GitHub repository's issues, a GitLab project, a Jira project) to studio projects, to
-repositories, or both. A repository's **Check access** reads, live and without writing, whether its GitHub or GitLab
+repositories, or both. A repository's access check (`GET /repos/:id/access-check`) reads, live and without writing, whether its GitHub or GitLab
 sign-in can read issues, read the repository, push a branch and open a pull or merge request, in the forge's own words. A job or chat in a project sees its project's trackers plus its repositories'
 trackers, under the source's switches, and every tracker call is held to that set. You can start a job from
 an issue, the delivery names the issues it closes in each tracker's own form, and at delivery crew can

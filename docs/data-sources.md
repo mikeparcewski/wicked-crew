@@ -187,11 +187,14 @@ project on one site, or an Azure DevOps project's work items.
   one exists:
   - **GitLab**: glab's sign-in on the computer crew runs on, the same GitLab connection delivery uses. Run
     `glab auth login --hostname <host> --web --setup-git-credential-helper` once (GitLab asks you in your browser),
-    then add GitLab on the Data sources page with its host. crew answers the source itself (the entry
-    `wicked-crew-gitlab --hostname <host>`) and reads through `glab api`; it never reads, stores or prints a GitLab
-    token, and glab gets only its own sign-in, never a token from the daemon's environment. Test connection says
-    whether glab is signed in. A comment or a move it sends is pinned to the GitLab account glab was signed in to
-    when you confirmed the card: signed in as someone else since, nothing is sent (`credential_changed`).
+    then register the source with its host: the `mcp-stdio` entry `wicked-crew-gitlab --hostname <host>` (studio's
+    Data sources page adds it from a host once studio carries the GitLab sheet). crew answers the source itself and
+    reads through `glab api`; it never reads, stores or prints a GitLab token, and glab gets only its own sign-in,
+    never a token from the daemon's environment. Testing the source (the registry's preview) says whether glab is
+    signed in. A comment or a move it sends is checked against the GitLab account glab was signed in to when you
+    confirmed the card, just before it is sent: signed in as someone else since, nothing is sent
+    (`credential_changed`). glab reads its sign-in again for the send itself, so an account switch in that instant
+    is not caught.
   - **GitHub Issues**: GitHub's `github-mcp-server` with the GitHub CLI's login (`gh auth login --web`), or a token.
   - **Jira**: Atlassian's remote MCP server with an Atlassian API token.
   - **Azure DevOps**: Microsoft's MCP server with a personal access token.
@@ -202,8 +205,9 @@ project on one site, or an Azure DevOps project's work items.
   tool of the server (writes, a general search) is not. A write tool (a comment, a move, Jira's create) is switched
   on only by a person: when the source is saved, or later with **Grant** and **Revoke** on the saved source's sheet
   (`PATCH /mcp/tools/:subject`, 403 `write_grant_human_only` for anyone else).
-- **Check access.** A repository's page checks live, with reads only, what its GitHub or GitLab sign-in can do there:
-  read issues, read the repository, push a branch, open a pull or merge request (`GET /repos/:id/access-check`). Each
+- **Check access.** `GET /repos/:id/access-check` checks live, with reads only, what a repository's GitHub or GitLab
+  sign-in can do there: read issues, read the repository, push a branch, open a pull or merge request (studio shows
+  it on a repository's settings tab once studio carries the card). Each
   row is OK, the forge's own words for what is missing (a role too low, issues turned off, an archived project), or
   "Not checked" when the forge did not answer. Push is judged by the account's role: branch protection rules are not
   read. Signed out, it shows the one sign-in command instead. Nothing is pushed or opened. Only a person runs it (any
