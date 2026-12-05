@@ -77,16 +77,19 @@ export class GlabAccountChangedError extends Error {
   }
 }
 
-/** (crew#2082) The `acted_as` GitLab user id a GitLab tracker write answered (gitlab-glab.ts), or `null`. */
-function actedAsOf(result: Record<string, unknown>): number | null {
+/**
+ * (crew#2082) What a GitLab tracker write answered about who did it (gitlab-glab.ts): `acted_as`, GitLab's user id, or
+ * `null` when the answer proves none; `unchanged` when a state change changed nothing (so no account did anything).
+ */
+function actedAsOf(result: Record<string, unknown>): { actedAs: number | null; unchanged: boolean } {
   const first = Array.isArray(result['content']) ? (result['content'] as unknown[])[0] : null;
   const raw = typeof first === 'object' && first !== null ? (first as { text?: unknown }).text : null;
-  if (typeof raw !== 'string') return null;
+  if (typeof raw !== 'string') return { actedAs: null, unchanged: false };
   try {
-    const v = JSON.parse(raw) as { acted_as?: unknown };
-    return typeof v.acted_as === 'number' && Number.isSafeInteger(v.acted_as) ? v.acted_as : null;
+    const v = JSON.parse(raw) as { acted_as?: unknown; unchanged?: unknown };
+    return { actedAs: typeof v.acted_as === 'number' && Number.isSafeInteger(v.acted_as) ? v.acted_as : null, unchanged: v.unchanged === true };
   } catch {
-    return null;
+    return { actedAs: null, unchanged: false };
   }
 }
 
@@ -510,12 +513,12 @@ export class PmGate {
       } else if (secret !== null) sent = injectedSecret(config.auth, secret);
       const result = await this.invoke(config, sent, tool, args, this.deps.deadlineMs ?? MCP_CALL_TIMEOUT_MS, null, undefined, beforeCall);
       if (pinned !== null && GITLAB_GLAB_WRITES.has(tool) && result['isError'] !== true) {
-        const actedAs = actedAsOf(result);
-        if (actedAs === null || createHash('sha256').update(`glab:${glabHost}:${actedAs}`).digest('hex') !== pinned) {
+        const { actedAs, unchanged } = actedAsOf(result);
+        if (!unchanged && (actedAs === null || createHash('sha256').update(`glab:${glabHost}:${actedAs}`).digest('hex') !== pinned)) {
           lease.done({ outcome: 'ok' });
           // Not `credential_changed`: that code means nothing was sent (publish reads it so), and this was sent.
           return { ok: false, code: 'sent_as_other', reason: actedAs === null
-            ? `GitLab's answer to ${tool} on ${glabHost} did not say which account did it, so it may have been done as another account: check it on GitLab`
+            ? `GitLab's answer to ${tool} on ${glabHost} did not prove which account did it (or another change landed at the same time), so it may have been done as another account: check it on GitLab`
             : `GitLab recorded ${tool} on ${glabHost} as done by another account than the one the card was shown for (glab's sign-in changed while it was sent): check it on GitLab` };
         }
       } else if (pinned !== null && !GITLAB_GLAB_WRITES.has(tool) && (await glabPin(glabHost!)) !== pinned) {

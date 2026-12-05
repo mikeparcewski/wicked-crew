@@ -58,23 +58,26 @@ export function holdsCredential(text: string): boolean {
 }
 
 /**
- * (crew#2083) Whether `text` holds an opaque token of no known shape: a run of 20 or more token characters that mixes
- * letters and digits, is not a hex hash of 40 or fewer (a commit SHA), and is random-looking (Shannon entropy of at
- * least 3.5 bits per character) and, when it has a `-` or `_`, has 3 or more inner capitals. A legacy GitLab PAT
- * (20 characters, no prefix) is one; a branch name, a slug, a UUID or a commit SHA is not. Used on WRITES only: masking read text this way would mangle IDs and URLs.
+ * (crew#2083) Whether `text` holds an opaque token of no known shape (a legacy GitLab PAT: 20 characters, no prefix).
+ * A run of 20 or more token characters, its separators (`-`, `_`, `+`, `=`) dropped, counts when it mixes letters and
+ * digits, is not a hex hash of 40 or fewer (a commit SHA, a UUID), is not repetitive (Shannon entropy of at least 3
+ * bits per character), and is not made of words: under half its characters sit in runs of 3 or more lower-case letters,
+ * capitals or digits. An identifier, a branch name or a version tag is mostly such runs (`getUserProfileByExternalIdV2`,
+ * `release-2026-12-05-hotfix`, `x86_64-unknown-linux-gnu`); a random token has few. Used on WRITES only: masking read
+ * text this way would mangle IDs and URLs.
  */
 export function holdsOpaqueToken(text: string): boolean {
-  for (const [run] of text.matchAll(/[A-Za-z0-9_-]{20,}/g)) {
-    if (!/[A-Za-z]/.test(run) || !/\d/.test(run)) continue;
-    if (/^[0-9a-f]{1,40}$/i.test(run)) continue;
-    // Words joined by `-`/`_` (a branch name, a slug) are random-looking too: such a run counts only with 3 or more
-    // inner capitals (a capital right after a lower-case letter or a digit), which a slug or a branch name lacks.
-    if (/[-_]/.test(run) && (run.match(/(?<=[a-z0-9])[A-Z]/g) ?? []).length < 3) continue;
+  for (const [run] of text.matchAll(/[A-Za-z0-9_+=-]{20,}/g)) {
+    const s = run.replace(/[-_+=]/g, '');
+    if (s.length < 16 || !/[A-Za-z]/.test(s) || !/\d/.test(s)) continue;
+    if (s.length <= 40 && /^[0-9a-f]+$/i.test(s)) continue;
+    const words = (s.match(/[a-z]{3,}|[A-Z]{3,}|\d{3,}/g) ?? []).join('').length;
+    if (words / s.length >= 0.5) continue;
     const counts = new Map<string, number>();
-    for (const ch of run) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+    for (const ch of s) counts.set(ch, (counts.get(ch) ?? 0) + 1);
     let bits = 0;
-    for (const n of counts.values()) bits -= (n / run.length) * Math.log2(n / run.length);
-    if (bits >= 3.5) return true;
+    for (const n of counts.values()) bits -= (n / s.length) * Math.log2(n / s.length);
+    if (bits >= 3) return true;
   }
   return false;
 }

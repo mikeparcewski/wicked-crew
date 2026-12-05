@@ -194,8 +194,10 @@ project on one site, or an Azure DevOps project's work items.
     signed in. A comment or a move it sends is checked against the GitLab account glab was signed in to when you
     confirmed the card, and again just before it is sent: signed in as someone else before the send, nothing is
     sent (`credential_changed`). After the send, crew checks the account GitLab itself recorded doing it (a
-    comment's author, a close's `closed_by`, a reopen's state event): another account, or none named, is reported as
-    `sent_as_other` ("check it on GitLab"), never as sent. A comment holding anything shaped like a credential (a
+    comment's author; for a close or a reopen, the one state event newer than the issue's state history read just
+    before it): another account, or none proven (another change landed at the same time, or the history could not be
+    read in full), is reported as `sent_as_other` ("check it on GitLab"), never as sent. A state history crew cannot
+    read in full before the change (a failed read, or more than 1000 events) sends nothing. A comment holding anything shaped like a credential (a
     token prefix, an auth header, a 64-character hex key, or a random-looking run of 20 or more letters and digits)
     is refused, and the known shapes are masked in what crew reads back.
   - **GitHub Issues**: GitHub's `github-mcp-server` with the GitHub CLI's login (`gh auth login --web`), or a token.

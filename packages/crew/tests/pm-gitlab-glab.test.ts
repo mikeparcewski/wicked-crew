@@ -11,7 +11,7 @@
 // (fixtures/pm/gitlab/glab/*.json, recorded 2026-12-05 through `glab api`, values swapped for synthetic ones).
 
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -81,6 +81,7 @@ afterAll(() => {
 });
 beforeEach(() => {
   writeFileSync(record, '');
+  rmSync(`${record}.events`, { force: true });
   shim();
 });
 /** What the stub saw: argv, stdin, and which watched names were set in its environment. */
@@ -348,25 +349,59 @@ describe("a person's write is pinned to the account glab is signed in to (codex 
     shim({ GL_TRACKER_ACTOR_ID: 'none' });
     const unnamed = await gate().vendorRead(entry(), 'save_note', note, 'person', undefined, sha(`glab:${HOST}:7`));
     expect(unnamed).toMatchObject({ ok: false, code: 'sent_as_other' });
-    expect((unnamed as { reason: string }).reason).toContain('did not say which account');
+    expect((unnamed as { reason: string }).reason).toContain('did not prove which account');
     // GitLab recorded the pinned account: sent.
     shim();
     expect(await gate().vendorRead(entry(), 'save_note', note, 'person', undefined, sha(`glab:${HOST}:7`))).toMatchObject({ ok: true });
   });
 
-  it('crew#2082: a close (closed_by) or a reopen (its state event) GitLab recorded as another account is sent_as_other', async () => {
-    for (const state of ['closed', 'opened']) {
-      shim({ GL_TRACKER_ACTOR_ID: '8' });
-      writeFileSync(record, '');
-      const r = await gate().vendorRead(entry(), 'save_work_item', { project_id: KEY, work_item_iid: 42, state }, 'person', undefined, sha(`glab:${HOST}:7`));
-      expect(r, state).toMatchObject({ ok: false, code: 'sent_as_other' });
-      expect(calls().some((c) => c.args.includes('PUT')), state).toBe(true);
-      shim();
-      const ok = await gate().vendorRead(entry(), 'save_work_item', { project_id: KEY, work_item_iid: 42, state }, 'person', undefined, sha(`glab:${HOST}:7`));
-      expect(ok, state).toMatchObject({ ok: true });
+  const move = (state: 'closed' | 'opened') => gate().vendorRead(entry(), 'save_work_item', { project_id: KEY, work_item_iid: 42, state }, 'person', undefined, sha(`glab:${HOST}:7`));
+  const fresh = (knobs: Record<string, string> = {}): void => { rmSync(`${record}.events`, { force: true }); writeFileSync(record, ''); shim(knobs); };
+  const puts = (): number => calls().filter((c) => c.args.includes('PUT')).length;
+
+  it('crew#2082: a close or a reopen is checked against its own new state event (newer than the one read before the PUT)', async () => {
+    // Seeded: closed, reopened (open). A close GitLab recorded as 8: sent_as_other; as 7: sent.
+    fresh({ GL_TRACKER_ACTOR_ID: '8' });
+    expect(await move('closed')).toMatchObject({ ok: false, code: 'sent_as_other' });
+    expect(puts()).toBe(1);
+    fresh();
+    expect(await move('closed')).toMatchObject({ ok: true });
+    // Seeded: closed, reopened, closed (closed). A reopen: the same.
+    fresh({ GL_TRACKER_EVENTS_SEED: '3', GL_TRACKER_ACTOR_ID: '8' });
+    expect(await move('opened')).toMatchObject({ ok: false, code: 'sent_as_other' });
+    fresh({ GL_TRACKER_EVENTS_SEED: '3' });
+    expect(await move('opened')).toMatchObject({ ok: true });
+  });
+
+  it('crew#2082: a change that changed nothing is no account’s doing; another change landing meanwhile proves no actor', async () => {
+    // Already closed (seed 1) and GitLab keeps the earlier closer: nothing changed, so nothing is refused.
+    fresh({ GL_TRACKER_EVENTS_SEED: '1', GL_TRACKER_ACTOR_ID: '8' });
+    expect(await move('closed')).toMatchObject({ ok: true });
+    // Another client moved it during the PUT: three new events, so which one is this change is not proven.
+    fresh({ GL_TRACKER_CONCURRENT: '1' });
+    const r = await move('closed');
+    expect(r).toMatchObject({ ok: false, code: 'sent_as_other' });
+    expect((r as { reason: string }).reason).toContain('did not prove which account');
+  });
+
+  it('crew#2082: the state history is read in full, page by page; a history crew cannot read in full sends nothing or proves no actor', async () => {
+    // 250 events: three pages, read before and after.
+    fresh({ GL_TRACKER_EVENTS_SEED: '250', GL_TRACKER_ACTOR_ID: '8' });
+    expect(await move('closed')).toMatchObject({ ok: false, code: 'sent_as_other' });
+    expect(calls().some((c) => c.args.some((a) => a.endsWith('per_page=100&page=3')))).toBe(true);
+    fresh({ GL_TRACKER_EVENTS_SEED: '250' });
+    expect(await move('closed')).toMatchObject({ ok: true });
+    // A page that fails before the PUT, or more history than crew reads (10 pages): nothing is sent.
+    for (const knobs of [{ GL_TRACKER_EVENTS_SEED: '150', GL_TRACKER_EVENTS_FAIL_PAGE: '2' }, { GL_TRACKER_EVENTS_SEED: '1000' }]) {
+      fresh(knobs);
+      const r = await move('closed');
+      expect(JSON.stringify(r), JSON.stringify(knobs)).toContain('nothing was sent');
+      expect(puts(), JSON.stringify(knobs)).toBe(0);
     }
-    // The reopen read its actor from the state events, the newest `reopened` one.
-    expect(calls().some((c) => c.args.some((a) => a.includes('/resource_state_events?per_page=100&page=1')))).toBe(true);
+    // The read after the PUT fails: the change was sent, and no actor is proven.
+    fresh({ GL_TRACKER_EVENTS_FAIL_AFTER: '1' });
+    expect(await move('closed')).toMatchObject({ ok: false, code: 'sent_as_other' });
+    expect(puts()).toBe(1);
   });
 
   it('crew#2082: a read whose account changed while it ran is credential_changed (its answer may be another account’s)', async () => {
@@ -377,13 +412,13 @@ describe("a person's write is pinned to the account glab is signed in to (codex 
 
   it('crew#2083: a comment holding an opaque token of no known shape (a legacy 20-character PAT) is refused; slugs, UUIDs and SHAs are not', async () => {
     // Made-up values. ggignore: none is a real credential.
-    for (const body of ['token aB3dE5fG7hJ9kL1mN2pQ here', 'x7Kq9Zr2Lm4Vt8Wb1Yc6', 'k: x7Kq9-Zr2Lm4Vt8Wb1Yc6']) {
+    for (const body of ['token aB3dE5fG7hJ9kL1mN2pQ here', 'x7Kq9Zr2Lm4Vt8Wb1Yc6', 'k: x7Kq9-Zr2Lm4Vt8Wb1Yc6', 'value: WQ7Z92_Km4vtx8br6nca', 'kP9-QRT4m8V2x7n5w3j1', 'pat_x7kq9zr2lm4vt8wb1yc6', '__x7kq9zr2lm4vt8wb1yc6__', 'aB3dE5fG7hJ+9kL1mN2pQ4rS', '9koXpg98eAheJpvBs5tK']) {
       writeFileSync(record, '');
       const r = await gate().vendorRead(entry(), 'save_note', { ...note, body }, 'person', undefined, sha(`glab:${HOST}:7`));
       expect(JSON.stringify(r), body).toContain('random-looking string');
       expect(calls().some((c) => c.args.includes('POST')), body).toBe(false);
     }
-    for (const body of ['On feature-1234-add-login-page and Feature-1234-Add-Login-Page', 'release-2026-12-05-hotfix', 'id 550e8400-e29b-41d4-a716-446655440000', `fixed in ${'ab12'.repeat(10)}`, 'wicked-crew-api-types-0239', 'CHANGELOG-2026-entry-v1 issue_1234_follow_up_task', 'see https://gitlab.com/acme/widgets/-/issues/1234', 'getAccessibleAtlassianResources']) {
+    for (const body of ['On feature-1234-add-login-page and Feature-1234-Add-Login-Page', 'release-2026-12-05-hotfix', 'id 550e8400-e29b-41d4-a716-446655440000', `fixed in ${'ab12'.repeat(10)}`, 'wicked-crew-api-types-0239', 'CHANGELOG-2026-entry-v1 issue_1234_follow_up_task', 'see https://gitlab.com/acme/widgets/-/issues/1234', 'getAccessibleAtlassianResources', 'Fixed getUserProfileByExternalIdV2 on feature-getUserProfileByExternalIdV2', 'oauth2ClientCredentials base64EncodedPayload sha256SignatureCheck Issue2083RegressionTest', 'v1-2-3-rc4-build-5678-arm64 x86_64-unknown-linux-gnu', 'node_modules/wicked-crew-api-types@0.239.0']) {
       expect(await gate().vendorRead(entry(), 'save_note', { ...note, body }, 'person', undefined, sha(`glab:${HOST}:7`)), body).toMatchObject({ ok: true });
     }
   });
