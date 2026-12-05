@@ -103,6 +103,10 @@ describe('estateRefusal: what the relay never makes', () => {
     expect(estateRefusal('knowledge.recall', BARE, '/m.db', store(true))).toBeNull();
     expect(estateRefusal('BlastRadius', SCOPED, '/m.db', store(true))).toBeNull();
   });
+  it("(wicked-garden#1652) relays ExportScope as a graph lookup: answered on the run's graph, refused without one", () => {
+    expect(estateRefusal('ExportScope', SCOPED, '/m.db', store(true))).toBeNull();
+    expect(estateRefusal('ExportScope', BARE, '/m.db', store(true))?.ruleId).toBe('estate:no-code-graph');
+  });
   it('refuses a proposal when this daemon has no memory store for it to land in', () => {
     expect(estateRefusal('proposal.submit', SCOPED, '/m.db', store(false))?.ruleId).toBe('estate:no-memory-store');
     expect(estateRefusal('proposal.submit', SCOPED, '/m.db', store(true))).toBeNull();
@@ -214,6 +218,35 @@ describe('the broker relays mcp:estate/<tool>', () => {
     expect(rec?.attrs['wicked.seat']).toBe('pi');
     expect(published).toHaveLength(1);
     expect(r.body.callId).toBe(rec?.spanId);
+  });
+
+  it("(wicked-garden#1652) relays a real ExportScope page whole, with the seat's head and cursor untouched, and estate's refusal as a tool error", async () => {
+    await boot();
+    // Page 1 of 6 exactly as wicked-estate-mcp wrote it (40-hex head and revision, a cursor, 78 node records, the
+    // STALENESS line): the scrub must hand it over unchanged, or garden refuses the scope.
+    const page = JSON.parse(readFileSync(new URL('./fixtures/estate-export-scope/hub-page-1.json', import.meta.url), 'utf8')) as {
+      args: Record<string, unknown>;
+      envelope: Record<string, unknown>;
+    };
+    const args = { ...page.args, cursor: 'p1.78-0.b681500b2202f2ec' };
+    answer = async () => ({ result: page.envelope });
+    const ok = await call('mcp:estate/ExportScope', args);
+    expect(ok.body.outcome).toBe('ok');
+    expect(ok.body.result).toEqual(page.envelope);
+    expect(invocations[0]?.tool).toBe('ExportScope');
+    expect(invocations[0]?.args).toEqual(args);
+    expect(invocations[0]?.scope).toEqual(SCOPED);
+    expect(recorded().at(-1)?.outcome).toBe('ok');
+    // The relay's depth cap still applies: a deeper request reaches estate at 12, and estate's echo says 12, which
+    // garden refuses as a changed request.
+    await call('mcp:estate/ExportScope', { ...args, depth: 14 });
+    expect(invocations[1]?.args['depth']).toBe(ARG_CAPS['depth']);
+    const refusal = 'ExportScope refused: stale graph: it was indexed at b, and your tree is at a';
+    answer = async () => ({ result: { content: [{ type: 'text', text: refusal }], isError: true } });
+    const stale = await call('mcp:estate/ExportScope', args);
+    expect(stale.body.outcome).toBe('ok');
+    expect(stale.body.result).toEqual({ content: [{ type: 'text', text: refusal }], isError: true });
+    expect(recorded().at(-1)?.status.errorClass).toBe('tool_error');
   });
 
   it('lands a proposal under the run, scoped, and hands it to the audit hook', async () => {

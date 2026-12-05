@@ -63,11 +63,22 @@ import type { SourcePicks } from './run-fence.js';
 
 export { ESTATE_SERVER } from './classify.js';
 
-/** The graph lookups a seat may make (read-only; each reads the run's code graph). */
+/**
+ * The graph lookups a seat may make (read-only; each reads the run's code graph). `ExportScope`
+ * (wicked-garden#1652) is the complete, revision-checked scope of one name that garden's patch flow
+ * builds its db from on a container seat. Estate refuses a stale or oversized scope and pages a large
+ * one under its reply budget. The relay's rules still apply to it: `depth` is capped at 12 (estate
+ * echoes the depth it served, and garden refuses an answer for another depth), the scrub can mark a
+ * secret-shaped value (garden refuses a redacted scope), and a page whose result is over the bound
+ * is withheld. Estate's pages hold about 25,000 characters, so only a page that carries one very
+ * wide record, or echoes a very large request, can reach the bound (how far depends on how much of
+ * it the envelope escapes). Each of these reaches garden as a refusal, never as a partial scope.
+ */
 export const ESTATE_GRAPH_TOOLS: ReadonlySet<string> = new Set([
   'SearchEntity',
   'RetrieveEntity',
   'TraverseGraph',
+  'ExportScope',
   'Path',
   'BlastRadius',
   'Lineage',
