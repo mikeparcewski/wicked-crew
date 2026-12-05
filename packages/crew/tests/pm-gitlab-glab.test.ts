@@ -158,17 +158,36 @@ describe("GitLab's words never carry a credential", () => {
     for (const kept of ['No token provided', 'glab-tracker failed', 'Basic authentication failed', '404 Project Not Found', 'acme-group/sub/tracker']) expect(maskCredentials(kept)).toBe(kept);
   });
 
-  it('a GraphQL refusal (HTTP 200, errors, a null root) is an error in masked words, not an empty answer', async () => {
-    const run: GlabRun = async () => ({ code: 0, stderr: '', stdout: JSON.stringify({ data: { projects: null }, errors: [{ message: `denied for glpat-${'m3'.repeat(10)}` }] }) });
+  /** One tool call to the in-process server, with glab answering `stdout`. */
+  const callWith = async (stdout: string, name: string, args: Record<string, unknown>): Promise<{ isError: boolean; body: unknown }> => {
+    const run: GlabRun = async () => ({ code: 0, stderr: '', stdout });
     const client = new Client({ name: 'test', version: '1' });
     await client.connect(gitlabGlabTransport(HOST, run));
     try {
-      const r = await client.callTool({ name: 'list_projects', arguments: {} });
-      expect(r.isError).toBe(true);
-      expect(JSON.parse((r.content as Array<{ text: string }>)[0]!.text)).toEqual({ status: 502, message: 'denied for […]' });
+      const r = await client.callTool({ name, arguments: args });
+      return { isError: r.isError === true, body: JSON.parse((r.content as Array<{ text: string }>)[0]!.text) };
     } finally {
       await client.close();
     }
+  };
+
+  it('a GraphQL refusal (HTTP 200 with errors), whole or partial, is an error in masked words, never an empty or partial answer', async () => {
+    expect(await callWith(JSON.stringify({ data: { projects: null }, errors: [{ message: `denied for glpat-${'m3'.repeat(10)}` }] }), 'list_projects', {}))
+      .toEqual({ isError: true, body: { status: 502, message: 'denied for […]' } });
+    expect(await callWith(JSON.stringify({ data: { project: { workItems: null } }, errors: [{ message: 'Query complexity exceeded' }] }), 'list_work_items', { project_id: KEY }))
+      .toEqual({ isError: true, body: { status: 502, message: 'Query complexity exceeded' } });
+    const item = JSON.parse(readFileSync(join(FIXTURES, 'get_work_item.json'), 'utf8')) as { data: unknown };
+    expect(await callWith(JSON.stringify({ ...item, errors: [{ message: 'Notes resolver failed', path: ['project', 'workItems', 'nodes', 0, 'widgets'] }] }), 'get_work_item', { project_id: KEY, work_item_iid: 42, include: ['notes'] }))
+      .toEqual({ isError: true, body: { status: 502, message: 'Notes resolver failed' } });
+  });
+
+  it('a successful answer masks a known credential format in issue text, and keeps ordinary text such as a commit SHA', async () => {
+    const item = JSON.parse(readFileSync(join(FIXTURES, 'get_work_item.json'), 'utf8')) as { data: { project: { workItems: { nodes: Array<Record<string, unknown>> } } } };
+    const sha40 = 'a'.repeat(20) + '0123456789abcdef0123';
+    item.data.project.workItems.nodes[0]!['description'] = `pasted glpat-${'n4'.repeat(10)} by mistake; fixed in ${sha40}`;
+    const r = await callWith(JSON.stringify(item), 'get_work_item', { project_id: KEY, work_item_iid: 42 });
+    expect(r.isError).toBe(false);
+    expect((r.body as Record<string, unknown>)['description']).toBe(`pasted […] by mistake; fixed in ${sha40}`);
   });
 });
 
@@ -324,7 +343,7 @@ describe("a person's write is pinned to the account glab is signed in to (codex 
   });
 
   it('a comment with a quick action line (/close, /move ...) is refused before glab posts anything', async () => {
-    for (const body of ['/close', 'Done.\n/move other/project', 'ok\r\n  /label ~x', '\t/confidential']) {
+    for (const body of ['/close', 'Done.\n/move other/project', 'ok\r\n  /label ~x', '\t/confidential', '\f/close', '\v/close', '\u0000/close', 'a\n\u00a0/close', '\ufeff/close', '\u200b/close']) {
       writeFileSync(record, '');
       const r = await gate().vendorRead(entry(), 'save_note', { ...note, body }, 'person', undefined, sha(`glab:${HOST}:7`));
       expect(JSON.stringify(r), JSON.stringify(body)).toContain('a GitLab quick action');

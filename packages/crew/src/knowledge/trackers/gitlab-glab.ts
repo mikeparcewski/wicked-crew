@@ -31,7 +31,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { CallToolRequestSchema, type CallToolResult, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
 
-import { glabChildEnv, maskCredentials } from '../../core/glab-env.js';
+import { glabChildEnv, maskCredentials, maskKnownCredentials, maskStrings } from '../../core/glab-env.js';
 import { childEnvWithBootEstateDb } from '../../core/governance-store.js';
 
 /** One glab run: exit code (`null`: it did not finish), stdout, stderr. */
@@ -144,7 +144,9 @@ const GET_WORK_ITEM = `query($p: ID!, $iid: String!, $notes: Boolean!, $nf: Int,
 const LIST_WORK_ITEMS = `query($p: ID!, $first: Int!, $search: String, $state: IssuableState, $types: [IssueType!]) { project(fullPath: $p) { workItems(first: $first, search: $search, state: $state, types: $types) { pageInfo { hasNextPage endCursor } nodes { ${WORK_ITEM_FIELDS} } } } }`;
 const LIST_PROJECTS = 'query($first: Int!, $search: String, $after: String) { projects(membership: true, first: $first, search: $search, after: $after, searchNamespaces: true) { pageInfo { hasNextPage endCursor } nodes { id fullPath name nameWithNamespace webUrl visibility archived } } }';
 
-const text = (v: unknown, isError = false): CallToolResult => ({ content: [{ type: 'text', text: JSON.stringify(v) }], ...(isError ? { isError: true } : {}) });
+/** A tool answer. Every string in it is masked for known credential formats (a token someone pasted into an issue, or
+ *  one a GitLab server echoes back), since crew never holds glab's token to scrub it by value. */
+const text = (v: unknown, isError = false): CallToolResult => ({ content: [{ type: 'text', text: JSON.stringify(maskStrings(v, maskKnownCredentials)) }], ...(isError ? { isError: true } : {}) });
 
 /**
  * A failed glab run as `{status, message}` (an HTTP status read from glab's own `(HTTP <status>)` line, and GitLab's
@@ -175,7 +177,7 @@ export function vendorMessage(stdout: string): string | null {
   const errors = Array.isArray(body['errors']) ? (body['errors'] as unknown[]).map((e) => (isObj(e) && typeof e['message'] === 'string' ? e['message'] : null)).filter((x): x is string => x !== null) : [];
   const raw = body['message'] ?? body['error_description'] ?? body['error'] ?? (errors.length > 0 ? errors.join('; ') : undefined);
   if (raw === undefined || raw === null) return null;
-  return maskCredentials(typeof raw === 'string' ? raw : JSON.stringify(raw)).slice(0, 300);
+  return (typeof raw === 'string' ? maskCredentials(raw) : JSON.stringify(maskStrings(raw, maskCredentials))).slice(0, 300);
 }
 
 /**
@@ -208,10 +210,10 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
       return { ok: false, result: text({ status: 502, message: 'GitLab answered something that is not JSON' }, true) };
     }
     if (!isObj(body) || !isObj(body['data'])) return { ok: false, result: text({ status: 502, message: vendorMessage(out.stdout) ?? 'GitLab answered no data' }, true) };
-    // GraphQL answers HTTP 200 with `errors` and a null root (`{data: {project: null}, errors}`) when it refused the read
-    // (permission, complexity, an unknown field): that is GitLab's refusal, not an empty answer.
-    const roots = Object.values(body['data']);
-    if (Array.isArray(body['errors']) && body['errors'].length > 0 && roots.every((v) => v === null)) return { ok: false, result: text({ status: 502, message: vendorMessage(out.stdout) ?? 'GitLab answered errors and no data' }, true) };
+    // GraphQL answers HTTP 200 with `errors` when it refused all or part of a read (permission, complexity, a resolver):
+    // `{data: {project: null}, errors}`, or a null `workItems` or notes inside. Any error is GitLab's refusal of the read,
+    // never an empty or partial answer.
+    if (Array.isArray(body['errors']) && body['errors'].length > 0) return { ok: false, result: text({ status: 502, message: vendorMessage(out.stdout) ?? 'GitLab answered errors' }, true) };
     return { ok: true, data: body['data'] };
   };
   const rest = async (args: readonly string[], input: Record<string, unknown> | null, pick: (v: Record<string, unknown>) => Record<string, unknown>): Promise<CallToolResult> => {
@@ -309,7 +311,8 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
           if (typeof body !== 'string' || body === '' || body.length > 1_000_000) throw new BadArgs('body is the comment text');
           // A line starting with `/` is a GitLab quick action (/close, /move, /label, /confidential...): GitLab would run it
           // as the signed-in account. The person approved a comment, so a quick action is refused before glab runs.
-          if (/^[ \t]*\//m.test(body)) throw new BadArgs('body has a line starting with / (a GitLab quick action, which GitLab would run): a comment only adds text');
+          // Leading whitespace or control and invisible characters before the `/` count too (GitLab strips them).
+          if (/^[\s\0-\x1f\x7f\u00a0\u200b-\u200f\u2028\u2029\u2060\ufeff]*\//m.test(body)) throw new BadArgs('body has a line starting with / (a GitLab quick action, which GitLab would run): a comment only adds text');
           return rest(['--method', 'POST', `projects/${enc(p)}/issues/${n}/notes`], { body }, (v) => ({ id: v['id'], body: v['body'], author: isObj(v['author']) ? { username: v['author']['username'] } : null, created_at: v['created_at'], noteable_iid: v['noteable_iid'] }));
         }
         case 'save_work_item': {

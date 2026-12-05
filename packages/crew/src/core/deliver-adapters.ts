@@ -18,7 +18,7 @@
 // Function-only imports (no module-evaluation use), so the cycles with deliver.ts and deliver-credentials.ts are inert.
 import { adoCredentials, adoRepoOf, githubCredentials, type DeliverCredentials, type DeliverProvider } from './deliver-credentials.js';
 import { githubRepoOf, githubRepoOn, gitlabProjectOn, type AdoHelperExec, type GhExec } from './deliver.js';
-import { maskCredentials } from './glab-env.js';
+import { maskCredentials, maskStrings } from './glab-env.js';
 import { codeHalfOf, type CodeAdapterId, type CodeHalf, type ForgeHost } from './providers.js';
 
 /** gh's sign-ins for one host: the logins, `'absent'` = gh is not installed, `null` = no answer in time. */
@@ -79,7 +79,8 @@ export function forgeWords(out: Out): string {
     if (typeof v === 'object' && v !== null && !Array.isArray(v)) {
       const o = v as Record<string, unknown>;
       const raw = o['message'] ?? o['error_description'] ?? o['error'];
-      if (raw !== undefined && raw !== null) said = typeof raw === 'string' ? raw : JSON.stringify(raw);
+      // Each string is masked before an object is stringified: a token after an escaped newline would hide from the mask.
+      if (raw !== undefined && raw !== null) said = typeof raw === 'string' ? maskCredentials(raw) : JSON.stringify(maskStrings(raw, maskCredentials));
     }
   } catch {
     said = null;
@@ -88,17 +89,29 @@ export function forgeWords(out: Out): string {
   return maskCredentials(line.replace(/\s+/g, ' ')).slice(0, 240);
 }
 
-/** A failed read the forge itself refused (`(HTTP 4xx)` on gh's or glab's stderr). Any other failure (no answer in time,
- *  a 5xx, a network error) proves nothing about access: its row is `ok: null`. */
-const refused = (out: Out): boolean => out.code !== 0 && out.code !== null && /\(HTTP 4\d\d\)/.test(out.stderr);
+/** A failed read the forge itself refused (401, 403, 404, 410 or 451 on gh's or glab's stderr, `(HTTP <status>)`). Any
+ *  other failure (no answer in time, a 408 or 429, a 5xx, a network error) proves nothing about access: `ok: null`. */
+const refused = (out: Out): boolean => out.code !== 0 && out.code !== null && /\(HTTP (?:401|403|404|410|451)\)/.test(out.stderr);
 
-/** A read's row: OK, refused in the forge's words, or not checked (`null`) with what was said. */
+/** A list read's answer is a JSON array (`issues?per_page=1`, `branches?per_page=1` on both forges); anything else (an
+ *  SSO page a proxy answered with 200) proves nothing. */
+const listed = (out: Out): boolean => {
+  try {
+    return Array.isArray(JSON.parse(out.stdout));
+  } catch {
+    return false;
+  }
+};
+
+/** A list read's row: OK, refused in the forge's words, or not checked (`null`) with what was said. */
 const readRow = (check: AccessRow['check'], forge: string, out: Out, okWords: string): AccessRow =>
-  out.code === 0 ? { check, ok: true, words: okWords } : refused(out) ? { check, ok: false, words: `${forge}: ${forgeWords(out)}` } : { check, ok: null, words: `Not checked: ${forgeWords(out)}` };
+  out.code === 0 ? (listed(out) ? { check, ok: true, words: okWords } : { check, ok: null, words: `Not known: ${forge} answered something that is not a list.` })
+    : refused(out) ? { check, ok: false, words: `${forge}: ${forgeWords(out)}` } : { check, ok: null, words: `Not checked: ${forgeWords(out)}` };
 
-/** The repository read's verdict when it gave no repository: refused (false) or not known (null), in its words. */
+/** The repository read's verdict when it gave no repository with its permissions: refused (false) or not known (null). */
 const unread = (check: AccessRow['check'], forge: string, out: Out): AccessRow =>
-  out.code === 0 ? { check, ok: null, words: `Not known: ${forge} answered something that is not a repository.` } : readRow(check, forge, out, '');
+  out.code === 0 ? { check, ok: null, words: `Not known: ${forge} did not answer the repository with its permissions.` }
+    : refused(out) ? { check, ok: false, words: `${forge}: ${forgeWords(out)}` } : { check, ok: null, words: `Not checked: ${forgeWords(out)}` };
 
 /** Opening a change follows the push row: not known while push is not known. */
 const openRow = (push: AccessRow, ok: AccessRow): AccessRow =>
@@ -125,7 +138,9 @@ async function gitlabAccess(host: string, project: string, repoRoot: string, gla
   const call = (path: string): Promise<Out> => glab(['api', '--hostname', host, path], { cwd: repoRoot, timeoutMs: 15_000 });
   const [proj, issues, branches, user] = await Promise.all([call(`projects/${p}`), call(`projects/${p}/issues?per_page=1`), call(`projects/${p}/repository/branches?per_page=1`), call('user')]);
   const me = json(user);
-  const v = json(proj);
+  // A project without its `permissions` object (an unexpected answer) proves no role: its push row is not known.
+  const read = json(proj);
+  const v = read !== null && typeof read['permissions'] === 'object' && read['permissions'] !== null ? read : null;
   const level = (k: string): number => {
     const perms = v?.['permissions'];
     const a = typeof perms === 'object' && perms !== null ? (perms as Record<string, unknown>)[k] : null;
@@ -159,7 +174,9 @@ async function githubAccess(half: CodeHalf, repo: string, repoRoot: string, gh: 
   const call = (path: string): Promise<Out> => gh(['api', ...host, path], { cwd: repoRoot, timeoutMs: 15_000, ...pin });
   const [r, issues, branches, user] = await Promise.all([call(`repos/${repo}`), call(`repos/${repo}/issues?per_page=1`), call(`repos/${repo}/branches?per_page=1`), call('user')]);
   const me = json(user);
-  const v = json(r);
+  // A repository without a boolean `permissions.push` (an unexpected answer) proves no role: its push row is not known.
+  const read = json(r);
+  const v = read !== null && typeof read['permissions'] === 'object' && read['permissions'] !== null && typeof (read['permissions'] as Record<string, unknown>)['push'] === 'boolean' ? read : null;
   const perms = typeof v?.['permissions'] === 'object' && v['permissions'] !== null ? (v['permissions'] as Record<string, unknown>) : {};
   const roleName = typeof v?.['role_name'] === 'string' ? (v['role_name'] as string) : perms['push'] === true ? 'write' : 'read';
   const rows: AccessRow[] = [];

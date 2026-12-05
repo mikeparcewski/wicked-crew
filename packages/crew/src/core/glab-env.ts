@@ -33,17 +33,34 @@ export function glabChildEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /**
- * A forge's or CLI's words with every credential-shaped run masked, BEFORE any cut (a cut must never leave half a token
- * that no longer matches): GitLab tokens (`glpat-…`, `gldt-…`, routable `glpat-<a>.<b>.<c>`), GitHub tokens (`ghp_…`,
- * `github_pat_…`), an Authorization / PRIVATE-TOKEN header value, a `Bearer`/`Basic`/`token` value that is not a plain
- * word (it has a digit, an inner capital or base64 padding), and any other run of 32 or more token or base64 characters.
+ * Known credential formats masked in `text`: GitLab tokens (`glpat-…`, `gldt-…`, routable `glpat-<a>.<b>.<c>`), GitHub
+ * tokens (`ghp_…`, `github_pat_…`), a URL's userinfo password (`https://user:pass@host`), an Authorization /
+ * PRIVATE-TOKEN / access_token value (header, JSON key or query parameter), and a `Bearer`/`Basic`/`token` value that is
+ * not a plain word (it has a digit, an inner capital or base64 padding). Ordinary text (a commit SHA, a hash) is kept:
+ * this runs on the issues a successful read answers ({@link maskStrings}).
  */
-export function maskCredentials(text: string): string {
+export function maskKnownCredentials(text: string): string {
   return text
-    .replace(/\b(authorization|private-token|job-token)(\s*[:=]\s*)("?)[^\s",}]+(?:\s+[^\s",}]+)?/gi, '$1$2$3[…]')
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)[^/\s@]+@/gi, '$1[…]@')
+    .replace(/\b(authorization|private[-_]token|job[-_]token|access[-_]token)("?\s*[:=]\s*"?)[^\s",}&]+(?:\s+[^\s",}&]+)?/gi, '$1$2[…]')
     // Case-sensitive on purpose: `[a-z][A-Z]` (an inner capital) is what tells a credential from a plain word.
     .replace(/\b([Bb]earer|BEARER|[Bb]asic|BASIC|[Tt]oken|TOKEN)(\s+)(?=[A-Za-z0-9+/=._~-]*(?:\d|[a-z][A-Z]|=))[A-Za-z0-9+/=._~-]{8,}/g, '$1$2[…]')
     .replace(/\bgl(?:pat|dt|rt|rtr|ft|oas|cbt|ptt|soat|imt|agent|ffct)-[A-Za-z0-9._-]{8,}/g, '[…]')
-    .replace(/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}/g, '[…]')
-    .replace(/[A-Za-z0-9+/=_-]{32,}/g, '[…]');
+    .replace(/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}/g, '[…]');
+}
+
+/**
+ * A forge's or CLI's ERROR words, masked BEFORE any cut (a cut must never leave half a token that no longer matches):
+ * {@link maskKnownCredentials}, and any other run of 32 or more token or base64 characters (an opaque OAuth token).
+ */
+export function maskCredentials(text: string): string {
+  return maskKnownCredentials(text).replace(/[A-Za-z0-9+/=_-]{32,}/g, '[…]');
+}
+
+/** Every string inside `v` passed through `mask` (object keys too), so nothing is masked across a JSON escape. */
+export function maskStrings(v: unknown, mask: (s: string) => string): unknown {
+  if (typeof v === 'string') return mask(v);
+  if (Array.isArray(v)) return v.map((x) => maskStrings(x, mask));
+  if (typeof v === 'object' && v !== null) return Object.fromEntries(Object.entries(v).map(([k, x]) => [mask(k), maskStrings(x, mask)]));
+  return v;
 }

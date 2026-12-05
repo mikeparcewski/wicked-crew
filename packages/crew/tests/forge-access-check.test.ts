@@ -107,7 +107,22 @@ describe('GitLab: the live access check through glab’s sign-in', () => {
       open_change: [null, 'Not known until the push check answers.'],
     });
     const notJson = rows(await repoAccessCheck(GL_ORIGIN, [], '/tmp', configured('gitlab'), execs(gitlab(GL_PROJECT, { [P]: { ...OK, stdout: '<html>' } }))));
-    expect(notJson['push_branch']).toEqual([null, 'Not known: GitLab answered something that is not a repository.']);
+    expect(notJson['push_branch']).toEqual([null, 'Not known: GitLab did not answer the repository with its permissions.']);
+  });
+
+  it('only a forge refusal is a refusal: an SSO page answered with 200, a project with no permissions, a 429 or 408 are not known', async () => {
+    const sso = { ...OK, stdout: '<html><body>Sign in to your company</body></html>' };
+    const noPerms = { ...GL_PROJECT } as Record<string, unknown>;
+    delete noPerms['permissions'];
+    const r = rows(await repoAccessCheck(GL_ORIGIN, [], '/tmp', configured('gitlab'), execs(gitlab(noPerms, { [`${P}/issues?per_page=1`]: sso, [`${P}/repository/branches?per_page=1`]: { code: 1, stdout: '{"message":"429 Too Many Requests"}', stderr: 'glab: 429 Too Many Requests (HTTP 429)' } }))));
+    expect(r).toEqual({
+      read_issues: [null, 'Not known: GitLab answered something that is not a list.'],
+      read_repository: [null, 'Not checked: 429 Too Many Requests'],
+      push_branch: [null, 'Not known: GitLab did not answer the repository with its permissions.'],
+      open_change: [null, 'Not known until the push check answers.'],
+    });
+    const slow = rows(await repoAccessCheck(GL_ORIGIN, [], '/tmp', configured('gitlab'), execs(gitlab(GL_PROJECT, { [P]: { code: 1, stdout: '', stderr: 'glab: 408 Request Timeout (HTTP 408)' } }))));
+    expect(slow['push_branch']).toEqual([null, 'Not checked: glab: 408 Request Timeout (HTTP 408)']);
   });
 
   it('signed out: no rows are run, and the answer is the one browser sign-in command', async () => {
@@ -136,6 +151,15 @@ describe('GitHub: the same check through gh’s sign-in', () => {
       read_repository: [true, 'Reads the repository.'],
       push_branch: [false, 'GitHub: your role on acme/widgets is read; pushing a branch needs write or above.'],
       open_change: [false, 'Needs a branch it can push first.'],
+    });
+  });
+
+  it('a repository answer without a boolean permissions.push, or an SSO page for a list, is not known, never a refusal', async () => {
+    const r = rows(await repoAccessCheck(GH_ORIGIN, [], '/tmp', configured('github'), execs(github(JSON.stringify({ full_name: 'acme/widgets', archived: false, has_issues: true }), { 'repos/acme/widgets/branches?per_page=1': { ...OK, stdout: '<html>' } }))));
+    expect(r).toMatchObject({
+      read_repository: [null, 'Not known: GitHub answered something that is not a list.'],
+      push_branch: [null, 'Not known: GitHub did not answer the repository with its permissions.'],
+      open_change: [null, 'Not known until the push check answers.'],
     });
   });
 
@@ -179,6 +203,12 @@ describe('the forge’s words are one line, capped, and keep no credential-shape
     // Masked before the cut: a credential near the cap never survives in part.
     const long = `${'x '.repeat(110)}glpat-${'A1'.repeat(10)}`;
     expect(forgeWords({ code: 1, stdout: JSON.stringify({ message: long }), stderr: '' })).not.toMatch(/A1A1/);
+    // Made-up values. A message that is an object: each string is masked before it is stringified (an escaped newline
+    // right before a token would otherwise hide it from the mask).
+    const nested = forgeWords({ code: 1, stdout: JSON.stringify({ message: { detail: [`\nglpat-${'b2'.repeat(10)}`, `\tPRIVATE-TOKEN: ${'c3'.repeat(8)}`] } }), stderr: '' });
+    expect(nested).not.toMatch(/b2b2|c3c3/);
+    expect(forgeWords({ code: 1, stdout: '', stderr: `glab: Get "https://svc:${'p4ss'}w0rd@proxy.example:8080/x?private_token=${'d4'.repeat(10)}&a=1": refused` })).toBe('glab: Get "https://svc:[…]@proxy.example:8080/x?private_token=[…]&a=1": refused');
+    expect(forgeWords({ code: 1, stdout: JSON.stringify({ error: { 'PRIVATE-TOKEN': `legacy${'e5'.repeat(6)}` } }), stderr: '' })).not.toMatch(/e5e5/);
     expect(forgeWords({ code: null, stdout: '', stderr: '' })).toBe('no answer in time');
   });
 

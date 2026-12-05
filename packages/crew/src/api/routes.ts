@@ -10901,7 +10901,7 @@ export function registerRoutes(
       const originUrl = repo.root_path === '' ? null : await readDeliverOriginUrl(repo.root_path);
       let configured = '';
       try {
-        configured = deliverIdentityFor(await adapter.getSettings(), id).login;
+        configured = deliverIdentityFor(await adapter.getSettings(), repo.id).login;
       } catch {
         configured = '';
       }
