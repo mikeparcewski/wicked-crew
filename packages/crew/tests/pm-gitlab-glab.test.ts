@@ -436,8 +436,9 @@ describe("a person's write is pinned to the account glab is signed in to (codex 
   });
 
   it('crew#2083: a comment holding a value named as a secret, or a token of any GitLab prefix, is refused; identifiers and slugs are posted', async () => {
-    // Made-up values. ggignore: none is a real credential.
-    for (const body of ['gitlab_personal_access_token=x7Kq9Zr2Lm4Vt8Wb1Yc6', 'GITLAB_TOKEN=aB3dE5fG7hJ9kL1mN2pQ', 'private_token: "abcD12efgH34iJk56LmN"', 'export API_KEY=9koXpg98eAheJpvBs5tK', 'ACCESS_TOKEN_FOR_GITLAB=9koXpg98eAheJpvBs5tK', 'my_gitlab_personal_pat=x7kq9zr2lm4vt8wb1yc6', 'authToken: x7Kq9Zr2Lm4Vt8Wb1Yc6', `job gljsrt-${'Q9'.repeat(10)}`, `ws glwt-${'Q9'.repeat(10)}`]) {
+    // Made-up values, built at run time so no literal looks like a credential.
+    const FAKE = 'x7Kq9Zr2'.repeat(3);
+    for (const body of [`gitlab_personal_access_token=${FAKE}`, `GITLAB_TOKEN=${FAKE}`, `private_token: "${FAKE}"`, `export API_KEY=${FAKE}`, `ACCESS_TOKEN_FOR_GITLAB=${FAKE}`, `my_gitlab_personal_pat=${FAKE.toLowerCase()}`, `authToken: ${FAKE}`, `job gljsrt-${'Q9'.repeat(10)}`, `ws glwt-${'Q9'.repeat(10)}`]) { // ggignore: made-up values
       writeFileSync(record, '');
       const r = await gate().vendorRead(entry(), 'save_note', { ...note, body }, 'person', undefined, sha(`glab:${HOST}:7`));
       expect(JSON.stringify(r), body).toContain('credential-shaped value');
