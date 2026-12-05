@@ -1304,6 +1304,33 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/mcp/oauth/signins",
+      "requestType": "StartMcpSignInBody",
+      "responseType": "McpSignInStarted",
+      "statusCodes": [
+        201,
+        400,
+        403,
+        409,
+        501,
+        502,
+        503
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/mcp/oauth/signins/:id",
+      "requestType": null,
+      "responseType": "McpSignInState",
+      "statusCodes": [
+        200,
+        403,
+        404,
+        503
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/mcp/policies/preview",
       "requestType": "McpPolicyPreviewBody",
       "responseType": "McpPolicyPreviewResponse",
@@ -1392,6 +1419,37 @@
         400,
         403,
         404,
+        503
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/mcp/servers/:name/oauth",
+      "requestType": null,
+      "responseType": "McpSignOutResponse",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        404,
+        409,
+        502,
+        503
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/mcp/servers/:name/oauth",
+      "requestType": "McpSignInAgainBody",
+      "responseType": "{ signedIn: true }",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        404,
+        409,
+        501,
+        502,
         503
       ]
     },
@@ -3956,6 +4014,17 @@
         400,
         403,
         409,
+        503
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/oauth/mcp/callback",
+      "requestType": null,
+      "responseType": "text/html",
+      "statusCodes": [
+        200,
+        400,
         503
       ]
     },

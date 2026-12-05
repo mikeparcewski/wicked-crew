@@ -185,7 +185,15 @@ A tracker is one project inside one issue tracker: a GitHub repository's issues,
 - **Register** GitHub Issues or Jira as a source backed by the vendor's own MCP server (GitHub's
   `github-mcp-server`, Atlassian's remote server), with a token (a GitHub personal access token, an Atlassian API
   token). Only a person registers one (`pm_source_human_only`). crew stores the token like any source secret, as a
-  keychain or environment reference. Test connection shows the sites or repositories the token reaches, without
+  keychain or environment reference. **Jira signs in instead:** studio's Sign in with Atlassian (from the studio
+  release that carries it; until then `POST /api/v1/mcp/oauth/signins`) opens Atlassian's own
+  page in your browser; crew runs the MCP authorization flow (OAuth 2.1: discovery from the server's 401, dynamic
+  client registration, PKCE, a redirect back to the daemon at `127.0.0.1`), keeps the sign-in in the source's own
+  keychain entry, renews it before it expires, and never shows a token. It asks Atlassian only for what crew's Jira
+  tools need (Jira read, search and write, your account and its sites, and staying signed in: 6 of the 40 scopes the
+  server lists), and refuses to start if Atlassian stops listing one of them. Sign out revokes it at Atlassian and deletes
+  it. Any `mcp-http` server that answers 401 with OAuth metadata can be signed in to the same way (`auth.oauth`). The
+  API token stays as the fallback ("Use an API token instead"), for an org whose admin blocked local sign-ins. Test connection shows the sites or repositories the token reaches, without
   reading an issue. Only the read tools crew binds to the linked trackers are offered to agents; every other tool of
   the server (writes, a general search) is not.
 - **Link** trackers to studio projects, to repositories, or both: one or more trackers, from one tool or several.

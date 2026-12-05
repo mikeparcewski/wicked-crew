@@ -624,7 +624,7 @@ export const ProductPublishSchema = z
  * Codes `vendorRead` answers before anything is sent, from crew's own state: the only outcomes that prove an issue was
  * not created. (`changed` too, but only when publish's own admission refused it: see `revoked`.)
  */
-const NOT_SENT = new Set(['source_off', 'busy', 'rate_limited', 'remote_work_pending', 'secret_missing', 'credential_changed', 'gh_not_installed', 'gh_signed_out', 'gh_token_unavailable']);
+const NOT_SENT = new Set(['source_off', 'busy', 'rate_limited', 'remote_work_pending', 'secret_missing', 'credential_changed', 'gh_not_installed', 'gh_signed_out', 'gh_token_unavailable', 'oauth_signin_expired', 'oauth_refresh_failed', 'oauth_signed_in', 'oauth_resource_mismatch', 'oauth_signin_other']);
 
 /** How long an issue read back as matching is trusted before it is read again (crew#1911). */
 export const READ_BACK_FRESH_MS = 60_000;
