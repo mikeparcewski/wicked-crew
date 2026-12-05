@@ -315,22 +315,22 @@ describe('McpOAuth.accessToken: refresh', () => {
     expect(secrets.values.has('jira')).toBe(false);
   });
 
-  it('a refresh that finishes behind the entry\'s lock, after a sign-out there, answers nothing', async () => {
+  it('a refresh that finishes behind the account\'s lock, after a sign-out there, answers nothing', async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
-    const locked = new McpOAuth({ secrets, now: () => clock, serial: async (_account, fn) => { await gate; await fn(); } });
-    const { authorizeUrl } = await locked.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK });
-    const back = Object.fromEntries(new URL(fake.approve(authorizeUrl)).searchParams);
-    expect((await locked.callback(back)).ok).toBe(true);
-    const stored = (locked as unknown as { latest: Map<string, string> }).latest.values().next().value as string;
+    const { stored } = await signIn();
     secrets.values.set('jira', stored);
     clock += 3600_000;
-    const using = locked.accessToken('jira', stored, LOOPBACK, true, use());
+    // Another write of the item holds its lock while the refresh runs.
+    const held = oauth.withAccount('jira', () => gate);
+    const using = oauth.accessToken('jira', stored, LOOPBACK, true, use());
     // The refresh is back and waits at the write-back's lock; the sign-out lands first.
     await new Promise((r) => setTimeout(r, 80));
-    locked.end(parseOAuthStored(stored)!.grant);
+    oauth.end(parseOAuthStored(stored)!.grant);
     release();
+    await held;
     await expect(using).rejects.toMatchObject({ code: 'oauth_signin_expired' });
+    expect(secrets.values.get('jira')).toBe(stored);
   });
 
   it('a refresh refusal is scrubbed of the cached access token and the refresh token, as sent and encoded', async () => {

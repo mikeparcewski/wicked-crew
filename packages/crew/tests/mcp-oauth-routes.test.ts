@@ -324,4 +324,81 @@ describe('sign in to a remote MCP server through the routes', () => {
     await new Promise((r) => setTimeout(r, 50));
     expect(secrets.values.has('jira')).toBe(false);
   });
+
+  it('a renamed entry signed in again while a refresh writes back keeps the new sign-in (the lock follows the keychain account)', async () => {
+    const first = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS })).json() as { id: string; authorizeUrl: string };
+    await browser(first.authorizeUrl);
+    const p = (await call('POST', `${V}/mcp/servers/preview`, jiraConfig({ signin: first.id }))).json() as McpPreviewResponse;
+    expect((await call('POST', `${V}/mcp/servers`, { previewHash: p.previewHash })).statusCode).toBe(201);
+    const original = parseOAuthStored(secrets.values.get('jira') ?? '')?.grant;
+    const config = await registry.inspectTarget('jira');
+    if (config === null) throw new Error('jira was not saved');
+    (registry.oauth as unknown as { access: Map<string, { expiresAt: number }> }).access.forEach((a) => (a.expiresAt = 0));
+    // The refresh's write-back stops inside its keychain write (after its same-grant check).
+    let entered!: () => void;
+    const inWrite = new Promise<void>((r) => (entered = r));
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const set = secrets.set.bind(secrets);
+    let once = true;
+    secrets.set = async (a: string, v: string) => {
+      if (once) {
+        once = false;
+        entered();
+        await held;
+      }
+      await set(a, v);
+    };
+    const using = registry.callSecret(config).then(() => 'answered', (e: { code?: string }) => e.code);
+    await inWrite;
+    expect((await call('POST', `${V}/mcp/servers/jira/rename`, { to: 'renamed' })).statusCode).toBe(200);
+    const again = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'renamed', url: fake.mcpUrl })).json() as { id: string; authorizeUrl: string };
+    await browser(again.authorizeUrl);
+    const signingIn = call('POST', `${V}/mcp/servers/renamed/oauth`, { signin: again.id });
+    await Promise.race([signingIn, new Promise((r) => setTimeout(r, 100))]);
+    release();
+    expect((await signingIn).statusCode).toBe(200);
+    expect(['answered', 'oauth_signin_expired']).toContain(await using);
+    // The renamed entry still owns the account it was saved under: it holds the new sign-in, not the renewed old one.
+    const kept = parseOAuthStored(secrets.values.get('jira') ?? '');
+    expect(kept).not.toBeNull();
+    expect(kept?.grant).not.toBe(original);
+    // After a restart the entry signs in with the new grant.
+    const renamed = await registry.inspectTarget('renamed');
+    if (renamed === null) throw new Error('renamed is gone');
+    const fresh = new McpRegistry({ store: new McpRegistryStore(join(base, 'state', 'mcp')), secrets, probe: probeMcpServer, discover: () => [] });
+    expect((await fresh.callSecret(renamed)).secret).toBeTruthy();
+    expect(parseOAuthStored(secrets.values.get('jira') ?? '')?.grant).toBe(kept?.grant);
+  });
+
+  it('a rotated refresh token whose keychain write failed is written by the next refresh, even one that keeps it', async () => {
+    const { id, authorizeUrl } = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS })).json() as { id: string; authorizeUrl: string };
+    await browser(authorizeUrl);
+    const p = (await call('POST', `${V}/mcp/servers/preview`, jiraConfig({ signin: id }))).json() as McpPreviewResponse;
+    expect((await call('POST', `${V}/mcp/servers`, { previewHash: p.previewHash })).statusCode).toBe(201);
+    const config = await registry.inspectTarget('jira');
+    if (config === null) throw new Error('jira was not saved');
+    const expire = () => (registry.oauth as unknown as { access: Map<string, { expiresAt: number }> }).access.forEach((a) => (a.expiresAt = 0));
+    expire();
+    const set = secrets.set.bind(secrets);
+    let fail = true;
+    secrets.set = async (a: string, v: string) => {
+      if (fail) {
+        fail = false;
+        throw new Error('the keychain is locked');
+      }
+      await set(a, v);
+    };
+    await expect(registry.callSecret(config)).rejects.toThrow(/keychain is locked/);
+    const rotated = fake.minted.filter((t) => t.startsWith('refresh-')).at(-1);
+    expect(parseOAuthStored(secrets.values.get('jira') ?? '')?.refreshToken).not.toBe(rotated);
+    // The server keeps the refresh token this time: the write that failed is made now.
+    fake.opts.rotate = false;
+    expire();
+    expect((await registry.callSecret(config)).secret).toBeTruthy();
+    expect(parseOAuthStored(secrets.values.get('jira') ?? '')?.refreshToken).toBe(rotated);
+    // A restart renews with it.
+    const fresh = new McpRegistry({ store: new McpRegistryStore(join(base, 'state', 'mcp')), secrets, probe: probeMcpServer, discover: () => [] });
+    expect((await fresh.callSecret(config)).secret).toBeTruthy();
+  });
 });

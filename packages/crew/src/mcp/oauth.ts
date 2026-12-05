@@ -92,11 +92,6 @@ export interface McpOAuthDeps {
   fetchFor?: (policy: AddressPolicy) => FetchLike;
   dial?: DialOptions;
   now?: () => number;
-  /**
-   * Run `fn` under the lock every write of `account`'s keychain item takes (the registry's per-entry serial: save,
-   * re-key, sign in again, sign out, removal). A refresh writes its rotated token back only under it.
-   */
-  serial?: (account: string, fn: () => Promise<void>) => Promise<void>;
   /** Each OAuth request's deadline (default 30 s). A seam for tests. */
   deadlineMs?: number;
 }
@@ -229,6 +224,10 @@ export class McpOAuth {
   private readonly latest = new Map<string, string>();
   /** Grants signed out here: never remembered again by a refresh that finishes late. */
   private readonly ended = new Set<string>();
+  /** Grants whose newest refresh token is in memory only (its keychain write failed): the next refresh writes it. */
+  private readonly unsaved = new Set<string>();
+  /** Per keychain account: the tail of the writes queued by {@link withAccount}. */
+  private readonly accountTails = new Map<string, Promise<unknown>>();
   private readonly now: () => number;
 
   constructor(private readonly deps: McpOAuthDeps) {
@@ -492,6 +491,25 @@ export class McpOAuth {
     this.ended.add(grant);
     this.access.delete(grant);
     this.latest.delete(grant);
+    this.unsaved.delete(grant);
+  }
+
+  /**
+   * Run `fn` alone for keychain `account`, after every earlier call for it (a failed one included). Every write of an
+   * item that may hold a sign-in takes it: the registry's saves, re-keys, sign-ins again and removals, a sign-out, and a
+   * refresh's write-back. Keyed by the account, which a rename does not change (the entry's name does).
+   */
+  withAccount<T>(account: string, fn: () => Promise<T>): Promise<T> {
+    const run = (this.accountTails.get(account) ?? Promise.resolve()).then(fn, fn);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.accountTails.set(account, tail);
+    void tail.then(() => {
+      if (this.accountTails.get(account) === tail) this.accountTails.delete(account);
+    });
+    return run;
   }
 
   /** The newest stored form of `stored`'s grant (what Save commits for a staged sign-in that refreshed meanwhile). */
@@ -551,11 +569,13 @@ export class McpOAuth {
       if (tokens.refresh_token !== undefined && tokens.refresh_token !== latest.refreshToken) await this.revoke(s, tokens.refresh_token, 'refresh_token', policy);
       throw new McpOAuthError(409, 'oauth_signin_expired', `the sign-in to ${host} was signed out: sign in again`);
     }
-    if (tokens.refresh_token !== undefined && tokens.refresh_token !== latest.refreshToken) {
-      const next = JSON.stringify({ ...latest, refreshToken: tokens.refresh_token } satisfies OAuthStored);
-      this.latest.set(s.grant, next);
-      if (persist) await this.writeBack(account, s.grant, next);
-      // The write-back waited behind the entry's lock, where a sign-out or a new sign-in may have ended this grant.
+    const rt = tokens.refresh_token;
+    const rotated = rt !== undefined && rt !== latest.refreshToken;
+    if (rotated) this.latest.set(s.grant, JSON.stringify({ ...latest, refreshToken: rt } satisfies OAuthStored));
+    // A rotation whose write failed earlier is written now too, even when this renewal kept the token.
+    if (persist && (rotated || this.unsaved.has(s.grant))) {
+      await this.writeBack(account, s.grant, this.latest.get(s.grant) ?? JSON.stringify(latest));
+      // The write-back waited behind the account's lock, where a sign-out or a new sign-in may have ended this grant.
       if (this.ended.has(s.grant)) throw new McpOAuthError(409, 'oauth_signin_expired', `the sign-in to ${host} was signed out: sign in again`);
     }
     this.remember(s.grant, tokens);
@@ -563,17 +583,23 @@ export class McpOAuth {
   }
 
   /**
-   * Write a rotated refresh token back, under the entry's lock, only while the item still holds this grant: a sign-out
-   * or a new sign-in that landed meanwhile is never overwritten.
+   * Write a rotated refresh token back, under the account's lock, only while the item still holds this grant: a
+   * sign-out or a new sign-in that landed meanwhile is never overwritten. A failed write is remembered and retried by
+   * the next refresh (the keychain would otherwise keep a refresh token the server no longer takes).
    */
   private async writeBack(account: string, grant: string, next: string): Promise<void> {
-    const write = async (): Promise<void> => {
+    await this.withAccount(account, async () => {
       if (this.ended.has(grant)) return;
       const now = await this.deps.secrets.get(account);
       if (now === null || parseOAuthStored(now)?.grant !== grant) return;
-      await this.deps.secrets.set(account, next);
-    };
-    await (this.deps.serial !== undefined ? this.deps.serial(account, write) : write());
+      try {
+        await this.deps.secrets.set(account, next);
+      } catch (err) {
+        if (!this.ended.has(grant)) this.unsaved.add(grant);
+        throw err;
+      }
+      this.unsaved.delete(grant);
+    });
   }
 
   /** Revoke `token` at the server where it offers revocation (RFC 7009, a public client). Answers whether it confirmed. */
@@ -594,6 +620,10 @@ export class McpOAuth {
    * the keychain item, and check it is gone. Answers whether the server confirmed the revocation.
    */
   async signOut(account: string, policy: AddressPolicy): Promise<{ revoked: boolean }> {
+    return this.withAccount(account, () => this.signOutNow(account, policy));
+  }
+
+  private async signOutNow(account: string, policy: AddressPolicy): Promise<{ revoked: boolean }> {
     const stored = await this.deps.secrets.get(account);
     const s = stored === null ? null : parseOAuthStored(stored);
     let revoked = false;

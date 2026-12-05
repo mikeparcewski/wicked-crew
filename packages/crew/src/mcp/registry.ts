@@ -251,7 +251,7 @@ export class McpRegistry {
   constructor(private readonly deps: McpRegistryDeps) {
     this.now = deps.now ?? Date.now;
     this.env = deps.env ?? process.env;
-    this.oauth = new McpOAuth({ secrets: deps.secrets, now: this.now, ...(deps.oauthDial !== undefined ? { dial: deps.oauthDial } : {}), serial: (account, fn) => this.serialAccount(account, fn) });
+    this.oauth = new McpOAuth({ secrets: deps.secrets, now: this.now, ...(deps.oauthDial !== undefined ? { dial: deps.oauthDial } : {}) });
     // Beside the registry file; a store without a directory (a test double) gets the default place.
     const dir = (deps.store as { directory?: unknown }).directory;
     this.catalogs = deps.catalogs ?? new SourceCatalogStore(typeof dir === 'string' ? join(dir, 'catalogs') : undefined);
@@ -487,7 +487,8 @@ export class McpRegistry {
     const prior = held.secret === null ? null : await this.deps.secrets.get(account);
     // (DES-MCP-OAUTH) A staged sign-in that renewed since its preview is committed as it is now.
     if (held.secret !== null && held.config.auth?.oauth === true) held.secret = this.oauth.current(held.secret);
-    if (held.secret !== null) await this.deps.secrets.set(account, held.secret);
+    const secret = held.secret;
+    if (secret !== null) await this.oauth.withAccount(account, () => this.deps.secrets.set(account, secret));
     // (crew#1328 item 3) A save that changes a source's allowed views with no new description changes its projection key
     // with no catalog written: it is named once the write lands, so its structure is projected again now.
     let viewsChanged = false;
@@ -637,8 +638,7 @@ export class McpRegistry {
     } catch (err) {
       if (!wrote) throw err;
       try {
-        if (prior === null) await this.deps.secrets.delete(name);
-        else await this.deps.secrets.set(name, prior);
+        await this.oauth.withAccount(name, () => (prior === null ? this.deps.secrets.delete(name) : this.deps.secrets.set(name, prior)));
       } catch (rollback) {
         const why = err instanceof Error ? err.message : String(err);
         const also = rollback instanceof Error ? rollback.message : String(rollback);
@@ -877,7 +877,7 @@ export class McpRegistry {
       // (DES-MCP-OAUTH) A sign-in is revoked at its server first (best effort; the delete below happens either way).
       if (removed.auth?.oauth === true) await this.oauth.signOut(account, addressPolicyOf(configOf(removed))).catch(() => undefined);
       try {
-        await this.deps.secrets.delete(account);
+        await this.oauth.withAccount(account, () => this.deps.secrets.delete(account));
         // The stores do not report a failed delete: a sign-in left behind would outlive its entry (and its sign-out route).
         if (removed.auth?.oauth === true && (await this.deps.secrets.has(account))) throw new Error('the keychain item is still there after the delete');
       } catch (err) {
@@ -1032,7 +1032,7 @@ export class McpRegistry {
       const s = file.servers.find((x) => x.name === name);
       if (s !== undefined) s.updatedAt = this.nextStamp(s.updatedAt);
     });
-    await this.deps.secrets.set(account, value);
+    await this.oauth.withAccount(account, () => this.deps.secrets.set(account, value));
     return ref;
   }
 
@@ -1159,10 +1159,12 @@ export class McpRegistry {
       if (config.auth?.oauth !== true || config.auth.ref !== keychainRef(account)) throw new McpRegistryError(409, 'oauth_not_signed_in', `${name} does not use a sign-in; save it again with one`);
       if (!this.deps.secrets.available) throw new McpRegistryError(501, 'secret_store_unavailable', 'this platform has no OS secret store');
       const stored = takeSignIn(this.oauth, signin, name, config.url ?? '', signInScopes(config.pm?.system ?? null));
-      const old = parseOAuthStored((await this.deps.secrets.get(account)) ?? '');
-      await this.deps.secrets.set(account, this.oauth.current(stored));
-      // The old sign-in is over: a refresh still running for it answers nothing.
-      if (old !== null) this.oauth.end(old.grant);
+      await this.oauth.withAccount(account, async () => {
+        const old = parseOAuthStored((await this.deps.secrets.get(account)) ?? '');
+        await this.deps.secrets.set(account, this.oauth.current(stored));
+        // The old sign-in is over: a refresh still running for it answers nothing.
+        if (old !== null) this.oauth.end(old.grant);
+      });
       // A re-key is an edit of the entry (crew#2047): a preview taken before it cannot save over the new sign-in.
       await this.mutate((file) => {
         const x = file.servers.find((y) => y.name === name);
@@ -1188,15 +1190,6 @@ export class McpRegistry {
     });
   }
 
-  /**
-   * {@link serial} for the entry that owns keychain `account` (a refresh's write-back). None owns it (removed while the
-   * refresh ran): nothing is written, so a removed entry's sign-in is never put back.
-   */
-  private async serialAccount(account: string, fn: () => Promise<void>): Promise<void> {
-    const owner = (await this.readFile()).servers.find((s) => ownAccount(s) === account);
-    if (owner === undefined) return;
-    await this.serial(owner.name, fn);
-  }
 
   // ── Apps data sources (DES-APPS-001 §5, §7.4) ─────────────────────────────────────────────
 
