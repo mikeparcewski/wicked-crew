@@ -47,7 +47,7 @@ export function maskKnownCredentials(text: string): string {
     .replace(/\b(authorization|private[-_]token|job[-_]token|access[-_]token)("?\s*[:=]\s*"?)[^\s",}&]+(?:\s+[^\s",}&]+)?/gi, '$1$2[…]')
     // Case-sensitive on purpose: `[a-z][A-Z]` (an inner capital) is what tells a credential from a plain word.
     .replace(/\b([Bb]earer|BEARER|[Bb]asic|BASIC|[Tt]oken|TOKEN)(\s+)(?=[A-Za-z0-9+/=._~-]*(?:\d|[a-z][A-Z]|=))[A-Za-z0-9+/=._~-]{8,}/g, '$1$2[…]')
-    .replace(/\bgl(?:pat|dt|rt|rtr|ft|oas|cbt|ptt|soat|imt|agent|ffct)-[A-Za-z0-9._-]{8,}/g, '[…]')
+    .replace(/\bgl(?:pat|dt|rt|rtr|ft|oas|cbt|ptt|soat|imt|agent|ffct|jsrt|wt)-[A-Za-z0-9._-]{8,}/g, '[…]')
     .replace(/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}/g, '[…]')
     .replace(/(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])/g, '[…]');
 }
@@ -55,6 +55,23 @@ export function maskKnownCredentials(text: string): string {
 /** (crew#2083) Whether `text` holds a value {@link maskKnownCredentials} would mask: a write refuses to send it. */
 export function holdsCredential(text: string): boolean {
   return maskKnownCredentials(text) !== text;
+}
+
+/** Name segments that say a value is a secret (a name is split on `_`, `.` and `-`). */
+const SECRET_NAME = new Set(['token', 'secret', 'password', 'passwd', 'pwd', 'pat', 'key', 'apikey', 'credential', 'credentials']);
+
+/**
+ * (crew#2083) Whether `text` holds a labelled secret: a name with a segment that says secret (token, secret, password,
+ * pwd, pat, key, credential, or one ending in token or secret, as in authtoken), then `:` or `=`, then a value of 16
+ * or more token characters (`GITLAB_TOKEN=…`, `private_token: …`, `ACCESS_TOKEN_FOR_GITLAB=…`, a `.env` line). A pasted
+ * token usually comes with its name. A bare one with no known shape cannot be told from an identifier in prose, so it is
+ * not judged by shape: two shape rules were tried, and both refused identifiers and passed tokens. Used on WRITES only.
+ */
+export function holdsLabelledSecret(text: string): boolean {
+  for (const [, name] of text.matchAll(/([A-Za-z0-9_.-]+)["']?[ \t]*[:=][ \t]*["']?[A-Za-z0-9_+/.~=-]{16,}/g)) {
+    if (name!.toLowerCase().split(/[_.-]+/).some((seg) => SECRET_NAME.has(seg) || /(?:token|secret)$/.test(seg))) return true;
+  }
+  return false;
 }
 
 /**

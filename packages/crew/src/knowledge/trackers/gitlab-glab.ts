@@ -31,7 +31,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { CallToolRequestSchema, type CallToolResult, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
 
-import { glabChildEnv, holdsCredential, maskCredentials, maskKnownCredentials, maskStrings } from '../../core/glab-env.js';
+import { glabChildEnv, holdsCredential, holdsLabelledSecret, maskCredentials, maskKnownCredentials, maskStrings } from '../../core/glab-env.js';
 import { childEnvWithBootEstateDb } from '../../core/governance-store.js';
 
 /** One glab run: exit code (`null`: it did not finish), stdout, stderr. */
@@ -144,6 +144,18 @@ const GET_WORK_ITEM = `query($p: ID!, $iid: String!, $notes: Boolean!, $nf: Int,
 const LIST_WORK_ITEMS = `query($p: ID!, $first: Int!, $search: String, $state: IssuableState, $types: [IssueType!]) { project(fullPath: $p) { workItems(first: $first, search: $search, state: $state, types: $types) { pageInfo { hasNextPage endCursor } nodes { ${WORK_ITEM_FIELDS} } } } }`;
 const LIST_PROJECTS = 'query($first: Int!, $search: String, $after: String) { projects(membership: true, first: $first, search: $search, after: $after, searchNamespaces: true) { pageInfo { hasNextPage endCursor } nodes { id fullPath name nameWithNamespace webUrl visibility archived } } }';
 
+/** (crew#2082) A GitLab user object's id, or `null` when the answer names none. */
+const actorId = (u: unknown): number | null => (isObj(u) && typeof u['id'] === 'number' && Number.isSafeInteger(u['id']) ? u['id'] : null);
+/** How many pages of an issue's state events a state change reads, before and after, to find its actor (100 each). */
+const STATE_EVENT_PAGES = 10;
+/** The most a state change spends reading the history before its PUT (the caller's own deadline is 30 s). */
+const PRE_WRITE_BUDGET_MS = 8_000;
+/**
+ * (crew#2082) The tools that change GitLab. Each answer carries `acted_as`, the account GitLab recorded doing it, or
+ * `null` when GitLab's answer does not prove one; a state change that changed nothing says `unchanged: true` instead.
+ */
+export const GITLAB_GLAB_WRITES: ReadonlySet<string> = new Set(['save_note', 'save_work_item']);
+
 /** A tool answer. Every string in it is masked for known credential formats (a token someone pasted into an issue, or
  *  one a GitLab server echoes back), since crew never holds glab's token to scrub it by value. */
 const text = (v: unknown, isError = false): CallToolResult => ({ content: [{ type: 'text', text: JSON.stringify(maskStrings(v, maskKnownCredentials)) }], ...(isError ? { isError: true } : {}) });
@@ -228,6 +240,19 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
   };
   const noProject = (p: string): CallToolResult => text({ status: 404, message: `GitLab answered no project ${p}: it does not exist, or this sign-in cannot see it` }, true);
   const enc = encodeURIComponent;
+  /** An issue's state events, oldest first, read whole; `null` when a page failed or there are more than the cap. */
+  const stateEvents = async (p: string, n: number): Promise<Array<Record<string, unknown>> | null> => {
+    const all: Array<Record<string, unknown>> = [];
+    for (let page = 1; page <= STATE_EVENT_PAGES; page++) {
+      const out = await api([`projects/${enc(p)}/issues/${n}/resource_state_events?per_page=100&page=${page}`], null);
+      let list: unknown = null;
+      try { list = out.code === 0 ? JSON.parse(out.stdout) : null; } catch { list = null; }
+      if (!Array.isArray(list)) return null;
+      for (const ev of list) if (isObj(ev)) all.push(ev);
+      if (list.length < 100) return all;
+    }
+    return null;
+  };
 
   // Listing the tools is the registry's Test: it says first whether glab is signed in to the host (exit status only,
   // nothing glab prints is read), so a person connecting GitLab sees the one command to run, not a later 401.
@@ -315,8 +340,9 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
           if (/^[\s\0-\x1f\x7f\u00a0\u200b-\u200f\u2028\u2029\u2060\ufeff]*\//m.test(body)) throw new BadArgs('body has a line starting with / (a GitLab quick action, which GitLab would run): a comment only adds text');
           // (crew#2083) A credential-shaped value (a token prefix, an auth header, a 64-hex OAuth token) is never posted:
           // crew cannot tell glab's own token from another, and a comment is no place for either.
-          if (holdsCredential(body)) throw new BadArgs('body holds a credential-shaped value (a token, an auth header or a 64-character hex key): crew does not post it');
-          return rest(['--method', 'POST', `projects/${enc(p)}/issues/${n}/notes`], { body }, (v) => ({ id: v['id'], body: v['body'], author: isObj(v['author']) ? { username: v['author']['username'] } : null, created_at: v['created_at'], noteable_iid: v['noteable_iid'] }));
+          if (holdsCredential(body) || holdsLabelledSecret(body)) throw new BadArgs('body holds a credential-shaped value (a token, an auth header, a 64-character hex key, or a value named as a token, secret, password or key): crew does not post it');
+          // (crew#2082) `acted_as`: the account GitLab itself recorded as the comment's author; the gate checks it.
+          return rest(['--method', 'POST', `projects/${enc(p)}/issues/${n}/notes`], { body }, (v) => ({ id: v['id'], body: v['body'], author: isObj(v['author']) ? { username: v['author']['username'] } : null, created_at: v['created_at'], noteable_iid: v['noteable_iid'], acted_as: actorId(v['author']) }));
         }
         case 'save_work_item': {
           only(a, ['project_id', 'work_item_iid', 'state']);
@@ -324,7 +350,30 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
           const n = intArg(a, 'work_item_iid', 9_999_999_999, true)!;
           const state = a['state'];
           if (state !== 'opened' && state !== 'closed') throw new BadArgs('state is opened or closed');
-          return rest(['--method', 'PUT', `projects/${enc(p)}/issues/${n}`], { state_event: state === 'closed' ? 'close' : 'reopen' }, (v) => ({ iid: v['iid'], state: v['state'], web_url: v['web_url'] }));
+          // (crew#2082) Who made a state change is read from the issue's state events (a reopen's answer names no actor, and
+          // a close's `closed_by` is the earlier closer when the issue was already closed). They are read whole before the
+          // PUT (its newest id is the mark) and after it: only events newer than the mark can be this change.
+          const began = Date.now();
+          const before = await stateEvents(p, n);
+          // Room for this change's event in the read after it (a history at the cap could not be read in full then).
+          if (before === null || before.length >= STATE_EVENT_PAGES * 100 - 1) return text({ status: 502, message: `crew could not read issue ${n}'s state history in full (a failed read, or 999 or more state events), so it could not check which account would move it; nothing was sent` }, true);
+          // The caller waits a bounded time: a PUT started after a slow history read could land after the caller gave up.
+          if (Date.now() - began > PRE_WRITE_BUDGET_MS) return text({ status: 504, message: `reading issue ${n}'s state history took too long; nothing was sent` }, true);
+          const mark = before.reduce((m, ev) => Math.max(m, typeof ev['id'] === 'number' ? ev['id'] : 0), 0);
+          const last = before.reduce<Record<string, unknown> | null>((m, ev) => (typeof ev['id'] === 'number' && (m === null || ev['id'] > (m['id'] as number)) ? ev : m), null);
+          const already = (state === 'closed') === (last?.['state'] === 'closed');
+          const moved = await rest(['--method', 'PUT', `projects/${enc(p)}/issues/${n}`], { state_event: state === 'closed' ? 'close' : 'reopen' }, (v) => ({ iid: v['iid'], state: v['state'], web_url: v['web_url'] }));
+          if (moved.isError === true) return moved;
+          const said = JSON.parse((moved.content[0] as { text: string }).text) as Record<string, unknown>;
+          const after = await stateEvents(p, n);
+          const fresh = after === null ? null : after.filter((ev) => typeof ev['id'] === 'number' && ev['id'] > mark);
+          // No new event is "changed nothing" only when the issue already was in that state; otherwise the change's event
+          // is missing from the read (a lagging replica), which proves no actor.
+          if (fresh !== null && fresh.length === 0 && already) return text({ ...said, acted_as: null, unchanged: true });
+          // Exactly one new event, of this change's kind, is this change. Several (another client moved it meanwhile), a
+          // different kind, or a history crew could not read in full proves no actor: `null`, which the gate refuses.
+          const one = fresh !== null && fresh.length === 1 && fresh[0]!['state'] === (state === 'closed' ? 'closed' : 'reopened') ? fresh[0]! : null;
+          return text({ ...said, acted_as: one === null ? null : actorId(one['user']) });
         }
         default:
           return text({ status: 400, message: `no tool ${String(req.params.name).slice(0, 64)}` }, true);
