@@ -192,9 +192,12 @@ project on one site, or an Azure DevOps project's work items.
     reads through `glab api`; it never reads, stores or prints a GitLab token, and glab gets only its own sign-in,
     never a token from the daemon's environment. Testing the source (the registry's preview) says whether glab is
     signed in. A comment or a move it sends is checked against the GitLab account glab was signed in to when you
-    confirmed the card, just before it is sent: signed in as someone else since, nothing is sent
-    (`credential_changed`). glab reads its sign-in again for the send itself, so an account switch in that instant
-    is not caught.
+    confirmed the card, again just before it is sent and once more right after: signed in as someone else before
+    the send, nothing is sent (`credential_changed`); a switch while it was being sent is reported as maybe sent as
+    another account, never as sent. glab reads its sign-in once more for the send itself, so the instant between
+    crew's last read and glab's own is not covered (crew#2082). A comment holding anything shaped like a credential
+    (a token prefix, an auth header, a 64-character hex key) is refused, and such values are masked in what crew
+    reads back.
   - **GitHub Issues**: GitHub's `github-mcp-server` with the GitHub CLI's login (`gh auth login --web`), or a token.
   - **Jira**: Atlassian's remote MCP server with an Atlassian API token.
   - **Azure DevOps**: Microsoft's MCP server with a personal access token.
