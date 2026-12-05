@@ -782,6 +782,11 @@ export const jiraProfile: PmProfile = {
   version: 1,
   tenant: { proof: 'arg', arg: 'cloudId', vendorOrigins: [ATLASSIAN_MCP_ORIGIN] },
   bindings: [jiraGetIssue, jiraSearch, jiraComments, jiraAccount, jiraSites],
+  // The narrowest of the 40 the server lists (coord ruling 2026-12-05): Jira read and search (issues, comments, projects,
+  // statuses, issue types), Jira write (createJiraIssue, comment, transition), the account (atlassianUserInfo), the
+  // sites (getAccessibleAtlassianResources: read:account, Atlassian's answer on atlassian-mcp-server#285) and a refresh
+  // token (offline_access).
+  oauthScopes: ['read:jira:agent-interface', 'search:jira:agent-interface', 'write:jira:agent-interface', 'read:me', 'read:account', 'offline_access'],
   tools: {
     read: { tool: 'getJiraIssue' },
     search: { tool: 'searchJiraIssuesUsingJql' },

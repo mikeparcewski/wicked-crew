@@ -36,6 +36,8 @@ import { agentMay, neededFor } from '../gate/access.js';
 import type { GateListedTool, GateUnitResult, GateUnitScope } from '../gate/gate.js';
 import type { SourceAgentQueryEntry, SourceReadLog } from '../gate/record.js';
 import { injectedSecret } from '../../mcp/inject.js';
+import { oauthIdentity, parseOAuthStored } from '../../mcp/oauth.js';
+import type { McpUpstreamConfig } from '../../mcp/probe.js';
 import { ghCliErrorOf } from '../../mcp/secrets.js';
 import { GateBusyError, type GateSchedulers, DEFAULT_LIMITS } from '../gate/scheduler.js';
 import { effectiveDisclosure } from '../registry/entry.js';
@@ -45,6 +47,11 @@ import { linkedSetOf, type PmEntry, pmEntriesOf, type TrackerScope, type Tracker
 export interface PmGateDeps {
   store: Pick<McpRegistryStore, 'read'>;
   secret: (ref: string) => Promise<string | null>;
+  /**
+   * (DES-MCP-OAUTH) The value sent for a signed-in entry's stored sign-in (`auth.oauth`): its current access token,
+   * renewed when it is about to expire (the registry's `sentValue`). Absent: a signed-in entry sends nothing.
+   */
+  signedIn?: (config: McpUpstreamConfig, stored: string) => Promise<string>;
   record: Pick<SourceReadLog, 'append'>;
   audit: { record(action: string, actor: Actor, fields?: { runId?: string; detail?: Record<string, unknown> }): unknown };
   schedulers: GateSchedulers;
@@ -430,7 +437,10 @@ export class PmGate {
           return { ok: false, code: 'secret_missing', reason: `${e.name}'s credential is not set; nothing was sent unauthenticated` };
         }
       }
-      const credential = secret === null ? null : createHash('sha256').update(secret).digest('hex');
+      // (DES-MCP-OAUTH) A sign-in is pinned by its grant, which a refresh does not change (its tokens do, hourly).
+      // A kept sign-in goes through the sign-in path even on an entry not marked as one: there it is refused, never sent.
+      const signedIn = config.auth?.oauth === true || (secret !== null && parseOAuthStored(secret) !== null);
+      const credential = secret === null ? null : createHash('sha256').update(signedIn ? oauthIdentity(secret) : secret).digest('hex');
       if (expectCredential !== undefined && credential !== expectCredential) {
         lease.done({ outcome: 'ok' });
         return { ok: false, code: 'credential_changed', reason: `${e.name}'s credential changed since the card was shown, so it would post as someone else; nothing was sent` };
@@ -441,7 +451,17 @@ export class PmGate {
         if ((await beforeDispatch()) === null) throw new DispatchRevokedError();
       };
       // (crew#2011) The value as it is sent (`auth.encode`); the credential's hash above stays the stored value's.
-      const sent = secret === null ? null : injectedSecret(config.auth, secret);
+      let sent: string | null = null;
+      if (secret !== null && signedIn) {
+        try {
+          if (this.deps.signedIn === undefined) throw new Error(`${e.name} uses a sign-in this daemon cannot renew`);
+          sent = await this.deps.signedIn(config, secret);
+        } catch (err) {
+          lease.done({ outcome: 'ok' });
+          const code = (err as { code?: unknown }).code;
+          return { ok: false, code: typeof code === 'string' ? code : 'oauth_refresh_failed', reason: `${err instanceof Error ? err.message : String(err)}; nothing was sent` };
+        }
+      } else if (secret !== null) sent = injectedSecret(config.auth, secret);
       const result = await this.invoke(config, sent, tool, args, this.deps.deadlineMs ?? MCP_CALL_TIMEOUT_MS, null, undefined, beforeCall);
       lease.done({ outcome: 'ok' });
       // (crew#2011 A2, xreview r2) A projector turns vendor text into crew's (HTML to text, entities decoded, tags
