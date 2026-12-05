@@ -133,16 +133,17 @@ describe('sign in to a remote MCP server through the routes', () => {
     expect(typed.statusCode).toBe(409);
     expect(typed.json()).toMatchObject({ code: 'oauth_signed_in' });
 
-    // The leak scan: every token the fake minted, the code and the state, against every answer, log line and audit entry.
-    const code = new URL(fake.approve(authorizeUrl)).searchParams.get('code') ?? '';
+    // The leak scan: every token the fake minted, the code it issued and the verifier it was sent, and the state, against
+    // every answer, log line and audit entry.
     const state = new URL(authorizeUrl).searchParams.get('state') ?? '';
     const audit = readFileSync(join(base, 'audit.log'), 'utf8');
-    for (const secret of fake.minted) {
+    expect(fake.codesIssued).toHaveLength(1);
+    expect(fake.verifiers).toHaveLength(1);
+    for (const secret of [...fake.minted, ...fake.codesIssued, ...fake.verifiers]) {
       for (const text of [...answers, ...logs, audit]) expect(text).not.toContain(secret);
     }
     // The state rides only the page the person opens (crew's start answer): no other answer, no log, no audit entry.
     for (const text of [...answers.filter((a) => a !== started.body), ...logs, audit]) expect(text).not.toContain(state);
-    expect(code).not.toBe('');
     expect(logs.join('\n')).not.toContain('/oauth/mcp/callback');
   });
 
@@ -174,12 +175,60 @@ describe('sign in to a remote MCP server through the routes', () => {
     expect((await call('GET', `${V}/mcp/oauth/signins/${id}`)).json()).toMatchObject({ status: 'failed' });
   });
 
-  it('only a person starts a sign-in, reads one, signs in again or out', async () => {
+  it('only a person starts a sign-in, reads one, stages one, signs in again or out', async () => {
+    const { id, authorizeUrl } = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'x', url: fake.mcpUrl, address: ADDRESS })).json() as { id: string; authorizeUrl: string };
+    await browser(authorizeUrl);
     actor = { id: 'w', kind: 'agent', trust: 'operator' } as Actor;
     const r = await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS });
     expect(r.statusCode).toBe(403);
     expect(r.json()).toMatchObject({ code: 'oauth_human_only' });
+    expect((await call('GET', `${V}/mcp/oauth/signins/${id}`)).statusCode).toBe(403);
+    // A finished sign-in on a server that is not a PM source: still a person's to stage.
+    const staged = await call('POST', `${V}/mcp/servers/preview`, { name: 'x', kind: 'mcp-http', url: fake.mcpUrl, auth: { ref: 'keychain:wicked-mcp/x', header: 'Authorization', prefix: 'Bearer ', oauth: true }, signin: id });
+    expect(staged.statusCode).toBe(403);
+    expect(staged.json()).toMatchObject({ code: 'oauth_human_only' });
+    expect((await call('POST', `${V}/mcp/servers/jira/oauth`, { signin: id })).statusCode).toBe(403);
     expect((await call('DELETE', `${V}/mcp/servers/jira/oauth`)).statusCode).toBe(403);
+    // Removing a signed-in server signs it out: a person's too.
+    actor = LOCAL_ACTOR;
+    const p = (await call('POST', `${V}/mcp/servers/preview`, { name: 'x', kind: 'mcp-http', url: fake.mcpUrl, address: ADDRESS, auth: { ref: 'keychain:wicked-mcp/x', header: 'Authorization', prefix: 'Bearer ', oauth: true }, signin: id })).json() as McpPreviewResponse;
+    expect((await call('POST', `${V}/mcp/servers`, { previewHash: p.previewHash })).statusCode).toBe(201);
+    actor = { id: 'w', kind: 'agent', trust: 'operator' } as Actor;
+    const removed = await call('DELETE', `${V}/mcp/servers/x`);
+    expect(removed.statusCode).toBe(403);
+    expect(removed.json()).toMatchObject({ code: 'oauth_human_only' });
+    expect(fake.seen.revoke).toBe(0);
+  });
+
+  it('a kept sign-in goes only to its own server, from its own entry, and never as a typed token', async () => {
+    const { id, authorizeUrl } = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS })).json() as { id: string; authorizeUrl: string };
+    await browser(authorizeUrl);
+    const p = (await call('POST', `${V}/mcp/servers/preview`, jiraConfig({ signin: id }))).json() as McpPreviewResponse;
+    expect((await call('POST', `${V}/mcp/servers`, { previewHash: p.previewHash })).statusCode).toBe(201);
+    const kept = secrets.values.get('jira') ?? '';
+    const other = await startFakeOAuthMcp();
+    try {
+      // The same entry edited to another server: the sign-in is for the first one.
+      const moved = await call('POST', `${V}/mcp/servers/preview`, jiraConfig({ url: other.mcpUrl }));
+      expect(moved.statusCode).toBe(409);
+      expect(moved.json()).toMatchObject({ code: 'oauth_resource_mismatch' });
+      // Another entry naming this one's keychain item.
+      const borrowed = await call('POST', `${V}/mcp/servers/preview`, { ...jiraConfig({ url: other.mcpUrl }), name: 'borrower' });
+      expect(borrowed.statusCode).toBe(400);
+      expect(borrowed.json()).toMatchObject({ code: 'oauth_not_allowed' });
+      // The same item named without auth.oauth: the kept form (with its refresh token) is not sent as a token.
+      const typed = await call('POST', `${V}/mcp/servers/preview`, { ...jiraConfig(), auth: { ref: 'keychain:wicked-mcp/jira', header: 'Authorization', prefix: 'Bearer ' } });
+      expect(typed.statusCode).toBe(409);
+      expect(typed.json()).toMatchObject({ code: 'oauth_signed_in' });
+      expect(other.seen.lastAuthHeader).toBeNull();
+      expect(fake.seen.lastAuthHeader ?? '').not.toContain(parseOAuthStored(kept)?.refreshToken ?? 'none');
+      // A saved sign-in that asked the server's own scopes is not made a Jira source's: that needs a Jira sign-in.
+      const promoted = await call('POST', `${V}/mcp/servers/preview`, jiraConfig({ pm: { system: 'jira' } }));
+      expect(promoted.statusCode).toBe(409);
+      expect(promoted.json()).toMatchObject({ code: 'oauth_signin_other' });
+    } finally {
+      await other.close();
+    }
   });
 
   it('a daemon reached other than at a loopback name cannot be come back to', async () => {
@@ -235,7 +284,8 @@ describe('sign in to a remote MCP server through the routes', () => {
     const using = registry.callSecret(config);
     await new Promise((r) => setTimeout(r, 30));
     expect((await call('DELETE', `${V}/mcp/servers/jira/oauth`)).statusCode).toBe(200);
-    await using.catch(() => undefined);
+    // The caller gets no token from a refresh that finished after the sign-out.
+    await expect(using).rejects.toMatchObject({ code: 'oauth_signin_expired' });
     await new Promise((r) => setTimeout(r, 50));
     expect(secrets.values.has('jira')).toBe(false);
   });

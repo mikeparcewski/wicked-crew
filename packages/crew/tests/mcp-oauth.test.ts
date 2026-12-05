@@ -48,6 +48,9 @@ afterEach(async () => {
   await fake.close();
 });
 
+/** Where a token is sent: the fake's server, no PM scopes. */
+const use = (): { url: string; scopes: readonly string[] | undefined } => ({ url: fake.mcpUrl, scopes: undefined });
+
 async function signIn(name = 'jira'): Promise<{ id: string; stored: string }> {
   const { id, authorizeUrl } = await oauth.start({ name, url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK });
   const back = new URL(fake.approve(authorizeUrl));
@@ -79,6 +82,8 @@ describe('McpOAuth.start: discovery from the 401, registration, the authorize UR
     for (const x of scopes) expect(ATLASSIAN_SCOPES).toContain(x);
     const { id, authorizeUrl } = await oauth.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK, scopes });
     expect(new URL(authorizeUrl).searchParams.get('scope')).toBe(scopes.join(' '));
+    // Registered with the same scopes: a server that limits a client to them allows this request.
+    expect(fake.seen.lastRegister?.['scope']).toBe(scopes.join(' '));
     const back = new URL(fake.approve(authorizeUrl));
     expect((await oauth.callback(Object.fromEntries(back.searchParams))).ok).toBe(true);
     // Taken only for an entry that asks the same: a sign-in with the server's own selection, or other scopes, is not it.
@@ -97,6 +102,29 @@ describe('McpOAuth.start: discovery from the 401, registration, the authorize UR
     fake.opts.scopes = ATLASSIAN_SCOPES.filter((x) => x !== 'search:jira:agent-interface');
     await expect(oauth.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK, scopes: jiraProfile.oauthScopes! })).rejects.toMatchObject({ code: 'oauth_scope_unknown', message: expect.stringContaining('search:jira:agent-interface') });
     expect(fake.seen.register).toBe(0);
+  });
+
+  it('a server that lists no scopes at all lists none the tools need; one that omits the list gets the declared set', async () => {
+    fake.opts.scopes = [];
+    await expect(oauth.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK, scopes: jiraProfile.oauthScopes! })).rejects.toMatchObject({ code: 'oauth_scope_unknown' });
+    fake.opts.scopes = undefined;
+    const { authorizeUrl } = await oauth.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK, scopes: jiraProfile.oauthScopes! });
+    expect(new URL(authorizeUrl).searchParams.get('scope')).toBe(jiraProfile.oauthScopes!.join(' '));
+  });
+
+  it('a PM sign-in is not taken by an entry that names no scopes, nor the other way round', async () => {
+    const { id, authorizeUrl } = await oauth.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK, scopes: jiraProfile.oauthScopes! });
+    await oauth.callback(Object.fromEntries(new URL(fake.approve(authorizeUrl)).searchParams));
+    expect(() => oauth.take(id, 'jira', fake.mcpUrl, undefined)).toThrow(/other access/);
+  });
+
+  it('refuses a registration that makes crew a client with a secret, and keeps no secret from a public one', async () => {
+    fake.opts.registerAuth = 'client_secret_basic';
+    await expect(oauth.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK })).rejects.toMatchObject({ code: 'oauth_registration_failed', message: expect.stringContaining('public client') });
+    fake.opts.registerAuth = null;
+    const { stored } = await signIn();
+    // Atlassian hands back a client_secret even for `none`: it is in no stored form.
+    for (const t of fake.minted.filter((x) => x.startsWith('secret-'))) expect(stored).not.toContain(t);
   });
 
   it('refuses a server whose authorization server offers no registration, by name', async () => {
@@ -160,6 +188,45 @@ describe('McpOAuth.callback: the browser comes back', () => {
     expect((await oauth.callback(Object.fromEntries(new URL(fake.approve(authorizeUrl)).searchParams))).ok).toBe(false);
   });
 
+  it('an answer naming another issuer is refused before any code exchange (RFC 9207)', async () => {
+    const { id, authorizeUrl } = await oauth.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK });
+    const back = Object.fromEntries(new URL(fake.approve(authorizeUrl)).searchParams);
+    const r = await oauth.callback({ ...back, iss: 'https://elsewhere.example' });
+    expect(r.ok).toBe(false);
+    expect(oauth.status(id).status).toBe('failed');
+    expect(fake.seen.token).toBe(0);
+  });
+
+  it('a PM sign-in granted less than its tools need fails, in words naming what is missing', async () => {
+    fake.opts.grantScope = 'read:jira:agent-interface read:me';
+    const { id, authorizeUrl } = await oauth.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK, scopes: jiraProfile.oauthScopes! });
+    const r = await oauth.callback(Object.fromEntries(new URL(fake.approve(authorizeUrl)).searchParams));
+    expect(r.ok).toBe(false);
+    expect(r.words).toContain('search:jira:agent-interface, write:jira:agent-interface, read:account');
+    expect(r.words).not.toContain('offline_access');
+    expect(() => oauth.take(id, 'jira', fake.mcpUrl, jiraProfile.oauthScopes)).toThrow(/did not finish/);
+  });
+
+  it('the server\'s words are scrubbed of the code as sent and as a form or a URL encodes it', async () => {
+    const { authorizeUrl } = await oauth.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK });
+    const state = new URL(authorizeUrl).searchParams.get('state') ?? '';
+    const code = 'c0de+with/slash=and space';
+    const r = await oauth.callback({ state, code, error: 'invalid_request', error_description: `echo ${code} ${encodeURIComponent(code)} ${new URLSearchParams({ code }).toString()}` });
+    expect(r.ok).toBe(false);
+    expect(r.words).not.toContain(code);
+    expect(r.words).not.toContain(encodeURIComponent(code));
+    expect(r.words).not.toContain(new URLSearchParams({ x: code }).toString().slice(2));
+  });
+
+  it('a finished sign-in nobody takes is dropped with its tokens', async () => {
+    const { id, authorizeUrl } = await oauth.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK });
+    await oauth.callback(Object.fromEntries(new URL(fake.approve(authorizeUrl)).searchParams));
+    const stored = oauth.current((oauth as unknown as { pending: Map<string, { stored: string }> }).pending.get(id)!.stored);
+    clock += 2 * 10 * 60_000 + 1;
+    expect(() => oauth.status(id)).toThrow(/not known/);
+    await expect(oauth.accessToken('jira', stored, LOOPBACK, false, use())).rejects.toMatchObject({ code: 'oauth_signin_expired' });
+  });
+
   it('a sign-in is taken only for the entry and server it was started for', async () => {
     const { id, authorizeUrl } = await oauth.start({ name: 'jira', url: fake.mcpUrl, redirectUri: REDIRECT, policy: LOOPBACK });
     await oauth.callback(Object.fromEntries(new URL(fake.approve(authorizeUrl)).searchParams));
@@ -172,11 +239,11 @@ describe('McpOAuth.accessToken: refresh', () => {
   it('sends the fresh token, then refreshes once it is within a minute of expiry and writes the rotated refresh token back', async () => {
     const { stored } = await signIn();
     secrets.values.set('jira', stored);
-    const first = await oauth.accessToken('jira', stored, LOOPBACK, true);
+    const first = await oauth.accessToken('jira', stored, LOOPBACK, true, use());
     expect(first).toMatch(/^access-/);
     expect(fake.seen.refresh).toBe(0);
     clock += 3600_000 - 30_000;
-    const second = await oauth.accessToken('jira', stored, LOOPBACK, true);
+    const second = await oauth.accessToken('jira', stored, LOOPBACK, true, use());
     expect(second).not.toBe(first);
     expect(fake.seen.refresh).toBe(1);
     const rewritten = parseOAuthStored(secrets.values.get('jira') ?? '');
@@ -190,7 +257,7 @@ describe('McpOAuth.accessToken: refresh', () => {
     secrets.values.set('jira', stored);
     clock += 3600_000;
     fake.opts.refreshDelayMs = 50;
-    const tokens = await Promise.all(Array.from({ length: 5 }, () => oauth.accessToken('jira', stored, LOOPBACK, true)));
+    const tokens = await Promise.all(Array.from({ length: 5 }, () => oauth.accessToken('jira', stored, LOOPBACK, true, use())));
     expect(new Set(tokens).size).toBe(1);
     expect(fake.seen.refresh).toBe(1);
   });
@@ -198,7 +265,7 @@ describe('McpOAuth.accessToken: refresh', () => {
   it('after a restart (no token in memory) the first call refreshes', async () => {
     const { stored } = await signIn();
     const fresh = new McpOAuth({ secrets, now: () => clock });
-    expect(await fresh.accessToken('jira', stored, LOOPBACK, true)).toMatch(/^access-/);
+    expect(await fresh.accessToken('jira', stored, LOOPBACK, true, use())).toMatch(/^access-/);
     expect(fake.seen.refresh).toBe(1);
   });
 
@@ -206,15 +273,46 @@ describe('McpOAuth.accessToken: refresh', () => {
     const { stored } = await signIn();
     clock += 3600_000;
     fake.opts.refreshError = 'invalid_grant';
-    await expect(oauth.accessToken('jira', stored, LOOPBACK, true)).rejects.toMatchObject({ code: 'oauth_signin_expired', status: 409 });
+    await expect(oauth.accessToken('jira', stored, LOOPBACK, true, use())).rejects.toMatchObject({ code: 'oauth_signin_expired', status: 409 });
     fake.opts.refreshError = null;
-    await expect(oauth.accessToken('jira', stored, { allow: [], plaintext: false }, true)).rejects.toMatchObject({ code: 'oauth_refresh_failed' });
+    await expect(oauth.accessToken('jira', stored, { allow: [], plaintext: false }, true, use())).rejects.toMatchObject({ code: 'oauth_refresh_failed' });
+  });
+
+  it('a token is sent only to the server the sign-in is for, and for a PM source only from a sign-in that asked its scopes', async () => {
+    const { stored } = await signIn();
+    await expect(oauth.accessToken('jira', stored, LOOPBACK, false, { url: 'https://elsewhere.example/mcp', scopes: undefined })).rejects.toMatchObject({ code: 'oauth_resource_mismatch' });
+    await expect(oauth.accessToken('jira', stored, LOOPBACK, false, { url: fake.mcpUrl, scopes: jiraProfile.oauthScopes })).rejects.toMatchObject({ code: 'oauth_signin_other' });
+    expect(fake.seen.refresh).toBe(0);
+  });
+
+  it('a refresh that finishes after a sign-out answers nothing, and the token it rotated in is revoked', async () => {
+    const { stored } = await signIn();
+    secrets.values.set('jira', stored);
+    clock += 3600_000;
+    fake.opts.refreshDelayMs = 150;
+    const using = oauth.accessToken('jira', stored, LOOPBACK, true, use());
+    await new Promise((r) => setTimeout(r, 30));
+    await oauth.signOut('jira', LOOPBACK);
+    await expect(using).rejects.toMatchObject({ code: 'oauth_signin_expired' });
+    // Revoked twice: the kept refresh token at sign-out, and the one the late refresh rotated in.
+    expect(fake.seen.revoke).toBe(2);
+    expect(fake.seen.lastRevoke?.['token']).toBe(fake.minted.filter((t) => t.startsWith('refresh-')).at(-1));
+    expect(secrets.values.has('jira')).toBe(false);
+  });
+
+  it('a token server that never answers is cut off at the deadline', async () => {
+    const { stored } = await signIn();
+    const quick = new McpOAuth({ secrets, now: () => clock, deadlineMs: 100 });
+    fake.opts.refreshDelayMs = 2000;
+    const t0 = Date.now();
+    await expect(quick.accessToken('jira', stored, LOOPBACK, false, use())).rejects.toMatchObject({ code: 'oauth_refresh_failed' });
+    expect(Date.now() - t0).toBeLessThan(1500);
   });
 
   it('a staged sign-in is never written to the keychain', async () => {
     const { stored } = await signIn();
     clock += 3600_000;
-    await oauth.accessToken('jira', stored, LOOPBACK, false);
+    await oauth.accessToken('jira', stored, LOOPBACK, false, use());
     expect(secrets.writes).toBe(0);
   });
 });
@@ -229,7 +327,14 @@ describe('McpOAuth.signOut', () => {
     expect(fake.seen.lastRevoke?.['token_type_hint']).toBe('refresh_token');
     expect(secrets.values.has('jira')).toBe(false);
     // The cached access token went with it: the next use must refresh, and the revoked grant cannot.
-    await expect(oauth.accessToken('jira', stored, LOOPBACK, true)).rejects.toMatchObject({ code: 'oauth_signin_expired' });
+    await expect(oauth.accessToken('jira', stored, LOOPBACK, true, use())).rejects.toMatchObject({ code: 'oauth_signin_expired' });
+  });
+
+  it('a keychain that keeps the item after a delete is reported, not called signed out', async () => {
+    const { stored } = await signIn();
+    secrets.values.set('jira', stored);
+    secrets.delete = async () => undefined;
+    await expect(oauth.signOut('jira', LOOPBACK)).rejects.toMatchObject({ code: 'oauth_signout_failed' });
   });
 });
 

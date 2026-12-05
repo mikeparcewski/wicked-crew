@@ -25,6 +25,15 @@ describe('MacKeychainStore.set: the security -i line limit', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('refuses a line break in the value or the account, and runs nothing', async () => {
+    const { calls, run } = recorder();
+    const store = new MacKeychainStore(run);
+    for (const [account, value] of [['jira', 'abc\ndelete-generic-password -s wicked-mcp -a other'], ['jira', 'abc\rdef'], ['jira', 'abc\0def'], ['ji\nra', 'value-not-a-secret']]) {
+      await expect(store.set(account!, value!)).rejects.toThrow(/one line/);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
   it('counts bytes, not characters', async () => {
     const { calls, run } = recorder();
     await expect(new MacKeychainStore(run).set('jira', 'é'.repeat(SECURITY_LINE_MAX_BYTES / 2))).rejects.toBeInstanceOf(SecretStoreError);

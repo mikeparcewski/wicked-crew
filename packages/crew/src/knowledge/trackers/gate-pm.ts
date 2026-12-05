@@ -36,7 +36,7 @@ import { agentMay, neededFor } from '../gate/access.js';
 import type { GateListedTool, GateUnitResult, GateUnitScope } from '../gate/gate.js';
 import type { SourceAgentQueryEntry, SourceReadLog } from '../gate/record.js';
 import { injectedSecret } from '../../mcp/inject.js';
-import { oauthIdentity } from '../../mcp/oauth.js';
+import { oauthIdentity, parseOAuthStored } from '../../mcp/oauth.js';
 import type { McpUpstreamConfig } from '../../mcp/probe.js';
 import { ghCliErrorOf } from '../../mcp/secrets.js';
 import { GateBusyError, type GateSchedulers, DEFAULT_LIMITS } from '../gate/scheduler.js';
@@ -438,7 +438,8 @@ export class PmGate {
         }
       }
       // (DES-MCP-OAUTH) A sign-in is pinned by its grant, which a refresh does not change (its tokens do, hourly).
-      const signedIn = config.auth?.oauth === true;
+      // A kept sign-in goes through the sign-in path even on an entry not marked as one: there it is refused, never sent.
+      const signedIn = config.auth?.oauth === true || (secret !== null && parseOAuthStored(secret) !== null);
       const credential = secret === null ? null : createHash('sha256').update(signedIn ? oauthIdentity(secret) : secret).digest('hex');
       if (expectCredential !== undefined && credential !== expectCredential) {
         lease.done({ outcome: 'ok' });

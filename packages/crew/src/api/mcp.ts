@@ -675,6 +675,8 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
       if (confirmsAddress(parsed.data.address) && !mayGrantWrite(actor)) return addressConfirmRefused(reply, actor);
       // (crew#1316) It also PROBES with the secret `auth.ref` names: a secret crew already holds is a human operator's to send.
       if (namesStoredSecret(parsed.data) && !mayGrantWrite(actor)) return storedSecretRefused(reply, actor);
+      // (DES-MCP-OAUTH) A finished sign-in is a person's: only a person stages one.
+      if (parsed.data.signin !== undefined && !mayGrantWrite(actor)) return humanOperatorOnly(reply, actor, 'stage a sign-in', 'oauth_human_only');
       // (DES-PM-001 §3) A PM source gains tracker links and the gate's bindings: only a person registers one, or
       // previews a save over one.
       const over = await r.get(parsed.data.name).catch(() => null);
@@ -949,13 +951,18 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
       try {
         // (crew#993) One step for the server, like the save: no approval lands between the
         // withdrawal and the removal.
-        let refused = false;
+        let refused: 'pm' | 'oauth' | null = null;
         await exclusive(req.params.name, async () => {
           // (DES-PM-001 §3.2, Q-PM5) Removing a PM source drops its links, and the last GitHub one would hand `#N` back
           // to the daemon's own `gh`: a person's only. Judged on the record being removed, inside the server's lock.
           const entry = await r.get(req.params.name);
           if (entry.pm !== undefined && !mayGrantWrite(deps.actorOf(req))) {
-            refused = true;
+            refused = 'pm';
+            return;
+          }
+          // (DES-MCP-OAUTH) Removing a signed-in server signs it out at its server too: a person's, as sign-out is.
+          if (entry.auth?.oauth === true && !mayGrantWrite(deps.actorOf(req))) {
+            refused = 'oauth';
             return;
           }
           if (deps.policies !== undefined) {
@@ -969,7 +976,8 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
           }
           await r.remove(req.params.name);
         });
-        if (refused) return humanOperatorOnly(reply, deps.actorOf(req), 'remove a project-management source', 'pm_source_human_only');
+        if (refused === 'pm') return humanOperatorOnly(reply, deps.actorOf(req), 'remove a project-management source', 'pm_source_human_only');
+        if (refused === 'oauth') return humanOperatorOnly(reply, deps.actorOf(req), 'remove a signed-in server (it signs out)', 'oauth_human_only');
         deps.audit.record('mcp.server.removed', deps.actorOf(req), { detail: { name: req.params.name } });
         return { removed: req.params.name };
       } catch (err) {
@@ -1203,13 +1211,13 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
         const v = req.query[k];
         return typeof v === 'string' ? v : undefined;
       };
-      const out = await r.oauth.callback({ state: one('state'), code: one('code'), error: one('error'), error_description: one('error_description') });
+      const out = await r.oauth.callback({ state: one('state'), code: one('code'), error: one('error'), error_description: one('error_description'), iss: one('iss') });
       return reply
         .code(out.ok ? 200 : 400)
         .header('content-type', 'text/html; charset=utf-8')
         .header('cache-control', 'no-store')
         .header('referrer-policy', 'no-referrer')
-        .header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'")
+        .header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
         .send(callbackPage(out.ok, out.words));
     },
   );

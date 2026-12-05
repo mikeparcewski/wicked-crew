@@ -15465,10 +15465,13 @@ export interface McpAuthConfig {
    */
   encode?: McpAuthEncoding;
   /**
-   * (api-types 0.240.0, DES-MCP-OAUTH) The credential is a browser SIGN-IN to the server (the MCP authorization flow,
+   * (api-types next, DES-MCP-OAUTH) The credential is a browser SIGN-IN to the server (the MCP authorization flow,
    * OAuth 2.1), not a typed secret: `mcp-http` only, `ref` = the entry's own `keychain:wicked-mcp/<name>`, `header`
-   * `Authorization`, `prefix` `Bearer ` (else 400 `oauth_not_allowed`). The keychain item holds the sign-in (the client
-   * crew registered and the refresh token); crew sends the current access token, renewing it before it expires. A new
+   * `Authorization`, `prefix` `Bearer ` (else 400: `invalid_body` from the body's own checks, `oauth_not_allowed` for
+   * another entry's keychain item). The keychain item holds the sign-in (the public client crew registered, the scopes a
+   * PM source asked for, the refresh token; the access token only when the server granted no refresh token). crew sends
+   * the current access token, renewing it before it expires, only to the server the sign-in is for (else 409
+   * `oauth_resource_mismatch`); a kept sign-in on an entry without `oauth` is refused (409 `oauth_signed_in`). A new
    * entry stages the sign-in on its preview (`signin`); a saved one signs in again or out through
    * `/mcp/servers/:name/oauth`.
    */
@@ -15566,8 +15569,9 @@ export interface McpServerConfigBody {
    */
   secret?: string;
   /**
-   * (api-types 0.240.0, DES-MCP-OAUTH) In place of `secret`: the id of a finished sign-in (`POST /mcp/oauth/signins`)
-   * for this `name` and `url`, whose kept form becomes the staged secret (taken once). Requires `auth.oauth`.
+   * (api-types next, DES-MCP-OAUTH) In place of `secret`: the id of a finished sign-in (`POST /mcp/oauth/signins`)
+   * for this `name` and `url` (and, for a PM source, its scopes), whose kept form becomes the staged secret (taken once).
+   * Requires `auth.oauth`; a human operator's only (403 `oauth_human_only`).
    */
   signin?: string;
   /**
@@ -16161,7 +16165,7 @@ export interface McpSecretResponse {
   set: true;
 }
 
-// ── Sign in to a remote MCP server (api-types 0.240.0, DES-MCP-OAUTH) ─────────────────────────────
+// ── Sign in to a remote MCP server (api-types next, DES-MCP-OAUTH) ─────────────────────────────
 
 /**
  * `POST /mcp/oauth/signins`: start a browser sign-in to the `mcp-http` server at `url`, for the entry `name` (a new one,
@@ -16179,7 +16183,7 @@ export interface StartMcpSignInBody {
 
 /**
  * The page the person opens to sign in (the server's own), and the id studio polls. The sign-in comes back to the
- * daemon's loopback address (`/oauth/mcp/callback`), so the daemon must be reached at 127.0.0.1. Refusals (409):
+ * daemon's loopback address (`/oauth/mcp/callback`), so studio must be opened at a loopback address (127.0.0.1, or localhost: the redirect keeps the name it was opened at). Refusals (409):
  * `oauth_not_offered` (the server asked for no sign-in), `oauth_no_registration`, `oauth_no_pkce`,
  * `oauth_issuer_mismatch`, `oauth_resource_mismatch`, `oauth_insecure_endpoint`, `oauth_loopback_only`,
  * `oauth_signin_other`, `oauth_busy`, `oauth_scope_unknown` (the server no longer lists a scope crew's tools need); 502 `oauth_unreachable`, `oauth_registration_failed`.
@@ -16191,7 +16195,7 @@ export interface McpSignInStarted {
   host: string;
 }
 
-/** `pending`: not back yet; `signed-in`: ready to stage or commit; `failed`: `words` say why, in the server's words; `expired`: 10 minutes passed. */
+/** `pending`: not back yet; `signed-in`: ready to stage or commit; `failed`: `words` say why, in the server's words; `expired`: 10 minutes passed before it was back. A finished one is held 10 minutes more, then dropped with its tokens. */
 export type McpSignInStatus = 'pending' | 'signed-in' | 'failed' | 'expired';
 
 /** `GET /mcp/oauth/signins/:id`. 404 `oauth_signin_unknown`. */

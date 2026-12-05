@@ -17,11 +17,17 @@ export interface FakeOAuthMcp {
   mcpUrl: string;
   close(): Promise<void>;
   /** What the fake saw: counts, and the last request bodies (form fields). */
-  seen: { register: number; token: number; refresh: number; revoke: number; lastAuthHeader: string | null; lastToken: Record<string, string> | null; lastRevoke: Record<string, string> | null };
+  seen: { register: number; token: number; refresh: number; revoke: number; lastAuthHeader: string | null; lastToken: Record<string, string> | null; lastRevoke: Record<string, string> | null; lastRegister: Record<string, unknown> | null };
   /** The tokens it minted; tests assert they never leave crew. */
   minted: string[];
-  /** Knobs. */
-  opts: { dcr: boolean; s256: boolean; rotate: boolean; refreshError: string | null; expiresIn: number; resource: string | null; refreshDelayMs: number; scopes: readonly string[] };
+  /** The authorization codes it issued and the PKCE verifiers it was sent: secrets too. */
+  codesIssued: string[];
+  verifiers: string[];
+  /**
+   * Knobs. `scopes`: the PRM's `scopes_supported` (`undefined`: not listed). `grantScope`: the token answer's `scope`
+   * (`null`: what the authorize URL asked). `registerAuth`: the auth method registration answers (`null`: what was asked).
+   */
+  opts: { dcr: boolean; s256: boolean; rotate: boolean; refreshError: string | null; expiresIn: number; resource: string | null; refreshDelayMs: number; scopes: readonly string[] | undefined; grantScope: string | null; registerAuth: string | null };
   /** The browser step, done by a test: the authorize URL -> the redirect the AS would send. */
   approve(authorizeUrl: string, deny?: boolean): string;
 }
@@ -84,7 +90,7 @@ function json(res: ServerResponse, status: number, v: unknown): void {
 }
 
 export async function startFakeOAuthMcp(): Promise<FakeOAuthMcp> {
-  const codes = new Map<string, { challenge: string; redirect: string; client: string; resource: string | null }>();
+  const codes = new Map<string, { challenge: string; redirect: string; client: string; resource: string | null; scope: string | null }>();
   const refreshTokens = new Set<string>();
   const access = new Set<string>();
   const clients = new Map<string, string[]>();
@@ -93,9 +99,11 @@ export async function startFakeOAuthMcp(): Promise<FakeOAuthMcp> {
     base: '',
     mcpUrl: '',
     close: async () => undefined,
-    seen: { register: 0, token: 0, refresh: 0, revoke: 0, lastAuthHeader: null, lastToken: null, lastRevoke: null },
+    seen: { register: 0, token: 0, refresh: 0, revoke: 0, lastAuthHeader: null, lastToken: null, lastRevoke: null, lastRegister: null },
     minted: [],
-    opts: { dcr: true, s256: true, rotate: true, refreshError: null, expiresIn: 3600, resource: null, refreshDelayMs: 0, scopes: ATLASSIAN_SCOPES },
+    codesIssued: [],
+    verifiers: [],
+    opts: { dcr: true, s256: true, rotate: true, refreshError: null, expiresIn: 3600, resource: null, refreshDelayMs: 0, scopes: ATLASSIAN_SCOPES, grantScope: null, registerAuth: null },
     approve(authorizeUrl, deny = false) {
       const u = new URL(authorizeUrl);
       const redirect = new URL(u.searchParams.get('redirect_uri') ?? '');
@@ -106,7 +114,8 @@ export async function startFakeOAuthMcp(): Promise<FakeOAuthMcp> {
         return redirect.href;
       }
       const code = randomBytes(12).toString('hex');
-      codes.set(code, { challenge: u.searchParams.get('code_challenge') ?? '', redirect: redirect.origin + redirect.pathname, client: u.searchParams.get('client_id') ?? '', resource: u.searchParams.get('resource') });
+      fake.codesIssued.push(code);
+      codes.set(code, { challenge: u.searchParams.get('code_challenge') ?? '', redirect: redirect.origin + redirect.pathname, client: u.searchParams.get('client_id') ?? '', resource: u.searchParams.get('resource'), scope: u.searchParams.get('scope') });
       redirect.searchParams.set('code', code);
       return redirect.href;
     },
@@ -138,7 +147,7 @@ export async function startFakeOAuthMcp(): Promise<FakeOAuthMcp> {
         return res.end();
       }
       if (url.pathname === '/.well-known/oauth-protected-resource/mcp') {
-        return json(res, 200, { resource: fake.opts.resource ?? `${base}/mcp`, authorization_servers: [`${base}${AS_PATH}`], bearer_methods_supported: ['header'], scopes_supported: fake.opts.scopes, resource_documentation: 'https://www.atlassian.com/platform/remote-mcp-server' });
+        return json(res, 200, { resource: fake.opts.resource ?? `${base}/mcp`, authorization_servers: [`${base}${AS_PATH}`], bearer_methods_supported: ['header'], ...(fake.opts.scopes !== undefined ? { scopes_supported: fake.opts.scopes } : {}), resource_documentation: 'https://www.atlassian.com/platform/remote-mcp-server' });
       }
       if (url.pathname === `/.well-known/oauth-authorization-server${AS_PATH}`) {
         return json(res, 200, {
@@ -158,15 +167,17 @@ export async function startFakeOAuthMcp(): Promise<FakeOAuthMcp> {
       if (url.pathname === `${AS_PATH}/dcr/register` && req.method === 'POST') {
         fake.seen.register += 1;
         const meta = JSON.parse(text) as { redirect_uris: string[]; client_name?: string; token_endpoint_auth_method?: string };
+        fake.seen.lastRegister = meta as unknown as Record<string, unknown>;
         const id = randomBytes(16).toString('hex');
         clients.set(id, meta.redirect_uris);
-        return json(res, 201, { client_id: id, client_id_issued_at: 1, client_name: meta.client_name, client_profile: 'x', client_secret: mint('secret'), client_secret_expires_at: 0, disabled: false, redirect_uris: meta.redirect_uris, token_endpoint_auth_method: meta.token_endpoint_auth_method });
+        return json(res, 201, { client_id: id, client_id_issued_at: 1, client_name: meta.client_name, client_profile: 'x', client_secret: mint('secret'), client_secret_expires_at: 0, disabled: false, redirect_uris: meta.redirect_uris, token_endpoint_auth_method: fake.opts.registerAuth ?? meta.token_endpoint_auth_method });
       }
       if (url.pathname === '/oauth/token' && req.method === 'POST') {
         fake.seen.token += 1;
         const form = Object.fromEntries(new URLSearchParams(text));
         fake.seen.lastToken = form;
         if (form['grant_type'] === 'authorization_code') {
+          if (form['code_verifier'] !== undefined) fake.verifiers.push(form['code_verifier']);
           const c = codes.get(form['code'] ?? '');
           codes.delete(form['code'] ?? '');
           const verifierOk = c !== undefined && createHash('sha256').update(form['code_verifier'] ?? '').digest('base64url') === c.challenge;
@@ -175,11 +186,10 @@ export async function startFakeOAuthMcp(): Promise<FakeOAuthMcp> {
           const rt = mint('refresh');
           access.add(at);
           refreshTokens.add(rt);
-          return json(res, 200, { access_token: at, token_type: 'Bearer', expires_in: fake.opts.expiresIn, refresh_token: rt, scope: 'read:jira:agent-interface' });
+          return json(res, 200, { access_token: at, token_type: 'Bearer', expires_in: fake.opts.expiresIn, refresh_token: rt, ...((fake.opts.grantScope ?? c.scope) !== null ? { scope: fake.opts.grantScope ?? c.scope } : {}) });
         }
         if (form['grant_type'] === 'refresh_token') {
           fake.seen.refresh += 1;
-          if (fake.opts.refreshDelayMs > 0) await new Promise((r) => setTimeout(r, fake.opts.refreshDelayMs));
           if (fake.opts.refreshError !== null) return json(res, 400, { error: fake.opts.refreshError, error_description: 'Unknown or invalid refresh token.' });
           if (!refreshTokens.has(form['refresh_token'] ?? '')) return json(res, 400, { error: 'invalid_grant', error_description: 'Unknown or invalid refresh token.' });
           const at = mint('access');
@@ -190,6 +200,8 @@ export async function startFakeOAuthMcp(): Promise<FakeOAuthMcp> {
             rt = mint('refresh');
             refreshTokens.add(rt);
           }
+          // Rotated first, delivered late: the slow answer a sign-out can overtake.
+          if (fake.opts.refreshDelayMs > 0) await new Promise((r) => setTimeout(r, fake.opts.refreshDelayMs));
           return json(res, 200, { access_token: at, token_type: 'Bearer', expires_in: fake.opts.expiresIn, refresh_token: rt });
         }
         return json(res, 400, { error: 'unsupported_grant_type' });

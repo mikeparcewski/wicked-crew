@@ -185,7 +185,8 @@ A tracker is one project inside one issue tracker: a GitHub repository's issues,
 - **Register** GitHub Issues or Jira as a source backed by the vendor's own MCP server (GitHub's
   `github-mcp-server`, Atlassian's remote server), with a token (a GitHub personal access token, an Atlassian API
   token). Only a person registers one (`pm_source_human_only`). crew stores the token like any source secret, as a
-  keychain or environment reference. **Jira signs in instead:** studio's Sign in with Atlassian opens Atlassian's own
+  keychain or environment reference. **Jira signs in instead:** studio's Sign in with Atlassian (from the studio
+  release that carries it; until then `POST /api/v1/mcp/oauth/signins`) opens Atlassian's own
   page in your browser; crew runs the MCP authorization flow (OAuth 2.1: discovery from the server's 401, dynamic
   client registration, PKCE, a redirect back to the daemon at `127.0.0.1`), keeps the sign-in in the source's own
   keychain entry, renews it before it expires, and never shows a token. It asks Atlassian only for what crew's Jira

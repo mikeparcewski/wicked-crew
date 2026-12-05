@@ -8,8 +8,9 @@
  *
  * What is kept, and where:
  * - The STORED form (the server's own keychain item, `keychain:wicked-mcp/<account>`, the same reference a typed token
- *   uses): the client this sign-in registered, the endpoints, the refresh token and a random grant id. Never the access
- *   token.
+ *   uses): the client this sign-in registered (a public client: no secret), the endpoints, the scopes asked for, the
+ *   refresh token and a random grant id. The access token only when the server granted no refresh token (then it is
+ *   the only credential, until it expires).
  * - The ACCESS token: this process's memory only, keyed by grant id, with its expiry. A restart costs one refresh.
  * - A pending sign-in (verifier, state, client): memory only, for 10 minutes, used once.
  * No token is in a route answer, a log, an audit entry, a file or an error message.
@@ -40,6 +41,8 @@ const REFRESH_MARGIN_MS = 60_000;
 /** Without `expires_in`, an access token is treated as good for this long, then renewed. */
 const DEFAULT_ACCESS_TTL_MS = 15 * 60_000;
 const MAX_PENDING = 32;
+/** Every request a sign-in or a refresh makes ends by then, body included (a server that never finishes is cut off). */
+const OAUTH_DEADLINE_MS = 30_000;
 const MCP_PROTOCOL_VERSION = '2025-06-18';
 
 /** The stored form: one keychain item. */
@@ -50,13 +53,12 @@ export interface OAuthStored {
   issuer: string;
   tokenEndpoint: string;
   revocationEndpoint?: string;
+  /** A public client (`token_endpoint_auth_method: none`): crew registers no other kind, and keeps no client secret. */
   clientId: string;
-  /** Only when the client registered a secret method: with `none` the secret a server hands back anyway is never kept. */
-  clientSecret?: string;
-  /** The `token_endpoint_auth_method` the client was registered with. */
-  tokenAuth: string;
-  /** The canonical server URL the tokens are bound to (RFC 8707). */
+  /** The canonical server URL the tokens are bound to (RFC 8707): sent nowhere else. */
   resource: string;
+  /** The scopes a PM source's sign-in asked for (its profile's); absent: the server's own selection. */
+  scope?: string;
   refreshToken?: string;
   /** Only when no refresh token was granted: then the access token is the only credential, so a restart keeps it. */
   accessToken?: string;
@@ -92,7 +94,9 @@ export interface McpOAuthDeps {
    * Run `fn` under the lock every write of `account`'s keychain item takes (the registry's per-entry serial: save,
    * re-key, sign in again, sign out, removal). A refresh writes its rotated token back only under it.
    */
-  serial?: <T>(account: string, fn: () => Promise<T>) => Promise<T>;
+  serial?: (account: string, fn: () => Promise<void>) => Promise<void>;
+  /** Each OAuth request's deadline (default 30 s). A seam for tests. */
+  deadlineMs?: number;
 }
 
 interface Pending {
@@ -107,8 +111,8 @@ interface Pending {
   metadata: AuthorizationServerMetadata;
   client: OAuthClientInformationFull;
   resource: string;
-  /** The scopes asked for, as sent (`null`: none named): a sign-in is taken only for an entry that asks the same. */
-  scope: string | null;
+  /** The scopes a PM profile named, as sent (`null`: the server's own selection): taken only by an entry that names the same. */
+  asked: string | null;
   policy: AddressPolicy;
   expiresAt: number;
   status: SigninStatus;
@@ -166,12 +170,24 @@ export function oauthIdentity(stored: string): string {
 }
 
 /**
- * The authorization server's own words for a failure, scrubbed of every secret in play (a server may echo the code,
- * the verifier or a token it was sent).
+ * `text` scrubbed of every secret in play, as sent and as a form post or a query string encodes it (a server may echo
+ * the code, the verifier or a token it was sent, in any of those).
  */
+function scrubbed(text: string, secrets: ReadonlyArray<string | undefined>): string {
+  const forms = new Set<string>();
+  for (const x of secrets) {
+    if (x === undefined || x === '') continue;
+    forms.add(x);
+    forms.add(encodeURIComponent(x));
+    forms.add(new URLSearchParams({ x }).toString().slice(2));
+  }
+  return scrubSecrets(text, [...forms]);
+}
+
+/** The authorization server's own words for a failure, scrubbed (`scrubbed`). */
 function asWords(err: unknown, secrets: ReadonlyArray<string | undefined>): string {
   const raw = err instanceof SdkOAuthError ? (err.message !== '' ? `${err.errorCode}: ${err.message}` : err.errorCode) : err instanceof Error ? err.message : String(err);
-  return scrubSecrets(raw, secrets.filter((x): x is string => x !== undefined && x !== ''));
+  return scrubbed(raw, secrets);
 }
 
 /** A page the person's browser is sent to: https, or http on a loopback host only (OAuth 2.1 §1.5 / RFC 8252 §8.3). */
@@ -206,8 +222,10 @@ export class McpOAuth {
 
   private fetchFor(policy: AddressPolicy): FetchLike {
     const f = this.deps.fetchFor?.(policy) ?? (boundFetch(policy, this.deps.dial ?? {}) as unknown as FetchLike);
-    // The SDK sends its form posts (token, refresh) as URLSearchParams; the dialer sends a string or bytes.
-    return (url, init) => f(url, init?.body instanceof URLSearchParams ? { ...init, body: init.body.toString() } : init);
+    const deadline = this.deps.deadlineMs ?? OAUTH_DEADLINE_MS;
+    // The SDK sends its form posts (token, refresh) as URLSearchParams; the dialer sends a string or bytes. Every request
+    // carries the deadline (the dialer aborts the body read with it too).
+    return (url, init) => f(url, { ...init, ...(init?.body instanceof URLSearchParams ? { body: init.body.toString() } : {}), signal: init?.signal ?? AbortSignal.timeout(deadline) });
   }
 
   private sweep(): void {
@@ -216,6 +234,9 @@ export class McpOAuth {
       if (p.expiresAt + SIGNIN_TTL_MS <= now) {
         this.pending.delete(id);
         this.byState.delete(p.state);
+        // A finished sign-in nobody took: its tokens are dropped with it.
+        const grant = p.stored === undefined ? null : parseOAuthStored(p.stored)?.grant;
+        if (grant != null) this.end(grant);
       } else if (p.expiresAt <= now && p.status === 'pending') {
         p.status = 'expired';
         this.byState.delete(p.state);
@@ -266,7 +287,8 @@ export class McpOAuth {
       throw new McpOAuthError(409, 'oauth_resource_mismatch', `${host}'s sign-in details are for another server (${prm.resource})`);
     }
     const listed = prm.scopes_supported ?? [];
-    const unknown = input.scopes === undefined || listed.length === 0 ? [] : input.scopes.filter((x) => !listed.includes(x));
+    // A server that lists its scopes must list each one the tools need (an empty list lists none of them).
+    const unknown = input.scopes === undefined || prm.scopes_supported === undefined ? [] : input.scopes.filter((x) => !listed.includes(x));
     if (unknown.length > 0) {
       throw new McpOAuthError(409, 'oauth_scope_unknown', `${host} no longer offers ${unknown.join(', ')}, which crew's tools need; this crew cannot sign in there (use an API token instead, and update crew)`);
     }
@@ -290,18 +312,25 @@ export class McpOAuth {
     if (metadata.registration_endpoint === undefined) {
       throw new McpOAuthError(409, 'oauth_no_registration', `${hostOf(issuer)} does not let apps register themselves, so crew cannot sign in on its own; use an API token instead`);
     }
+    const scope = input.scopes !== undefined ? input.scopes.join(' ') : scopeHint ?? (listed.length > 0 ? listed.join(' ') : undefined);
     let client: OAuthClientInformationFull;
     try {
+      // The scope is registered too: a server that limits a client to its registered scopes then allows the same set.
       client = await registerClient(issuer, {
         metadata,
-        clientMetadata: { client_name: 'wicked crew', redirect_uris: [input.redirectUri], grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: 'none' },
+        clientMetadata: { client_name: 'wicked crew', redirect_uris: [input.redirectUri], grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: 'none', ...(scope !== undefined ? { scope } : {}) },
         fetchFn,
       });
     } catch (err) {
       throw new McpOAuthError(502, 'oauth_registration_failed', `${hostOf(issuer)} refused to register crew: ${asWords(err, [])}`);
     }
+    if ((client.token_endpoint_auth_method ?? 'none') !== 'none') {
+      throw new McpOAuthError(502, 'oauth_registration_failed', `${hostOf(issuer)} registered crew as a client with a secret (${client.token_endpoint_auth_method}); crew signs in only as a public client`);
+    }
+    // A server may hand back a secret even for a public client (Atlassian does): it is never used or kept.
+    client = { ...client };
+    delete client.client_secret;
     const state = randomBytes(32).toString('base64url');
-    const scope = input.scopes !== undefined ? input.scopes.join(' ') : scopeHint ?? (listed.length > 0 ? listed.join(' ') : undefined);
     const { authorizationUrl, codeVerifier } = await startAuthorization(issuer, {
       metadata,
       clientInformation: client,
@@ -311,7 +340,7 @@ export class McpOAuth {
       ...(scope !== undefined ? { scope } : {}),
     });
     const id = randomUUID();
-    this.pending.set(id, { id, state, name: input.name, url: input.url, host, verifier: codeVerifier, redirectUri: input.redirectUri, issuer, metadata, client, resource, scope: scope ?? null, policy: input.policy, expiresAt: this.now() + SIGNIN_TTL_MS, status: 'pending' });
+    this.pending.set(id, { id, state, name: input.name, url: input.url, host, verifier: codeVerifier, redirectUri: input.redirectUri, issuer, metadata, client, resource, asked: input.scopes?.join(' ') ?? null, policy: input.policy, expiresAt: this.now() + SIGNIN_TTL_MS, status: 'pending' });
     this.byState.set(state, id);
     return { id, authorizeUrl: authorizationUrl.href, host };
   }
@@ -320,7 +349,7 @@ export class McpOAuth {
    * The browser's return to the daemon. `state` is the credential (32 random bytes, used once). Answers the words the
    * page shows; never a token.
    */
-  async callback(q: { state?: string | undefined; code?: string | undefined; error?: string | undefined; error_description?: string | undefined }): Promise<{ ok: boolean; host: string | null; words: string }> {
+  async callback(q: { state?: string | undefined; code?: string | undefined; error?: string | undefined; error_description?: string | undefined; iss?: string | undefined }): Promise<{ ok: boolean; host: string | null; words: string }> {
     this.sweep();
     const id = q.state === undefined ? undefined : this.byState.get(q.state);
     const p = id === undefined ? undefined : this.pending.get(id);
@@ -328,9 +357,16 @@ export class McpOAuth {
       return { ok: false, host: null, words: 'This sign-in is not known here, was already used or took over 10 minutes. Start it again in studio.' };
     }
     this.byState.delete(p.state);
+    // RFC 9207: an answer that names its issuer names this sign-in's, and one is required where the server says it sends it.
+    const issRequired = (p.metadata as { authorization_response_iss_parameter_supported?: unknown }).authorization_response_iss_parameter_supported === true;
+    if ((q.iss !== undefined && q.iss !== p.issuer) || (q.iss === undefined && issRequired)) {
+      p.status = 'failed';
+      p.words = `The answer did not come from ${hostOf(p.issuer)}, the server this sign-in was started at. Start it again in studio.`;
+      return { ok: false, host: p.host, words: p.words };
+    }
     if (q.error !== undefined) {
       p.status = 'failed';
-      p.words = scrubSecrets(`${hostOf(p.issuer)} did not sign you in: ${q.error}${q.error_description !== undefined && q.error_description !== '' ? `: ${q.error_description}` : ''}`, [p.verifier, p.state, ...(p.client.client_secret !== undefined ? [p.client.client_secret] : [])]);
+      p.words = scrubbed(`${hostOf(p.issuer)} did not sign you in: ${q.error}${q.error_description !== undefined && q.error_description !== '' ? `: ${q.error_description}` : ''}`, [q.code, p.verifier, p.state]);
       return { ok: false, host: p.host, words: p.words };
     }
     if (q.code === undefined || q.code === '') {
@@ -351,11 +387,21 @@ export class McpOAuth {
       });
     } catch (err) {
       p.status = 'failed';
-      p.words = `${hostOf(p.issuer)} refused the sign-in code: ${asWords(err, [q.code, p.verifier, p.state, p.client.client_secret])}. Start it again in studio.`;
+      p.words = `${hostOf(p.issuer)} refused the sign-in code: ${asWords(err, [q.code, p.verifier, p.state])}. Start it again in studio.`;
       return { ok: false, host: p.host, words: p.words };
     }
+    // A PM source's sign-in must carry what its tools need (a token answer without `scope` granted what was asked, RFC
+    // 6749 §5.1). `offline_access` is shown by the refresh token itself.
+    if (p.asked !== null && typeof tokens.scope === 'string') {
+      const granted = new Set(tokens.scope.split(' '));
+      const missing = p.asked.split(' ').filter((x) => x !== 'offline_access' && !granted.has(x));
+      if (missing.length > 0) {
+        p.status = 'failed';
+        p.words = `${hostOf(p.issuer)} signed you in without ${missing.join(', ')}, which crew's tools for this source need. Start it again and allow them, or use an API token instead.`;
+        return { ok: false, host: p.host, words: p.words };
+      }
+    }
     const grant = randomUUID();
-    const tokenAuth = p.client.token_endpoint_auth_method ?? 'none';
     // RFC 8414's field; the SDK's OpenID-metadata branch of the union does not name it.
     const revocation = (p.metadata as { revocation_endpoint?: unknown }).revocation_endpoint;
     const expiresAt = this.remember(grant, tokens);
@@ -366,9 +412,8 @@ export class McpOAuth {
       tokenEndpoint: String(p.metadata.token_endpoint),
       ...(typeof revocation === 'string' ? { revocationEndpoint: revocation } : {}),
       clientId: p.client.client_id,
-      tokenAuth,
-      ...(tokenAuth !== 'none' && p.client.client_secret !== undefined ? { clientSecret: p.client.client_secret } : {}),
       resource: p.resource,
+      ...(p.asked !== null ? { scope: p.asked } : {}),
       ...(tokens.refresh_token !== undefined ? { refreshToken: tokens.refresh_token } : { accessToken: tokens.access_token, accessExpiresAt: expiresAt }),
     };
     p.stored = JSON.stringify(stored);
@@ -392,7 +437,7 @@ export class McpOAuth {
     const p = this.pending.get(id);
     if (p === undefined) throw new McpOAuthError(404, 'oauth_signin_unknown', 'this sign-in is not known or took over 10 minutes; start it again');
     if (p.name !== name || !sameResource(p.url, url)) throw new McpOAuthError(409, 'oauth_signin_other', `this sign-in was started for ${p.name} at ${p.host}; start one for this entry`);
-    if (scopes !== undefined && p.scope !== scopes.join(' ')) throw new McpOAuthError(409, 'oauth_signin_other', `this sign-in to ${p.host} asked for other access than this entry's tools need; start one for this entry`);
+    if ((scopes?.join(' ') ?? null) !== p.asked) throw new McpOAuthError(409, 'oauth_signin_other', `this sign-in to ${p.host} asked for other access than this entry's tools need; start one for this entry`);
     if (p.status !== 'signed-in' || p.stored === undefined) throw new McpOAuthError(409, 'oauth_signin_not_finished', p.status === 'pending' ? `the sign-in to ${p.host} is not finished yet` : `the sign-in to ${p.host} did not finish; start it again`);
     const stored = p.stored;
     this.pending.delete(id);
@@ -406,6 +451,13 @@ export class McpOAuth {
     return expiresAt;
   }
 
+  /** Forget a grant: signed out, replaced by a new sign-in, or never taken. A refresh that finishes later answers nothing. */
+  end(grant: string): void {
+    this.ended.add(grant);
+    this.access.delete(grant);
+    this.latest.delete(grant);
+  }
+
   /** The newest stored form of `stored`'s grant (what Save commits for a staged sign-in that refreshed meanwhile). */
   current(stored: string): string {
     const s = parseOAuthStored(stored);
@@ -413,13 +465,16 @@ export class McpOAuth {
   }
 
   /**
-   * The access token to send for `stored` now: the cached one while it has more than a minute left, else a refresh
-   * (one at a time per grant). A rotated refresh token is written back to `account`'s keychain item before the token is
-   * answered, when `persist` (a stored entry; a staged sign-in is fresh and never written here).
+   * The access token to send for `stored` now, to the server at `use.url` only (the one the sign-in is bound to) and, for
+   * a PM source, only from a sign-in that asked for its tools' scopes (`use.scopes`). The cached one while it has more
+   * than a minute left, else a refresh (one at a time per grant). A rotated refresh token is written back to `account`'s
+   * keychain item before the token is answered, when `persist` (a stored entry; a staged sign-in is never written here).
    */
-  async accessToken(account: string, stored: string, policy: AddressPolicy, persist: boolean): Promise<string> {
+  async accessToken(account: string, stored: string, policy: AddressPolicy, persist: boolean, use: { url: string; scopes: readonly string[] | undefined }): Promise<string> {
     const s = parseOAuthStored(stored);
     if (s === null) throw new McpOAuthError(409, 'oauth_signin_expired', 'the sign-in kept for this server cannot be read; sign in again');
+    if (!sameResource(s.resource, use.url)) throw new McpOAuthError(409, 'oauth_resource_mismatch', `the sign-in kept here is for ${s.resource}, not ${hostOf(use.url)}: sign in to that server`);
+    if (use.scopes !== undefined && s.scope !== use.scopes.join(' ')) throw new McpOAuthError(409, 'oauth_signin_other', `the sign-in kept here did not ask for what this source's tools need: sign in again`);
     if (this.ended.has(s.grant)) throw new McpOAuthError(409, 'oauth_signin_expired', `the sign-in to ${hostOf(s.resource)} was signed out: sign in again`);
     const cached = this.access.get(s.grant);
     if (cached !== undefined && cached.expiresAt - REFRESH_MARGIN_MS > this.now()) return cached.token;
@@ -439,17 +494,23 @@ export class McpOAuth {
     let tokens: OAuthTokens;
     try {
       tokens = await refreshAuthorization(s.issuer, {
-        metadata: { issuer: s.issuer, token_endpoint: s.tokenEndpoint, authorization_endpoint: s.tokenEndpoint, response_types_supported: ['code'], token_endpoint_auth_methods_supported: [s.tokenAuth] } as AuthorizationServerMetadata,
-        clientInformation: { client_id: s.clientId, token_endpoint_auth_method: s.tokenAuth, ...(s.clientSecret !== undefined ? { client_secret: s.clientSecret } : {}) } as OAuthClientInformationFull,
+        metadata: { issuer: s.issuer, token_endpoint: s.tokenEndpoint, authorization_endpoint: s.tokenEndpoint, response_types_supported: ['code'], token_endpoint_auth_methods_supported: ['none'] } as AuthorizationServerMetadata,
+        clientInformation: { client_id: s.clientId, token_endpoint_auth_method: 'none' } as OAuthClientInformationFull,
         refreshToken: latest.refreshToken,
         resource: new URL(s.resource),
         fetchFn: this.fetchFor(policy),
       });
     } catch (err) {
       this.access.delete(s.grant);
-      const words = asWords(err, [latest.refreshToken, s.clientSecret]);
+      const words = asWords(err, [latest.refreshToken]);
       if (isInvalidGrant(err)) throw new McpOAuthError(409, 'oauth_signin_expired', `the sign-in to ${host} has ended or was revoked (${words}): sign in again`);
       throw new McpOAuthError(502, 'oauth_refresh_failed', `${hostOf(s.tokenEndpoint)} could not renew the sign-in to ${host} (${words})`);
+    }
+    // Signed out (or signed in again) while this ran: the new tokens answer nothing, and a rotated refresh token is
+    // revoked rather than left live (best effort).
+    if (this.ended.has(s.grant)) {
+      if (tokens.refresh_token !== undefined && tokens.refresh_token !== latest.refreshToken) await this.revoke(s, tokens.refresh_token, 'refresh_token', policy);
+      throw new McpOAuthError(409, 'oauth_signin_expired', `the sign-in to ${host} was signed out: sign in again`);
     }
     if (tokens.refresh_token !== undefined && tokens.refresh_token !== latest.refreshToken) {
       const next = JSON.stringify({ ...latest, refreshToken: tokens.refresh_token } satisfies OAuthStored);
@@ -474,32 +535,35 @@ export class McpOAuth {
     await (this.deps.serial !== undefined ? this.deps.serial(account, write) : write());
   }
 
+  /** Revoke `token` at the server where it offers revocation (RFC 7009, a public client). Answers whether it confirmed. */
+  private async revoke(s: OAuthStored, token: string, hint: 'refresh_token' | 'access_token', policy: AddressPolicy): Promise<boolean> {
+    if (s.revocationEndpoint === undefined) return false;
+    try {
+      const body = new URLSearchParams({ token, token_type_hint: hint, client_id: s.clientId });
+      const r = await this.fetchFor(policy)(s.revocationEndpoint, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: body.toString() });
+      await r.body?.cancel().catch(() => undefined);
+      return r.ok;
+    } catch {
+      return false;
+    }
+  }
+
   /**
-   * Sign out: revoke the refresh token where the server offers revocation (RFC 7009; best effort), forget the access
-   * token, delete the keychain item. Answers whether the server confirmed the revocation.
+   * Sign out: revoke the refresh token where the server offers revocation (best effort), forget the access token, delete
+   * the keychain item, and check it is gone. Answers whether the server confirmed the revocation.
    */
   async signOut(account: string, policy: AddressPolicy): Promise<{ revoked: boolean }> {
     const stored = await this.deps.secrets.get(account);
     const s = stored === null ? null : parseOAuthStored(stored);
     let revoked = false;
     if (s !== null) {
-      this.access.delete(s.grant);
-      this.ended.add(s.grant);
       const token = parseOAuthStored(this.latest.get(s.grant) ?? '')?.refreshToken ?? s.refreshToken ?? s.accessToken ?? null;
-      this.latest.delete(s.grant);
-      if (s.revocationEndpoint !== undefined && token !== null) {
-        try {
-          const body = new URLSearchParams({ token, token_type_hint: s.refreshToken !== undefined ? 'refresh_token' : 'access_token', client_id: s.clientId });
-          if (s.clientSecret !== undefined) body.set('client_secret', s.clientSecret);
-          const r = await this.fetchFor(policy)(s.revocationEndpoint, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: body.toString() });
-          await r.body?.cancel().catch(() => undefined);
-          revoked = r.ok;
-        } catch {
-          revoked = false;
-        }
-      }
+      this.end(s.grant);
+      if (token !== null) revoked = await this.revoke(s, token, s.refreshToken !== undefined ? 'refresh_token' : 'access_token', policy);
     }
     await this.deps.secrets.delete(account);
+    // The stores do not report a failed delete: a sign-in still there after it is not signed out (it would be back after a restart).
+    if (await this.deps.secrets.has(account)) throw new McpOAuthError(502, 'oauth_signout_failed', 'the sign-in could not be deleted from the keychain; it is still kept there');
     return { revoked };
   }
 }

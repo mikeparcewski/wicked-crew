@@ -301,6 +301,9 @@ export class MacKeychainStore implements SecretStore {
   }
 
   async set(account: string, value: string): Promise<void> {
+    // One command per line: a line break in either would end it there and run the rest as a new one (the routes already
+    // refuse them in a typed secret; this is the store's own guard for every writer).
+    if (/[\r\n\0]/.test(account) || /[\r\n\0]/.test(value)) throw new SecretStoreError('a keychain value is one line');
     const line = ['add-generic-password', '-U', '-s', securityQuote(KEYCHAIN_SERVICE), '-a', securityQuote(account), '-w', securityQuote(value)].join(' ');
     if (Buffer.byteLength(line, 'utf8') > SECURITY_LINE_MAX_BYTES) throw new SecretStoreError(`the value is too long for the macOS keychain write (${Buffer.byteLength(value, 'utf8')} bytes)`);
     const r = await this.runner('/usr/bin/security', ['-i'], `${line}\n`);
