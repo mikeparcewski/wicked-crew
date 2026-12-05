@@ -196,12 +196,16 @@ project on one site, or an Azure DevOps project's work items.
     sent (`credential_changed`). After the send, crew checks the account GitLab itself recorded doing it (a
     comment's author; for a close or a reopen, the one state event newer than the issue's state history read just
     before it): another account, or none proven (another change landed at the same time, or the history could not be
-    read in full), is reported as `sent_as_other` ("check it on GitLab"), never as sent. A state history crew cannot
-    read in full before the change (a failed read, 999 or more events, or a read slower than 8 seconds) sends nothing.
+    read in full), is reported as `sent_as_other` ("check it on GitLab"), not as sent. One case is not caught: if both
+    history reads lag behind GitLab (a replica) while another account moves the issue the other way at the same moment,
+    crew can answer that the issue was already in that state (`unchanged`) without proving who moved it; the issue's
+    history on GitLab shows it. A state history crew cannot read in full before the change (a failed read, 999 or more
+    events, or a read slower than 8 seconds) sends nothing.
     A comment holding a credential is refused: any GitLab or GitHub token prefix, an auth header, a 64-character hex key,
     or a value of 16 or more characters named as a token, secret, password or key (`GITLAB_TOKEN=…`). The known shapes
-    are masked in what crew reads back. A bare token with no known prefix and no name (a self-managed GitLab's own PAT
-    prefix, which only its administrator can see) is neither refused nor masked (crew#2083).
+    are masked in what crew reads back. A token with no known prefix and no name is not detected: neither refused nor
+    masked. That covers a self-managed GitLab's custom PAT prefix, which its administrator sets, and a bare token from
+    another system (crew#2083, open).
   - **GitHub Issues**: GitHub's `github-mcp-server` with the GitHub CLI's login (`gh auth login --web`), or a token.
   - **Jira**: Atlassian's remote MCP server, signed in through Atlassian: studio's Sign in with Atlassian (from the
     studio release that carries it; until then `POST /api/v1/mcp/oauth/signins`) opens Atlassian's own page in your
