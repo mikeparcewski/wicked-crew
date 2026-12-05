@@ -199,7 +199,16 @@ project on one site, or an Azure DevOps project's work items.
     (a token prefix, an auth header, a 64-character hex key) is refused, and such values are masked in what crew
     reads back.
   - **GitHub Issues**: GitHub's `github-mcp-server` with the GitHub CLI's login (`gh auth login --web`), or a token.
-  - **Jira**: Atlassian's remote MCP server with an Atlassian API token.
+  - **Jira**: Atlassian's remote MCP server, signed in through Atlassian: studio's Sign in with Atlassian (from the
+    studio release that carries it; until then `POST /api/v1/mcp/oauth/signins`) opens Atlassian's own page in your
+    browser. crew runs the MCP authorization flow (OAuth 2.1: discovery from the server's 401, dynamic client
+    registration, PKCE, a redirect back to the daemon at `127.0.0.1`), keeps the sign-in in the source's own keychain
+    entry, renews it before it expires, and never shows a token. It asks Atlassian only for what crew's Jira tools need
+    (Jira read, search and write, your account and its sites, and staying signed in: 6 of the 40 scopes the server
+    lists), and refuses to start if Atlassian stops listing one of them. Sign out revokes it at Atlassian and deletes
+    it. Any `mcp-http` server that answers 401 with OAuth metadata can be signed in to the same way (`auth.oauth`).
+    An Atlassian API token stays as the fallback ("Use an API token instead"), for an org whose admin blocked local
+    sign-ins.
   - **Azure DevOps**: Microsoft's MCP server with a personal access token.
 
   Only a person registers one (`pm_source_human_only`). A token is stored like any source secret, as a keychain or

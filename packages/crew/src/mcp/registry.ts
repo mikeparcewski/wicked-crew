@@ -51,7 +51,7 @@ import type {
   TrackerLink,
 } from '../core/types.js';
 import { agentAccessOf, effectiveDisclosure, effectiveReadAccepted, hasPmMarker, legacyEntryId, PM_SYSTEMS_REGISTERED, pmOf, type PmSystem, proposedDisclosure, type ToolboxSourceEntry, type ToolDisclosure, type ToolDisclosureClass, trackersOf } from '../knowledge/registry/entry.js';
-import { bindingFor, bindingInForce, bindingOnSave } from '../knowledge/trackers/bindings.js';
+import { bindingFor, bindingInForce, bindingOnSave, profileFor } from '../knowledge/trackers/bindings.js';
 import { PROJECTION_UNKNOWN, type TrackerProjectionLookup, trackerLinkViews } from '../knowledge/trackers/view.js';
 import { checkSourceDocument, DeploymentPolicyError, policyVersionOf } from '../knowledge/registry/policy.js';
 import { canonicalJson, deriveToolClass, effectiveToolClass, APPS_SERVER, ESTATE_SERVER, type HashedRestTarget, type HashedToolShape, MCP_SERVER_NAME_RE, mcpSubject, parseMcpSubject, sha256Hex, toolSchemaHash } from './classify.js';
@@ -59,11 +59,12 @@ import { envFingerprint } from './env.js';
 import type { McpUpstreamConfig, ProbedTool, ProbeResult, Prober } from './probe.js';
 import { type EstateTombstone, GENERATIONS_KEPT, type McpRegistryFile, type McpRegistryStore, type McpServerRecord, type McpToolRecord } from './registry-store.js';
 import { restTarget } from './rest.js';
-import { type AddressPolicy, classifyAddress, exactRangesFor, NO_CONFIRMATION } from '../sources/dialer.js';
+import { type AddressPolicy, addressPolicyOf, classifyAddress, type DialOptions, exactRangesFor, NO_CONFIRMATION } from '../sources/dialer.js';
 import { CREW_SOURCE, type SourceDescription, sourceDescriptorHash, sqlFromToolboxEntry, toolboxEntryFromSql } from '../sources/kinds.js';
 import { SourceCatalogStore, type StoredDescription } from '../sources/store.js';
 import { ghAccountState } from '../core/deliver-credentials.js';
 import { injectedSecret } from './inject.js';
+import { McpOAuth, mcpOAuthErrorOf, parseOAuthStored } from './oauth.js';
 import { ghCliErrorOf, type GhRunner, KEYCHAIN_SERVICE, keychainRef, parseSecretRef, resolveSecret, secretIsSet, type SecretStore } from './secrets.js';
 
 /** How long a preview can be saved. */
@@ -205,6 +206,8 @@ export interface McpRegistryDeps {
   ghState?: () => Promise<McpGhCliState>;
   now?: () => number;
   env?: NodeJS.ProcessEnv;
+  /** (DES-MCP-OAUTH) The dial options a sign-in and a refresh use; default: the system resolver. A seam for tests. */
+  oauthDial?: DialOptions;
 }
 
 export class McpRegistry {
@@ -239,9 +242,16 @@ export class McpRegistry {
    */
   onTombstoned: ((targets: EstateTarget[]) => void) | undefined;
 
+  /**
+   * (DES-MCP-OAUTH) Sign-ins to remote MCP servers: the one instance the registry and the PM gate share, so a refresh's
+   * token cache and its keychain-account lock are one: every write of a keychain item here takes `oauth.withAccount`.
+   */
+  readonly oauth: McpOAuth;
+
   constructor(private readonly deps: McpRegistryDeps) {
     this.now = deps.now ?? Date.now;
     this.env = deps.env ?? process.env;
+    this.oauth = new McpOAuth({ secrets: deps.secrets, now: this.now, ...(deps.oauthDial !== undefined ? { dial: deps.oauthDial } : {}) });
     // Beside the registry file; a store without a directory (a test double) gets the default place.
     const dir = (deps.store as { directory?: unknown }).directory;
     this.catalogs = deps.catalogs ?? new SourceCatalogStore(typeof dir === 'string' ? join(dir, 'catalogs') : undefined);
@@ -286,7 +296,7 @@ export class McpRegistry {
    * secret this server's own keychain reference will hold — probed with now, written only when the
    * save commits, so the OS store and the registry row land together or not at all).
    */
-  async preview(config: McpUpstreamConfig, stagedSecret: string | null = null): Promise<McpPreviewResponse> {
+  async preview(config: McpUpstreamConfig, stagedSecret: string | null = null, signin: string | null = null): Promise<McpPreviewResponse> {
     if (config.name === APPS_SERVER) {
       throw new McpRegistryError(400, 'reserved_name', `"${APPS_SERVER}" is reserved: mcp:apps/<tool> is crew's own Apps self-check; choose another name`);
     }
@@ -305,6 +315,21 @@ export class McpRegistry {
     config = this.forSave(config);
     if (config.auth !== null && parseSecretRef(config.auth.ref)?.kind === 'gh-cli' && !(config.pm?.system === 'github' && (config.kind === 'mcp-http' || config.kind === 'mcp-stdio'))) {
       throw new McpRegistryError(400, 'gh_cli_not_allowed', 'a gh-cli credential is for a GitHub project-management source (kind mcp-http or mcp-stdio, pm.system github) only');
+    }
+    checkOAuthConfig(config);
+    if (config.auth?.oauth === true) {
+      // A sign-in is the entry's own: its keychain item, under the account it was saved under (crew#1514), never another's.
+      const own = registered.find((x) => x.name === config.name);
+      const ref = keychainRef(own !== undefined ? ownAccount(own) : config.name);
+      if (config.auth.ref !== ref) throw new McpRegistryError(400, 'oauth_not_allowed', `a sign-in is kept in this server's own keychain entry, so auth.ref must be ${ref}`);
+    }
+    // A sign-in's kept form comes from a finished sign-in only, never from a typed secret (which could carry any token).
+    if (config.auth?.oauth === true && stagedSecret !== null) throw new McpRegistryError(400, 'oauth_not_allowed', 'a sign-in is staged with `signin` (a finished sign-in), not typed as a secret');
+    if (signin !== null) {
+      if (config.auth?.oauth !== true) throw new McpRegistryError(400, 'oauth_not_allowed', 'a sign-in is staged for a server whose auth is a sign-in (auth.oauth true)');
+      if (!this.deps.secrets.available) throw new McpRegistryError(501, 'secret_store_unavailable', 'this platform has no OS secret store to keep a sign-in in');
+      // Taken once: the sign-in's stored form is this preview's staged secret from here, committed by save as one is.
+      stagedSecret = takeSignIn(this.oauth, signin, config.name, config.url ?? '', signInScopes(config.pm?.system ?? null));
     }
     if (stagedSecret !== null) {
       if (!this.deps.secrets.available) {
@@ -460,7 +485,10 @@ export class McpRegistry {
       throw new McpRegistryError(409, 'pm_marker_fixed', `${held.config.name} is registered as a ${existingPm.system} project-management source; save it with pm.system "${existingPm.system}", or remove it and register it again`);
     }
     const prior = held.secret === null ? null : await this.deps.secrets.get(account);
-    if (held.secret !== null) await this.deps.secrets.set(account, held.secret);
+    // (DES-MCP-OAUTH) A staged sign-in that renewed since its preview is committed as it is now.
+    if (held.secret !== null && held.config.auth?.oauth === true) held.secret = this.oauth.current(held.secret);
+    const secret = held.secret;
+    if (secret !== null) await this.oauth.withAccount(account, () => this.deps.secrets.set(account, secret));
     // (crew#1328 item 3) A save that changes a source's allowed views with no new description changes its projection key
     // with no catalog written: it is named once the write lands, so its structure is projected again now.
     let viewsChanged = false;
@@ -563,6 +591,9 @@ export class McpRegistry {
       viewsChanged = held.source === null && prior !== undefined && isSourceRecord(record) && viewsOf(prior) !== viewsOf(record);
       return record;
     }));
+    // (DES-MCP-OAUTH) A sign-in this save replaced is over: a refresh still running for it answers nothing.
+    const replaced = prior === null || prior === held.secret ? null : parseOAuthStored(prior);
+    if (replaced !== null && replaced.grant !== parseOAuthStored(held.secret ?? '')?.grant) this.oauth.end(replaced.grant);
     if (viewsChanged) this.sourceChanged(saved.name);
     return this.view(saved);
   }
@@ -607,8 +638,8 @@ export class McpRegistry {
     } catch (err) {
       if (!wrote) throw err;
       try {
-        if (prior === null) await this.deps.secrets.delete(name);
-        else await this.deps.secrets.set(name, prior);
+        // A sign-in renewed since `prior` was read (its refresh token rotated) is restored as it is now, not as read.
+        await this.oauth.withAccount(name, () => (prior === null ? this.deps.secrets.delete(name) : this.deps.secrets.set(name, this.oauth.current(prior))));
       } catch (rollback) {
         const why = err instanceof Error ? err.message : String(err);
         const also = rollback instanceof Error ? rollback.message : String(rollback);
@@ -844,8 +875,12 @@ export class McpRegistry {
     const owned = removed.auth?.ref === keychainRef(account)
       || (removed.keychainAccount !== undefined && this.deps.secrets.available && (await this.deps.secrets.has(account).catch(() => false)));
     if (owned && this.deps.secrets.available) {
+      // (DES-MCP-OAUTH) A sign-in is revoked at its server first (best effort; the delete below happens either way).
+      if (removed.auth?.oauth === true) await this.oauth.signOut(account, addressPolicyOf(configOf(removed))).catch(() => undefined);
       try {
-        await this.deps.secrets.delete(account);
+        await this.oauth.withAccount(account, () => this.deps.secrets.delete(account));
+        // The stores do not report a failed delete: a sign-in left behind would outlive its entry (and its sign-out route).
+        if (removed.auth?.oauth === true && (await this.deps.secrets.has(account))) throw new Error('the keychain item is still there after the delete');
       } catch (err) {
         // (crew#719) The row is already gone, so the secret is now unreachable by any route. Say
         // so — the alternative is a silent orphan in the operator's keychain.
@@ -989,13 +1024,16 @@ export class McpRegistry {
       // The stored reference is a connection field: it is not echoed (an agent-kind caller reads errors too).
       throw new McpRegistryError(400, 'secret_not_referenced', `${name} does not reference ${ref}, so a secret stored there would be unreachable; stage it with the preview instead`);
     }
+    // (DES-MCP-OAUTH) A signed-in entry's item holds its sign-in: a typed value would replace it with something crew
+    // cannot send.
+    if (server.auth?.oauth === true) throw new McpRegistryError(409, 'oauth_signed_in', `${name} signs in; sign in again instead of typing a secret`);
     // (crew#2047) A re-key is an edit of the entry: it moves the revision first, so a preview taken before it (one that
     // staged another secret, or was probed with the old one) cannot save over the new secret.
     await this.mutate((file) => {
       const s = file.servers.find((x) => x.name === name);
       if (s !== undefined) s.updatedAt = this.nextStamp(s.updatedAt);
     });
-    await this.deps.secrets.set(account, value);
+    await this.oauth.withAccount(account, () => this.deps.secrets.set(account, value));
     return ref;
   }
 
@@ -1069,8 +1107,90 @@ export class McpRegistry {
     if (config.auth === null) return { secret: null, missing: false };
     const secret = await this.resolve(config.auth.ref);
     // (crew#2011) The value as it is sent (`auth.encode`): the caller injects it and scrubs it, one value for both.
-    return { secret: secret === null ? null : injectedSecret(config.auth, secret), missing: secret === null };
+    return { secret: secret === null ? null : await this.sentValue(config, secret, true), missing: secret === null };
   }
+
+  /**
+   * The value crew SENDS for a stored one: `auth.encode` applied, or (DES-MCP-OAUTH) for a signed-in server the current
+   * access token for the stored sign-in, renewed first when it is about to expire. `persist`: the stored form came from
+   * the keychain (a rotated refresh token is written back); a staged sign-in's is kept in memory until Save.
+   */
+  async sentValue(config: McpUpstreamConfig, stored: string, persist: boolean): Promise<string> {
+    if (config.auth?.oauth !== true) {
+      // A kept sign-in is never sent as a typed token (it holds the refresh token, for the authorization server only).
+      if (parseOAuthStored(stored) !== null) throw new McpRegistryError(409, 'oauth_signed_in', `${config.name}'s keychain entry holds a sign-in, which is sent only as a sign-in (auth.oauth); sign in again, or type a token`);
+      return injectedSecret(config.auth, stored);
+    }
+    const account = parseSecretRef(config.auth.ref);
+    if (account?.kind !== 'keychain') throw new McpRegistryError(409, 'oauth_signin_expired', `${config.name}'s sign-in is not kept in the keychain; sign in again`);
+    const use = { url: config.url ?? '', scopes: signInScopes(config.pm?.system ?? null) };
+    return this.oauth.accessToken(account.account, stored, addressPolicyOf(config), persist, use).catch((err: unknown) => {
+      throw oauthRefusal(err, config.name);
+    });
+  }
+
+  // ── DES-MCP-OAUTH: sign in to a remote MCP server ───────────────────────────────────────
+
+  /**
+   * Start a browser sign-in for the `mcp-http` server at `url`, to be saved as `name` (a new entry's preview takes it
+   * with `signin`) or for the saved entry `name` (`signInAgain`). The address policy is the saved entry's, else the one
+   * the caller confirmed, else nothing confirmed.
+   */
+  async startSignIn(name: string, url: string, redirectUri: string, address: AddressPolicy | null, system: PmSystem | null): Promise<{ id: string; authorizeUrl: string; host: string }> {
+    // Refused before the person signs in for nothing: there would be nowhere to keep it.
+    if (!this.deps.secrets.available) throw new McpRegistryError(501, 'secret_store_unavailable', 'this platform has no OS secret store to keep a sign-in in');
+    const saved = (await this.readFile()).servers.find((x) => x.name === name);
+    if (saved !== undefined && (saved.kind !== 'mcp-http' || saved.url === null || saved.url !== url)) {
+      throw new McpRegistryError(409, 'oauth_signin_other', `${name} is saved for another server; sign in to the server it is saved for, or choose another name`);
+    }
+    const policy = saved !== undefined ? addressPolicyOf(configOf(saved)) : (address ?? NO_CONFIRMATION);
+    // A saved entry asks what its own PM system's tools need, whatever the caller named.
+    const scopes = signInScopes(saved !== undefined ? (pmOf(saved)?.system ?? null) : system);
+    return this.oauth.start({ name, url, redirectUri, policy, ...(scopes !== undefined ? { scopes } : {}) }).catch((err: unknown) => {
+      throw oauthRefusal(err);
+    });
+  }
+
+  /** Sign a saved, signed-in entry in again: the new sign-in replaces the kept one (a new grant: approvals bound to the old one are refused). */
+  async signInAgain(name: string, signin: string): Promise<void> {
+    return this.serial(name, async () => {
+      const s = this.find((await this.readFile()).servers, name);
+      const config = configOf(s);
+      const account = ownAccount(s);
+      if (config.auth?.oauth !== true || config.auth.ref !== keychainRef(account)) throw new McpRegistryError(409, 'oauth_not_signed_in', `${name} does not use a sign-in; save it again with one`);
+      if (!this.deps.secrets.available) throw new McpRegistryError(501, 'secret_store_unavailable', 'this platform has no OS secret store');
+      const stored = takeSignIn(this.oauth, signin, name, config.url ?? '', signInScopes(config.pm?.system ?? null));
+      await this.oauth.withAccount(account, async () => {
+        const old = parseOAuthStored((await this.deps.secrets.get(account)) ?? '');
+        await this.deps.secrets.set(account, this.oauth.current(stored));
+        // The old sign-in is over: a refresh still running for it answers nothing.
+        if (old !== null) this.oauth.end(old.grant);
+      });
+      // A re-key is an edit of the entry (crew#2047): a preview taken before it cannot save over the new sign-in.
+      await this.mutate((file) => {
+        const x = file.servers.find((y) => y.name === name);
+        if (x !== undefined) x.updatedAt = this.nextStamp(x.updatedAt);
+      });
+    });
+  }
+
+  /** Sign a saved entry out: revoke at the server where it offers that, delete the kept sign-in. The entry stays. */
+  async signOut(name: string): Promise<{ revoked: boolean }> {
+    return this.serial(name, async () => {
+      const s = this.find((await this.readFile()).servers, name);
+      const config = configOf(s);
+      if (config.auth?.oauth !== true) throw new McpRegistryError(409, 'oauth_not_signed_in', `${name} does not use a sign-in`);
+      const r = await this.oauth.signOut(ownAccount(s), addressPolicyOf(config)).catch((err: unknown) => {
+        throw oauthRefusal(err, name);
+      });
+      await this.mutate((file) => {
+        const x = file.servers.find((y) => y.name === name);
+        if (x !== undefined) x.updatedAt = this.nextStamp(x.updatedAt);
+      });
+      return r;
+    });
+  }
+
 
   // ── Apps data sources (DES-APPS-001 §5, §7.4) ─────────────────────────────────────────────
 
@@ -1470,8 +1590,9 @@ export class McpRegistry {
     if (secret === null) {
       return { ok: false, error: `auth.ref ${config.auth.ref} resolves to no secret: set it, then try again`, missingSecret: true };
     }
-    // (crew#2011) Probed with the value as it is sent, which the prober also scrubs.
-    return prober(config, injectedSecret(config.auth, secret));
+    // (crew#2011) Probed with the value as it is sent, which the prober also scrubs. (DES-MCP-OAUTH) A signed-in
+    // server is probed with its access token; a staged sign-in's is never written back from here.
+    return prober(config, await this.sentValue(config, secret, staged === null));
   }
 
   private async authState(auth: McpAuthConfig | null): Promise<McpAuthState> {
@@ -1828,6 +1949,37 @@ function renameNameRefusal(from: string, to: string): void {
 }
 
 /** (crew#1514) The keychain account a record's own secret lives under: the name it was saved as. */
+/** (DES-MCP-OAUTH) A sign-in refusal as the registry's own, so every route answers its code. */
+function oauthRefusal(err: unknown, name?: string): unknown {
+  const o = mcpOAuthErrorOf(err);
+  return o === null ? err : new McpRegistryError(o.status, o.code, name === undefined ? o.message : `${name}: ${o.message}`);
+}
+
+/** The scopes a sign-in for a PM system asks for: its profile's (`undefined` for a server that is not a PM source). */
+function signInScopes(system: PmSystem | null): readonly string[] | undefined {
+  return system === null ? undefined : profileFor(system)?.oauthScopes;
+}
+
+function takeSignIn(oauth: McpOAuth, id: string, name: string, url: string, scopes: readonly string[] | undefined): string {
+  try {
+    return oauth.take(id, name, url, scopes);
+  } catch (err) {
+    throw oauthRefusal(err);
+  }
+}
+
+/**
+ * (DES-MCP-OAUTH) `auth.oauth` is a sign-in kept in the entry's own keychain item and sent as `Authorization: Bearer`,
+ * on an `mcp-http` server only.
+ */
+function checkOAuthConfig(config: McpUpstreamConfig): void {
+  if (config.auth?.oauth !== true) return;
+  const ref = parseSecretRef(config.auth.ref);
+  if (config.kind !== 'mcp-http' || ref?.kind !== 'keychain' || config.auth.header !== 'Authorization' || config.auth.prefix !== 'Bearer ' || config.auth.env !== undefined || config.auth.encode !== undefined) {
+    throw new McpRegistryError(400, 'oauth_not_allowed', "a sign-in (auth.oauth) is for an mcp-http server, kept in its own keychain entry and sent as 'Authorization: Bearer '");
+  }
+}
+
 export function ownAccount(s: Pick<McpServerRecord, 'name' | 'keychainAccount'>): string {
   return s.keychainAccount ?? s.name;
 }

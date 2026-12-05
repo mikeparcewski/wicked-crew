@@ -2780,6 +2780,8 @@ export async function createServer(
     store: mcpRegistryStore,
     catalogs: mcpRegistry.catalogs,
     secret: (ref) => resolveSecret(ref, mcpSecrets),
+    // (DES-MCP-OAUTH) The registry's sign-ins: one token cache and one write-back lock for every caller.
+    signedIn: (config, stored) => mcpRegistry.sentValue(config, stored, true),
     record: sourceReads,
     audit,
     resolver: () => CoreAdapter.estateScopeResolver(),

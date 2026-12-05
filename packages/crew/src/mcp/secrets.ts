@@ -272,32 +272,48 @@ function securityQuote(arg: string): string {
   return `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
+/**
+ * The longest command line crew hands `security -i`. Its reader splits a longer input line (~4096 bytes) and runs the
+ * rest as a NEW command, so the tail of a long value (a token another server minted) would be parsed as a keychain
+ * command. A write whose line is longer is refused instead.
+ */
+export const SECURITY_LINE_MAX_BYTES = 4000;
+
+type Runner = (cmd: string, args: string[], stdin: string | null) => Promise<Ran>;
+
 /** macOS login keychain through `/usr/bin/security`; writes go through `-i` on stdin. */
 export class MacKeychainStore implements SecretStore {
   readonly available = true;
 
+  /** `runner`: a seam so tests never touch a real keychain. */
+  constructor(private readonly runner: Runner = run) {}
+
   async get(account: string): Promise<string | null> {
-    const r = await run('/usr/bin/security', ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', account, '-w'], null);
+    const r = await this.runner('/usr/bin/security', ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', account, '-w'], null);
     if (r.code !== 0) return null;
     return r.stdout.replace(/\n$/, '');
   }
 
   async has(account: string): Promise<boolean> {
     // Without `-w` the value is not printed, and reading attributes needs no keychain prompt.
-    const r = await run('/usr/bin/security', ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', account], null);
+    const r = await this.runner('/usr/bin/security', ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', account], null);
     return r.code === 0;
   }
 
   async set(account: string, value: string): Promise<void> {
+    // One command per line: a line break in either would end it there and run the rest as a new one (the routes already
+    // refuse them in a typed secret; this is the store's own guard for every writer).
+    if (/[\r\n\0]/.test(account) || /[\r\n\0]/.test(value)) throw new SecretStoreError('a keychain value is one line');
     const line = ['add-generic-password', '-U', '-s', securityQuote(KEYCHAIN_SERVICE), '-a', securityQuote(account), '-w', securityQuote(value)].join(' ');
-    const r = await run('/usr/bin/security', ['-i'], `${line}\n`);
+    if (Buffer.byteLength(line, 'utf8') > SECURITY_LINE_MAX_BYTES) throw new SecretStoreError(`the value is too long for the macOS keychain write (${Buffer.byteLength(value, 'utf8')} bytes)`);
+    const r = await this.runner('/usr/bin/security', ['-i'], `${line}\n`);
     // `security -i` exits 0 even when a command fails; a failure prints "<command>: returned <n>".
     if (r.code !== 0 || /returned -?\d+/.test(r.stdout)) throw new SecretStoreError('the keychain refused the write');
     if (!(await this.has(account))) throw new SecretStoreError('the keychain write did not take');
   }
 
   async delete(account: string): Promise<void> {
-    await run('/usr/bin/security', ['delete-generic-password', '-s', KEYCHAIN_SERVICE, '-a', account], null);
+    await this.runner('/usr/bin/security', ['delete-generic-password', '-s', KEYCHAIN_SERVICE, '-a', account], null);
   }
 }
 

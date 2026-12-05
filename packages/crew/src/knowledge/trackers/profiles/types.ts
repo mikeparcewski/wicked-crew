@@ -286,6 +286,11 @@ export interface PmProfile {
    * would post it).
    */
   tools: Readonly<Record<Exclude<PmVerb, 'transitions' | 'comments' | 'account'>, ToolUse> & { account?: ToolUse; comments?: ToolUse; transitions?: ListUse }>;
+  /**
+   * (DES-MCP-OAUTH) The OAuth scopes a browser sign-in asks for: exactly what `bindings`, `tools` and `publish` call
+   * (and staying signed in). A system whose server has no sign-in names none.
+   */
+  oauthScopes?: readonly string[];
   issue: {
     /** The vendor's own name for issue `n` of tracker `t`: `PROJA-12`, `owner/repo#42`. */
     key(n: number, t: PmTrackerRef): string;
