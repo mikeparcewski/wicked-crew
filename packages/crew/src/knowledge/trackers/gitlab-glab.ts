@@ -16,9 +16,9 @@
  * linked project.
  *
  * Each tool is one `glab api --hostname <host>` call: the request body on stdin (`--input -`), never `-f`/`-F`, whose
- * values glab can expand (`@file`, `:placeholder`); the environment is an allowlist ({@link glabTrackerEnv}: the MCP
- * SDK's safe variables, where glab keeps its sign-in, and the proxy and CA variables), so no other daemon variable (a
- * forge token, a cloud key, `GLAB_DEBUG_HTTP`) reaches glab, and glab's sign-in is the one credential. crew never reads,
+ * values glab can expand (`@file`, `:placeholder`); the environment is an allowlist (core/glab-env.ts `glabChildEnv`: the
+ * MCP SDK's safe variables, where glab keeps its sign-in, and the proxy and CA variables), so no other daemon variable
+ * (a forge token, a cloud key, `GLAB_DEBUG_HTTP`) reaches glab, and glab's sign-in is the one credential. crew never reads,
  * holds or prints a GitLab token. An error answers `{status, message}`: the gate shows the status and crew's own advice, never the vendor's
  * other words (binding-kit.ts `vendorErrorReason`).
  */
@@ -27,12 +27,11 @@ import { execFile } from 'node:child_process';
 import { tmpdir } from 'node:os';
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { CallToolRequestSchema, type CallToolResult, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
 
-import { glabChildEnv } from '../../core/glab-env.js';
+import { glabChildEnv, maskCredentials } from '../../core/glab-env.js';
 import { childEnvWithBootEstateDb } from '../../core/governance-store.js';
 
 /** One glab run: exit code (`null`: it did not finish), stdout, stderr. */
@@ -47,30 +46,17 @@ export type GlabRun = (args: readonly string[], input: string | null, timeoutMs:
 const GLAB_MAX_BYTES = 8 * 1024 * 1024;
 const GLAB_TIMEOUT_MS = 20_000;
 
-/** Beside the MCP SDK's safe variables: where glab keeps its sign-in, and how it reaches GitLab (proxy, CA). */
-export const GLAB_TRACKER_ENV = ['GLAB_CONFIG_DIR', 'XDG_CONFIG_HOME', 'TMPDIR', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy', 'SSL_CERT_FILE', 'SSL_CERT_DIR'] as const;
-
-/**
- * The tracker server's glab environment: only the names the MCP SDK hands a stdio server (`getDefaultEnvironment`:
- * HOME, PATH, USER, ... on POSIX; APPDATA, USERPROFILE, ... on Windows) and {@link GLAB_TRACKER_ENV}, read from the
- * crew child env, then {@link glabChildEnv} (no forge token). A GitLab tracker source was a stdio-style upstream with
- * exactly that environment; it still is.
- */
-export function glabTrackerEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const names = new Set<string>([...Object.keys(getDefaultEnvironment()), ...GLAB_TRACKER_ENV]);
-  const env: NodeJS.ProcessEnv = {};
-  for (const n of names) if (typeof base[n] === 'string') env[n] = base[n];
-  return glabChildEnv(env);
-}
-
 /** The real glab: `execFile` (no shell), glab's sign-in only, outside any repository. */
 export const runGlab: GlabRun = (args, input, timeoutMs) =>
   new Promise((resolve) => {
-    const child = execFile('glab', [...args], { timeout: timeoutMs, maxBuffer: GLAB_MAX_BYTES, encoding: 'utf8', cwd: tmpdir(), env: glabTrackerEnv(childEnvWithBootEstateDb(process.env)) }, (err, stdout, stderr) => {
+    const child = execFile('glab', [...args], { timeout: timeoutMs, maxBuffer: GLAB_MAX_BYTES, encoding: 'utf8', cwd: tmpdir(), env: glabChildEnv(childEnvWithBootEstateDb(process.env)) }, (err, stdout, stderr) => {
       const code = (err as { code?: unknown } | null)?.code;
       if (code === 'ENOENT') return resolve({ code: null, stdout: '', stderr: 'glab is not installed on this computer' });
       resolve({ code: err === null ? 0 : typeof code === 'number' ? code : null, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
     });
+    // glab may exit before it reads all of a long body (signed out, bad config): the pipe's EPIPE is the run's failure,
+    // which the callback above reports, never an unhandled stream error that would end the daemon.
+    child.stdin?.on('error', () => undefined);
     child.stdin?.end(input ?? '');
   });
 
@@ -84,7 +70,7 @@ export const GITLAB_GLAB_TOOLS = [
   {
     name: 'get_work_item',
     description: 'One work item of a project, with its notes when include names notes.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['project_id', 'work_item_iid'], properties: { project_id: projectId, work_item_iid: iid, include: { type: 'array', items: { type: 'string', enum: ['notes'] } }, notes_first: { type: 'integer', minimum: 1, maximum: 100 }, notes_after: { type: 'string', maxLength: 200 } } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['project_id', 'work_item_iid'], properties: { project_id: projectId, work_item_iid: iid, include: { type: 'array', items: { type: 'string', enum: ['notes'] } }, notes_first: { type: 'integer', minimum: 1, maximum: 100, description: 'How many comment threads (each with all its replies), as GitLab pages them.' }, notes_after: { type: 'string', maxLength: 200, description: "The threads' endCursor to read on from." } } },
     annotations: READ,
   },
   {
@@ -114,7 +100,7 @@ export const GITLAB_GLAB_TOOLS = [
   {
     name: 'save_note',
     description: 'Add a comment to a work item.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['project_id', 'work_item_iid', 'body'], properties: { project_id: projectId, work_item_iid: iid, body: { type: 'string', minLength: 1, maxLength: 1_000_000 } } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['project_id', 'work_item_iid', 'body'], properties: { project_id: projectId, work_item_iid: iid, body: { type: 'string', minLength: 1, maxLength: 1_000_000, description: 'The comment. No line may start with / (a GitLab quick action).' } } },
     annotations: WRITE,
   },
   {
@@ -171,12 +157,13 @@ export function glabFailure(out: GlabOut, host: string): CallToolResult {
   if (/has not been authenticated|not logged in|glab auth login/i.test(err)) return text({ status: 401, message: `glab is not signed in to ${host}` }, true);
   const m = /\(HTTP (\d{3})\)/.exec(err);
   const status = m === null ? 502 : Number(m[1]);
-  // A credential-shaped run of characters is never passed on (as forgeWords, core/deliver-adapters.ts).
-  const said = vendorMessage(out.stdout) ?? (err.split('\n').find((l) => l.trim() !== '') ?? 'glab failed').slice(0, 300);
-  return text({ status, message: said.replace(/[A-Za-z0-9_-]{32,}/g, '[…]') }, true);
+  // A credential-shaped run of characters is never passed on (as forgeWords, core/deliver-adapters.ts): masked, then cut.
+  const said = vendorMessage(out.stdout) ?? maskCredentials(err.split('\n').find((l) => l.trim() !== '') ?? 'glab failed').slice(0, 300);
+  return text({ status, message: said }, true);
 }
 
-/** GitLab's own words in an error body (`message`, `error_description`, `error`, GraphQL `errors[].message`), or `null`. */
+/** GitLab's own words in an error body (`message`, `error_description`, `error`, GraphQL `errors[].message`), or `null`:
+ *  credentials masked, then cut to 300 characters. */
 export function vendorMessage(stdout: string): string | null {
   let body: unknown;
   try {
@@ -188,7 +175,7 @@ export function vendorMessage(stdout: string): string | null {
   const errors = Array.isArray(body['errors']) ? (body['errors'] as unknown[]).map((e) => (isObj(e) && typeof e['message'] === 'string' ? e['message'] : null)).filter((x): x is string => x !== null) : [];
   const raw = body['message'] ?? body['error_description'] ?? body['error'] ?? (errors.length > 0 ? errors.join('; ') : undefined);
   if (raw === undefined || raw === null) return null;
-  return (typeof raw === 'string' ? raw : JSON.stringify(raw)).slice(0, 300);
+  return maskCredentials(typeof raw === 'string' ? raw : JSON.stringify(raw)).slice(0, 300);
 }
 
 /**
@@ -221,6 +208,10 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
       return { ok: false, result: text({ status: 502, message: 'GitLab answered something that is not JSON' }, true) };
     }
     if (!isObj(body) || !isObj(body['data'])) return { ok: false, result: text({ status: 502, message: vendorMessage(out.stdout) ?? 'GitLab answered no data' }, true) };
+    // GraphQL answers HTTP 200 with `errors` and a null root (`{data: {project: null}, errors}`) when it refused the read
+    // (permission, complexity, an unknown field): that is GitLab's refusal, not an empty answer.
+    const roots = Object.values(body['data']);
+    if (Array.isArray(body['errors']) && body['errors'].length > 0 && roots.every((v) => v === null)) return { ok: false, result: text({ status: 502, message: vendorMessage(out.stdout) ?? 'GitLab answered errors and no data' }, true) };
     return { ok: true, data: body['data'] };
   };
   const rest = async (args: readonly string[], input: Record<string, unknown> | null, pick: (v: Record<string, unknown>) => Record<string, unknown>): Promise<CallToolResult> => {
@@ -269,7 +260,9 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
           const nodes = isObj(project['workItems']) && Array.isArray(project['workItems']['nodes']) ? (project['workItems']['nodes'] as unknown[]) : [];
           const item = nodes[0];
           if (!isObj(item)) return text({ status: 404, message: `GitLab answered no work item ${n} in ${p}` }, true);
-          // GitLab's MCP server answered the NOTES widget as `notes { pageInfo, nodes }`: the discussions' notes, flattened.
+          // GitLab's MCP server answered the NOTES widget as `notes { pageInfo, nodes }`: here the threads' notes, flattened.
+          // GitLab pages a work item's comments by thread (the widget has no note-level connection), so `notes_first`
+          // counts threads and `pageInfo` is the threads' page: reading on from its endCursor skips no reply.
           const widgets = Array.isArray(item['widgets']) ? (item['widgets'] as unknown[]).filter(isObj).map((w) => {
             if (w['type'] !== 'NOTES' || !isObj(w['discussions'])) return w;
             const d = w['discussions'];
@@ -314,6 +307,9 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
           const n = intArg(a, 'work_item_iid', 9_999_999_999, true)!;
           const body = a['body'];
           if (typeof body !== 'string' || body === '' || body.length > 1_000_000) throw new BadArgs('body is the comment text');
+          // A line starting with `/` is a GitLab quick action (/close, /move, /label, /confidential...): GitLab would run it
+          // as the signed-in account. The person approved a comment, so a quick action is refused before glab runs.
+          if (/^[ \t]*\//m.test(body)) throw new BadArgs('body has a line starting with / (a GitLab quick action, which GitLab would run): a comment only adds text');
           return rest(['--method', 'POST', `projects/${enc(p)}/issues/${n}/notes`], { body }, (v) => ({ id: v['id'], body: v['body'], author: isObj(v['author']) ? { username: v['author']['username'] } : null, created_at: v['created_at'], noteable_iid: v['noteable_iid'] }));
         }
         case 'save_work_item': {
@@ -339,7 +335,7 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
 export function gitlabGlabTransport(host: string, run: GlabRun = runGlab): Transport {
   const [client, served] = InMemoryTransport.createLinkedPair();
   const server = gitlabGlabServer(host, run);
-  void server.connect(served);
+  void server.connect(served).catch(() => undefined);
   // The client closing (the call's `finally`) closes the server's end with it.
   const close = client.close.bind(client);
   client.close = async () => {

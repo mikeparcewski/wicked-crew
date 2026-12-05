@@ -13,7 +13,15 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import Fastify from 'fastify';
 import { describe, expect, it } from 'vitest';
+
+import { registerAuthHooks } from '../src/api/auth.js';
+import { ElicitationCache } from '../src/api/elicitation-cache.js';
+import { GateCache } from '../src/api/gate-cache.js';
+import { registerRoutes } from '../src/api/routes.js';
+import type { CoreAdapter } from '../src/core/adapter.js';
+import type { Actor } from '../src/core/types.js';
 
 import { forgeWords, gitlabCredentials, repoAccessCheck, type ViewExecs } from '../src/core/deliver-adapters.js';
 import type { DeliverCredentials } from '../src/core/deliver-credentials.js';
@@ -26,15 +34,17 @@ const OK = { code: 0, stderr: '' };
 const configured = (provider: DeliverCredentials['provider']): DeliverCredentials => ({ provider, status: 'configured', source: provider === 'gitlab' ? 'glab_login' : 'gh_login', missing: [], message: '' });
 
 type Answers = Record<string, { code: number | null; stdout: string; stderr: string }>;
-/** Execs answering each forge path from `answers`; every call is recorded (argv). */
-function execs(answers: Answers): ViewExecs & { calls: string[][] } {
+/** Execs answering each forge path from `answers`; every call is recorded (argv, and the options it was given). */
+function execs(answers: Answers): ViewExecs & { calls: string[][]; opts: Array<Record<string, unknown>> } {
   const calls: string[][] = [];
-  const answer = async (args: string[]) => {
+  const opts: Array<Record<string, unknown>> = [];
+  const answer = async (args: string[], o: Record<string, unknown>) => {
     calls.push(args);
+    opts.push(o);
     const path = args[args.length - 1]!;
     return answers[path] ?? { code: 1, stdout: '{"message":"404 Not Found"}', stderr: 'glab: 404 Not Found (HTTP 404)' };
   };
-  return { calls, glab: (args) => answer(args), gh: (args) => answer(args), ado: async () => ({ code: 1, stdout: '', stderr: '' }) };
+  return { calls, opts, glab: (args, o) => answer(args, o), gh: (args, o) => answer(args, o), ado: async () => ({ code: 1, stdout: '', stderr: '' }) };
 }
 const P = `projects/${encodeURIComponent('acme-group/sub/tracker')}`;
 const gitlab = (project: Record<string, unknown>, over: Answers = {}): Answers => ({
@@ -54,7 +64,7 @@ describe('GitLab: the live access check through glab’s sign-in', () => {
     expect(rows(r)).toEqual({
       read_issues: [true, 'Reads issues.'],
       read_repository: [true, 'Reads the repository.'],
-      push_branch: [true, 'Can push a branch (your role: Owner).'],
+      push_branch: [true, 'Your role (Owner) can push a branch; protected-branch rules are not checked.'],
       open_change: [true, 'Can open a merge request.'],
     });
     // Reads only, each through glab for the origin's own host.
@@ -83,6 +93,21 @@ describe('GitLab: the live access check through glab’s sign-in', () => {
       push_branch: [false, 'GitLab: 404 Project Not Found'],
       open_change: [false, 'Needs a branch it can push first.'],
     });
+  });
+
+  it('a read with no answer (timeout, 5xx, network) is not known (ok null), never a refusal; open follows push', async () => {
+    const timeout = { code: null, stdout: '', stderr: '' };
+    const down = { code: 1, stdout: '{"message":"502 Bad Gateway"}', stderr: 'glab: 502 Bad Gateway (HTTP 502)' };
+    const net = { code: 1, stdout: '', stderr: 'glab: Get "https://gitlab.com/api/v4/user": dial tcp: lookup gitlab.com: no such host' };
+    const r = rows(await repoAccessCheck(GL_ORIGIN, [], '/tmp', configured('gitlab'), execs(gitlab(GL_PROJECT, { [P]: timeout, [`${P}/issues?per_page=1`]: down, [`${P}/repository/branches?per_page=1`]: net }))));
+    expect(r).toEqual({
+      read_issues: [null, 'Not checked: 502 Bad Gateway'],
+      read_repository: [null, 'Not checked: glab: Get "https://gitlab.com/api/v4/user": dial tcp: lookup gitlab.com: no such host'],
+      push_branch: [null, 'Not checked: no answer in time'],
+      open_change: [null, 'Not known until the push check answers.'],
+    });
+    const notJson = rows(await repoAccessCheck(GL_ORIGIN, [], '/tmp', configured('gitlab'), execs(gitlab(GL_PROJECT, { [P]: { ...OK, stdout: '<html>' } }))));
+    expect(notJson['push_branch']).toEqual([null, 'Not known: GitLab answered something that is not a repository.']);
   });
 
   it('signed out: no rows are run, and the answer is the one browser sign-in command', async () => {
@@ -114,9 +139,30 @@ describe('GitHub: the same check through gh’s sign-in', () => {
     });
   });
 
+  it('every read names github.com (an ambient GH_HOST never redirects it); an ssh-over-443 origin is checked too', async () => {
+    const ex = execs(github(repo()));
+    const r = await repoAccessCheck('ssh://git@ssh.github.com:443/acme/widgets.git', [], '/tmp', configured('github'), ex);
+    expect(r.check).toMatchObject({ target: 'acme/widgets' });
+    expect(ex.calls.length).toBe(4);
+    for (const [i, a] of ex.calls.entries()) {
+      expect(a.slice(0, 3)).toEqual(['api', '--hostname', 'github.com']);
+      expect(ex.opts[i]!['env']).toEqual({ GH_HOST: 'github.com' });
+    }
+  });
+
+  it('a declared GitHub Enterprise host: every read goes to it, through its own sign-in alone', async () => {
+    const ex = execs(github(repo()));
+    const r = await repoAccessCheck('git@ghe.example.com:acme/widgets.git', [{ host: 'ghe.example.com', kind: 'github' }], '/tmp', configured('github'), ex);
+    expect(r).toMatchObject({ provider: 'github', host: 'ghe.example.com', signIn: 'gh auth login --hostname ghe.example.com --web', check: { target: 'acme/widgets' } });
+    for (const [i, a] of ex.calls.entries()) {
+      expect(a.slice(0, 3)).toEqual(['api', '--hostname', 'ghe.example.com']);
+      expect(ex.opts[i]!['env']).toEqual({ GH_ENTERPRISE_TOKEN: '', GITHUB_ENTERPRISE_TOKEN: '', GH_HOST: 'ghe.example.com' });
+    }
+  });
+
   it('write access can push and open a pull request; issues turned off and a 404 say so', async () => {
     expect(rows(await repoAccessCheck(GH_ORIGIN, [], '/tmp', configured('github'), execs(github(repo({ permissions: { push: true, pull: true }, role_name: 'write' }))))))
-      .toMatchObject({ push_branch: [true, 'Can push a branch (your role: write).'], open_change: [true, 'Can open a pull request.'] });
+      .toMatchObject({ push_branch: [true, 'Your role (write) can push a branch; branch protection rules are not checked.'], open_change: [true, 'Can open a pull request.'] });
     expect(rows(await repoAccessCheck(GH_ORIGIN, [], '/tmp', configured('github'), execs(github(repo({ has_issues: false }))))))
       .toMatchObject({ read_issues: [false, 'GitHub: issues are turned off for this repository.'] });
     const nf = { code: 1, stdout: '{"message":"Not Found","documentation_url":"https://docs.github.com/rest/repos/repos#get-a-repository","status":"404"}', stderr: 'gh: Not Found (HTTP 404)' };
@@ -130,11 +176,44 @@ describe('the forge’s words are one line, capped, and keep no credential-shape
     expect(forgeWords({ code: 1, stdout: '{"message":"403 Forbidden"}', stderr: 'glab: 403 Forbidden (HTTP 403)' })).toBe('403 Forbidden');
     expect(forgeWords({ code: 1, stdout: '', stderr: '\nglab: something failed\nmore' })).toBe('glab: something failed');
     expect(forgeWords({ code: 1, stdout: '{"message":"bad token glpat-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"}', stderr: '' })).toBe('bad token […]'); // ggignore: a made-up value
+    // Masked before the cut: a credential near the cap never survives in part.
+    const long = `${'x '.repeat(110)}glpat-${'A1'.repeat(10)}`;
+    expect(forgeWords({ code: 1, stdout: JSON.stringify({ message: long }), stderr: '' })).not.toMatch(/A1A1/);
     expect(forgeWords({ code: null, stdout: '', stderr: '' })).toBe('no answer in time');
   });
 
   it('Azure DevOps and an origin with no forge have no check', async () => {
     expect(await repoAccessCheck('https://dev.azure.com/org/proj/_git/repo', [], '/tmp', { provider: 'azure_devops', status: 'configured', source: 'pat', missing: [], message: '' }, execs({}))).toMatchObject({ provider: 'azure_devops', signIn: null, check: null });
     expect(await repoAccessCheck('/srv/git/repo.git', [], '/tmp', null, execs({}))).toEqual({ provider: null, host: null, credentials: null, signIn: null, check: null });
+  });
+});
+
+describe('GET /repos/:id/access-check is a person’s check', () => {
+  const TOKENS: Record<string, Actor> = { agent: { id: 'seat-1', kind: 'agent', trust: 'admin' }, person: { id: 'op-1', kind: 'human', trust: 'operator' } };
+  const serve = async (ex: ViewExecs) => {
+    const app = Fastify({ logger: false });
+    registerAuthHooks(app, { mode: 'required', verifiers: [{ name: 'test', verify: async (t) => TOKENS[t] ?? null }], allowedOrigins: null });
+    const adapter = { listRepos: async () => [{ id: 'r-local', name: 'local', root_path: '' }], getSettings: async () => ({}), declaredForgeHosts: async () => [] } as unknown as CoreAdapter;
+    registerRoutes(app, adapter, new GateCache(), new ElicitationCache(), undefined, undefined, { accessExecs: ex });
+    await app.ready();
+    return app;
+  };
+
+  it('an agent, at any trust, is refused (403 human_only) before any forge read; a person gets the answer; an unknown repo is 404', async () => {
+    const ex = execs({});
+    const app = await serve(ex);
+    try {
+      const agent = await app.inject({ method: 'GET', url: '/api/v1/repos/r-local/access-check', headers: { authorization: 'Bearer agent' } });
+      expect(agent.statusCode).toBe(403);
+      expect(agent.json()).toMatchObject({ code: 'human_only' });
+      const person = await app.inject({ method: 'GET', url: '/api/v1/repos/r-local/access-check', headers: { authorization: 'Bearer person' } });
+      expect(person.statusCode).toBe(200);
+      expect(person.json()).toEqual({ repo: 'r-local', provider: null, host: null, credentials: null, signIn: null, check: null });
+      const missing = await app.inject({ method: 'GET', url: '/api/v1/repos/nope/access-check', headers: { authorization: 'Bearer person' } });
+      expect(missing.statusCode).toBe(404);
+      expect(ex.calls).toEqual([]);
+    } finally {
+      await app.close();
+    }
   });
 });

@@ -1,14 +1,49 @@
 /**
- * (crew#2011 C2) The environment every glab child of crew's runs in: a forge token in the daemon's environment
- * (GITLAB_TOKEN, GITLAB_ACCESS_TOKEN, OAUTH_TOKEN, CI_JOB_TOKEN), which glab would read before its own sign-in, is
- * dropped, so glab's sign-in for the host is the one credential, as the deliver script reads it (it unsets them).
- * `base` is the crew child env the CALL SITE builds with `childEnvWithBootEstateDb(process.env)`. Returns a copy.
- * A leaf module (it imports nothing), so the in-process GitLab tracker server (knowledge/trackers/gitlab-glab.ts), which
- * the MCP transport imports, shares it with delivery without importing the deliver module graph.
+ * (crew#2011 C2, operator order 2026-12-05) The environment every glab child of crew's runs in, and the words that come
+ * back from a forge. A leaf module (it imports nothing), so the in-process GitLab tracker server
+ * (knowledge/trackers/gitlab-glab.ts), which the MCP transport imports, shares it with delivery without importing the
+ * deliver module graph.
  */
+
+/** A forge token glab would read before its own sign-in. Never in {@link glabChildEnv}; the deliver script unsets them. */
 export const GLAB_ENV_TOKENS = ['GITLAB_TOKEN', 'GITLAB_ACCESS_TOKEN', 'OAUTH_TOKEN', 'CI_JOB_TOKEN'] as const;
+
+/**
+ * What glab is handed, and nothing else: the names the MCP SDK hands a stdio server (its `DEFAULT_INHERITED_ENV_VARS`
+ * on POSIX and Windows, as mcp/env.ts lists them), where glab keeps its sign-in, and how it reaches GitLab (proxy, CA).
+ * So no forge token, cloud key, other daemon secret or `GLAB_DEBUG_HTTP` reaches glab, and glab's sign-in for the host
+ * is the one credential.
+ */
+export const GLAB_ENV_NAMES: readonly string[] = [
+  'HOME', 'LOGNAME', 'PATH', 'SHELL', 'TERM', 'USER',
+  'APPDATA', 'HOMEDRIVE', 'HOMEPATH', 'LOCALAPPDATA', 'PATHEXT', 'PROCESSOR_ARCHITECTURE', 'SYSTEMDRIVE', 'SYSTEMROOT', 'TEMP', 'USERNAME', 'USERPROFILE', 'PROGRAMFILES',
+  'GLAB_CONFIG_DIR', 'XDG_CONFIG_HOME', 'TMPDIR', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+];
+
+/**
+ * glab's environment: the {@link GLAB_ENV_NAMES} that `base` holds. `base` is the crew child env the CALL SITE builds
+ * with `childEnvWithBootEstateDb(process.env)`; this reads nothing else. Windows names are matched in any case (`Path`).
+ */
 export function glabChildEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base };
-  for (const n of GLAB_ENV_TOKENS) delete env[n];
+  const win = process.platform === 'win32';
+  const names = new Set(win ? GLAB_ENV_NAMES.map((n) => n.toUpperCase()) : GLAB_ENV_NAMES);
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(base)) if (typeof v === 'string' && names.has(win ? k.toUpperCase() : k)) env[k] = v;
   return env;
+}
+
+/**
+ * A forge's or CLI's words with every credential-shaped run masked, BEFORE any cut (a cut must never leave half a token
+ * that no longer matches): GitLab tokens (`glpat-…`, `gldt-…`, routable `glpat-<a>.<b>.<c>`), GitHub tokens (`ghp_…`,
+ * `github_pat_…`), an Authorization / PRIVATE-TOKEN header value, a `Bearer`/`Basic`/`token` value that is not a plain
+ * word (it has a digit, an inner capital or base64 padding), and any other run of 32 or more token or base64 characters.
+ */
+export function maskCredentials(text: string): string {
+  return text
+    .replace(/\b(authorization|private-token|job-token)(\s*[:=]\s*)("?)[^\s",}]+(?:\s+[^\s",}]+)?/gi, '$1$2$3[…]')
+    // Case-sensitive on purpose: `[a-z][A-Z]` (an inner capital) is what tells a credential from a plain word.
+    .replace(/\b([Bb]earer|BEARER|[Bb]asic|BASIC|[Tt]oken|TOKEN)(\s+)(?=[A-Za-z0-9+/=._~-]*(?:\d|[a-z][A-Z]|=))[A-Za-z0-9+/=._~-]{8,}/g, '$1$2[…]')
+    .replace(/\bgl(?:pat|dt|rt|rtr|ft|oas|cbt|ptt|soat|imt|agent|ffct)-[A-Za-z0-9._-]{8,}/g, '[…]')
+    .replace(/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}/g, '[…]')
+    .replace(/[A-Za-z0-9+/=_-]{32,}/g, '[…]');
 }

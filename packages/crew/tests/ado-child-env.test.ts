@@ -155,7 +155,7 @@ const CHILD_PROCESS = new Set(['spawn', 'spawnSync', 'execFile', 'execFileSync',
 const HELPERS = new Set(['childEnvWithBootEstateDb', 'gitChildEnv', 'childEnvFor', 'deliverShellEnv', 'runnerEnv']);
 /** Wrappers that add to (or take from) the env they are given, and the argument that env is: built iff that one is.
  *  The guard below checks none of them reads `process.env` in its body. */
-const WRAPPERS = new Map([['withAdoCredential', 0], ['withoutAdoCredential', 0], ['nonInteractiveGitEnv', 0], ['ghChildEnv', 0], ['glabChildEnv', 0], ['glabTrackerEnv', 0], ['learningSubmitEnv', 2], ['estateRelayEnv', 1]]);
+const WRAPPERS = new Map([['withAdoCredential', 0], ['withoutAdoCredential', 0], ['nonInteractiveGitEnv', 0], ['ghChildEnv', 0], ['glabChildEnv', 0], ['learningSubmitEnv', 2], ['estateRelayEnv', 1]]);
 
 const isCpModule = (n: ts.Node): boolean => ts.isStringLiteral(n) && /^(node:)?child_process$/.test(n.text);
 const calleeName = (e: ts.Expression): string | undefined => {

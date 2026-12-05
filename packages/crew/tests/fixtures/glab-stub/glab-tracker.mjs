@@ -7,9 +7,10 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const args = process.argv.slice(2);
+// glab reads stdin only for `--input -`; a caller that never closes stdin (defaultGlabExec) must not hang the stub.
 let stdin = '';
 try {
-  stdin = readFileSync(0, 'utf8');
+  stdin = args.includes('--input') ? readFileSync(0, 'utf8') : '';
 } catch {
   stdin = '';
 }

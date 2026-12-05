@@ -913,7 +913,7 @@ export function gitlabPreflightLines(glHost: string): string[] {
     `unset ${GLAB_ENV_TOKENS.join(' ')}`,
     '[ -n "$GLPROJ" ] || { echo "deliver: origin on $GLHOST names no project there; nothing was staged, committed or pushed. The project is fixed when the delivery is composed, so a retry refuses the same way: reject, point origin at <group>/<project> on $GLHOST, and relaunch"; exit 1; }',
     '[ -x "$GLNODE" ] || { echo "deliver: no node binary to read GitLab\'s answers; nothing was staged, committed or pushed"; exit 1; }',
-    `command -v glab >/dev/null 2>&1 || _credmissing "gitlab $GLHOST" "GitLab credentials not configured: glab is not installed, so no merge request can be opened on $GLHOST. Install glab and run glab auth login --hostname $GLHOST on this machine."`,
+    `command -v glab >/dev/null 2>&1 || _credmissing "gitlab $GLHOST" "GitLab credentials not configured: glab is not installed, so no merge request can be opened on $GLHOST. Install glab and run glab auth login --hostname $GLHOST --web --setup-git-credential-helper on this machine."`,
     `glab auth status --hostname "$GLHOST" >/dev/null 2>&1 || _credmissing "gitlab $GLHOST" "GitLab credentials not configured: glab is not signed in to $GLHOST. Run glab auth login --hostname $GLHOST --web --setup-git-credential-helper on this machine."`,
     // The push goes to the consented project's canonical https URL with glab's sign-in (`_gnet`), never through origin's
     // configured URLs. A `url.*.insteadOf` that rewrites it would send it elsewhere: refused before staging (the GitHub rule).

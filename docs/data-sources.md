@@ -204,8 +204,11 @@ project on one site, or an Azure DevOps project's work items.
   (`PATCH /mcp/tools/:subject`, 403 `write_grant_human_only` for anyone else).
 - **Check access.** A repository's page checks live, with reads only, what its GitHub or GitLab sign-in can do there:
   read issues, read the repository, push a branch, open a pull or merge request (`GET /repos/:id/access-check`). Each
-  row is OK or the forge's own words for what is missing (a role too low, issues turned off, an archived project).
-  Signed out, it shows the one sign-in command instead. Nothing is pushed or opened.
+  row is OK, the forge's own words for what is missing (a role too low, issues turned off, an archived project), or
+  "Not checked" when the forge did not answer. Push is judged by the account's role: branch protection rules are not
+  read. Signed out, it shows the one sign-in command instead. Nothing is pushed or opened. Only a person runs it (any
+  other actor gets 403 `human_only`). A GitLab comment crew posts never carries a quick action: a line starting with
+  `/` is refused before anything is sent.
 - **Link** trackers to studio projects, to repositories, or both: one or more trackers, from one tool or several.
   Use **Linked trackers** on a project's page or a repository's page. Only a person links or unlinks
   (`/api/v1/tracker-links`; any other actor gets 403 `tracker_links_human_only`).

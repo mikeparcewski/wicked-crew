@@ -16,7 +16,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+
+import { defaultGlabExec } from '../src/core/deliver.js';
+import { glabSignedIn } from '../src/core/deliver-credentials.js';
+import { glabChildEnv, maskCredentials } from '../src/core/glab-env.js';
 
 import { deriveToolClass } from '../src/mcp/classify.js';
 import { invokeMcpTool } from '../src/mcp/invoke.js';
@@ -27,7 +32,7 @@ import type { SecretStore } from '../src/mcp/secrets.js';
 import { bindingFor, launchTenantOf, profileFor, tenantHostOf } from '../src/knowledge/trackers/bindings.js';
 import type { LinkedTracker, PickerIo, PersonRead } from '../src/knowledge/trackers/binding-kit.js';
 import { PmGate } from '../src/knowledge/trackers/gate-pm.js';
-import { glabTrackerEnv } from '../src/knowledge/trackers/gitlab-glab.js';
+import { gitlabGlabTransport, runGlab, type GlabRun } from '../src/knowledge/trackers/gitlab-glab.js';
 import { GITLAB_GLAB_COMMAND, gitlabGlabHost } from '../src/knowledge/trackers/profiles/gitlab.js';
 import type { PmEntry } from '../src/knowledge/trackers/set.js';
 import { removeScratch } from './setup/scratch.js';
@@ -113,9 +118,57 @@ describe('the entry: a reserved command crew answers itself, started for one hos
   });
 
   it("glab's environment is an allowlist: no forge token, cloud key or debug switch of the daemon reaches it", () => {
-    const env = glabTrackerEnv({ ...LEAKS, HOME: '/home/x', PATH: '/bin', HTTPS_PROXY: 'http://p:1', XDG_CONFIG_HOME: '/cfg', EXTRA: 'y' });
+    const env = glabChildEnv({ ...LEAKS, HOME: '/home/x', PATH: '/bin', HTTPS_PROXY: 'http://p:1', XDG_CONFIG_HOME: '/cfg', EXTRA: 'y' });
     expect(env).toMatchObject({ HOME: '/home/x', PATH: '/bin', HTTPS_PROXY: 'http://p:1', XDG_CONFIG_HOME: '/cfg' });
     for (const k of [...Object.keys(LEAKS), 'EXTRA']) expect(env, k).not.toHaveProperty(k);
+  });
+});
+
+describe("every glab crew runs gets the allowlist: the tracker, the access check and the sign-in probe", () => {
+  it('the access check’s glab (defaultGlabExec) and the sign-in probe (glabSignedIn) see only HOME and the proxy', async () => {
+    expect(await defaultGlabExec(['api', '--hostname', HOST, 'user'], { cwd: base, timeoutMs: 10_000 })).toMatchObject({ code: 0 });
+    expect(await glabSignedIn(HOST)).toBe(true);
+    const seen = calls();
+    expect(seen.map((c) => c.args[0])).toEqual(['api', 'auth']);
+    for (const c of seen) expect(c.env.sort()).toEqual(['HOME', 'HTTPS_PROXY']);
+  });
+
+  it('glab exiting before it reads a long body is a failed run, never an unhandled EPIPE', async () => {
+    writeFileSync(join(bin, 'glab'), '#!/bin/sh\nexit 3\n');
+    chmodSync(join(bin, 'glab'), 0o755);
+    const out = await runGlab(['api', '--hostname', HOST, 'graphql', '--input', '-'], 'x'.repeat(4 * 1024 * 1024), 10_000);
+    expect(out.code).not.toBe(0);
+    await new Promise((r) => setTimeout(r, 100)); // a stream error would surface here as an unhandled error
+  });
+});
+
+describe("GitLab's words never carry a credential", () => {
+  it('masks GitLab and GitHub tokens, headers and long runs, and keeps ordinary words', () => {
+    // Made-up values only. ggignore: none of these is a real credential.
+    const cases: Array<[string, string]> = [
+      [`401 glpat-${'a1B2c3D4e5'.repeat(2)}`, '401 […]'],
+      [`bad glpat-${'k9'.repeat(6)}.01.${'z8'.repeat(5)}`, 'bad […]'],
+      [`Authorization: Bearer ${'q7'.repeat(10)}`, 'Authorization: […]'],
+      [`PRIVATE-TOKEN: ${'w6'.repeat(10)}`, 'PRIVATE-TOKEN: […]'],
+      [`Basic ${'dXNlcjpwYXNz'}=`, 'Basic […]'],
+      [`ghp_${'R5'.repeat(18)}`, '[…]'],
+      [`${'Zm9vYmFy/+'.repeat(4)}`, '[…]'],
+    ];
+    for (const [raw, masked] of cases) expect(maskCredentials(raw), raw.slice(0, 12)).toBe(masked);
+    for (const kept of ['No token provided', 'glab-tracker failed', 'Basic authentication failed', '404 Project Not Found', 'acme-group/sub/tracker']) expect(maskCredentials(kept)).toBe(kept);
+  });
+
+  it('a GraphQL refusal (HTTP 200, errors, a null root) is an error in masked words, not an empty answer', async () => {
+    const run: GlabRun = async () => ({ code: 0, stderr: '', stdout: JSON.stringify({ data: { projects: null }, errors: [{ message: `denied for glpat-${'m3'.repeat(10)}` }] }) });
+    const client = new Client({ name: 'test', version: '1' });
+    await client.connect(gitlabGlabTransport(HOST, run));
+    try {
+      const r = await client.callTool({ name: 'list_projects', arguments: {} });
+      expect(r.isError).toBe(true);
+      expect(JSON.parse((r.content as Array<{ text: string }>)[0]!.text)).toEqual({ status: 502, message: 'denied for […]' });
+    } finally {
+      await client.close();
+    }
   });
 });
 
@@ -268,6 +321,18 @@ describe("a person's write is pinned to the account glab is signed in to (codex 
     writeFileSync(record, '');
     expect(await gate().vendorRead(entry(), 'save_note', note, 'person', undefined, card.credential!)).toMatchObject({ ok: false, code: 'credential_changed' });
     expect(calls().some((c) => c.args.includes('POST'))).toBe(false);
+  });
+
+  it('a comment with a quick action line (/close, /move ...) is refused before glab posts anything', async () => {
+    for (const body of ['/close', 'Done.\n/move other/project', 'ok\r\n  /label ~x', '\t/confidential']) {
+      writeFileSync(record, '');
+      const r = await gate().vendorRead(entry(), 'save_note', { ...note, body }, 'person', undefined, sha(`glab:${HOST}:7`));
+      expect(JSON.stringify(r), JSON.stringify(body)).toContain('a GitLab quick action');
+      expect(calls().some((c) => c.args.includes('POST')), JSON.stringify(body)).toBe(false);
+    }
+    writeFileSync(record, '');
+    expect(await gate().vendorRead(entry(), 'save_note', { ...note, body: 'a path a/b and 1/2 mid-line' }, 'person', undefined, sha(`glab:${HOST}:7`))).toMatchObject({ ok: true });
+    expect(calls().some((c) => c.args.includes('POST'))).toBe(true);
   });
 
   it('glab signed out: nothing is sent, and the refusal names the sign-in command', async () => {

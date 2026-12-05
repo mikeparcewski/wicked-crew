@@ -17,7 +17,8 @@
 
 // Function-only imports (no module-evaluation use), so the cycles with deliver.ts and deliver-credentials.ts are inert.
 import { adoCredentials, adoRepoOf, githubCredentials, type DeliverCredentials, type DeliverProvider } from './deliver-credentials.js';
-import { githubRepoOn, gitlabProjectOn, type AdoHelperExec, type GhExec } from './deliver.js';
+import { githubRepoOf, githubRepoOn, gitlabProjectOn, type AdoHelperExec, type GhExec } from './deliver.js';
+import { maskCredentials } from './glab-env.js';
 import { codeHalfOf, type CodeAdapterId, type CodeHalf, type ForgeHost } from './providers.js';
 
 /** gh's sign-ins for one host: the logins, `'absent'` = gh is not installed, `null` = no answer in time. */
@@ -69,8 +70,8 @@ export interface AccessCheck {
 
 type Out = { stdout: string; stderr: string; code: number | null };
 
-/** The forge's own words for a failed read: its JSON `message` (or `error_description`, GraphQL `errors`), else the CLI's
- *  first stderr line. One line, capped; a credential-shaped run of characters is never kept. */
+/** The forge's own words for a failed read: its JSON `message` (or `error_description`, `error`), else the CLI's first
+ *  stderr line. One line; credentials masked (`maskCredentials`), then cut to 240 characters. */
 export function forgeWords(out: Out): string {
   let said: string | null = null;
   try {
@@ -84,8 +85,24 @@ export function forgeWords(out: Out): string {
     said = null;
   }
   const line = said ?? out.stderr.split('\n').map((l) => l.trim()).find((l) => l !== '') ?? (out.code === null ? 'no answer in time' : 'the read failed');
-  return line.replace(/\s+/g, ' ').replace(/[A-Za-z0-9_\-]{32,}/g, '[…]').slice(0, 240);
+  return maskCredentials(line.replace(/\s+/g, ' ')).slice(0, 240);
 }
+
+/** A failed read the forge itself refused (`(HTTP 4xx)` on gh's or glab's stderr). Any other failure (no answer in time,
+ *  a 5xx, a network error) proves nothing about access: its row is `ok: null`. */
+const refused = (out: Out): boolean => out.code !== 0 && out.code !== null && /\(HTTP 4\d\d\)/.test(out.stderr);
+
+/** A read's row: OK, refused in the forge's words, or not checked (`null`) with what was said. */
+const readRow = (check: AccessRow['check'], forge: string, out: Out, okWords: string): AccessRow =>
+  out.code === 0 ? { check, ok: true, words: okWords } : refused(out) ? { check, ok: false, words: `${forge}: ${forgeWords(out)}` } : { check, ok: null, words: `Not checked: ${forgeWords(out)}` };
+
+/** The repository read's verdict when it gave no repository: refused (false) or not known (null), in its words. */
+const unread = (check: AccessRow['check'], forge: string, out: Out): AccessRow =>
+  out.code === 0 ? { check, ok: null, words: `Not known: ${forge} answered something that is not a repository.` } : readRow(check, forge, out, '');
+
+/** Opening a change follows the push row: not known while push is not known. */
+const openRow = (push: AccessRow, ok: AccessRow): AccessRow =>
+  push.ok === true ? ok : push.ok === null ? { check: 'open_change', ok: null, words: 'Not known until the push check answers.' } : { check: 'open_change', ok: false, words: 'Needs a branch it can push first.' };
 
 const json = (out: Out): Record<string, unknown> | null => {
   if (out.code !== 0) return null;
@@ -101,7 +118,8 @@ const json = (out: Out): Record<string, unknown> | null => {
 const GITLAB_ROLES: ReadonlyArray<[number, string]> = [[50, 'Owner'], [40, 'Maintainer'], [30, 'Developer'], [20, 'Reporter'], [15, 'Planner'], [10, 'Guest'], [5, 'Minimal Access']];
 const gitlabRole = (level: number): string => GITLAB_ROLES.find(([l]) => level >= l)?.[1] ?? 'no role';
 
-/** (operator order 2026-12-05) GitLab's live access check: three reads through glab's sign-in for the host. */
+/** (operator order 2026-12-05) GitLab's live access check: four reads (project, issues, branches, account) through
+ *  glab's sign-in for the host. Push is judged by role: protected-branch rules are not read, and the words say so. */
 async function gitlabAccess(host: string, project: string, repoRoot: string, glab: GlabExec): Promise<AccessCheck> {
   const p = encodeURIComponent(project);
   const call = (path: string): Promise<Out> => glab(['api', '--hostname', host, path], { cwd: repoRoot, timeoutMs: 15_000 });
@@ -118,26 +136,26 @@ async function gitlabAccess(host: string, project: string, repoRoot: string, gla
   const off = (k: string): boolean => v?.[k] === 'disabled';
   const archived = v?.['archived'] === true;
   const rows: AccessRow[] = [];
-  rows.push(issues.code === 0 && !off('issues_access_level') ? { check: 'read_issues', ok: true, words: 'Reads issues.' }
-    : { check: 'read_issues', ok: false, words: off('issues_access_level') ? 'GitLab: issues are turned off for this project.' : `GitLab: ${forgeWords(issues)}` });
-  rows.push(branches.code === 0 ? { check: 'read_repository', ok: true, words: 'Reads the repository.' } : { check: 'read_repository', ok: false, words: `GitLab: ${forgeWords(branches)}` });
-  const push: AccessRow = v === null ? { check: 'push_branch', ok: false, words: `GitLab: ${forgeWords(proj)}` }
+  rows.push(off('issues_access_level') ? { check: 'read_issues', ok: false, words: 'GitLab: issues are turned off for this project.' } : readRow('read_issues', 'GitLab', issues, 'Reads issues.'));
+  rows.push(readRow('read_repository', 'GitLab', branches, 'Reads the repository.'));
+  const push: AccessRow = v === null ? unread('push_branch', 'GitLab', proj)
     : archived ? { check: 'push_branch', ok: false, words: 'GitLab: this project is archived, so it is read-only.' }
       : off('repository_access_level') ? { check: 'push_branch', ok: false, words: 'GitLab: the repository is turned off for this project.' }
-        : role >= 30 ? { check: 'push_branch', ok: true, words: `Can push a branch (your role: ${gitlabRole(role)}).` }
+        : role >= 30 ? { check: 'push_branch', ok: true, words: `Your role (${gitlabRole(role)}) can push a branch; protected-branch rules are not checked.` }
           : { check: 'push_branch', ok: false, words: `GitLab: ${role === 0 ? `you are not a member of ${project}` : `your role on ${project} is ${gitlabRole(role)}`}; pushing a branch needs Developer or above.` };
   rows.push(push);
-  rows.push(push.ok !== true ? { check: 'open_change', ok: false, words: 'Needs a branch it can push first.' }
-    : off('merge_requests_access_level') ? { check: 'open_change', ok: false, words: 'GitLab: merge requests are turned off for this project.' }
-      : { check: 'open_change', ok: true, words: 'Can open a merge request.' });
+  rows.push(openRow(push, off('merge_requests_access_level') ? { check: 'open_change', ok: false, words: 'GitLab: merge requests are turned off for this project.' }
+    : { check: 'open_change', ok: true, words: 'Can open a merge request.' }));
   return { target: project, account: me !== null && typeof me['username'] === 'string' ? me['username'] : null, rows };
 }
 
-/** (operator order 2026-12-05) GitHub's live access check: three reads through gh's sign-in (the push identity's). */
+/** (operator order 2026-12-05) GitHub's live access check: four reads (repository, issues, branches, account) through
+ *  gh's sign-in (the push identity's). Push is judged by permission: branch rules are not read, and the words say so. */
 async function githubAccess(half: CodeHalf, repo: string, repoRoot: string, gh: GhExec): Promise<AccessCheck> {
-  // On a declared host the reads go to it, through gh's own sign-in there alone (as `view` does).
-  const pin = half.declared ? { env: { GH_ENTERPRISE_TOKEN: '', GITHUB_ENTERPRISE_TOKEN: '', GH_HOST: half.host } } : {};
-  const host = half.declared ? ['--hostname', half.host] : [];
+  // Every read names its host, so an ambient GH_HOST never sends a github.com check elsewhere. On a declared host the
+  // reads go to it, through gh's own sign-in there alone (as `view` does).
+  const pin = half.declared ? { env: { GH_ENTERPRISE_TOKEN: '', GITHUB_ENTERPRISE_TOKEN: '', GH_HOST: half.host } } : { env: { GH_HOST: 'github.com' } };
+  const host = ['--hostname', half.declared ? half.host : 'github.com'];
   const call = (path: string): Promise<Out> => gh(['api', ...host, path], { cwd: repoRoot, timeoutMs: 15_000, ...pin });
   const [r, issues, branches, user] = await Promise.all([call(`repos/${repo}`), call(`repos/${repo}/issues?per_page=1`), call(`repos/${repo}/branches?per_page=1`), call('user')]);
   const me = json(user);
@@ -145,15 +163,14 @@ async function githubAccess(half: CodeHalf, repo: string, repoRoot: string, gh: 
   const perms = typeof v?.['permissions'] === 'object' && v['permissions'] !== null ? (v['permissions'] as Record<string, unknown>) : {};
   const roleName = typeof v?.['role_name'] === 'string' ? (v['role_name'] as string) : perms['push'] === true ? 'write' : 'read';
   const rows: AccessRow[] = [];
-  rows.push(issues.code === 0 && v?.['has_issues'] !== false ? { check: 'read_issues', ok: true, words: 'Reads issues.' }
-    : { check: 'read_issues', ok: false, words: v?.['has_issues'] === false ? 'GitHub: issues are turned off for this repository.' : `GitHub: ${forgeWords(issues)}` });
-  rows.push(branches.code === 0 ? { check: 'read_repository', ok: true, words: 'Reads the repository.' } : { check: 'read_repository', ok: false, words: `GitHub: ${forgeWords(branches)}` });
-  const push: AccessRow = v === null ? { check: 'push_branch', ok: false, words: `GitHub: ${forgeWords(r)}` }
+  rows.push(v?.['has_issues'] === false ? { check: 'read_issues', ok: false, words: 'GitHub: issues are turned off for this repository.' } : readRow('read_issues', 'GitHub', issues, 'Reads issues.'));
+  rows.push(readRow('read_repository', 'GitHub', branches, 'Reads the repository.'));
+  const push: AccessRow = v === null ? unread('push_branch', 'GitHub', r)
     : v['archived'] === true ? { check: 'push_branch', ok: false, words: 'GitHub: this repository is archived, so it is read-only.' }
-      : perms['push'] === true ? { check: 'push_branch', ok: true, words: `Can push a branch (your role: ${roleName}).` }
+      : perms['push'] === true ? { check: 'push_branch', ok: true, words: `Your role (${roleName}) can push a branch; branch protection rules are not checked.` }
         : { check: 'push_branch', ok: false, words: `GitHub: your role on ${repo} is ${roleName}; pushing a branch needs write or above.` };
   rows.push(push);
-  rows.push(push.ok === true ? { check: 'open_change', ok: true, words: 'Can open a pull request.' } : { check: 'open_change', ok: false, words: 'Needs a branch it can push first.' });
+  rows.push(openRow(push, { check: 'open_change', ok: true, words: 'Can open a pull request.' }));
   return { target: repo, account: me !== null && typeof me['login'] === 'string' ? me['login'] : null, rows };
 }
 
@@ -260,7 +277,8 @@ const GITHUB: CodeAdapter = {
     return githubCredentials(env, await probe('github.com').catch(() => null), account);
   },
   async access(half, originUrl, repoRoot, execs) {
-    const repo = githubRepoOn(originUrl, half.declared ? half.host : 'github.com');
+    // A github.com origin is read as delivery reads it (`githubRepoOf`: github.com and its ssh-over-443 ssh.github.com).
+    const repo = half.declared ? githubRepoOn(originUrl, half.host) : githubRepoOf(originUrl);
     return repo === null ? null : githubAccess(half, repo, repoRoot, execs.gh);
   },
   signIn: (half) => (half.declared ? `gh auth login --hostname ${half.host} --web` : 'gh auth login --hostname github.com --web'),

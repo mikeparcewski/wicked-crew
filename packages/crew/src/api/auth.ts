@@ -675,6 +675,13 @@ const HUMAN_ONLY_RULES = [
     reason: "a source's management reads are a human operator's only",
   },
   {
+    // (operator order 2026-12-05) The live forge access check runs reads through the daemon's own gh/glab sign-in and
+    // answers its account and what it can do on any registered repository: a person's check, never an agent's.
+    routes: new Set([`${API_PREFIX}/repos/:id/access-check`]),
+    path: new RegExp(`^${API_PREFIX}/repos/[^/]+/access-check$`),
+    reason: "a forge access check reads what the daemon's forge sign-in can do: a human operator's only",
+  },
+  {
     routes: new Set([`${API_PREFIX}/terminals`, `${API_PREFIX}/terminals/:id/resize`, `${API_PREFIX}/terminals/:id/close`, '/ws/terminals/:id']),
     path: new RegExp(`^(?:${API_PREFIX}/terminals|/ws/terminals)(?:/|$)`),
     reason: "a terminal runs programs on the daemon host: a human operator's only",

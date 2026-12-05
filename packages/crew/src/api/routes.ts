@@ -10892,7 +10892,8 @@ export function registerRoutes(
   // sign-in and push identity the deliver phase uses (nothing is pushed or opened).
   app.get(
     `${V}/repos/:id/access-check`,
-    { config: { manifest: { responseType: 'RepoAccessCheckResponse', statusCodes: [200, 404] } } },
+    // A person's only (api/auth.ts HUMAN_ONLY_RULES): it reads what the daemon's forge sign-in can do.
+    { config: { manifest: { responseType: 'RepoAccessCheckResponse', statusCodes: [200, 403, 404] } } },
     async (req, reply) => {
       const { id } = req.params as { id: string };
       const repo = deliverRepoFor(await adapter.listRepos(), id);
@@ -10905,8 +10906,10 @@ export function registerRoutes(
         configured = '';
       }
       const forgeHosts = await declaredForgeHosts();
-      const credentials = await deliverCredentialsProbe(originUrl, process.env, undefined, pushIdentityOf(configured), forgeHosts);
-      const execs = runtime.accessExecs ?? { gh: pinnedGhExec(readIdentityOf(id)), ado: defaultAdoHelperExec, glab: defaultGlabExec };
+      const identity = pushIdentityOf(configured);
+      const credentials = await deliverCredentialsProbe(originUrl, process.env, undefined, identity, forgeHosts);
+      // gh as the push identity the preflight just judged; glab with its allowlisted environment (core/glab-env.ts).
+      const execs = runtime.accessExecs ?? { gh: pinnedGhExec(async () => identity), ado: defaultAdoHelperExec, glab: defaultGlabExec };
       return reply.send({ repo: repo.id, ...(await repoAccessCheck(originUrl, forgeHosts ?? [], repo.root_path === '' ? tmpdir() : repo.root_path, credentials, execs)) });
     },
   );

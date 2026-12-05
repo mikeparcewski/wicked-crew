@@ -2127,6 +2127,7 @@
       "responseType": "RepoAccessCheckResponse",
       "statusCodes": [
         200,
+        403,
         404
       ]
     },
