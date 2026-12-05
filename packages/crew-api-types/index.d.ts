@@ -15492,7 +15492,7 @@ export interface McpAuthConfig {
    */
   encode?: McpAuthEncoding;
   /**
-   * (api-types next, DES-MCP-OAUTH) The credential is a browser SIGN-IN to the server (the MCP authorization flow,
+   * (api-types 0.240.0, DES-MCP-OAUTH) The credential is a browser SIGN-IN to the server (the MCP authorization flow,
    * OAuth 2.1), not a typed secret: `mcp-http` only, `ref` = the entry's own `keychain:wicked-mcp/<name>`, `header`
    * `Authorization`, `prefix` `Bearer ` (else 400: `invalid_body` from the body's own checks, `oauth_not_allowed` for
    * another entry's keychain item). The keychain item holds the sign-in (the public client crew registered, the scopes a
@@ -15596,7 +15596,7 @@ export interface McpServerConfigBody {
    */
   secret?: string;
   /**
-   * (api-types next, DES-MCP-OAUTH) In place of `secret`: the id of a finished sign-in (`POST /mcp/oauth/signins`)
+   * (api-types 0.240.0, DES-MCP-OAUTH) In place of `secret`: the id of a finished sign-in (`POST /mcp/oauth/signins`)
    * for this `name` and `url` (and, for a PM source, its scopes), whose kept form becomes the staged secret (taken once).
    * Requires `auth.oauth`; a human operator's only (403 `oauth_human_only`).
    */
@@ -16192,7 +16192,7 @@ export interface McpSecretResponse {
   set: true;
 }
 
-// ── Sign in to a remote MCP server (api-types next, DES-MCP-OAUTH) ─────────────────────────────
+// ── Sign in to a remote MCP server (api-types 0.240.0, DES-MCP-OAUTH) ─────────────────────────────
 
 /**
  * `POST /mcp/oauth/signins`: start a browser sign-in to the `mcp-http` server at `url`, for the entry `name` (a new one,
