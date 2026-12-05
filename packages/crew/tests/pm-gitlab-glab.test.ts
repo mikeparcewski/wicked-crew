@@ -11,7 +11,7 @@
 // (fixtures/pm/gitlab/glab/*.json, recorded 2026-12-05 through `glab api`, values swapped for synthetic ones).
 
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -81,6 +81,7 @@ afterAll(() => {
 });
 beforeEach(() => {
   writeFileSync(record, '');
+  rmSync(`${record}.events`, { force: true });
   shim();
 });
 /** What the stub saw: argv, stdin, and which watched names were set in its environment. */
@@ -310,7 +311,7 @@ describe("the gate reads issues through glab's sign-in, and every admission rule
 describe("a person's write is pinned to the account glab is signed in to (codex DES W20)", () => {
   const entry = (): PmEntry => ({
     id: 'e-gl', name: 'gitlab', system: 'gitlab', enabled: true, access: { see: true, query: true, projects: [], everyProject: true }, trackers: [],
-    record: { ...config(), tools: [{ name: 'save_note', present: true }, { name: 'get_user', present: true }] } as unknown as PmEntry['record'],
+    record: { ...config(), tools: [{ name: 'save_note', present: true }, { name: 'save_work_item', present: true }, { name: 'get_user', present: true }] } as unknown as PmEntry['record'],
   });
   const gate = (identity?: (host: string) => Promise<string | null>): PmGate => new PmGate({
     store: { read: async () => ({ version: 1, servers: [] }) as never },
@@ -336,26 +337,118 @@ describe("a person's write is pinned to the account glab is signed in to (codex 
     expect(calls().some((c) => c.args.includes('POST'))).toBe(false);
   });
 
-  it('crew#2082: glab switched while the write was being sent: it is reported as maybe sent as another account, never as sent', async () => {
+  it('crew#2082: a comment GitLab recorded as another account is sent_as_other, never sent, even when glab reads back the pinned account (A->B->A)', async () => {
+    // glab answers account 7 at every read crew makes; GitLab recorded the comment as 8 (glab switched and back mid-send).
+    shim({ GL_TRACKER_ACTOR_ID: '8' });
     writeFileSync(record, '');
-    const r = await gate(accounts('7', '7', '8')).vendorRead(entry(), 'save_note', note, 'person', undefined, sha(`glab:${HOST}:7`));
-    expect(r).toMatchObject({ ok: false, code: 'credential_changed' });
-    expect((r as { reason: string }).reason).toContain('may have gone out as another account');
+    const r = await gate(accounts('7', '7', '7')).vendorRead(entry(), 'save_note', note, 'person', undefined, sha(`glab:${HOST}:7`));
+    expect(r).toMatchObject({ ok: false, code: 'sent_as_other' });
+    expect((r as { reason: string }).reason).toContain('GitLab recorded save_note');
     expect(calls().some((c) => c.args.includes('POST'))).toBe(true);
-    // The same account throughout: sent.
-    expect(await gate(accounts('7', '7', '7')).vendorRead(entry(), 'save_note', note, 'person', undefined, sha(`glab:${HOST}:7`))).toMatchObject({ ok: true });
+    // An answer naming no author is not taken as the pinned account either.
+    shim({ GL_TRACKER_ACTOR_ID: 'none' });
+    const unnamed = await gate().vendorRead(entry(), 'save_note', note, 'person', undefined, sha(`glab:${HOST}:7`));
+    expect(unnamed).toMatchObject({ ok: false, code: 'sent_as_other' });
+    expect((unnamed as { reason: string }).reason).toContain('did not prove which account');
+    // GitLab recorded the pinned account: sent.
+    shim();
+    expect(answer(await gate().vendorRead(entry(), 'save_note', note, 'person', undefined, sha(`glab:${HOST}:7`)))).toMatchObject({ acted_as: 7, body: 'A comment.' });
   });
 
-  it('crew#2083: a comment holding a credential-shaped value (a 64-hex OAuth token, a token prefix) is refused before glab posts', async () => {
-    // Made-up values. ggignore: none is a real credential.
-    for (const body of [`see ${'0f'.repeat(32)}`, `glpat-${'q1'.repeat(10)}`, `Authorization: Bearer ${'Zx9'.repeat(4)}`]) {
+  const move = (state: 'closed' | 'opened') => gate().vendorRead(entry(), 'save_work_item', { project_id: KEY, work_item_iid: 42, state }, 'person', undefined, sha(`glab:${HOST}:7`));
+  const fresh = (knobs: Record<string, string> = {}): void => { rmSync(`${record}.events`, { force: true }); writeFileSync(record, ''); shim(knobs); };
+  const puts = (): number => calls().filter((c) => c.args.includes('PUT')).length;
+  /** The tool's own answer inside a gate result: a refusal answered as `isError` is not a success. */
+  const answer = (r: unknown): Record<string, unknown> => {
+    const res = (r as { ok: boolean; result?: { isError?: boolean; content?: Array<{ text: string }> } });
+    if (!res.ok || res.result?.isError === true) throw new Error(`not a success: ${JSON.stringify(r).slice(0, 300)}`);
+    return JSON.parse(res.result!.content![0]!.text) as Record<string, unknown>;
+  };
+
+  it('crew#2082: a close or a reopen is checked against its own new state event (newer than the one read before the PUT)', async () => {
+    // Seeded: closed, reopened (open). A close GitLab recorded as 8: sent_as_other; as 7: sent.
+    fresh({ GL_TRACKER_ACTOR_ID: '8' });
+    expect(await move('closed')).toMatchObject({ ok: false, code: 'sent_as_other' });
+    expect(puts()).toBe(1);
+    fresh();
+    expect(answer(await move('closed'))).toMatchObject({ state: 'closed', acted_as: 7 });
+    expect(puts()).toBe(1);
+    // Seeded: closed, reopened, closed (closed). A reopen: the same.
+    fresh({ GL_TRACKER_EVENTS_SEED: '3', GL_TRACKER_ACTOR_ID: '8' });
+    expect(await move('opened')).toMatchObject({ ok: false, code: 'sent_as_other' });
+    fresh({ GL_TRACKER_EVENTS_SEED: '3' });
+    expect(answer(await move('opened'))).toMatchObject({ state: 'opened', acted_as: 7 });
+  });
+
+  it('crew#2082: a change that changed nothing is no account’s doing; another change landing meanwhile proves no actor', async () => {
+    // Already closed (seed 1) and GitLab keeps the earlier closer: nothing changed, so nothing is refused.
+    fresh({ GL_TRACKER_EVENTS_SEED: '1', GL_TRACKER_ACTOR_ID: '8' });
+    expect(answer(await move('closed'))).toMatchObject({ unchanged: true, acted_as: null });
+    // xreview r2: no new event while the issue was NOT already in that state is the change's event missing from the read
+    // (a lagging replica), never "changed nothing".
+    fresh({ GL_TRACKER_EVENTS_LAG: '1' });
+    expect(await move('closed')).toMatchObject({ ok: false, code: 'sent_as_other' });
+    expect(puts()).toBe(1);
+    // xreview r2: a change that changed nothing still says when glab's account changed under it.
+    fresh({ GL_TRACKER_EVENTS_SEED: '1' });
+    expect(await gate(accounts('7', '7', '8')).vendorRead(entry(), 'save_work_item', { project_id: KEY, work_item_iid: 42, state: 'closed' }, 'person', undefined, sha(`glab:${HOST}:7`))).toMatchObject({ ok: false, code: 'credential_changed' });
+    // Another client moved it during the PUT: three new events, so which one is this change is not proven.
+    fresh({ GL_TRACKER_CONCURRENT: '1' });
+    const r = await move('closed');
+    expect(r).toMatchObject({ ok: false, code: 'sent_as_other' });
+    expect((r as { reason: string }).reason).toContain('did not prove which account');
+  });
+
+  it('crew#2082: the state history is read in full, page by page; a history crew cannot read in full sends nothing or proves no actor', async () => {
+    // 250 events: three pages, read before and after.
+    fresh({ GL_TRACKER_EVENTS_SEED: '250', GL_TRACKER_ACTOR_ID: '8' });
+    expect(await move('closed')).toMatchObject({ ok: false, code: 'sent_as_other' });
+    expect(calls().some((c) => c.args.some((a) => a.endsWith('per_page=100&page=3')))).toBe(true);
+    fresh({ GL_TRACKER_EVENTS_SEED: '250' });
+    expect(answer(await move('closed'))).toMatchObject({ acted_as: 7 });
+    // 998 events leave room for this change's in the read after it (999 then, all readable).
+    fresh({ GL_TRACKER_EVENTS_SEED: '998' });
+    expect(answer(await move('closed'))).toMatchObject({ acted_as: 7 });
+    // A page that fails before the PUT, or a history with no room left (999 or more): nothing is sent.
+    for (const knobs of [{ GL_TRACKER_EVENTS_SEED: '150', GL_TRACKER_EVENTS_FAIL_PAGE: '2' }, { GL_TRACKER_EVENTS_SEED: '999' }, { GL_TRACKER_EVENTS_SEED: '1000' }]) {
+      fresh(knobs);
+      const r = await move('closed');
+      expect(JSON.stringify(r), JSON.stringify(knobs)).toContain('nothing was sent');
+      expect(puts(), JSON.stringify(knobs)).toBe(0);
+    }
+    // The read after the PUT fails: the change was sent, and no actor is proven.
+    fresh({ GL_TRACKER_EVENTS_FAIL_AFTER: '1' });
+    expect(await move('closed')).toMatchObject({ ok: false, code: 'sent_as_other' });
+    expect(puts()).toBe(1);
+  });
+
+  it('xreview r2: a history read slower than the pre-write budget sends nothing (the caller would have given up)', async () => {
+    fresh({ GL_TRACKER_EVENTS_SEED: '250', GL_TRACKER_EVENTS_DELAY_MS: '3000' });
+    const r = await move('closed');
+    expect(JSON.stringify(r)).toContain('took too long; nothing was sent');
+    expect(puts()).toBe(0);
+  }, 30_000);
+
+  it('crew#2082: a read whose account changed while it ran is credential_changed (its answer may be another account’s)', async () => {
+    const r = await gate(accounts('7', '7', '8')).vendorRead(entry(), 'get_user', { me: true }, 'person', undefined, sha(`glab:${HOST}:7`));
+    expect(r).toMatchObject({ ok: false, code: 'credential_changed' });
+    expect((r as { reason: string }).reason).toContain('nothing was written');
+  });
+
+  it('crew#2083: a comment holding a value named as a secret, or a token of any GitLab prefix, is refused; identifiers and slugs are posted', async () => {
+    // Made-up values, built at run time so no literal looks like a credential.
+    const FAKE = 'x7Kq9Zr2'.repeat(3);
+    for (const body of [`gitlab_personal_access_token=${FAKE}`, `GITLAB_TOKEN=${FAKE}`, `private_token: "${FAKE}"`, `export API_KEY=${FAKE}`, `ACCESS_TOKEN_FOR_GITLAB=${FAKE}`, `my_gitlab_personal_pat=${FAKE.toLowerCase()}`, `authToken: ${FAKE}`, `job gljsrt-${'Q9'.repeat(10)}`, `ws glwt-${'Q9'.repeat(10)}`]) { // ggignore: made-up values
       writeFileSync(record, '');
       const r = await gate().vendorRead(entry(), 'save_note', { ...note, body }, 'person', undefined, sha(`glab:${HOST}:7`));
-      expect(JSON.stringify(r), body.slice(0, 8)).toContain('credential-shaped value');
-      expect(calls().some((c) => c.args.includes('POST'))).toBe(false);
+      expect(JSON.stringify(r), body).toContain('credential-shaped value');
+      expect(calls().some((c) => c.args.includes('POST')), body).toBe(false);
     }
-    // A commit SHA (40 hex) is ordinary text.
-    expect(await gate().vendorRead(entry(), 'save_note', { ...note, body: `fixed in ${'ab12'.repeat(10)}` }, 'person', undefined, sha(`glab:${HOST}:7`))).toMatchObject({ ok: true });
+    for (const body of ['On feature-1234-add-login-page and Feature-1234-Add-Login-Page', 'id 550e8400-e29b-41d4-a716-446655440000', `fixed in ${'ab12'.repeat(10)}`, 'see https://gitlab.com/acme/widgets/-/issues/1234?scope=all&state=opened', 'Fixed getApiKeyForUserIdV2, oauth2ClientCredentials and Issue2083RegressionTest', 'path_to_file=/usr/local/bin/something/long', 'branch: feature-1234-add-login-page', 'the token rotation works now; key rotation next', 'version: 0.239.0-rc.12345678']) {
+      writeFileSync(record, '');
+      expect(answer(await gate().vendorRead(entry(), 'save_note', { ...note, body }, 'person', undefined, sha(`glab:${HOST}:7`))), body).toMatchObject({ acted_as: 7 });
+      expect(JSON.parse(calls().find((c) => c.args.includes('POST'))!.stdin), body).toEqual({ body });
+    }
   });
 
   it('the card reads the account (its credential = glab:<host>:<id>); the write sends only while that account is signed in', async () => {
