@@ -401,4 +401,59 @@ describe('sign in to a remote MCP server through the routes', () => {
     const fresh = new McpRegistry({ store: new McpRegistryStore(join(base, 'state', 'mcp')), secrets, probe: probeMcpServer, discover: () => [] });
     expect((await fresh.callSecret(config)).secret).toBeTruthy();
   });
+
+  it('a save that fails after a renewal of the kept sign-in puts back the renewed refresh token, not the one it read', async () => {
+    const signedIn = async () => {
+      const { id, authorizeUrl } = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS })).json() as { id: string; authorizeUrl: string };
+      await browser(authorizeUrl);
+      return (await call('POST', `${V}/mcp/servers/preview`, jiraConfig({ signin: id }))).json() as McpPreviewResponse;
+    };
+    expect((await call('POST', `${V}/mcp/servers`, { previewHash: (await signedIn()).previewHash })).statusCode).toBe(201);
+    const original = secrets.values.get('jira');
+    const config = await registry.inspectTarget('jira');
+    if (config === null) throw new Error('jira was not saved');
+    const second = await signedIn();
+    (registry.oauth as unknown as { access: Map<string, { expiresAt: number }> }).access.forEach((a) => (a.expiresAt = 0));
+    // The save reads the kept sign-in, then waits; a call renews that sign-in (rotating its refresh token) meanwhile.
+    let entered!: () => void;
+    const read = new Promise<void>((r) => (entered = r));
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const get = secrets.get.bind(secrets);
+    let hold = true;
+    secrets.get = async (a: string) => {
+      const v = await get(a);
+      if (hold) {
+        hold = false;
+        entered();
+        await held;
+      }
+      return v;
+    };
+    // The save's registry write fails, so it rolls the keychain item back.
+    const store = (registry as unknown as { deps: { store: McpRegistryStore } }).deps.store;
+    const mutate = store.mutate.bind(store);
+    let fail = true;
+    store.mutate = (async (...args: Parameters<McpRegistryStore['mutate']>) => {
+      if (fail) {
+        fail = false;
+        throw new Error('the registry write failed');
+      }
+      return mutate(...args);
+    }) as McpRegistryStore['mutate'];
+    const saving = call('POST', `${V}/mcp/servers`, { previewHash: second.previewHash });
+    await read;
+    const renewing = registry.callSecret(config);
+    await Promise.race([renewing, new Promise((r) => setTimeout(r, 100))]);
+    const rotated = fake.minted.filter((t) => t.startsWith('refresh-')).at(-1);
+    expect(rotated).not.toBe(parseOAuthStored(original ?? '')?.refreshToken);
+    release();
+    expect((await saving).statusCode).toBe(500);
+    expect((await renewing).secret).toBeTruthy();
+    // The kept sign-in is the renewed one: a restart renews with it, even from a server that keeps the token.
+    expect(parseOAuthStored(secrets.values.get('jira') ?? '')?.refreshToken).toBe(rotated);
+    fake.opts.rotate = false;
+    const fresh = new McpRegistry({ store: new McpRegistryStore(join(base, 'state', 'mcp')), secrets, probe: probeMcpServer, discover: () => [] });
+    expect((await fresh.callSecret(config)).secret).toBeTruthy();
+  });
 });

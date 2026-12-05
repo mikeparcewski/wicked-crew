@@ -244,7 +244,7 @@ export class McpRegistry {
 
   /**
    * (DES-MCP-OAUTH) Sign-ins to remote MCP servers: the one instance the registry and the PM gate share, so a refresh's
-   * token cache and its write-back lock are one. A refresh writes back under this registry's per-entry lock.
+   * token cache and its keychain-account lock are one: every write of a keychain item here takes `oauth.withAccount`.
    */
   readonly oauth: McpOAuth;
 
@@ -638,7 +638,8 @@ export class McpRegistry {
     } catch (err) {
       if (!wrote) throw err;
       try {
-        await this.oauth.withAccount(name, () => (prior === null ? this.deps.secrets.delete(name) : this.deps.secrets.set(name, prior)));
+        // A sign-in renewed since `prior` was read (its refresh token rotated) is restored as it is now, not as read.
+        await this.oauth.withAccount(name, () => (prior === null ? this.deps.secrets.delete(name) : this.deps.secrets.set(name, this.oauth.current(prior))));
       } catch (rollback) {
         const why = err instanceof Error ? err.message : String(err);
         const also = rollback instanceof Error ? rollback.message : String(rollback);
