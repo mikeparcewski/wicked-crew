@@ -310,7 +310,7 @@ describe("the gate reads issues through glab's sign-in, and every admission rule
 describe("a person's write is pinned to the account glab is signed in to (codex DES W20)", () => {
   const entry = (): PmEntry => ({
     id: 'e-gl', name: 'gitlab', system: 'gitlab', enabled: true, access: { see: true, query: true, projects: [], everyProject: true }, trackers: [],
-    record: { ...config(), tools: [{ name: 'save_note', present: true }, { name: 'get_user', present: true }] } as unknown as PmEntry['record'],
+    record: { ...config(), tools: [{ name: 'save_note', present: true }, { name: 'save_work_item', present: true }, { name: 'get_user', present: true }] } as unknown as PmEntry['record'],
   });
   const gate = (identity?: (host: string) => Promise<string | null>): PmGate => new PmGate({
     store: { read: async () => ({ version: 1, servers: [] }) as never },
@@ -336,14 +336,56 @@ describe("a person's write is pinned to the account glab is signed in to (codex 
     expect(calls().some((c) => c.args.includes('POST'))).toBe(false);
   });
 
-  it('crew#2082: glab switched while the write was being sent: it is reported as maybe sent as another account, never as sent', async () => {
+  it('crew#2082: a comment GitLab recorded as another account is sent_as_other, never sent, even when glab reads back the pinned account (A->B->A)', async () => {
+    // glab answers account 7 at every read crew makes; GitLab recorded the comment as 8 (glab switched and back mid-send).
+    shim({ GL_TRACKER_ACTOR_ID: '8' });
     writeFileSync(record, '');
-    const r = await gate(accounts('7', '7', '8')).vendorRead(entry(), 'save_note', note, 'person', undefined, sha(`glab:${HOST}:7`));
-    expect(r).toMatchObject({ ok: false, code: 'credential_changed' });
-    expect((r as { reason: string }).reason).toContain('may have gone out as another account');
+    const r = await gate(accounts('7', '7', '7')).vendorRead(entry(), 'save_note', note, 'person', undefined, sha(`glab:${HOST}:7`));
+    expect(r).toMatchObject({ ok: false, code: 'sent_as_other' });
+    expect((r as { reason: string }).reason).toContain('GitLab recorded save_note');
     expect(calls().some((c) => c.args.includes('POST'))).toBe(true);
-    // The same account throughout: sent.
-    expect(await gate(accounts('7', '7', '7')).vendorRead(entry(), 'save_note', note, 'person', undefined, sha(`glab:${HOST}:7`))).toMatchObject({ ok: true });
+    // An answer naming no author is not taken as the pinned account either.
+    shim({ GL_TRACKER_ACTOR_ID: 'none' });
+    const unnamed = await gate().vendorRead(entry(), 'save_note', note, 'person', undefined, sha(`glab:${HOST}:7`));
+    expect(unnamed).toMatchObject({ ok: false, code: 'sent_as_other' });
+    expect((unnamed as { reason: string }).reason).toContain('did not say which account');
+    // GitLab recorded the pinned account: sent.
+    shim();
+    expect(await gate().vendorRead(entry(), 'save_note', note, 'person', undefined, sha(`glab:${HOST}:7`))).toMatchObject({ ok: true });
+  });
+
+  it('crew#2082: a close (closed_by) or a reopen (its state event) GitLab recorded as another account is sent_as_other', async () => {
+    for (const state of ['closed', 'opened']) {
+      shim({ GL_TRACKER_ACTOR_ID: '8' });
+      writeFileSync(record, '');
+      const r = await gate().vendorRead(entry(), 'save_work_item', { project_id: KEY, work_item_iid: 42, state }, 'person', undefined, sha(`glab:${HOST}:7`));
+      expect(r, state).toMatchObject({ ok: false, code: 'sent_as_other' });
+      expect(calls().some((c) => c.args.includes('PUT')), state).toBe(true);
+      shim();
+      const ok = await gate().vendorRead(entry(), 'save_work_item', { project_id: KEY, work_item_iid: 42, state }, 'person', undefined, sha(`glab:${HOST}:7`));
+      expect(ok, state).toMatchObject({ ok: true });
+    }
+    // The reopen read its actor from the state events, the newest `reopened` one.
+    expect(calls().some((c) => c.args.some((a) => a.includes('/resource_state_events?per_page=100&page=1')))).toBe(true);
+  });
+
+  it('crew#2082: a read whose account changed while it ran is credential_changed (its answer may be another account’s)', async () => {
+    const r = await gate(accounts('7', '7', '8')).vendorRead(entry(), 'get_user', { me: true }, 'person', undefined, sha(`glab:${HOST}:7`));
+    expect(r).toMatchObject({ ok: false, code: 'credential_changed' });
+    expect((r as { reason: string }).reason).toContain('nothing was written');
+  });
+
+  it('crew#2083: a comment holding an opaque token of no known shape (a legacy 20-character PAT) is refused; slugs, UUIDs and SHAs are not', async () => {
+    // Made-up values. ggignore: none is a real credential.
+    for (const body of ['token aB3dE5fG7hJ9kL1mN2pQ here', 'x7Kq9Zr2Lm4Vt8Wb1Yc6', 'k: x7Kq9-Zr2Lm4Vt8Wb1Yc6']) {
+      writeFileSync(record, '');
+      const r = await gate().vendorRead(entry(), 'save_note', { ...note, body }, 'person', undefined, sha(`glab:${HOST}:7`));
+      expect(JSON.stringify(r), body).toContain('random-looking string');
+      expect(calls().some((c) => c.args.includes('POST')), body).toBe(false);
+    }
+    for (const body of ['On feature-1234-add-login-page and Feature-1234-Add-Login-Page', 'release-2026-12-05-hotfix', 'id 550e8400-e29b-41d4-a716-446655440000', `fixed in ${'ab12'.repeat(10)}`, 'wicked-crew-api-types-0239', 'CHANGELOG-2026-entry-v1 issue_1234_follow_up_task', 'see https://gitlab.com/acme/widgets/-/issues/1234', 'getAccessibleAtlassianResources']) {
+      expect(await gate().vendorRead(entry(), 'save_note', { ...note, body }, 'person', undefined, sha(`glab:${HOST}:7`)), body).toMatchObject({ ok: true });
+    }
   });
 
   it('crew#2083: a comment holding a credential-shaped value (a 64-hex OAuth token, a token prefix) is refused before glab posts', async () => {

@@ -58,6 +58,28 @@ export function holdsCredential(text: string): boolean {
 }
 
 /**
+ * (crew#2083) Whether `text` holds an opaque token of no known shape: a run of 20 or more token characters that mixes
+ * letters and digits, is not a hex hash of 40 or fewer (a commit SHA), and is random-looking (Shannon entropy of at
+ * least 3.5 bits per character) and, when it has a `-` or `_`, has 3 or more inner capitals. A legacy GitLab PAT
+ * (20 characters, no prefix) is one; a branch name, a slug, a UUID or a commit SHA is not. Used on WRITES only: masking read text this way would mangle IDs and URLs.
+ */
+export function holdsOpaqueToken(text: string): boolean {
+  for (const [run] of text.matchAll(/[A-Za-z0-9_-]{20,}/g)) {
+    if (!/[A-Za-z]/.test(run) || !/\d/.test(run)) continue;
+    if (/^[0-9a-f]{1,40}$/i.test(run)) continue;
+    // Words joined by `-`/`_` (a branch name, a slug) are random-looking too: such a run counts only with 3 or more
+    // inner capitals (a capital right after a lower-case letter or a digit), which a slug or a branch name lacks.
+    if (/[-_]/.test(run) && (run.match(/(?<=[a-z0-9])[A-Z]/g) ?? []).length < 3) continue;
+    const counts = new Map<string, number>();
+    for (const ch of run) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+    let bits = 0;
+    for (const n of counts.values()) bits -= (n / run.length) * Math.log2(n / run.length);
+    if (bits >= 3.5) return true;
+  }
+  return false;
+}
+
+/**
  * A forge's or CLI's ERROR words, masked BEFORE any cut (a cut must never leave half a token that no longer matches):
  * {@link maskKnownCredentials}, and any other run of 32 or more token or base64 characters (an opaque OAuth token).
  */

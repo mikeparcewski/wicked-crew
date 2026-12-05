@@ -31,7 +31,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { CallToolRequestSchema, type CallToolResult, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
 
-import { glabChildEnv, holdsCredential, maskCredentials, maskKnownCredentials, maskStrings } from '../../core/glab-env.js';
+import { glabChildEnv, holdsCredential, holdsOpaqueToken, maskCredentials, maskKnownCredentials, maskStrings } from '../../core/glab-env.js';
 import { childEnvWithBootEstateDb } from '../../core/governance-store.js';
 
 /** One glab run: exit code (`null`: it did not finish), stdout, stderr. */
@@ -146,6 +146,13 @@ const LIST_PROJECTS = 'query($first: Int!, $search: String, $after: String) { pr
 
 /** A tool answer. Every string in it is masked for known credential formats (a token someone pasted into an issue, or
  *  one a GitLab server echoes back), since crew never holds glab's token to scrub it by value. */
+/** (crew#2082) A GitLab user object's id, or `null` when the answer names none. */
+const actorId = (u: unknown): number | null => (isObj(u) && typeof u['id'] === 'number' && Number.isSafeInteger(u['id']) ? u['id'] : null);
+/** How many pages of an issue's state events a reopen reads to find its actor (100 each). */
+const STATE_EVENT_PAGES = 10;
+/** (crew#2082) The tools that change GitLab: each answer carries `acted_as`, the account GitLab recorded doing it. */
+export const GITLAB_GLAB_WRITES: ReadonlySet<string> = new Set(['save_note', 'save_work_item']);
+
 const text = (v: unknown, isError = false): CallToolResult => ({ content: [{ type: 'text', text: JSON.stringify(maskStrings(v, maskKnownCredentials)) }], ...(isError ? { isError: true } : {}) });
 
 /**
@@ -315,8 +322,9 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
           if (/^[\s\0-\x1f\x7f\u00a0\u200b-\u200f\u2028\u2029\u2060\ufeff]*\//m.test(body)) throw new BadArgs('body has a line starting with / (a GitLab quick action, which GitLab would run): a comment only adds text');
           // (crew#2083) A credential-shaped value (a token prefix, an auth header, a 64-hex OAuth token) is never posted:
           // crew cannot tell glab's own token from another, and a comment is no place for either.
-          if (holdsCredential(body)) throw new BadArgs('body holds a credential-shaped value (a token, an auth header or a 64-character hex key): crew does not post it');
-          return rest(['--method', 'POST', `projects/${enc(p)}/issues/${n}/notes`], { body }, (v) => ({ id: v['id'], body: v['body'], author: isObj(v['author']) ? { username: v['author']['username'] } : null, created_at: v['created_at'], noteable_iid: v['noteable_iid'] }));
+          if (holdsCredential(body) || holdsOpaqueToken(body)) throw new BadArgs('body holds a credential-shaped value (a token, an auth header, a 64-character hex key or a random-looking string of 20 or more letters and digits): crew does not post it');
+          // (crew#2082) `acted_as`: the account GitLab itself recorded as the comment's author; the gate checks it.
+          return rest(['--method', 'POST', `projects/${enc(p)}/issues/${n}/notes`], { body }, (v) => ({ id: v['id'], body: v['body'], author: isObj(v['author']) ? { username: v['author']['username'] } : null, created_at: v['created_at'], noteable_iid: v['noteable_iid'], acted_as: actorId(v['author']) }));
         }
         case 'save_work_item': {
           only(a, ['project_id', 'work_item_iid', 'state']);
@@ -324,7 +332,21 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
           const n = intArg(a, 'work_item_iid', 9_999_999_999, true)!;
           const state = a['state'];
           if (state !== 'opened' && state !== 'closed') throw new BadArgs('state is opened or closed');
-          return rest(['--method', 'PUT', `projects/${enc(p)}/issues/${n}`], { state_event: state === 'closed' ? 'close' : 'reopen' }, (v) => ({ iid: v['iid'], state: v['state'], web_url: v['web_url'] }));
+          const moved = await rest(['--method', 'PUT', `projects/${enc(p)}/issues/${n}`], { state_event: state === 'closed' ? 'close' : 'reopen' }, (v) => ({ iid: v['iid'], state: v['state'], web_url: v['web_url'], acted_as: state === 'closed' ? actorId(v['closed_by']) : null }));
+          if (moved.isError === true || state === 'closed') return moved;
+          // (crew#2082) A reopen's answer names no actor: GitLab's newest `reopened` state event does (oldest first, by
+          // page). It may be an earlier reopen when this one changed nothing, which then was done by no one.
+          let actedAs: number | null = null;
+          for (let page = 1; page <= STATE_EVENT_PAGES; page++) {
+            const out = await api([`projects/${enc(p)}/issues/${n}/resource_state_events?per_page=100&page=${page}`], null);
+            let list: unknown = null;
+            try { list = out.code === 0 ? JSON.parse(out.stdout) : null; } catch { list = null; }
+            if (!Array.isArray(list)) break;
+            for (const ev of list) if (isObj(ev) && ev['state'] === 'reopened') actedAs = actorId(ev['user']);
+            if (list.length < 100) break;
+          }
+          const said = JSON.parse((moved.content[0] as { text: string }).text) as Record<string, unknown>;
+          return text({ ...said, acted_as: actedAs });
         }
         default:
           return text({ status: 400, message: `no tool ${String(req.params.name).slice(0, 64)}` }, true);

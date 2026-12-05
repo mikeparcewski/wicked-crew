@@ -42,7 +42,7 @@ import { ghCliErrorOf } from '../../mcp/secrets.js';
 import { GateBusyError, type GateSchedulers, DEFAULT_LIMITS } from '../gate/scheduler.js';
 import { effectiveDisclosure } from '../registry/entry.js';
 import { atlassianSiteIdsOf, bindingInForce, launchTenantOf, type PersonRead, type PickerIo, type PmItem, profileFor, type ProjectOpts, readPayload, tenantHostOf, vendorBindsTenant } from './bindings.js';
-import { glabIdentity } from './gitlab-glab.js';
+import { GITLAB_GLAB_WRITES, glabIdentity } from './gitlab-glab.js';
 import { gitlabGlabHost } from './profiles/gitlab.js';
 import { linkedSetOf, type PmEntry, pmEntriesOf, type TrackerScope, type TrackerSetEntry, trackerSetOf, unitRepos } from './set.js';
 
@@ -74,6 +74,19 @@ export class GlabAccountChangedError extends Error {
   static readonly MARK = 'wicked-pm-glab-account-changed';
   constructor() {
     super(GlabAccountChangedError.MARK);
+  }
+}
+
+/** (crew#2082) The `acted_as` GitLab user id a GitLab tracker write answered (gitlab-glab.ts), or `null`. */
+function actedAsOf(result: Record<string, unknown>): number | null {
+  const first = Array.isArray(result['content']) ? (result['content'] as unknown[])[0] : null;
+  const raw = typeof first === 'object' && first !== null ? (first as { text?: unknown }).text : null;
+  if (typeof raw !== 'string') return null;
+  try {
+    const v = JSON.parse(raw) as { acted_as?: unknown };
+    return typeof v.acted_as === 'number' && Number.isSafeInteger(v.acted_as) ? v.acted_as : null;
+  } catch {
+    return null;
   }
 }
 
@@ -475,10 +488,9 @@ export class PmGate {
       }
       // Once the server is up, immediately before tools/call: the admission is read again (a slow start is the
       // server's to choose, and a link removed meanwhile sends nothing).
-      // (crew#2082) A person's GitLab call reads glab's account again right before tools/call and right after it: glab
-      // reads its sign-in again for the call itself, so a switch since the check above sends nothing, and a switch
-      // during the call is reported, never shown as sent. The instant between the last read and glab's own is the
-      // remaining window (a known limit, crew#2082).
+      // (crew#2082) A person's GitLab call reads glab's account again right before tools/call: a switch since the check
+      // above sends nothing. glab reads its sign-in once more for the call itself, so a write is then checked against
+      // the account GitLab RECORDED doing it (its answer's `acted_as`), and a read against glab's account read again.
       const pinned = glabHost !== null && cls === 'person' ? credential : null;
       const beforeCall = beforeDispatch === undefined && pinned === null ? undefined : async (): Promise<void> => {
         if (beforeDispatch !== undefined && (await beforeDispatch()) === null) throw new DispatchRevokedError();
@@ -497,9 +509,18 @@ export class PmGate {
         }
       } else if (secret !== null) sent = injectedSecret(config.auth, secret);
       const result = await this.invoke(config, sent, tool, args, this.deps.deadlineMs ?? MCP_CALL_TIMEOUT_MS, null, undefined, beforeCall);
-      if (pinned !== null && (await glabPin(glabHost!)) !== pinned) {
+      if (pinned !== null && GITLAB_GLAB_WRITES.has(tool) && result['isError'] !== true) {
+        const actedAs = actedAsOf(result);
+        if (actedAs === null || createHash('sha256').update(`glab:${glabHost}:${actedAs}`).digest('hex') !== pinned) {
+          lease.done({ outcome: 'ok' });
+          // Not `credential_changed`: that code means nothing was sent (publish reads it so), and this was sent.
+          return { ok: false, code: 'sent_as_other', reason: actedAs === null
+            ? `GitLab's answer to ${tool} on ${glabHost} did not say which account did it, so it may have been done as another account: check it on GitLab`
+            : `GitLab recorded ${tool} on ${glabHost} as done by another account than the one the card was shown for (glab's sign-in changed while it was sent): check it on GitLab` };
+        }
+      } else if (pinned !== null && !GITLAB_GLAB_WRITES.has(tool) && (await glabPin(glabHost!)) !== pinned) {
         lease.done({ outcome: 'ok' });
-        return { ok: false, code: 'credential_changed', reason: `glab's GitLab account on ${glabHost} changed while ${tool} was sent, so it may have gone out as another account: check it on GitLab` };
+        return { ok: false, code: 'credential_changed', reason: `glab's GitLab account on ${glabHost} changed while ${tool} was read, so its answer may be another account's; nothing was written` };
       }
       lease.done({ outcome: 'ok' });
       // (crew#2011 A2, xreview r2) A projector turns vendor text into crew's (HTML to text, entities decoded, tags
