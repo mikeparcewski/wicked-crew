@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: MIT
+// (DES-MCP-OAUTH) The sign-in through the daemon's own routes: start, the browser's return, the staged preview, the
+// save, sign out. The MCP server and its authorization server are the loopback fake in Atlassian's captured shapes.
+// No token, code or state is in any answer, log line or audit entry.
+import { readFileSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Writable } from 'node:stream';
+
+import Fastify, { type FastifyInstance } from 'fastify';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { API_PREFIX } from '../src/api/api-prefix.js';
+import { AuditLog } from '../src/api/audit.js';
+import { LOCAL_ACTOR } from '../src/api/auth.js';
+import { registerMcpRoutes } from '../src/api/mcp.js';
+import type { Actor, McpPreviewResponse, McpServer } from '../src/core/types.js';
+import { jiraProfile } from '../src/knowledge/trackers/profiles/jira.js';
+import { parseOAuthStored } from '../src/mcp/oauth.js';
+import { probeMcpServer } from '../src/mcp/probe.js';
+import { McpRegistry } from '../src/mcp/registry.js';
+import { McpRegistryStore } from '../src/mcp/registry-store.js';
+import type { SecretStore } from '../src/mcp/secrets.js';
+import { removeScratch } from './setup/scratch.js';
+import { ATLASSIAN_SCOPES, type FakeOAuthMcp, startFakeOAuthMcp } from './support/fake-oauth-mcp.js';
+
+class MemorySecretStore implements SecretStore {
+  readonly available = true;
+  readonly values = new Map<string, string>();
+  async get(account: string): Promise<string | null> {
+    return this.values.get(account) ?? null;
+  }
+  async has(account: string): Promise<boolean> {
+    return this.values.has(account);
+  }
+  async set(account: string, value: string): Promise<void> {
+    this.values.set(account, value);
+  }
+  async delete(account: string): Promise<void> {
+    this.values.delete(account);
+  }
+}
+
+const V = API_PREFIX;
+const HOST = '127.0.0.1:7742';
+const ADDRESS = { allow: ['127.0.0.1/32'] };
+
+let base: string;
+let fake: FakeOAuthMcp;
+let secrets: MemorySecretStore;
+let logs: string[];
+let answers: string[];
+let app: FastifyInstance;
+let actor: Actor;
+let registry: McpRegistry;
+
+async function call(method: 'GET' | 'POST' | 'DELETE', url: string, payload?: unknown, host = HOST) {
+  const r = await app.inject({ method, url, headers: { host }, ...(payload !== undefined ? { payload: payload as Record<string, unknown> } : {}) });
+  answers.push(r.body);
+  return r;
+}
+
+function jiraConfig(extra: Record<string, unknown> = {}) {
+  return { name: 'jira', kind: 'mcp-http', url: fake.mcpUrl, address: ADDRESS, auth: { ref: 'keychain:wicked-mcp/jira', header: 'Authorization', prefix: 'Bearer ', oauth: true }, ...extra };
+}
+
+/** The person's browser: open the page, consent, come back to the daemon. */
+async function browser(authorizeUrl: string, deny = false) {
+  const back = new URL(fake.approve(authorizeUrl, deny));
+  return call('GET', back.pathname + back.search);
+}
+
+beforeEach(async () => {
+  base = mkdtempSync(join(tmpdir(), 'crew-mcp-oauth-'));
+  fake = await startFakeOAuthMcp();
+  secrets = new MemorySecretStore();
+  logs = [];
+  answers = [];
+  registry = new McpRegistry({ store: new McpRegistryStore(join(base, 'state', 'mcp')), secrets, probe: probeMcpServer, discover: () => [] });
+  const stream = new Writable({
+    write(chunk: Buffer, _enc, done) {
+      logs.push(chunk.toString('utf8'));
+      done();
+    },
+  });
+  app = Fastify({ logger: { level: 'trace', stream } });
+  actor = LOCAL_ACTOR;
+  registerMcpRoutes(app, { registry, audit: new AuditLog(join(base, 'audit.log'), (m) => logs.push(m)), actorOf: () => actor });
+  await app.ready();
+});
+
+afterEach(async () => {
+  await app.close();
+  await fake.close();
+  removeScratch(base);
+});
+
+describe('sign in to a remote MCP server through the routes', () => {
+  it('start -> browser -> staged preview -> save keeps the sign-in in the keychain, and no secret leaves crew', async () => {
+    const started = await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS, pm: { system: 'jira' } });
+    expect(started.statusCode, started.body).toBe(201);
+    const { id, authorizeUrl } = started.json() as { id: string; authorizeUrl: string };
+    // A Jira source asks for what crew's Jira tools need, not all 40 scopes the server lists.
+    expect(new URL(authorizeUrl).searchParams.get('scope')).toBe(jiraProfile.oauthScopes!.join(' '));
+    const redirect = new URL(new URL(authorizeUrl).searchParams.get('redirect_uri') ?? '');
+    expect(redirect.hostname).toBe('127.0.0.1');
+    expect(redirect.pathname).toBe('/oauth/mcp/callback');
+    expect((await call('GET', `${V}/mcp/oauth/signins/${id}`)).json()).toMatchObject({ status: 'pending' });
+
+    const page = await browser(authorizeUrl);
+    expect(page.statusCode).toBe(200);
+    expect(page.headers['content-type']).toContain('text/html');
+    expect(page.body).toContain('Signed in to');
+    expect(page.body).not.toContain('<script');
+    expect((await call('GET', `${V}/mcp/oauth/signins/${id}`)).json()).toMatchObject({ status: 'signed-in' });
+
+    const preview = await call('POST', `${V}/mcp/servers/preview`, jiraConfig({ signin: id, pm: { system: 'jira' } }));
+    expect(preview.statusCode, preview.body).toBe(200);
+    const p = preview.json() as McpPreviewResponse;
+    expect(p.tools.map((t) => t.name)).toContain('createJiraIssue');
+    expect(fake.seen.lastAuthHeader).toMatch(/^Bearer access-/);
+    expect(secrets.values.has('jira'), 'a preview writes nothing').toBe(false);
+
+    const saved = await call('POST', `${V}/mcp/servers`, { previewHash: p.previewHash });
+    expect(saved.statusCode, saved.body).toBe(201);
+    const s = saved.json() as McpServer;
+    expect(s.auth).toMatchObject({ oauth: true, ref: 'keychain:wicked-mcp/jira' });
+    expect(s.authState).toBe('set');
+    expect(parseOAuthStored(secrets.values.get('jira') ?? '')?.refreshToken).toMatch(/^refresh-/);
+    // A typed secret cannot replace a sign-in.
+    const typed = await app.inject({ method: 'PUT', url: `${V}/mcp/servers/jira/secret`, headers: { host: HOST }, payload: { value: 'typed-value-not-a-secret' } });
+    expect(typed.statusCode).toBe(409);
+    expect(typed.json()).toMatchObject({ code: 'oauth_signed_in' });
+
+    // The leak scan: every token the fake minted, the code and the state, against every answer, log line and audit entry.
+    const code = new URL(fake.approve(authorizeUrl)).searchParams.get('code') ?? '';
+    const state = new URL(authorizeUrl).searchParams.get('state') ?? '';
+    const audit = readFileSync(join(base, 'audit.log'), 'utf8');
+    for (const secret of fake.minted) {
+      for (const text of [...answers, ...logs, audit]) expect(text).not.toContain(secret);
+    }
+    // The state rides only the page the person opens (crew's start answer): no other answer, no log, no audit entry.
+    for (const text of [...answers.filter((a) => a !== started.body), ...logs, audit]) expect(text).not.toContain(state);
+    expect(code).not.toBe('');
+    expect(logs.join('\n')).not.toContain('/oauth/mcp/callback');
+  });
+
+  it('a sign-in started without the PM system is not staged on a Jira source; a saved Jira source signs in again with its own scopes', async () => {
+    const plain = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS })).json() as { id: string; authorizeUrl: string };
+    expect(new URL(plain.authorizeUrl).searchParams.get('scope')).toBe(ATLASSIAN_SCOPES.join(' '));
+    await browser(plain.authorizeUrl);
+    const refused = await call('POST', `${V}/mcp/servers/preview`, jiraConfig({ signin: plain.id, pm: { system: 'jira' } }));
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json()).toMatchObject({ code: 'oauth_signin_other' });
+
+    const first = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS, pm: { system: 'jira' } })).json() as { id: string; authorizeUrl: string };
+    await browser(first.authorizeUrl);
+    const p = (await call('POST', `${V}/mcp/servers/preview`, jiraConfig({ signin: first.id, pm: { system: 'jira' } }))).json() as McpPreviewResponse;
+    expect((await call('POST', `${V}/mcp/servers`, { previewHash: p.previewHash })).statusCode).toBe(201);
+    // Sign in again names no system: the saved entry's own pm decides.
+    const again = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl })).json() as { id: string; authorizeUrl: string };
+    expect(new URL(again.authorizeUrl).searchParams.get('scope')).toBe(jiraProfile.oauthScopes!.join(' '));
+    await browser(again.authorizeUrl);
+    const r = await call('POST', `${V}/mcp/servers/jira/oauth`, { signin: again.id });
+    expect(r.statusCode, r.body).toBe(200);
+  });
+
+  it('the browser coming back with a refusal shows the server\'s words, escaped', async () => {
+    const { id, authorizeUrl } = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS })).json() as { id: string; authorizeUrl: string };
+    const page = await browser(authorizeUrl, true);
+    expect(page.statusCode).toBe(400);
+    expect(page.body).toContain('access_denied: The user &lt;b&gt;declined&lt;/b&gt; the request');
+    expect((await call('GET', `${V}/mcp/oauth/signins/${id}`)).json()).toMatchObject({ status: 'failed' });
+  });
+
+  it('only a person starts a sign-in, reads one, signs in again or out', async () => {
+    actor = { id: 'w', kind: 'agent', trust: 'operator' } as Actor;
+    const r = await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS });
+    expect(r.statusCode).toBe(403);
+    expect(r.json()).toMatchObject({ code: 'oauth_human_only' });
+    expect((await call('DELETE', `${V}/mcp/servers/jira/oauth`)).statusCode).toBe(403);
+  });
+
+  it('a daemon reached other than at a loopback name cannot be come back to', async () => {
+    const r = await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS }, 'crew.example.internal:7742');
+    expect(r.statusCode).toBe(409);
+    expect(r.json()).toMatchObject({ code: 'oauth_loopback_only' });
+  });
+
+  it('a sign-in staged on a server whose auth is not a sign-in is refused, as is oauth on another kind', async () => {
+    const bad = await call('POST', `${V}/mcp/servers/preview`, { ...jiraConfig({ signin: '00000000-0000-4000-8000-000000000000' }), auth: { ref: 'keychain:wicked-mcp/jira', header: 'Authorization', prefix: 'Bearer ' } });
+    expect(bad.statusCode).toBe(400);
+    const rest = await call('POST', `${V}/mcp/servers/preview`, { name: 'x', kind: 'mcp-stdio', command: 'true', auth: { ref: 'keychain:wicked-mcp/x', env: 'T', oauth: true } });
+    expect(rest.statusCode).toBe(400);
+  });
+
+  it('sign out revokes at the server and deletes the kept sign-in; the entry stays and reads missing', async () => {
+    const { id, authorizeUrl } = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS })).json() as { id: string; authorizeUrl: string };
+    await browser(authorizeUrl);
+    const p = (await call('POST', `${V}/mcp/servers/preview`, jiraConfig({ signin: id }))).json() as McpPreviewResponse;
+    expect((await call('POST', `${V}/mcp/servers`, { previewHash: p.previewHash })).statusCode).toBe(201);
+    const out = await call('DELETE', `${V}/mcp/servers/jira/oauth`);
+    expect(out.statusCode, out.body).toBe(200);
+    expect(out.json()).toEqual({ signedOut: true, revoked: true });
+    expect(fake.seen.revoke).toBe(1);
+    expect(secrets.values.has('jira')).toBe(false);
+    const list = (await call('GET', `${V}/mcp/servers`)).json() as { servers: McpServer[] };
+    expect(list.servers.find((x) => x.name === 'jira')?.authState).toBe('missing');
+  });
+
+  it('sign in again replaces the kept sign-in with a new grant', async () => {
+    const first = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS })).json() as { id: string; authorizeUrl: string };
+    await browser(first.authorizeUrl);
+    const p = (await call('POST', `${V}/mcp/servers/preview`, jiraConfig({ signin: first.id }))).json() as McpPreviewResponse;
+    await call('POST', `${V}/mcp/servers`, { previewHash: p.previewHash });
+    const grant = parseOAuthStored(secrets.values.get('jira') ?? '')?.grant;
+    const again = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl })).json() as { id: string; authorizeUrl: string };
+    await browser(again.authorizeUrl);
+    const r = await call('POST', `${V}/mcp/servers/jira/oauth`, { signin: again.id });
+    expect(r.statusCode, r.body).toBe(200);
+    expect(parseOAuthStored(secrets.values.get('jira') ?? '')?.grant).not.toBe(grant);
+  });
+
+  it('a refresh racing a sign-out never puts the sign-in back', async () => {
+    const { id, authorizeUrl } = (await call('POST', `${V}/mcp/oauth/signins`, { name: 'jira', url: fake.mcpUrl, address: ADDRESS })).json() as { id: string; authorizeUrl: string };
+    await browser(authorizeUrl);
+    const p = (await call('POST', `${V}/mcp/servers/preview`, jiraConfig({ signin: id }))).json() as McpPreviewResponse;
+    expect((await call('POST', `${V}/mcp/servers`, { previewHash: p.previewHash })).statusCode).toBe(201);
+    const config = await registry.inspectTarget('jira');
+    if (config === null) throw new Error('jira was not saved');
+    // Expire the cached token so the next use refreshes, slowly; sign out while it is in flight.
+    (registry.oauth as unknown as { access: Map<string, { expiresAt: number }> }).access.forEach((a) => (a.expiresAt = 0));
+    fake.opts.refreshDelayMs = 150;
+    const using = registry.callSecret(config);
+    await new Promise((r) => setTimeout(r, 30));
+    expect((await call('DELETE', `${V}/mcp/servers/jira/oauth`)).statusCode).toBe(200);
+    await using.catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(secrets.values.has('jira')).toBe(false);
+  });
+});

@@ -92,8 +92,9 @@ export function sourceDescriptor(config: McpUpstreamConfig): Record<string, unkn
   return {
     kind: config.kind,
     url: config.url,
-    // (crew#2011) `encode` only when set, so every descriptor saved before it keeps its hash.
-    auth: config.auth === null ? null : { ref: config.auth.ref, header: config.auth.header?.toLowerCase() ?? null, prefix: config.auth.prefix ?? null, ...(config.auth.encode !== undefined ? { encode: config.auth.encode } : {}) },
+    // (crew#2011) `encode` only when set, so every descriptor saved before it keeps its hash; (DES-MCP-OAUTH) `oauth`
+    // likewise: a sign-in in place of a token under the same reference is another credential.
+    auth: config.auth === null ? null : { ref: config.auth.ref, header: config.auth.header?.toLowerCase() ?? null, prefix: config.auth.prefix ?? null, ...(config.auth.encode !== undefined ? { encode: config.auth.encode } : {}), ...(config.auth.oauth === true ? { oauth: true } : {}) },
     sql: sql === null ? null : { driver: sql.driver, host: sql.host ?? null, port: sql.port ?? null, database: sql.database ?? null, user: sql.user ?? null, tls: sql.tls ?? 'verify-full', ca: sql.ca == null ? null : createHash('sha256').update(sql.ca).digest('hex'), snapshot: sql.snapshot ?? null },
     address: config.address ?? null,
   };

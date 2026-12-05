@@ -56,7 +56,7 @@ import { admitPg, limitRewrite, recheckPg } from './pg.js';
 import type { SourceAgentQueryEntry, SourceReadLog } from './record.js';
 import { type CallerClass, DEFAULT_LIMITS, GateBusyError, GateSchedulers, type LeaseEnd, type RemoteCheck, type SchedulerLimits } from './scheduler.js';
 import { type GateSource, gateSources, isGatedSource } from './sources.js';
-import { PmGate } from '../trackers/gate-pm.js';
+import { PmGate, type PmGateDeps } from '../trackers/gate-pm.js';
 import { WebGate } from '../adapters/web/gate-web.js';
 import { WebSource } from '../adapters/web/source.js';
 import type { Invoker } from '../../mcp/invoke.js';
@@ -97,6 +97,8 @@ export interface DataGateDeps {
   catalogs: SourceCatalogStore;
   /** A secret reference resolved now (`keychain:…`, `env:…`); `null` = it resolves to nothing. */
   secret: (ref: string) => Promise<string | null>;
+  /** (DES-MCP-OAUTH) The PM gate's sent value for a signed-in entry (see `PmGateDeps.signedIn`). */
+  signedIn?: PmGateDeps['signedIn'];
   record: Pick<SourceReadLog, 'append'>;
   audit: { record(action: string, actor: Actor, fields?: { runId?: string; detail?: Record<string, unknown> }): unknown };
   /** `Core.resolveEstateScope`, read per call; `null` = the linked engine predates it. */
@@ -194,6 +196,7 @@ export class DataGate {
     this.pm = new PmGate({
       store: deps.store,
       secret: deps.secret,
+      ...(deps.signedIn !== undefined ? { signedIn: deps.signedIn } : {}),
       record: deps.record,
       audit: deps.audit,
       schedulers: this.schedulers,

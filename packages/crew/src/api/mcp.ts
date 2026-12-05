@@ -101,6 +101,7 @@ import type { RunFence, SourcePicks } from '../mcp/run-fence.js';
 import type { DataGate } from '../knowledge/gate/gate.js';
 import { McpRegistryCorruptError, type McpServerRecord } from '../mcp/registry-store.js';
 import { parseSecretRef, SecretStoreError } from '../mcp/secrets.js';
+import { mcpOAuthErrorOf } from '../mcp/oauth.js';
 import type { McpCallRecordSource } from '../mcp/call-records.js';
 import { foldMcpUsage, MCP_USAGE_DECISIONS, MCP_USAGE_DEFAULT_DAYS, MCP_USAGE_MAX_DAYS } from '../mcp/usage.js';
 import type { McpUpstreamConfig } from '../mcp/probe.js';
@@ -130,6 +131,8 @@ const AuthSchema = z.strictObject({
   prefix: z.string().max(32).optional(),
   /** (crew#2011) `mcp-stdio` / `mcp-http` only: inject base64(`crew:` + value), as the Azure DevOps MCP server reads it. */
   encode: z.enum(['basic-user']).optional(),
+  /** (DES-MCP-OAUTH) A browser sign-in, not a typed secret: `mcp-http` only, its own keychain ref, `Authorization: Bearer `. */
+  oauth: z.literal(true).optional(),
 });
 
 /** (DES-APPS-001 §5.2) A source's address confirmation: CIDRs inside loopback/private ranges only. */
@@ -202,6 +205,8 @@ export const McpServerConfigSchema = z.strictObject({
    * `auth.ref` = `keychain:wicked-mcp/<name>`. It is in no response, log, audit entry or file.
    */
   secret: secretValue.optional(),
+  /** (DES-MCP-OAUTH) In place of `secret`: a finished sign-in's id (`POST /mcp/oauth/signins`), taken once. */
+  signin: z.string().uuid().optional(),
   /**
    * (DES-PM-001 §3) `mcp-http` / `mcp-stdio` only: this server is a project-management system's own MCP server. A
    * human operator's only (403 `pm_source_human_only`). The systems are those with a profile (crew#2011).
@@ -219,6 +224,11 @@ export const McpServerConfigSchema = z.strictObject({
       }
     };
     if (c.auth?.encode !== undefined && c.kind !== 'mcp-stdio' && c.kind !== 'mcp-http') issue('auth', 'auth.encode is for an mcp-stdio or mcp-http server');
+    if (c.auth?.oauth === true && (c.kind !== 'mcp-http' || c.auth.header !== 'Authorization' || c.auth.prefix !== 'Bearer ' || !c.auth.ref.startsWith('keychain:'))) {
+      issue('auth', "auth.oauth (a sign-in) is for an mcp-http server, kept in its own keychain entry and sent as 'Authorization: Bearer '");
+    }
+    if (c.signin !== undefined && c.secret !== undefined) issue('signin', 'stage a secret or a sign-in, not both');
+    if (c.signin !== undefined && c.auth?.oauth !== true) issue('signin', 'a sign-in is staged for a server whose auth is a sign-in (auth.oauth true)');
     if (c.auth != null && c.auth.ref.startsWith('gh-cli:') && c.pm?.system !== 'github') issue('auth', 'a gh-cli credential is for a GitHub project-management source only (pm.system github)');
     if (c.kind !== 'rest' && (c.openapiUrl !== undefined || c.openapi !== undefined || c.operations !== undefined)) {
       issue('openapi', 'openapiUrl, openapi and operations are for a rest server');
@@ -306,6 +316,15 @@ export const PatchMcpToolSchema = z.strictObject({ enabled: z.boolean().optional
 export const McpServersQuerySchema = z.object({ view: z.enum(['full', 'agent']).optional() });
 export const McpRegistryRestoreSchema = z.strictObject({ generation: z.int().min(1).max(Number.MAX_SAFE_INTEGER) });
 export const PutMcpSecretSchema = z.strictObject({ value: secretValue });
+/** (DES-MCP-OAUTH) `POST /mcp/oauth/signins`. */
+export const StartMcpSignInSchema = z.strictObject({
+  name: serverName,
+  url: z.string().max(4096).refine((u) => /^https?:\/\//.test(u) && URL.canParse(u), { error: 'url is the http(s) address of an mcp-http server' }),
+  address: AddressSchema.optional(),
+  // The PM system the entry will be: the sign-in asks for what its tools need (a saved entry's own pm wins).
+  pm: z.strictObject({ system: z.enum(PM_SYSTEMS_REGISTERED as readonly PmSystem[] as [PmSystem, ...PmSystem[]]) }).optional(),
+});
+export const McpSignInAgainSchema = z.strictObject({ signin: z.string().uuid() });
 
 export const McpCallSchema = z.strictObject({
   token: z.string().min(1).max(256),
@@ -383,6 +402,38 @@ function fail(reply: FastifyReply, err: unknown, actor?: Actor): FastifyReply {
   throw err;
 }
 
+/** (DES-MCP-OAUTH) Where the server's sign-in page sends the browser back to: this daemon. */
+export const MCP_OAUTH_CALLBACK_PATH = '/oauth/mcp/callback';
+
+/**
+ * (DES-MCP-OAUTH) The redirect URI for a sign-in started by `req`: this daemon's loopback address and the port the
+ * request arrived on, as the person's browser reached it (`127.0.0.1` or `localhost`, the two names an authorization
+ * server allows over http). `null`: the daemon was reached some other way, so the browser could not come back.
+ */
+function loopbackCallback(req: FastifyRequest): string | null {
+  let host: URL;
+  try {
+    host = new URL(`http://${req.headers.host ?? ''}`);
+  } catch {
+    return null;
+  }
+  if (host.hostname !== '127.0.0.1' && host.hostname !== 'localhost') return null;
+  const local = req.socket?.localPort;
+  const port = typeof local === 'number' && local > 0 ? String(local) : host.port;
+  if (port === '') return null;
+  return `http://${host.hostname}:${port}${MCP_OAUTH_CALLBACK_PATH}`;
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
+}
+
+/** The page the browser lands on after the server's sign-in: words only, no script, no token. */
+function callbackPage(ok: boolean, words: string): string {
+  const title = ok ? 'Signed in' : 'Not signed in';
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title><meta name="viewport" content="width=device-width"><style>body{font:16px/1.5 system-ui,sans-serif;max-width:36rem;margin:15vh auto;padding:0 1rem}h1{font-size:1.25rem}</style></head><body><h1>${title}</h1><p>${escapeHtml(words)}</p></body></html>`;
+}
+
 /**
  * (G1, DES-data-connectors §3) Enabling a write tool is the operator's grant: a human operator
  * only, like an editor install (`editors/routes.ts`). Under `auth=off` every same-uid caller is the
@@ -433,8 +484,8 @@ function addressConfirmRefused(reply: FastifyReply, actor: Actor): FastifyReply 
  * that secret, so it would go to a host the caller chose. A staged secret is the caller's own value, and the
  * registry pins it to this server's own keychain reference (`secret_not_staged_here`), so it is not one.
  */
-function namesStoredSecret(body: { auth?: { ref: string } | null | undefined; secret?: string | undefined }): boolean {
-  return body.auth != null && body.secret === undefined;
+function namesStoredSecret(body: { auth?: { ref: string } | null | undefined; secret?: string | undefined; signin?: string | undefined }): boolean {
+  return body.auth != null && body.secret === undefined && body.signin === undefined;
 }
 
 function storedSecretRefused(reply: FastifyReply, actor: Actor): FastifyReply {
@@ -504,6 +555,7 @@ function toConfig(body: z.infer<typeof McpServerConfigSchema>): McpUpstreamConfi
             ...(body.auth.header !== undefined ? { header: body.auth.header } : {}),
             ...(body.auth.prefix !== undefined ? { prefix: body.auth.prefix } : {}),
             ...(body.auth.encode !== undefined ? { encode: body.auth.encode } : {}),
+            ...(body.auth.oauth === true ? { oauth: true as const } : {}),
           },
   };
 }
@@ -628,7 +680,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
       const over = await r.get(parsed.data.name).catch(() => null);
       if ((parsed.data.pm !== undefined || over?.pm !== undefined) && !mayGrantWrite(actor)) return humanOperatorOnly(reply, actor, 'register a project-management source', 'pm_source_human_only');
       try {
-        const full = await r.preview(toConfig(parsed.data), parsed.data.secret ?? null);
+        const full = await r.preview(toConfig(parsed.data), parsed.data.secret ?? null, parsed.data.signin ?? null);
         // (DES-KNOWLEDGE-DATA-001 §5.2) A source's structure reaches an agent only through estate and the gate.
         const { source: described, ...rest } = full;
         const preview: McpPreviewResponse = sees(actor) === 'full' && described !== undefined ? { ...rest, source: described } : rest;
@@ -1046,6 +1098,119 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
       } catch (err) {
         return fail(reply, err);
       }
+    },
+  );
+
+  // ── DES-MCP-OAUTH: sign in to a remote MCP server ──────────────────────────────────────────
+
+  // Start a browser sign-in. A person's only (the rung of `PUT …/secret`): the sign-in it ends in is a credential crew
+  // keeps. The sign-in comes back to this daemon's loopback address, the one the request arrived on.
+  app.post(
+    `${V}/mcp/oauth/signins`,
+    { config: { manifest: { requestType: 'StartMcpSignInBody', responseType: 'McpSignInStarted', statusCodes: [201, 400, 403, 409, 502, 503] } } },
+    async (req, reply) => {
+      const r = registry(reply);
+      if (r === null) return reply;
+      const parsed = StartMcpSignInSchema.safeParse(req.body);
+      if (!parsed.success) return invalidBody(reply, parsed.error);
+      const actor = deps.actorOf(req);
+      if (!mayGrantWrite(actor)) return humanOperatorOnly(reply, actor, 'sign in to a server for crew', 'oauth_human_only');
+      const redirectUri = loopbackCallback(req);
+      if (redirectUri === null) {
+        return reply.code(409).send({ error: 'a browser sign-in comes back to this computer, so open studio from the daemon\'s own address (http://127.0.0.1:<port>)', code: 'oauth_loopback_only' });
+      }
+      try {
+        const address = parsed.data.address === undefined ? null : { allow: [...parsed.data.address.allow], plaintext: parsed.data.address.plaintext ?? false };
+        const started = await r.startSignIn(parsed.data.name, parsed.data.url, redirectUri, address, parsed.data.pm?.system ?? null);
+        deps.audit.record('mcp.oauth.started', actor, { detail: { name: parsed.data.name, host: started.host } });
+        return reply.code(201).send(started);
+      } catch (err) {
+        return fail(reply, err, actor);
+      }
+    },
+  );
+
+  app.get<{ Params: { id: string } }>(
+    `${V}/mcp/oauth/signins/:id`,
+    { config: { manifest: { responseType: 'McpSignInState', statusCodes: [200, 403, 404, 503] } } },
+    async (req, reply) => {
+      const r = registry(reply);
+      if (r === null) return reply;
+      const actor = deps.actorOf(req);
+      if (!mayGrantWrite(actor)) return humanOperatorOnly(reply, actor, "read a sign-in's state", 'oauth_human_only');
+      try {
+        return r.oauth.status(req.params.id);
+      } catch (err) {
+        const o = mcpOAuthErrorOf(err);
+        if (o !== null) return reply.code(o.status).send({ error: o.message, code: o.code });
+        throw err;
+      }
+    },
+  );
+
+  app.post<{ Params: { name: string } }>(
+    `${V}/mcp/servers/:name/oauth`,
+    { config: { manifest: { requestType: 'McpSignInAgainBody', responseType: '{ signedIn: true }', statusCodes: [200, 400, 403, 404, 409, 502, 503] } } },
+    async (req, reply) => {
+      const r = registry(reply);
+      if (r === null) return reply;
+      const name = serverName.safeParse(req.params.name);
+      if (!name.success) return invalidBody(reply, name.error);
+      const parsed = McpSignInAgainSchema.safeParse(req.body);
+      if (!parsed.success) return invalidBody(reply, parsed.error);
+      const actor = deps.actorOf(req);
+      if (!mayGrantWrite(actor)) return humanOperatorOnly(reply, actor, 'sign a server in again', 'oauth_human_only');
+      try {
+        await exclusive(name.data, () => r.signInAgain(name.data, parsed.data.signin));
+        deps.audit.record('mcp.oauth.signed_in', actor, { detail: { name: name.data } });
+        return { signedIn: true as const };
+      } catch (err) {
+        return fail(reply, err, actor);
+      }
+    },
+  );
+
+  app.delete<{ Params: { name: string } }>(
+    `${V}/mcp/servers/:name/oauth`,
+    { config: { manifest: { responseType: 'McpSignOutResponse', statusCodes: [200, 400, 403, 404, 409, 502, 503] } } },
+    async (req, reply) => {
+      const r = registry(reply);
+      if (r === null) return reply;
+      const name = serverName.safeParse(req.params.name);
+      if (!name.success) return invalidBody(reply, name.error);
+      const actor = deps.actorOf(req);
+      if (!mayGrantWrite(actor)) return humanOperatorOnly(reply, actor, 'sign a server out', 'oauth_human_only');
+      try {
+        const out = await exclusive(name.data, () => r.signOut(name.data));
+        deps.audit.record('mcp.oauth.signed_out', actor, { detail: { name: name.data, revoked: out.revoked } });
+        return { signedOut: true as const, revoked: out.revoked };
+      } catch (err) {
+        return fail(reply, err, actor);
+      }
+    },
+  );
+
+  // The browser's return from the server's sign-in page. Outside /api/v1: a navigation carries no studio credential; the
+  // single-use 256-bit `state` is this request's credential, and the code is worthless without the PKCE verifier only
+  // this daemon holds. Its URL carries both, so the request is never logged (codex-check DES W30).
+  app.get<{ Querystring: Record<string, string | string[] | undefined> }>(
+    MCP_OAUTH_CALLBACK_PATH,
+    { logLevel: 'silent', config: { manifest: { responseType: 'text/html', statusCodes: [200, 400, 503] } } },
+    async (req, reply) => {
+      const r = registry(reply);
+      if (r === null) return reply;
+      const one = (k: string): string | undefined => {
+        const v = req.query[k];
+        return typeof v === 'string' ? v : undefined;
+      };
+      const out = await r.oauth.callback({ state: one('state'), code: one('code'), error: one('error'), error_description: one('error_description') });
+      return reply
+        .code(out.ok ? 200 : 400)
+        .header('content-type', 'text/html; charset=utf-8')
+        .header('cache-control', 'no-store')
+        .header('referrer-policy', 'no-referrer')
+        .header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'")
+        .send(callbackPage(out.ok, out.words));
     },
   );
 
