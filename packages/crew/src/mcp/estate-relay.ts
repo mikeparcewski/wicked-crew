@@ -70,9 +70,9 @@ export { ESTATE_SERVER } from './classify.js';
  * one under its reply budget. The relay's rules still apply to it: `depth` is capped at 12 (estate
  * echoes the depth it served, and garden refuses an answer for another depth), the scrub can mark a
  * secret-shaped value (garden refuses a redacted scope), and a page whose result is over the bound
- * is withheld. Estate's pages hold about 25,000 characters, so only a page carrying one very wide
- * record can reach the bound, and a record of about half of it can (the envelope escapes the page's
- * JSON text). Each of these reaches garden as a refusal, never as a partial scope.
+ * is withheld. Estate's pages hold about 25,000 characters, so only a page that carries one very
+ * wide record, or echoes a very large request, can reach the bound (how far depends on how much of
+ * it the envelope escapes). Each of these reaches garden as a refusal, never as a partial scope.
  */
 export const ESTATE_GRAPH_TOOLS: ReadonlySet<string> = new Set([
   'SearchEntity',
