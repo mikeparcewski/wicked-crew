@@ -63,11 +63,17 @@ import type { SourcePicks } from './run-fence.js';
 
 export { ESTATE_SERVER } from './classify.js';
 
-/** The graph lookups a seat may make (read-only; each reads the run's code graph). */
+/**
+ * The graph lookups a seat may make (read-only; each reads the run's code graph). `ExportScope`
+ * (wicked-garden#1652) is the complete, revision-checked scope of one name that garden's patch flow
+ * builds its db from on a container seat: estate refuses a stale or oversized scope and pages it under
+ * its reply budget, so this relay's result bound is never what completes or cuts it.
+ */
 export const ESTATE_GRAPH_TOOLS: ReadonlySet<string> = new Set([
   'SearchEntity',
   'RetrieveEntity',
   'TraverseGraph',
+  'ExportScope',
   'Path',
   'BlastRadius',
   'Lineage',

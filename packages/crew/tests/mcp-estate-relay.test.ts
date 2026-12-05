@@ -103,6 +103,10 @@ describe('estateRefusal: what the relay never makes', () => {
     expect(estateRefusal('knowledge.recall', BARE, '/m.db', store(true))).toBeNull();
     expect(estateRefusal('BlastRadius', SCOPED, '/m.db', store(true))).toBeNull();
   });
+  it("(wicked-garden#1652) relays ExportScope as a graph lookup: answered on the run's graph, refused without one", () => {
+    expect(estateRefusal('ExportScope', SCOPED, '/m.db', store(true))).toBeNull();
+    expect(estateRefusal('ExportScope', BARE, '/m.db', store(true))?.ruleId).toBe('estate:no-code-graph');
+  });
   it('refuses a proposal when this daemon has no memory store for it to land in', () => {
     expect(estateRefusal('proposal.submit', SCOPED, '/m.db', store(false))?.ruleId).toBe('estate:no-memory-store');
     expect(estateRefusal('proposal.submit', SCOPED, '/m.db', store(true))).toBeNull();
@@ -214,6 +218,23 @@ describe('the broker relays mcp:estate/<tool>', () => {
     expect(rec?.attrs['wicked.seat']).toBe('pi');
     expect(published).toHaveLength(1);
     expect(r.body.callId).toBe(rec?.spanId);
+  });
+
+  it("(wicked-garden#1652) relays ExportScope with the seat's head and cursor untouched, and hands estate's refusal back as a tool error", async () => {
+    await boot();
+    const args = { name: 'Order', file: 'src/app.py', import_like: '%.Order', edge_kinds: ['calls'], depth: 5, head: 'a'.repeat(40), cursor: 'p1.3-0.00ff' };
+    answer = async () => ({ result: envelope({ nodes: [], edges: [], next_cursor: null }) });
+    const ok = await call('mcp:estate/ExportScope', args);
+    expect(ok.body.outcome).toBe('ok');
+    expect(invocations[0]?.tool).toBe('ExportScope');
+    expect(invocations[0]?.args).toEqual(args);
+    expect(invocations[0]?.scope).toEqual(SCOPED);
+    const refusal = 'ExportScope refused: stale graph: it was indexed at b, and your tree is at a';
+    answer = async () => ({ result: { content: [{ type: 'text', text: refusal }], isError: true } });
+    const stale = await call('mcp:estate/ExportScope', args);
+    expect(stale.body.outcome).toBe('ok');
+    expect(stale.body.result).toEqual({ content: [{ type: 'text', text: refusal }], isError: true });
+    expect(recorded().at(-1)?.status.errorClass).toBe('tool_error');
   });
 
   it('lands a proposal under the run, scoped, and hands it to the audit hook', async () => {

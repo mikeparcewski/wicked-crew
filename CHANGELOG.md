@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Changed
+
+- **The broker relays estate's `ExportScope` (wicked-garden#1652).** It is a read-only graph lookup on the run's code graph, like `TraverseGraph`. Garden's patch flow on a container seat builds its db from it, for exactly one target, change and depth, checked against the seat's HEAD. Estate refuses a stale or oversized scope and pages a large one under its reply budget, so the 512 KB result bound never cuts it. A refusal reaches the seat as a tool error.
+
 ## [0.25.1] — 2026-12-01
 
 Patch release on the train-24 cut 189dafe4 (main has no commits since 0.25.0). It re-pins the two packages crew runs and bundles, so this release carries their train-24 changes: wicked-core-ts ^0.18.4 and wicked-studio ^0.22.1. Both are patches with no API change. Ships with wicked-crew-api-types 0.239.0, unchanged (no api-types change since 0.24.0).
