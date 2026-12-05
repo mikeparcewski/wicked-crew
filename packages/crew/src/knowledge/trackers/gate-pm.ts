@@ -514,6 +514,11 @@ export class PmGate {
       const result = await this.invoke(config, sent, tool, args, this.deps.deadlineMs ?? MCP_CALL_TIMEOUT_MS, null, undefined, beforeCall);
       if (pinned !== null && GITLAB_GLAB_WRITES.has(tool) && result['isError'] !== true) {
         const { actedAs, unchanged } = actedAsOf(result);
+        // A change that changed nothing wrote nothing; it still says when glab's account changed under it.
+        if (unchanged && (await glabPin(glabHost!)) !== pinned) {
+          lease.done({ outcome: 'ok' });
+          return { ok: false, code: 'credential_changed', reason: `glab's GitLab account on ${glabHost} changed while ${tool} ran; it changed nothing, so nothing was written` };
+        }
         if (!unchanged && (actedAs === null || createHash('sha256').update(`glab:${glabHost}:${actedAs}`).digest('hex') !== pinned)) {
           lease.done({ outcome: 'ok' });
           // Not `credential_changed`: that code means nothing was sent (publish reads it so), and this was sent.

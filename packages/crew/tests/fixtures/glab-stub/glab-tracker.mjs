@@ -6,7 +6,9 @@
 // GL_TRACKER_ACTOR_ID (the account GitLab records doing a write, default the signed-in one: glab switched mid-send;
 // `none`: a null user), GL_TRACKER_EVENTS (a file holding issue 42's state events between calls; seeded with
 // GL_TRACKER_EVENTS_SEED events, default 2, alternating closed/reopened by account 7), GL_TRACKER_EVENTS_FAIL_PAGE (that
-// page of state events fails), GL_TRACKER_EVENTS_FAIL_AFTER (the read after a PUT fails), GL_TRACKER_CONCURRENT (another client by account 7 also moves the issue during a PUT).
+// page of state events fails), GL_TRACKER_EVENTS_FAIL_AFTER (the read after a PUT fails),
+// GL_TRACKER_EVENTS_LAG (a PUT's event is not yet readable: a lagging replica), GL_TRACKER_EVENTS_DELAY_MS (each
+// state-event read waits that long), GL_TRACKER_CONCURRENT (another client by account 7 also moves the issue during a PUT).
 // The write answers keep the shape GitLab.com answered on 2026-12-05 (a note create, an issue close and reopen, and the
 // issue's resource_state_events, captured through glab on a fixture project; values synthetic): a note's `author` and a
 // close's `closed_by` are user objects with an `id`; a reopen's answer names no actor, its state event's `user` does.
@@ -78,13 +80,14 @@ if (endpoint === `${P}/issues/42` && method === 'PUT') {
   const events = readEvents();
   const open = events.length === 0 || events[events.length - 1].state !== 'closed';
   // GitLab records a state event only when the state changes; a close of a closed issue keeps its earlier closed_by.
-  if (open === closing) events.push(event(events.length + 1, closing ? 'closed' : 'reopened', actor));
+  if (open === closing && !process.env.GL_TRACKER_EVENTS_LAG) events.push(event(events.length + 1, closing ? 'closed' : 'reopened', actor));
   if (process.env.GL_TRACKER_CONCURRENT) events.push(event(events.length + 1, closing ? 'reopened' : 'closed', 7), event(events.length + 2, closing ? 'closed' : 'reopened', 7));
   writeFileSync(eventsFile, JSON.stringify(events));
   const closer = [...events].reverse().find((e) => e.state === 'closed');
   answer(JSON.stringify({ id: 4242, iid: 42, project_id: 4100, state: closing ? 'closed' : 'opened', closed_at: closing ? '2026-12-05T17:01:00Z' : null, closed_by: closing && closer !== undefined ? closer.user : null, author: user(7), web_url: 'https://gitlab.com/acme-group/sub/tracker/-/issues/42' }));
 }
 if (endpoint?.startsWith(`${P}/issues/42/resource_state_events?`) && method === 'GET') {
+  if (process.env.GL_TRACKER_EVENTS_DELAY_MS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.GL_TRACKER_EVENTS_DELAY_MS));
   const q = new URLSearchParams(endpoint.split('?')[1]);
   const page = Number(q.get('page') ?? 1);
   const per = Number(q.get('per_page') ?? 20);

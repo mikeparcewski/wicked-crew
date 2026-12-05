@@ -197,9 +197,11 @@ project on one site, or an Azure DevOps project's work items.
     comment's author; for a close or a reopen, the one state event newer than the issue's state history read just
     before it): another account, or none proven (another change landed at the same time, or the history could not be
     read in full), is reported as `sent_as_other` ("check it on GitLab"), never as sent. A state history crew cannot
-    read in full before the change (a failed read, or more than 1000 events) sends nothing. A comment holding anything shaped like a credential (a
-    token prefix, an auth header, a 64-character hex key, or a random-looking run of 20 or more letters and digits)
-    is refused, and the known shapes are masked in what crew reads back.
+    read in full before the change (a failed read, 999 or more events, or a read slower than 8 seconds) sends nothing.
+    A comment holding a credential is refused: any GitLab or GitHub token prefix, an auth header, a 64-character hex key,
+    or a value of 16 or more characters named as a token, secret, password or key (`GITLAB_TOKEN=…`). The known shapes
+    are masked in what crew reads back. A bare token with no known prefix and no name (a self-managed GitLab's own PAT
+    prefix, which only its administrator can see) is neither refused nor masked (crew#2083).
   - **GitHub Issues**: GitHub's `github-mcp-server` with the GitHub CLI's login (`gh auth login --web`), or a token.
   - **Jira**: Atlassian's remote MCP server, signed in through Atlassian: studio's Sign in with Atlassian (from the
     studio release that carries it; until then `POST /api/v1/mcp/oauth/signins`) opens Atlassian's own page in your

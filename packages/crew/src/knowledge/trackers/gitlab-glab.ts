@@ -31,7 +31,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { CallToolRequestSchema, type CallToolResult, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
 
-import { glabChildEnv, holdsCredential, holdsOpaqueToken, maskCredentials, maskKnownCredentials, maskStrings } from '../../core/glab-env.js';
+import { glabChildEnv, holdsCredential, holdsLabelledSecret, maskCredentials, maskKnownCredentials, maskStrings } from '../../core/glab-env.js';
 import { childEnvWithBootEstateDb } from '../../core/governance-store.js';
 
 /** One glab run: exit code (`null`: it did not finish), stdout, stderr. */
@@ -148,6 +148,8 @@ const LIST_PROJECTS = 'query($first: Int!, $search: String, $after: String) { pr
 const actorId = (u: unknown): number | null => (isObj(u) && typeof u['id'] === 'number' && Number.isSafeInteger(u['id']) ? u['id'] : null);
 /** How many pages of an issue's state events a state change reads, before and after, to find its actor (100 each). */
 const STATE_EVENT_PAGES = 10;
+/** The most a state change spends reading the history before its PUT (the caller's own deadline is 30 s). */
+const PRE_WRITE_BUDGET_MS = 8_000;
 /**
  * (crew#2082) The tools that change GitLab. Each answer carries `acted_as`, the account GitLab recorded doing it, or
  * `null` when GitLab's answer does not prove one; a state change that changed nothing says `unchanged: true` instead.
@@ -338,7 +340,7 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
           if (/^[\s\0-\x1f\x7f\u00a0\u200b-\u200f\u2028\u2029\u2060\ufeff]*\//m.test(body)) throw new BadArgs('body has a line starting with / (a GitLab quick action, which GitLab would run): a comment only adds text');
           // (crew#2083) A credential-shaped value (a token prefix, an auth header, a 64-hex OAuth token) is never posted:
           // crew cannot tell glab's own token from another, and a comment is no place for either.
-          if (holdsCredential(body) || holdsOpaqueToken(body)) throw new BadArgs('body holds a credential-shaped value (a token, an auth header, a 64-character hex key or a random-looking string of 20 or more letters and digits): crew does not post it');
+          if (holdsCredential(body) || holdsLabelledSecret(body)) throw new BadArgs('body holds a credential-shaped value (a token, an auth header, a 64-character hex key, or a value named as a token, secret, password or key): crew does not post it');
           // (crew#2082) `acted_as`: the account GitLab itself recorded as the comment's author; the gate checks it.
           return rest(['--method', 'POST', `projects/${enc(p)}/issues/${n}/notes`], { body }, (v) => ({ id: v['id'], body: v['body'], author: isObj(v['author']) ? { username: v['author']['username'] } : null, created_at: v['created_at'], noteable_iid: v['noteable_iid'], acted_as: actorId(v['author']) }));
         }
@@ -351,15 +353,23 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
           // (crew#2082) Who made a state change is read from the issue's state events (a reopen's answer names no actor, and
           // a close's `closed_by` is the earlier closer when the issue was already closed). They are read whole before the
           // PUT (its newest id is the mark) and after it: only events newer than the mark can be this change.
+          const began = Date.now();
           const before = await stateEvents(p, n);
-          if (before === null) return text({ status: 502, message: `crew could not read issue ${n}'s state history in full, so it could not check which account would move it; nothing was sent` }, true);
+          // Room for this change's event in the read after it (a history at the cap could not be read in full then).
+          if (before === null || before.length >= STATE_EVENT_PAGES * 100 - 1) return text({ status: 502, message: `crew could not read issue ${n}'s state history in full (a failed read, or 999 or more state events), so it could not check which account would move it; nothing was sent` }, true);
+          // The caller waits a bounded time: a PUT started after a slow history read could land after the caller gave up.
+          if (Date.now() - began > PRE_WRITE_BUDGET_MS) return text({ status: 504, message: `reading issue ${n}'s state history took too long; nothing was sent` }, true);
           const mark = before.reduce((m, ev) => Math.max(m, typeof ev['id'] === 'number' ? ev['id'] : 0), 0);
+          const last = before.reduce<Record<string, unknown> | null>((m, ev) => (typeof ev['id'] === 'number' && (m === null || ev['id'] > (m['id'] as number)) ? ev : m), null);
+          const already = (state === 'closed') === (last?.['state'] === 'closed');
           const moved = await rest(['--method', 'PUT', `projects/${enc(p)}/issues/${n}`], { state_event: state === 'closed' ? 'close' : 'reopen' }, (v) => ({ iid: v['iid'], state: v['state'], web_url: v['web_url'] }));
           if (moved.isError === true) return moved;
           const said = JSON.parse((moved.content[0] as { text: string }).text) as Record<string, unknown>;
           const after = await stateEvents(p, n);
           const fresh = after === null ? null : after.filter((ev) => typeof ev['id'] === 'number' && ev['id'] > mark);
-          if (fresh !== null && fresh.length === 0) return text({ ...said, acted_as: null, unchanged: true });
+          // No new event is "changed nothing" only when the issue already was in that state; otherwise the change's event
+          // is missing from the read (a lagging replica), which proves no actor.
+          if (fresh !== null && fresh.length === 0 && already) return text({ ...said, acted_as: null, unchanged: true });
           // Exactly one new event, of this change's kind, is this change. Several (another client moved it meanwhile), a
           // different kind, or a history crew could not read in full proves no actor: `null`, which the gate refuses.
           const one = fresh !== null && fresh.length === 1 && fresh[0]!['state'] === (state === 'closed' ? 'closed' : 'reopened') ? fresh[0]! : null;
