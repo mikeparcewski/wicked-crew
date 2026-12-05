@@ -25,7 +25,7 @@ import type { PmMarker, ToolboxSourceEntry } from '../knowledge/registry/entry.j
 import { addressPolicyOf, type AddressPolicy, boundFetch, type DialOptions, DialRedirectRefusedError, DialRefusedError, type DialRefusalCode } from '../sources/dialer.js';
 import { SourceQueryError } from '../sources/drivers/types.js';
 import { gitlabGlabTransport } from '../knowledge/trackers/gitlab-glab.js';
-import { GITLAB_GLAB_COMMAND, gitlabGlabHost } from '../knowledge/trackers/profiles/gitlab.js';
+import { GITLAB_GLAB_COMMAND, gitlabGlabEntry } from '../knowledge/trackers/profiles/gitlab.js';
 import { describeSource, type SourceDescription, type SqlSourceConfig } from '../sources/kinds.js';
 import { probeRestServer, type RestEgress } from './rest.js';
 import { scrubSecrets } from './secrets.js';
@@ -161,9 +161,9 @@ export function transportFor(config: McpUpstreamConfig, secret: string | null, d
   if (config.kind === 'mcp-stdio' && config.command === GITLAB_GLAB_COMMAND) {
     // (operator order 2026-12-05) A GitLab tracker source: crew's own server over glab's sign-in, in this process. The
     // reserved command never starts a program, and no secret or env is handed to it.
-    const host = gitlabGlabHost(config);
-    if (host === null) throw new Error(`${GITLAB_GLAB_COMMAND} takes exactly --hostname <host>`);
-    return { transport: gitlabGlabTransport(host), stderrTail: () => '', bound };
+    const entry = gitlabGlabEntry(config);
+    if (entry === null) throw new Error(`${GITLAB_GLAB_COMMAND} takes --hostname <host>, then optionally --token-prefix <prefix>`);
+    return { transport: gitlabGlabTransport(entry.host, undefined, entry.tokenPrefix), stderrTail: () => '', bound };
   }
   if (config.kind === 'mcp-stdio') {
     const env: Record<string, string> = { ...getDefaultEnvironment() };

@@ -158,27 +158,27 @@ export const GITLAB_GLAB_WRITES: ReadonlySet<string> = new Set(['save_note', 'sa
 
 /** A tool answer. Every string in it is masked for known credential formats (a token someone pasted into an issue, or
  *  one a GitLab server echoes back), since crew never holds glab's token to scrub it by value. */
-const text = (v: unknown, isError = false): CallToolResult => ({ content: [{ type: 'text', text: JSON.stringify(maskStrings(v, maskKnownCredentials)) }], ...(isError ? { isError: true } : {}) });
+const text = (v: unknown, isError = false, prefixes: readonly string[] = []): CallToolResult => ({ content: [{ type: 'text', text: JSON.stringify(maskStrings(v, (x) => maskKnownCredentials(x, prefixes))) }], ...(isError ? { isError: true } : {}) });
 
 /**
  * A failed glab run as `{status, message}` (an HTTP status read from glab's own `(HTTP <status>)` line, and GitLab's
  * message), or glab's sign-in refusal as 401. The gate reads the status only; the message is for a person's own read.
  */
-export function glabFailure(out: GlabOut, host: string): CallToolResult {
+export function glabFailure(out: GlabOut, host: string, prefixes: readonly string[] = []): CallToolResult {
   const err = out.stderr.trim();
-  if (out.code === null && /not installed/.test(err)) return text({ status: 503, message: 'glab is not installed on the computer crew runs on' }, true);
-  if (out.code === null) return text({ status: 504, message: 'glab did not answer in time' }, true);
-  if (/has not been authenticated|not logged in|glab auth login/i.test(err)) return text({ status: 401, message: `glab is not signed in to ${host}` }, true);
+  if (out.code === null && /not installed/.test(err)) return text({ status: 503, message: 'glab is not installed on the computer crew runs on' }, true, prefixes);
+  if (out.code === null) return text({ status: 504, message: 'glab did not answer in time' }, true, prefixes);
+  if (/has not been authenticated|not logged in|glab auth login/i.test(err)) return text({ status: 401, message: `glab is not signed in to ${host}` }, true, prefixes);
   const m = /\(HTTP (\d{3})\)/.exec(err);
   const status = m === null ? 502 : Number(m[1]);
   // A credential-shaped run of characters is never passed on (as forgeWords, core/deliver-adapters.ts): masked, then cut.
-  const said = vendorMessage(out.stdout) ?? maskCredentials(err.split('\n').find((l) => l.trim() !== '') ?? 'glab failed').slice(0, 300);
-  return text({ status, message: said }, true);
+  const said = vendorMessage(out.stdout, prefixes) ?? maskCredentials(err.split('\n').find((l) => l.trim() !== '') ?? 'glab failed', prefixes).slice(0, 300);
+  return text({ status, message: said }, true, prefixes);
 }
 
 /** GitLab's own words in an error body (`message`, `error_description`, `error`, GraphQL `errors[].message`), or `null`:
  *  credentials masked, then cut to 300 characters. */
-export function vendorMessage(stdout: string): string | null {
+export function vendorMessage(stdout: string, prefixes: readonly string[] = []): string | null {
   let body: unknown;
   try {
     body = JSON.parse(stdout);
@@ -189,7 +189,8 @@ export function vendorMessage(stdout: string): string | null {
   const errors = Array.isArray(body['errors']) ? (body['errors'] as unknown[]).map((e) => (isObj(e) && typeof e['message'] === 'string' ? e['message'] : null)).filter((x): x is string => x !== null) : [];
   const raw = body['message'] ?? body['error_description'] ?? body['error'] ?? (errors.length > 0 ? errors.join('; ') : undefined);
   if (raw === undefined || raw === null) return null;
-  return (typeof raw === 'string' ? maskCredentials(raw) : JSON.stringify(maskStrings(raw, maskCredentials))).slice(0, 300);
+  const mask = (x: string): string => maskCredentials(x, prefixes);
+  return (typeof raw === 'string' ? mask(raw) : JSON.stringify(maskStrings(raw, mask))).slice(0, 300);
 }
 
 /**
@@ -208,37 +209,40 @@ export async function glabIdentity(host: string, run: GlabRun = runGlab): Promis
   }
 }
 
-/** The GitLab tracker server for one host. `run` is glab (tests give a stub). */
-export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
+/** The GitLab tracker server for one host. `run` is glab (tests give a stub); `tokenPrefix` is the instance's own token
+ *  prefix the entry names (crew#2083), masked in every answer and refused in a comment with the built-in ones. */
+export function gitlabGlabServer(host: string, run: GlabRun = runGlab, tokenPrefix: string | null = null): Server {
+  const prefixes = tokenPrefix === null ? [] : [tokenPrefix];
+  const say = (v: unknown, isError = false): CallToolResult => text(v, isError, prefixes);
   const server = new Server({ name: 'wicked-crew-gitlab', version: '1' }, { capabilities: { tools: {} } });
   const api = (args: readonly string[], input: string | null): Promise<GlabOut> => run(['api', '--hostname', host, ...args], input, GLAB_TIMEOUT_MS);
   const graphql = async (query: string, variables: Record<string, unknown>): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; result: CallToolResult }> => {
     const out = await api(['graphql', '--input', '-'], JSON.stringify({ query, variables }));
-    if (out.code !== 0) return { ok: false, result: glabFailure(out, host) };
+    if (out.code !== 0) return { ok: false, result: glabFailure(out, host, prefixes) };
     let body: unknown;
     try {
       body = JSON.parse(out.stdout);
     } catch {
-      return { ok: false, result: text({ status: 502, message: 'GitLab answered something that is not JSON' }, true) };
+      return { ok: false, result: say({ status: 502, message: 'GitLab answered something that is not JSON' }, true) };
     }
-    if (!isObj(body) || !isObj(body['data'])) return { ok: false, result: text({ status: 502, message: vendorMessage(out.stdout) ?? 'GitLab answered no data' }, true) };
+    if (!isObj(body) || !isObj(body['data'])) return { ok: false, result: say({ status: 502, message: vendorMessage(out.stdout, prefixes) ?? 'GitLab answered no data' }, true) };
     // GraphQL answers HTTP 200 with `errors` when it refused all or part of a read (permission, complexity, a resolver):
     // `{data: {project: null}, errors}`, or a null `workItems` or notes inside. Any error is GitLab's refusal of the read,
     // never an empty or partial answer.
-    if (Array.isArray(body['errors']) && body['errors'].length > 0) return { ok: false, result: text({ status: 502, message: vendorMessage(out.stdout) ?? 'GitLab answered errors' }, true) };
+    if (Array.isArray(body['errors']) && body['errors'].length > 0) return { ok: false, result: say({ status: 502, message: vendorMessage(out.stdout, prefixes) ?? 'GitLab answered errors' }, true) };
     return { ok: true, data: body['data'] };
   };
   const rest = async (args: readonly string[], input: Record<string, unknown> | null, pick: (v: Record<string, unknown>) => Record<string, unknown>): Promise<CallToolResult> => {
     const out = await api(input === null ? args : [...args, '--header', 'Content-Type: application/json', '--input', '-'], input === null ? null : JSON.stringify(input));
-    if (out.code !== 0) return glabFailure(out, host);
+    if (out.code !== 0) return glabFailure(out, host, prefixes);
     try {
       const v = JSON.parse(out.stdout) as unknown;
-      return isObj(v) ? text(pick(v)) : text({ status: 502, message: 'GitLab answered an unexpected shape' }, true);
+      return isObj(v) ? say(pick(v)) : say({ status: 502, message: 'GitLab answered an unexpected shape' }, true);
     } catch {
-      return text({ status: 502, message: 'GitLab answered something that is not JSON' }, true);
+      return say({ status: 502, message: 'GitLab answered something that is not JSON' }, true);
     }
   };
-  const noProject = (p: string): CallToolResult => text({ status: 404, message: `GitLab answered no project ${p}: it does not exist, or this sign-in cannot see it` }, true);
+  const noProject = (p: string): CallToolResult => say({ status: 404, message: `GitLab answered no project ${p}: it does not exist, or this sign-in cannot see it` }, true);
   const enc = encodeURIComponent;
   /** An issue's state events, oldest first, read whole; `null` when a page failed or there are more than the cap. */
   const stateEvents = async (p: string, n: number): Promise<Array<Record<string, unknown>> | null> => {
@@ -286,7 +290,7 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
           if (!isObj(project)) return noProject(p);
           const nodes = isObj(project['workItems']) && Array.isArray(project['workItems']['nodes']) ? (project['workItems']['nodes'] as unknown[]) : [];
           const item = nodes[0];
-          if (!isObj(item)) return text({ status: 404, message: `GitLab answered no work item ${n} in ${p}` }, true);
+          if (!isObj(item)) return say({ status: 404, message: `GitLab answered no work item ${n} in ${p}` }, true);
           // GitLab's MCP server answered the NOTES widget as `notes { pageInfo, nodes }`: here the threads' notes, flattened.
           // GitLab pages a work item's comments by thread (the widget has no note-level connection), so `notes_first`
           // counts threads and `pageInfo` is the threads' page: reading on from its endCursor skips no reply.
@@ -296,7 +300,7 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
             const flat = (Array.isArray(d['nodes']) ? (d['nodes'] as unknown[]) : []).flatMap((x) => (isObj(x) && isObj(x['notes']) && Array.isArray(x['notes']['nodes']) ? (x['notes']['nodes'] as unknown[]) : []));
             return { type: 'NOTES', notes: { pageInfo: d['pageInfo'] ?? null, nodes: flat } };
           }) : [];
-          return text({ ...item, widgets });
+          return say({ ...item, widgets });
         }
         case 'list_work_items': {
           only(a, ['project_id', 'first', 'search', 'state', 'types']);
@@ -309,14 +313,14 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
           if (!r.ok) return r.result;
           const project = r.data['project'];
           if (!isObj(project) || !isObj(project['workItems'])) return noProject(p);
-          return text({ work_items: Array.isArray(project['workItems']['nodes']) ? project['workItems']['nodes'] : [], pageInfo: project['workItems']['pageInfo'] ?? null });
+          return say({ work_items: Array.isArray(project['workItems']['nodes']) ? project['workItems']['nodes'] : [], pageInfo: project['workItems']['pageInfo'] ?? null });
         }
         case 'list_projects': {
           only(a, ['first', 'search', 'after']);
           const r = await graphql(LIST_PROJECTS, { first: intArg(a, 'first', 100, false) ?? 50, search: strArg(a, 'search', 100) ?? null, after: strArg(a, 'after', 200) ?? null });
           if (!r.ok) return r.result;
           const projects = r.data['projects'];
-          return text({ pageInfo: isObj(projects) ? projects['pageInfo'] ?? null : null, nodes: isObj(projects) && Array.isArray(projects['nodes']) ? projects['nodes'] : [] });
+          return say({ pageInfo: isObj(projects) ? projects['pageInfo'] ?? null : null, nodes: isObj(projects) && Array.isArray(projects['nodes']) ? projects['nodes'] : [] });
         }
         case 'get_project': {
           only(a, ['project_id']);
@@ -340,7 +344,7 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
           if (/^[\s\0-\x1f\x7f\u00a0\u200b-\u200f\u2028\u2029\u2060\ufeff]*\//m.test(body)) throw new BadArgs('body has a line starting with / (a GitLab quick action, which GitLab would run): a comment only adds text');
           // (crew#2083) A credential-shaped value (a token prefix, an auth header, a 64-hex OAuth token) is never posted:
           // crew cannot tell glab's own token from another, and a comment is no place for either.
-          if (holdsCredential(body) || holdsLabelledSecret(body)) throw new BadArgs('body holds a credential-shaped value (a token, an auth header, a 64-character hex key, or a value named as a token, secret, password or key): crew does not post it');
+          if (holdsCredential(body, prefixes) || holdsLabelledSecret(body)) throw new BadArgs('body holds a credential-shaped value (a token, an auth header, a 64-character hex key, or a value named as a token, secret, password or key): crew does not post it');
           // (crew#2082) `acted_as`: the account GitLab itself recorded as the comment's author; the gate checks it.
           return rest(['--method', 'POST', `projects/${enc(p)}/issues/${n}/notes`], { body }, (v) => ({ id: v['id'], body: v['body'], author: isObj(v['author']) ? { username: v['author']['username'] } : null, created_at: v['created_at'], noteable_iid: v['noteable_iid'], acted_as: actorId(v['author']) }));
         }
@@ -356,9 +360,9 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
           const began = Date.now();
           const before = await stateEvents(p, n);
           // Room for this change's event in the read after it (a history at the cap could not be read in full then).
-          if (before === null || before.length >= STATE_EVENT_PAGES * 100 - 1) return text({ status: 502, message: `crew could not read issue ${n}'s state history in full (a failed read, or 999 or more state events), so it could not check which account would move it; nothing was sent` }, true);
+          if (before === null || before.length >= STATE_EVENT_PAGES * 100 - 1) return say({ status: 502, message: `crew could not read issue ${n}'s state history in full (a failed read, or 999 or more state events), so it could not check which account would move it; nothing was sent` }, true);
           // The caller waits a bounded time: a PUT started after a slow history read could land after the caller gave up.
-          if (Date.now() - began > PRE_WRITE_BUDGET_MS) return text({ status: 504, message: `reading issue ${n}'s state history took too long; nothing was sent` }, true);
+          if (Date.now() - began > PRE_WRITE_BUDGET_MS) return say({ status: 504, message: `reading issue ${n}'s state history took too long; nothing was sent` }, true);
           const mark = before.reduce((m, ev) => Math.max(m, typeof ev['id'] === 'number' ? ev['id'] : 0), 0);
           const last = before.reduce<Record<string, unknown> | null>((m, ev) => (typeof ev['id'] === 'number' && (m === null || ev['id'] > (m['id'] as number)) ? ev : m), null);
           const already = (state === 'closed') === (last?.['state'] === 'closed');
@@ -369,17 +373,17 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
           const fresh = after === null ? null : after.filter((ev) => typeof ev['id'] === 'number' && ev['id'] > mark);
           // No new event is "changed nothing" only when the issue already was in that state; otherwise the change's event
           // is missing from the read (a lagging replica), which proves no actor.
-          if (fresh !== null && fresh.length === 0 && already) return text({ ...said, acted_as: null, unchanged: true });
+          if (fresh !== null && fresh.length === 0 && already) return say({ ...said, acted_as: null, unchanged: true });
           // Exactly one new event, of this change's kind, is this change. Several (another client moved it meanwhile), a
           // different kind, or a history crew could not read in full proves no actor: `null`, which the gate refuses.
           const one = fresh !== null && fresh.length === 1 && fresh[0]!['state'] === (state === 'closed' ? 'closed' : 'reopened') ? fresh[0]! : null;
-          return text({ ...said, acted_as: one === null ? null : actorId(one['user']) });
+          return say({ ...said, acted_as: one === null ? null : actorId(one['user']) });
         }
         default:
-          return text({ status: 400, message: `no tool ${String(req.params.name).slice(0, 64)}` }, true);
+          return say({ status: 400, message: `no tool ${String(req.params.name).slice(0, 64)}` }, true);
       }
     } catch (err) {
-      if (err instanceof BadArgs) return text({ status: 400, message: err.message }, true);
+      if (err instanceof BadArgs) return say({ status: 400, message: err.message }, true);
       throw err;
     }
   });
@@ -387,9 +391,9 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
 }
 
 /** The client end of a fresh in-process GitLab tracker server for `host` (one per call, as a stdio server is). */
-export function gitlabGlabTransport(host: string, run: GlabRun = runGlab): Transport {
+export function gitlabGlabTransport(host: string, run: GlabRun = runGlab, tokenPrefix: string | null = null): Transport {
   const [client, served] = InMemoryTransport.createLinkedPair();
-  const server = gitlabGlabServer(host, run);
+  const server = gitlabGlabServer(host, run, tokenPrefix);
   void server.connect(served).catch(() => undefined);
   // The client closing (the call's `finally`) closes the server's end with it.
   const close = client.close.bind(client);

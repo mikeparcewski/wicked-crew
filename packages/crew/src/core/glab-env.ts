@@ -33,16 +33,28 @@ export function glabChildEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /**
+ * (crew#2083) A token prefix a self-managed GitLab's administrator set in place of `glpat-` (Admin > Settings > General >
+ * Account and limit; project and group access tokens inherit it). GitLab exposes it to administrators only
+ * (`GET /application/settings`), so the GitLab source names it (`wicked-crew-gitlab --token-prefix <p>`). Two to 20
+ * characters, starting with a letter or digit.
+ */
+export const TOKEN_PREFIX = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,19}$/;
+
+/**
  * Known credential formats masked in `text`: GitLab tokens (`glpat-…`, `gldt-…`, routable `glpat-<a>.<b>.<c>`), GitHub
  * tokens (`ghp_…`, `github_pat_…`), a URL's userinfo password (`https://user:pass@host`), an Authorization /
  * PRIVATE-TOKEN / access_token value (header, JSON key or query parameter), and a `Bearer`/`Basic`/`token` value that is
  * not a plain word (it has a digit, an inner capital or base64 padding), and (crew#2083) a run of exactly 64 hex
  * characters: the shape of a GitLab OAuth access or refresh token, which glab's browser sign-in holds and which carries
  * no prefix (crew never reads glab's token, so it cannot scrub it by value). A git commit SHA (40 hex) is kept: this
- * runs on the issues a successful read answers ({@link maskStrings}).
+ * runs on the issues a successful read answers ({@link maskStrings}). `prefixes` are an instance's own token prefixes
+ * ({@link TOKEN_PREFIX}): such a prefix followed by 20 or more token characters (a GitLab token body is at least 20) is
+ * masked too. A prefix that is not a {@link TOKEN_PREFIX} is ignored.
  */
-export function maskKnownCredentials(text: string): string {
-  return text
+export function maskKnownCredentials(text: string, prefixes: readonly string[] = []): string {
+  const own = prefixes.filter((x) => TOKEN_PREFIX.test(x)).map((x) => x.replace(/[.]/g, '\\.'));
+  const masked = own.length === 0 ? text : text.replace(new RegExp(`\\b(?:${own.join('|')})[A-Za-z0-9._-]{20,}`, 'g'), '[…]');
+  return masked
     .replace(/\b([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)[^/\s@]+@/gi, '$1[…]@')
     .replace(/\b(authorization|private[-_]token|job[-_]token|access[-_]token)("?\s*[:=]\s*"?)[^\s",}&]+(?:\s+[^\s",}&]+)?/gi, '$1$2[…]')
     // Case-sensitive on purpose: `[a-z][A-Z]` (an inner capital) is what tells a credential from a plain word.
@@ -53,8 +65,8 @@ export function maskKnownCredentials(text: string): string {
 }
 
 /** (crew#2083) Whether `text` holds a value {@link maskKnownCredentials} would mask: a write refuses to send it. */
-export function holdsCredential(text: string): boolean {
-  return maskKnownCredentials(text) !== text;
+export function holdsCredential(text: string, prefixes: readonly string[] = []): boolean {
+  return maskKnownCredentials(text, prefixes) !== text;
 }
 
 /** Name segments that say a value is a secret (a name is split on `_`, `.` and `-`). */
@@ -78,8 +90,8 @@ export function holdsLabelledSecret(text: string): boolean {
  * A forge's or CLI's ERROR words, masked BEFORE any cut (a cut must never leave half a token that no longer matches):
  * {@link maskKnownCredentials}, and any other run of 32 or more token or base64 characters (an opaque OAuth token).
  */
-export function maskCredentials(text: string): string {
-  return maskKnownCredentials(text).replace(/[A-Za-z0-9+/=_-]{32,}/g, '[…]');
+export function maskCredentials(text: string, prefixes: readonly string[] = []): string {
+  return maskKnownCredentials(text, prefixes).replace(/[A-Za-z0-9+/=_-]{32,}/g, '[…]');
 }
 
 /** Every string inside `v` passed through `mask` (object keys too), so nothing is masked across a JSON escape. */

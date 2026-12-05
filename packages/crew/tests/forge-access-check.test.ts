@@ -212,6 +212,16 @@ describe('the forge’s words are one line, capped, and keep no credential-shape
     expect(forgeWords({ code: null, stdout: '', stderr: '' })).toBe('no answer in time');
   });
 
+  it("crew#2083: a token with an instance prefix a GitLab source names is masked in the forge's words, before the cut", async () => {
+    // Made-up values, built at run time. 26 characters: below the 32-character long-run rule.
+    const tok = `acme-${'Q9x'.repeat(7)}`;
+    const refusal = { code: 1, stdout: JSON.stringify({ message: `403 Forbidden for ${tok}` }), stderr: 'glab: 403 Forbidden (HTTP 403)' };
+    const ex = execs(gitlab(GL_PROJECT, { [`${P}/issues?per_page=1`]: refusal }));
+    expect(rows(await repoAccessCheck(GL_ORIGIN, [], '/tmp', configured('gitlab'), ex, ['acme-']))['read_issues']).toEqual([false, 'GitLab: 403 Forbidden for […]']);
+    expect(rows(await repoAccessCheck(GL_ORIGIN, [], '/tmp', configured('gitlab'), ex))['read_issues']).toEqual([false, `GitLab: 403 Forbidden for ${tok}`]);
+    expect(forgeWords({ code: 1, stdout: JSON.stringify({ message: `${'x '.repeat(110)}${tok}` }), stderr: '' }, ['acme-'])).not.toMatch(/Q9x/);
+  });
+
   it('Azure DevOps and an origin with no forge have no check', async () => {
     expect(await repoAccessCheck('https://dev.azure.com/org/proj/_git/repo', [], '/tmp', { provider: 'azure_devops', status: 'configured', source: 'pat', missing: [], message: '' }, execs({}))).toMatchObject({ provider: 'azure_devops', signIn: null, check: null });
     expect(await repoAccessCheck('/srv/git/repo.git', [], '/tmp', null, execs({}))).toEqual({ provider: null, host: null, credentials: null, signIn: null, check: null });

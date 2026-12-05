@@ -354,6 +354,7 @@ import type { RunAddress, TrackerAddresses } from '../knowledge/trackers/address
 import { registerTrackerActionRoutes } from '../knowledge/trackers/actions.js';
 import { pmRegistered, readPmIssues } from '../knowledge/trackers/issues.js';
 import type { TrackerProjector } from '../knowledge/trackers/projector.js';
+import { gitlabTokenPrefixes } from '../knowledge/trackers/profiles/gitlab.js';
 import { registerTrackerRoutes } from '../knowledge/trackers/routes.js';
 import { AuditLog } from './audit.js';
 import { auditFor } from './audit-view.js';
@@ -10910,7 +10911,9 @@ export function registerRoutes(
       const credentials = await deliverCredentialsProbe(originUrl, process.env, undefined, identity, forgeHosts);
       // gh as the push identity the preflight just judged; glab with its allowlisted environment (core/glab-env.ts).
       const execs = runtime.accessExecs ?? { gh: pinnedGhExec(async () => identity), ado: defaultAdoHelperExec, glab: defaultGlabExec };
-      return reply.send({ repo: repo.id, ...(await repoAccessCheck(originUrl, forgeHosts ?? [], repo.root_path === '' ? tmpdir() : repo.root_path, credentials, execs)) });
+      // (crew#2083) A self-managed GitLab's own token prefix, as its GitLab sources name it, is masked in the forge's words.
+      const tokenPrefixes = gitlabTokenPrefixes((await runtime.mcpRegistryStore?.read().catch(() => null))?.servers ?? []);
+      return reply.send({ repo: repo.id, ...(await repoAccessCheck(originUrl, forgeHosts ?? [], repo.root_path === '' ? tmpdir() : repo.root_path, credentials, execs, tokenPrefixes)) });
     },
   );
 
