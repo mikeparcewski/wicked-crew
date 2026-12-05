@@ -222,13 +222,13 @@ describe('the broker relays mcp:estate/<tool>', () => {
 
   it("(wicked-garden#1652) relays a real ExportScope page whole, with the seat's head and cursor untouched, and estate's refusal as a tool error", async () => {
     await boot();
-    // Page 1 of 3 exactly as wicked-estate-mcp wrote it (40-hex head and revision, a cursor, 74 node records, the
+    // Page 1 of 6 exactly as wicked-estate-mcp wrote it (40-hex head and revision, a cursor, 78 node records, the
     // STALENESS line): the scrub must hand it over unchanged, or garden refuses the scope.
     const page = JSON.parse(readFileSync(new URL('./fixtures/estate-export-scope/hub-page-1.json', import.meta.url), 'utf8')) as {
       args: Record<string, unknown>;
       envelope: Record<string, unknown>;
     };
-    const args = { ...page.args, cursor: 'p1.74-0.349e54fe2c2ffdf7' };
+    const args = { ...page.args, cursor: 'p1.78-0.b681500b2202f2ec' };
     answer = async () => ({ result: page.envelope });
     const ok = await call('mcp:estate/ExportScope', args);
     expect(ok.body.outcome).toBe('ok');
