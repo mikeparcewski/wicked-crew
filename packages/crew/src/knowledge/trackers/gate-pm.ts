@@ -62,6 +62,14 @@ export interface PmGateDeps {
   glabIdentity?: (host: string) => Promise<string | null>;
 }
 
+/** (crew#2082) glab's signed-in account differs from the one the call was pinned to, read just before tools/call. */
+export class GlabAccountChangedError extends Error {
+  static readonly MARK = 'wicked-pm-glab-account-changed';
+  constructor() {
+    super(GlabAccountChangedError.MARK);
+  }
+}
+
 /** Thrown by a dispatch check that no longer holds: the call is not sent. */
 export class DispatchRevokedError extends Error {
   static readonly MARK = 'wicked-pm-dispatch-revoked';
@@ -439,6 +447,10 @@ export class PmGate {
       // write, publish) is pinned to the account glab is signed in to NOW, read just before it is sent. A glab sign-in
       // switched to another account after a card was shown then sends nothing (credential_changed below).
       const glabHost = gitlabGlabHost(config);
+      const glabPin = async (host: string): Promise<string | null> => {
+        const who = await (this.deps.glabIdentity ?? glabIdentity)(host).catch(() => null);
+        return who === null ? null : createHash('sha256').update(`glab:${who}`).digest('hex');
+      };
       if (glabHost !== null && cls === 'person') {
         const who = await (this.deps.glabIdentity ?? glabIdentity)(glabHost).catch(() => null);
         if (who === null) {
@@ -453,12 +465,22 @@ export class PmGate {
       }
       // Once the server is up, immediately before tools/call: the admission is read again (a slow start is the
       // server's to choose, and a link removed meanwhile sends nothing).
-      const beforeCall = beforeDispatch === undefined ? undefined : async (): Promise<void> => {
-        if ((await beforeDispatch()) === null) throw new DispatchRevokedError();
+      // (crew#2082) A person's GitLab call reads glab's account again right before tools/call and right after it: glab
+      // reads its sign-in again for the call itself, so a switch since the check above sends nothing, and a switch
+      // during the call is reported, never shown as sent. The instant between the last read and glab's own is the
+      // remaining window (a known limit, crew#2082).
+      const pinned = glabHost !== null && cls === 'person' ? credential : null;
+      const beforeCall = beforeDispatch === undefined && pinned === null ? undefined : async (): Promise<void> => {
+        if (beforeDispatch !== undefined && (await beforeDispatch()) === null) throw new DispatchRevokedError();
+        if (pinned !== null && (await glabPin(glabHost!)) !== pinned) throw new GlabAccountChangedError();
       };
       // (crew#2011) The value as it is sent (`auth.encode`); the credential's hash above stays the stored value's.
       const sent = secret === null ? null : injectedSecret(config.auth, secret);
       const result = await this.invoke(config, sent, tool, args, this.deps.deadlineMs ?? MCP_CALL_TIMEOUT_MS, null, undefined, beforeCall);
+      if (pinned !== null && (await glabPin(glabHost!)) !== pinned) {
+        lease.done({ outcome: 'ok' });
+        return { ok: false, code: 'credential_changed', reason: `glab's GitLab account on ${glabHost} changed while ${tool} was sent, so it may have gone out as another account: check it on GitLab` };
+      }
       lease.done({ outcome: 'ok' });
       // (crew#2011 A2, xreview r2) A projector turns vendor text into crew's (HTML to text, entities decoded, tags
       // dropped), which can put back together a credential the answer's scrub saw only in pieces: what a projector
@@ -466,6 +488,9 @@ export class PmGate {
       return { ok: true, result: scrubDecoded(result, sent), credential, scrub: <T>(v: T): T => (sent === null ? v : scrubSecrets(v, [sent])) };
     } catch (err) {
       lease.done({ outcome: 'error' });
+      if (err instanceof GlabAccountChangedError || (err instanceof Error && err.message.includes(GlabAccountChangedError.MARK))) {
+        return { ok: false, code: 'credential_changed', reason: `glab's GitLab account changed since the card was shown, so it would post as someone else; nothing was sent` };
+      }
       if (err instanceof DispatchRevokedError || (err instanceof Error && err.message.includes(DispatchRevokedError.MARK))) {
         return { ok: false, code: 'changed', reason: `${e.name} or this issue's link changed before the call was sent; nothing was sent` };
       }

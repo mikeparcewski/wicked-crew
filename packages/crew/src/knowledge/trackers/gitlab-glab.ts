@@ -31,7 +31,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { CallToolRequestSchema, type CallToolResult, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
 
-import { glabChildEnv, maskCredentials, maskKnownCredentials, maskStrings } from '../../core/glab-env.js';
+import { glabChildEnv, holdsCredential, maskCredentials, maskKnownCredentials, maskStrings } from '../../core/glab-env.js';
 import { childEnvWithBootEstateDb } from '../../core/governance-store.js';
 
 /** One glab run: exit code (`null`: it did not finish), stdout, stderr. */
@@ -313,6 +313,9 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
           // as the signed-in account. The person approved a comment, so a quick action is refused before glab runs.
           // Leading whitespace or control and invisible characters before the `/` count too (GitLab strips them).
           if (/^[\s\0-\x1f\x7f\u00a0\u200b-\u200f\u2028\u2029\u2060\ufeff]*\//m.test(body)) throw new BadArgs('body has a line starting with / (a GitLab quick action, which GitLab would run): a comment only adds text');
+          // (crew#2083) A credential-shaped value (a token prefix, an auth header, a 64-hex OAuth token) is never posted:
+          // crew cannot tell glab's own token from another, and a comment is no place for either.
+          if (holdsCredential(body)) throw new BadArgs('body holds a credential-shaped value (a token, an auth header or a 64-character hex key): crew does not post it');
           return rest(['--method', 'POST', `projects/${enc(p)}/issues/${n}/notes`], { body }, (v) => ({ id: v['id'], body: v['body'], author: isObj(v['author']) ? { username: v['author']['username'] } : null, created_at: v['created_at'], noteable_iid: v['noteable_iid'] }));
         }
         case 'save_work_item': {

@@ -36,8 +36,10 @@ export function glabChildEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  * Known credential formats masked in `text`: GitLab tokens (`glpat-…`, `gldt-…`, routable `glpat-<a>.<b>.<c>`), GitHub
  * tokens (`ghp_…`, `github_pat_…`), a URL's userinfo password (`https://user:pass@host`), an Authorization /
  * PRIVATE-TOKEN / access_token value (header, JSON key or query parameter), and a `Bearer`/`Basic`/`token` value that is
- * not a plain word (it has a digit, an inner capital or base64 padding). Ordinary text (a commit SHA, a hash) is kept:
- * this runs on the issues a successful read answers ({@link maskStrings}).
+ * not a plain word (it has a digit, an inner capital or base64 padding), and (crew#2083) a run of exactly 64 hex
+ * characters: the shape of a GitLab OAuth access or refresh token, which glab's browser sign-in holds and which carries
+ * no prefix (crew never reads glab's token, so it cannot scrub it by value). A git commit SHA (40 hex) is kept: this
+ * runs on the issues a successful read answers ({@link maskStrings}).
  */
 export function maskKnownCredentials(text: string): string {
   return text
@@ -46,7 +48,13 @@ export function maskKnownCredentials(text: string): string {
     // Case-sensitive on purpose: `[a-z][A-Z]` (an inner capital) is what tells a credential from a plain word.
     .replace(/\b([Bb]earer|BEARER|[Bb]asic|BASIC|[Tt]oken|TOKEN)(\s+)(?=[A-Za-z0-9+/=._~-]*(?:\d|[a-z][A-Z]|=))[A-Za-z0-9+/=._~-]{8,}/g, '$1$2[…]')
     .replace(/\bgl(?:pat|dt|rt|rtr|ft|oas|cbt|ptt|soat|imt|agent|ffct)-[A-Za-z0-9._-]{8,}/g, '[…]')
-    .replace(/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}/g, '[…]');
+    .replace(/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}/g, '[…]')
+    .replace(/(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])/g, '[…]');
+}
+
+/** (crew#2083) Whether `text` holds a value {@link maskKnownCredentials} would mask: a write refuses to send it. */
+export function holdsCredential(text: string): boolean {
+  return maskKnownCredentials(text) !== text;
 }
 
 /**

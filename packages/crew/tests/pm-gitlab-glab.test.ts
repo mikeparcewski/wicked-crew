@@ -184,10 +184,11 @@ describe("GitLab's words never carry a credential", () => {
   it('a successful answer masks a known credential format in issue text, and keeps ordinary text such as a commit SHA', async () => {
     const item = JSON.parse(readFileSync(join(FIXTURES, 'get_work_item.json'), 'utf8')) as { data: { project: { workItems: { nodes: Array<Record<string, unknown>> } } } };
     const sha40 = 'a'.repeat(20) + '0123456789abcdef0123';
-    item.data.project.workItems.nodes[0]!['description'] = `pasted glpat-${'n4'.repeat(10)} by mistake; fixed in ${sha40}`;
+    // crew#2083: an opaque GitLab OAuth token (64 hex, no prefix) too. Made-up values.
+    item.data.project.workItems.nodes[0]!['description'] = `pasted glpat-${'n4'.repeat(10)} by mistake, and ${'9c'.repeat(32)}; fixed in ${sha40}`;
     const r = await callWith(JSON.stringify(item), 'get_work_item', { project_id: KEY, work_item_iid: 42 });
     expect(r.isError).toBe(false);
-    expect((r.body as Record<string, unknown>)['description']).toBe(`pasted […] by mistake; fixed in ${sha40}`);
+    expect((r.body as Record<string, unknown>)['description']).toBe(`pasted […] by mistake, and […]; fixed in ${sha40}`);
   });
 });
 
@@ -311,15 +312,51 @@ describe("a person's write is pinned to the account glab is signed in to (codex 
     id: 'e-gl', name: 'gitlab', system: 'gitlab', enabled: true, access: { see: true, query: true, projects: [], everyProject: true }, trackers: [],
     record: { ...config(), tools: [{ name: 'save_note', present: true }, { name: 'get_user', present: true }] } as unknown as PmEntry['record'],
   });
-  const gate = (): PmGate => new PmGate({
+  const gate = (identity?: (host: string) => Promise<string | null>): PmGate => new PmGate({
     store: { read: async () => ({ version: 1, servers: [] }) as never },
     secret: async () => null,
     record: { append: async () => undefined },
     audit: { record: () => undefined },
     schedulers: { for: () => ({ admit: async () => ({ done: () => undefined }) }) } as never,
     invoke: invokeMcpTool,
+    ...(identity !== undefined ? { glabIdentity: identity } : {}),
   });
   const note = { project_id: KEY, work_item_iid: 42, body: 'A comment.' };
+  /** glab's account, read in turn: the check, the read right before tools/call, the read right after it. */
+  const accounts = (...ids: string[]) => {
+    let i = 0;
+    return async (): Promise<string | null> => `${HOST}:${ids[Math.min(i++, ids.length - 1)]}`;
+  };
+
+  it('crew#2082: glab switched to another account after the check but before the send: nothing is sent', async () => {
+    writeFileSync(record, '');
+    const r = await gate(accounts('7', '8')).vendorRead(entry(), 'save_note', note, 'person', undefined, sha(`glab:${HOST}:7`));
+    expect(r).toMatchObject({ ok: false, code: 'credential_changed' });
+    expect((r as { reason: string }).reason).toContain('nothing was sent');
+    expect(calls().some((c) => c.args.includes('POST'))).toBe(false);
+  });
+
+  it('crew#2082: glab switched while the write was being sent: it is reported as maybe sent as another account, never as sent', async () => {
+    writeFileSync(record, '');
+    const r = await gate(accounts('7', '7', '8')).vendorRead(entry(), 'save_note', note, 'person', undefined, sha(`glab:${HOST}:7`));
+    expect(r).toMatchObject({ ok: false, code: 'credential_changed' });
+    expect((r as { reason: string }).reason).toContain('may have gone out as another account');
+    expect(calls().some((c) => c.args.includes('POST'))).toBe(true);
+    // The same account throughout: sent.
+    expect(await gate(accounts('7', '7', '7')).vendorRead(entry(), 'save_note', note, 'person', undefined, sha(`glab:${HOST}:7`))).toMatchObject({ ok: true });
+  });
+
+  it('crew#2083: a comment holding a credential-shaped value (a 64-hex OAuth token, a token prefix) is refused before glab posts', async () => {
+    // Made-up values. ggignore: none is a real credential.
+    for (const body of [`see ${'0f'.repeat(32)}`, `glpat-${'q1'.repeat(10)}`, `Authorization: Bearer ${'Zx9'.repeat(4)}`]) {
+      writeFileSync(record, '');
+      const r = await gate().vendorRead(entry(), 'save_note', { ...note, body }, 'person', undefined, sha(`glab:${HOST}:7`));
+      expect(JSON.stringify(r), body.slice(0, 8)).toContain('credential-shaped value');
+      expect(calls().some((c) => c.args.includes('POST'))).toBe(false);
+    }
+    // A commit SHA (40 hex) is ordinary text.
+    expect(await gate().vendorRead(entry(), 'save_note', { ...note, body: `fixed in ${'ab12'.repeat(10)}` }, 'person', undefined, sha(`glab:${HOST}:7`))).toMatchObject({ ok: true });
+  });
 
   it('the card reads the account (its credential = glab:<host>:<id>); the write sends only while that account is signed in', async () => {
     const card = await gate().vendorRead(entry(), 'get_user', { me: true }, 'person');
