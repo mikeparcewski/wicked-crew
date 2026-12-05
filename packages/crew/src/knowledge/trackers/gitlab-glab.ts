@@ -1,0 +1,350 @@
+/**
+ * GitLab issues through glab's own sign-in (operator order 2026-12-05): ONE GitLab connection, the one delivery already
+ * uses (deliver-adapters.ts GITLAB, `glabSignedIn`). It replaces GitLab's MCP server, which took a hand-built
+ * fine-grained personal access token with the MCP Execute and read permissions.
+ *
+ * A GitLab tracker source is an `mcp-stdio` registry entry whose command is the reserved name `wicked-crew-gitlab`
+ * (profiles/gitlab.ts `GITLAB_GLAB_COMMAND`) with exactly `--hostname <host>`. Nothing of that name is ever started:
+ * the one transport crew opens to an upstream (`transportFor`, mcp/probe.ts) answers it with the server below, in this
+ * process, over the MCP SDK's in-memory pair. So the registry's probe, save, review and grant, and the data gate's scheduler,
+ * bindings, projectors and scrub run exactly as for any MCP source.
+ *
+ * The server lists the tools profiles/gitlab.ts names, and answers them in the shapes GitLab's MCP server answered
+ * (captured on GitLab.com, tests/fixtures/pm/gitlab/): the work item's `webUrl`, `iid`, top-level fields and its
+ * LABELS / ASSIGNEES / NOTES widgets, `{work_items, pageInfo}`, `{nodes, pageInfo}`. So every admission rule of the
+ * profile is unchanged: an item is admitted only by its own `webUrl`, on the host the entry was started for, in a
+ * linked project.
+ *
+ * Each tool is one `glab api --hostname <host>` call: the request body on stdin (`--input -`), never `-f`/`-F`, whose
+ * values glab can expand (`@file`, `:placeholder`); the environment is an allowlist ({@link glabTrackerEnv}: the MCP
+ * SDK's safe variables, where glab keeps its sign-in, and the proxy and CA variables), so no other daemon variable (a
+ * forge token, a cloud key, `GLAB_DEBUG_HTTP`) reaches glab, and glab's sign-in is the one credential. crew never reads,
+ * holds or prints a GitLab token. An error answers `{status, message}`: the gate shows the status and crew's own advice, never the vendor's
+ * other words (binding-kit.ts `vendorErrorReason`).
+ */
+
+import { execFile } from 'node:child_process';
+import { tmpdir } from 'node:os';
+
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import { CallToolRequestSchema, type CallToolResult, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
+
+import { glabChildEnv } from '../../core/glab-env.js';
+import { childEnvWithBootEstateDb } from '../../core/governance-store.js';
+
+/** One glab run: exit code (`null`: it did not finish), stdout, stderr. */
+export interface GlabOut {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+export type GlabRun = (args: readonly string[], input: string | null, timeoutMs: number) => Promise<GlabOut>;
+
+/** An answer bigger than this is no answer (a work item with its notes is a few hundred KB at most). */
+const GLAB_MAX_BYTES = 8 * 1024 * 1024;
+const GLAB_TIMEOUT_MS = 20_000;
+
+/** Beside the MCP SDK's safe variables: where glab keeps its sign-in, and how it reaches GitLab (proxy, CA). */
+export const GLAB_TRACKER_ENV = ['GLAB_CONFIG_DIR', 'XDG_CONFIG_HOME', 'TMPDIR', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy', 'SSL_CERT_FILE', 'SSL_CERT_DIR'] as const;
+
+/**
+ * The tracker server's glab environment: only the names the MCP SDK hands a stdio server (`getDefaultEnvironment`:
+ * HOME, PATH, USER, ... on POSIX; APPDATA, USERPROFILE, ... on Windows) and {@link GLAB_TRACKER_ENV}, read from the
+ * crew child env, then {@link glabChildEnv} (no forge token). A GitLab tracker source was a stdio-style upstream with
+ * exactly that environment; it still is.
+ */
+export function glabTrackerEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const names = new Set<string>([...Object.keys(getDefaultEnvironment()), ...GLAB_TRACKER_ENV]);
+  const env: NodeJS.ProcessEnv = {};
+  for (const n of names) if (typeof base[n] === 'string') env[n] = base[n];
+  return glabChildEnv(env);
+}
+
+/** The real glab: `execFile` (no shell), glab's sign-in only, outside any repository. */
+export const runGlab: GlabRun = (args, input, timeoutMs) =>
+  new Promise((resolve) => {
+    const child = execFile('glab', [...args], { timeout: timeoutMs, maxBuffer: GLAB_MAX_BYTES, encoding: 'utf8', cwd: tmpdir(), env: glabTrackerEnv(childEnvWithBootEstateDb(process.env)) }, (err, stdout, stderr) => {
+      const code = (err as { code?: unknown } | null)?.code;
+      if (code === 'ENOENT') return resolve({ code: null, stdout: '', stderr: 'glab is not installed on this computer' });
+      resolve({ code: err === null ? 0 : typeof code === 'number' ? code : null, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
+    });
+    child.stdin?.end(input ?? '');
+  });
+
+const READ = { readOnlyHint: true, openWorldHint: true } as const;
+const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true } as const;
+const projectId = { type: 'string', description: 'The project full path (group/project, subgroups kept).' } as const;
+const iid = { type: 'integer', minimum: 1, description: 'The work item (issue) iid in its project.' } as const;
+
+/** The tools, as tools/list answers them. Their names and arguments are the ones profiles/gitlab.ts binds. */
+export const GITLAB_GLAB_TOOLS = [
+  {
+    name: 'get_work_item',
+    description: 'One work item of a project, with its notes when include names notes.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['project_id', 'work_item_iid'], properties: { project_id: projectId, work_item_iid: iid, include: { type: 'array', items: { type: 'string', enum: ['notes'] } }, notes_first: { type: 'integer', minimum: 1, maximum: 100 }, notes_after: { type: 'string', maxLength: 200 } } },
+    annotations: READ,
+  },
+  {
+    name: 'list_work_items',
+    description: "A project's work items, newest first.",
+    inputSchema: { type: 'object', additionalProperties: false, required: ['project_id'], properties: { project_id: projectId, first: { type: 'integer', minimum: 1, maximum: 100 }, search: { type: 'string', maxLength: 400 }, state: { type: 'string', enum: ['opened', 'closed', 'all'] }, types: { type: 'array', maxItems: 10, items: { type: 'string', pattern: '^[A-Z_]{1,40}$' } } } },
+    annotations: READ,
+  },
+  {
+    name: 'list_projects',
+    description: 'The projects the signed-in account is a member of.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: { first: { type: 'integer', minimum: 1, maximum: 100 }, search: { type: 'string', maxLength: 100 }, after: { type: 'string', maxLength: 200 } } },
+    annotations: READ,
+  },
+  {
+    name: 'get_project',
+    description: 'One project by its full path.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['project_id'], properties: { project_id: projectId } },
+    annotations: READ,
+  },
+  {
+    name: 'get_user',
+    description: 'The signed-in account.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['me'], properties: { me: { type: 'boolean', const: true } } },
+    annotations: READ,
+  },
+  {
+    name: 'save_note',
+    description: 'Add a comment to a work item.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['project_id', 'work_item_iid', 'body'], properties: { project_id: projectId, work_item_iid: iid, body: { type: 'string', minLength: 1, maxLength: 1_000_000 } } },
+    annotations: WRITE,
+  },
+  {
+    name: 'save_work_item',
+    description: 'Close or reopen a work item.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['project_id', 'work_item_iid', 'state'], properties: { project_id: projectId, work_item_iid: iid, state: { type: 'string', enum: ['opened', 'closed'] } } },
+    annotations: WRITE,
+  },
+] as const;
+
+/** A project full path as GitLab takes it (the profile checks it too; this server takes nothing looser). */
+const PATH = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}(\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}){1,20}$/;
+
+class BadArgs extends Error {}
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const pathArg = (a: Record<string, unknown>): string => {
+  const p = a['project_id'];
+  if (typeof p !== 'string' || p.length > 255 || !PATH.test(p)) throw new BadArgs('project_id is a project full path (group/project)');
+  return p;
+};
+const intArg = (a: Record<string, unknown>, k: string, max: number, required: boolean): number | undefined => {
+  const v = a[k];
+  if (v === undefined && !required) return undefined;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > max) throw new BadArgs(`${k} is an integer from 1 to ${max}`);
+  return v;
+};
+const strArg = (a: Record<string, unknown>, k: string, max: number): string | undefined => {
+  const v = a[k];
+  if (v === undefined) return undefined;
+  if (typeof v !== 'string' || v.length > max) throw new BadArgs(`${k} is text of at most ${max} characters`);
+  return v;
+};
+const only = (a: Record<string, unknown>, keys: readonly string[]): void => {
+  for (const k of Object.keys(a)) if (!keys.includes(k)) throw new BadArgs(`${k} is not an argument of this tool`);
+};
+
+const WORK_ITEM_FIELDS = 'id iid title state createdAt updatedAt closedAt webUrl reference workItemType { name }';
+const WIDGETS = 'widgets { type ... on WorkItemWidgetLabels { labels { nodes { title } } } ... on WorkItemWidgetAssignees { assignees { nodes { username } } } ... on WorkItemWidgetNotes @include(if: $notes) { discussions(first: $nf, after: $na, filter: ONLY_COMMENTS) { pageInfo { hasNextPage endCursor } nodes { notes { nodes { id body system internal createdAt author { username } } } } } } }';
+const GET_WORK_ITEM = `query($p: ID!, $iid: String!, $notes: Boolean!, $nf: Int, $na: String) { project(fullPath: $p) { workItems(iid: $iid, first: 1) { nodes { ${WORK_ITEM_FIELDS} description confidential author { username } ${WIDGETS} } } } }`;
+const LIST_WORK_ITEMS = `query($p: ID!, $first: Int!, $search: String, $state: IssuableState, $types: [IssueType!]) { project(fullPath: $p) { workItems(first: $first, search: $search, state: $state, types: $types) { pageInfo { hasNextPage endCursor } nodes { ${WORK_ITEM_FIELDS} } } } }`;
+const LIST_PROJECTS = 'query($first: Int!, $search: String, $after: String) { projects(membership: true, first: $first, search: $search, after: $after, searchNamespaces: true) { pageInfo { hasNextPage endCursor } nodes { id fullPath name nameWithNamespace webUrl visibility archived } } }';
+
+const text = (v: unknown, isError = false): CallToolResult => ({ content: [{ type: 'text', text: JSON.stringify(v) }], ...(isError ? { isError: true } : {}) });
+
+/**
+ * A failed glab run as `{status, message}` (an HTTP status read from glab's own `(HTTP <status>)` line, and GitLab's
+ * message), or glab's sign-in refusal as 401. The gate reads the status only; the message is for a person's own read.
+ */
+export function glabFailure(out: GlabOut, host: string): CallToolResult {
+  const err = out.stderr.trim();
+  if (out.code === null && /not installed/.test(err)) return text({ status: 503, message: 'glab is not installed on the computer crew runs on' }, true);
+  if (out.code === null) return text({ status: 504, message: 'glab did not answer in time' }, true);
+  if (/has not been authenticated|not logged in|glab auth login/i.test(err)) return text({ status: 401, message: `glab is not signed in to ${host}` }, true);
+  const m = /\(HTTP (\d{3})\)/.exec(err);
+  const status = m === null ? 502 : Number(m[1]);
+  // A credential-shaped run of characters is never passed on (as forgeWords, core/deliver-adapters.ts).
+  const said = vendorMessage(out.stdout) ?? (err.split('\n').find((l) => l.trim() !== '') ?? 'glab failed').slice(0, 300);
+  return text({ status, message: said.replace(/[A-Za-z0-9_-]{32,}/g, '[…]') }, true);
+}
+
+/** GitLab's own words in an error body (`message`, `error_description`, `error`, GraphQL `errors[].message`), or `null`. */
+export function vendorMessage(stdout: string): string | null {
+  let body: unknown;
+  try {
+    body = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  if (!isObj(body)) return null;
+  const errors = Array.isArray(body['errors']) ? (body['errors'] as unknown[]).map((e) => (isObj(e) && typeof e['message'] === 'string' ? e['message'] : null)).filter((x): x is string => x !== null) : [];
+  const raw = body['message'] ?? body['error_description'] ?? body['error'] ?? (errors.length > 0 ? errors.join('; ') : undefined);
+  if (raw === undefined || raw === null) return null;
+  return (typeof raw === 'string' ? raw : JSON.stringify(raw)).slice(0, 300);
+}
+
+/**
+ * The GitLab account glab is signed in to for `host`, as `<host>:<numeric user id>` (`glab api user`), or `null` when
+ * glab cannot say (signed out, not installed, no answer). The data gate pins a person's call to it as its credential
+ * (gate-pm.ts `vendorRead`): a governed write is sent only while glab is still signed in to the account its card named.
+ */
+export async function glabIdentity(host: string, run: GlabRun = runGlab): Promise<string | null> {
+  const out = await run(['api', '--hostname', host, 'user'], null, GLAB_TIMEOUT_MS);
+  if (out.code !== 0) return null;
+  try {
+    const v = JSON.parse(out.stdout) as unknown;
+    return isObj(v) && typeof v['id'] === 'number' && Number.isSafeInteger(v['id']) ? `${host}:${v['id']}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The GitLab tracker server for one host. `run` is glab (tests give a stub). */
+export function gitlabGlabServer(host: string, run: GlabRun = runGlab): Server {
+  const server = new Server({ name: 'wicked-crew-gitlab', version: '1' }, { capabilities: { tools: {} } });
+  const api = (args: readonly string[], input: string | null): Promise<GlabOut> => run(['api', '--hostname', host, ...args], input, GLAB_TIMEOUT_MS);
+  const graphql = async (query: string, variables: Record<string, unknown>): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; result: CallToolResult }> => {
+    const out = await api(['graphql', '--input', '-'], JSON.stringify({ query, variables }));
+    if (out.code !== 0) return { ok: false, result: glabFailure(out, host) };
+    let body: unknown;
+    try {
+      body = JSON.parse(out.stdout);
+    } catch {
+      return { ok: false, result: text({ status: 502, message: 'GitLab answered something that is not JSON' }, true) };
+    }
+    if (!isObj(body) || !isObj(body['data'])) return { ok: false, result: text({ status: 502, message: vendorMessage(out.stdout) ?? 'GitLab answered no data' }, true) };
+    return { ok: true, data: body['data'] };
+  };
+  const rest = async (args: readonly string[], input: Record<string, unknown> | null, pick: (v: Record<string, unknown>) => Record<string, unknown>): Promise<CallToolResult> => {
+    const out = await api(input === null ? args : [...args, '--header', 'Content-Type: application/json', '--input', '-'], input === null ? null : JSON.stringify(input));
+    if (out.code !== 0) return glabFailure(out, host);
+    try {
+      const v = JSON.parse(out.stdout) as unknown;
+      return isObj(v) ? text(pick(v)) : text({ status: 502, message: 'GitLab answered an unexpected shape' }, true);
+    } catch {
+      return text({ status: 502, message: 'GitLab answered something that is not JSON' }, true);
+    }
+  };
+  const noProject = (p: string): CallToolResult => text({ status: 404, message: `GitLab answered no project ${p}: it does not exist, or this sign-in cannot see it` }, true);
+  const enc = encodeURIComponent;
+
+  // Listing the tools is the registry's Test: it says first whether glab is signed in to the host (exit status only,
+  // nothing glab prints is read), so a person connecting GitLab sees the one command to run, not a later 401.
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    const st = await run(['auth', 'status', '--hostname', host], null, GLAB_TIMEOUT_MS);
+    if (st.code !== 0) {
+      const how = `glab auth login --hostname ${host} --web --setup-git-credential-helper`;
+      throw new McpError(ErrorCode.InvalidRequest, st.code === null && /not installed/.test(st.stderr)
+        ? `glab is not installed on the computer crew runs on: install the GitLab CLI, then run ${how} and test again`
+        : st.code === null ? `glab did not answer in time for ${host}: test again`
+          : `glab is not signed in to ${host} on the computer crew runs on: run ${how} (GitLab asks you in your browser), then test again`);
+    }
+    return { tools: GITLAB_GLAB_TOOLS.map((t) => ({ ...t })) as never };
+  });
+  server.setRequestHandler(CallToolRequestSchema, async (req): Promise<CallToolResult> => {
+    const a = isObj(req.params.arguments) ? req.params.arguments : {};
+    try {
+      switch (req.params.name) {
+        case 'get_work_item': {
+          only(a, ['project_id', 'work_item_iid', 'include', 'notes_first', 'notes_after']);
+          const p = pathArg(a);
+          const n = intArg(a, 'work_item_iid', 9_999_999_999, true)!;
+          const include = a['include'] ?? [];
+          if (!Array.isArray(include) || include.some((x) => x !== 'notes')) throw new BadArgs('include may name notes only');
+          const notes = include.length > 0;
+          const nf = intArg(a, 'notes_first', 100, false) ?? 20;
+          const na = strArg(a, 'notes_after', 200);
+          const r = await graphql(GET_WORK_ITEM, { p, iid: String(n), notes, nf, na: na ?? null });
+          if (!r.ok) return r.result;
+          const project = r.data['project'];
+          if (!isObj(project)) return noProject(p);
+          const nodes = isObj(project['workItems']) && Array.isArray(project['workItems']['nodes']) ? (project['workItems']['nodes'] as unknown[]) : [];
+          const item = nodes[0];
+          if (!isObj(item)) return text({ status: 404, message: `GitLab answered no work item ${n} in ${p}` }, true);
+          // GitLab's MCP server answered the NOTES widget as `notes { pageInfo, nodes }`: the discussions' notes, flattened.
+          const widgets = Array.isArray(item['widgets']) ? (item['widgets'] as unknown[]).filter(isObj).map((w) => {
+            if (w['type'] !== 'NOTES' || !isObj(w['discussions'])) return w;
+            const d = w['discussions'];
+            const flat = (Array.isArray(d['nodes']) ? (d['nodes'] as unknown[]) : []).flatMap((x) => (isObj(x) && isObj(x['notes']) && Array.isArray(x['notes']['nodes']) ? (x['notes']['nodes'] as unknown[]) : []));
+            return { type: 'NOTES', notes: { pageInfo: d['pageInfo'] ?? null, nodes: flat } };
+          }) : [];
+          return text({ ...item, widgets });
+        }
+        case 'list_work_items': {
+          only(a, ['project_id', 'first', 'search', 'state', 'types']);
+          const p = pathArg(a);
+          const state = a['state'];
+          if (state !== undefined && state !== 'opened' && state !== 'closed' && state !== 'all') throw new BadArgs('state is opened, closed or all');
+          const types = a['types'];
+          if (types !== undefined && (!Array.isArray(types) || types.length > 10 || !types.every((x) => typeof x === 'string' && /^[A-Z_]{1,40}$/.test(x)))) throw new BadArgs('types is a list of work item type names');
+          const r = await graphql(LIST_WORK_ITEMS, { p, first: intArg(a, 'first', 100, false) ?? 20, search: strArg(a, 'search', 400) ?? null, state: state ?? null, types: types ?? null });
+          if (!r.ok) return r.result;
+          const project = r.data['project'];
+          if (!isObj(project) || !isObj(project['workItems'])) return noProject(p);
+          return text({ work_items: Array.isArray(project['workItems']['nodes']) ? project['workItems']['nodes'] : [], pageInfo: project['workItems']['pageInfo'] ?? null });
+        }
+        case 'list_projects': {
+          only(a, ['first', 'search', 'after']);
+          const r = await graphql(LIST_PROJECTS, { first: intArg(a, 'first', 100, false) ?? 50, search: strArg(a, 'search', 100) ?? null, after: strArg(a, 'after', 200) ?? null });
+          if (!r.ok) return r.result;
+          const projects = r.data['projects'];
+          return text({ pageInfo: isObj(projects) ? projects['pageInfo'] ?? null : null, nodes: isObj(projects) && Array.isArray(projects['nodes']) ? projects['nodes'] : [] });
+        }
+        case 'get_project': {
+          only(a, ['project_id']);
+          const p = pathArg(a);
+          return rest([`projects/${enc(p)}`], null, (v) => ({ id: v['id'], path_with_namespace: v['path_with_namespace'], name_with_namespace: v['name_with_namespace'], default_branch: v['default_branch'], visibility: v['visibility'], web_url: v['web_url'] }));
+        }
+        case 'get_user': {
+          only(a, ['me']);
+          if (a['me'] !== true) throw new BadArgs('get_user reads the signed-in account only (me: true)');
+          return rest(['user'], null, (v) => ({ id: v['id'], username: v['username'], name: v['name'], state: v['state'], web_url: v['web_url'] }));
+        }
+        case 'save_note': {
+          only(a, ['project_id', 'work_item_iid', 'body']);
+          const p = pathArg(a);
+          const n = intArg(a, 'work_item_iid', 9_999_999_999, true)!;
+          const body = a['body'];
+          if (typeof body !== 'string' || body === '' || body.length > 1_000_000) throw new BadArgs('body is the comment text');
+          return rest(['--method', 'POST', `projects/${enc(p)}/issues/${n}/notes`], { body }, (v) => ({ id: v['id'], body: v['body'], author: isObj(v['author']) ? { username: v['author']['username'] } : null, created_at: v['created_at'], noteable_iid: v['noteable_iid'] }));
+        }
+        case 'save_work_item': {
+          only(a, ['project_id', 'work_item_iid', 'state']);
+          const p = pathArg(a);
+          const n = intArg(a, 'work_item_iid', 9_999_999_999, true)!;
+          const state = a['state'];
+          if (state !== 'opened' && state !== 'closed') throw new BadArgs('state is opened or closed');
+          return rest(['--method', 'PUT', `projects/${enc(p)}/issues/${n}`], { state_event: state === 'closed' ? 'close' : 'reopen' }, (v) => ({ iid: v['iid'], state: v['state'], web_url: v['web_url'] }));
+        }
+        default:
+          return text({ status: 400, message: `no tool ${String(req.params.name).slice(0, 64)}` }, true);
+      }
+    } catch (err) {
+      if (err instanceof BadArgs) return text({ status: 400, message: err.message }, true);
+      throw err;
+    }
+  });
+  return server;
+}
+
+/** The client end of a fresh in-process GitLab tracker server for `host` (one per call, as a stdio server is). */
+export function gitlabGlabTransport(host: string, run: GlabRun = runGlab): Transport {
+  const [client, served] = InMemoryTransport.createLinkedPair();
+  const server = gitlabGlabServer(host, run);
+  void server.connect(served);
+  // The client closing (the call's `finally`) closes the server's end with it.
+  const close = client.close.bind(client);
+  client.close = async () => {
+    await close();
+    await server.close().catch(() => undefined);
+  };
+  return client;
+}

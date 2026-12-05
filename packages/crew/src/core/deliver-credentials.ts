@@ -17,6 +17,7 @@ import { execFile } from 'node:child_process';
 import type { McpGhCliState } from './types.js';
 import { originRemoteHost, parseGhActiveLogin, parseGhAuthStatusLogins } from './deliver.js';
 import { childEnvWithBootEstateDb } from './governance-store.js';
+import { glabChildEnv } from './glab-env.js';
 import { deliverAdapterFor, githubEnterpriseCredentials, gitlabCredentials, type GlabSignInProbe } from './deliver-adapters.js';
 import type { ForgeHost } from './providers.js';
 
@@ -277,17 +278,6 @@ export async function deliverCredentialsProbe(
   const found = deliverAdapterFor(originUrl, forgeHosts ?? []);
   if (found === null) return null;
   return found.adapter.credentials(found.half, env, (host) => probe(host), account, glabProbe);
-}
-
-/** (crew#2011 C2) The environment every glab child of crew's runs in: a forge token in the daemon's environment
- *  (GITLAB_TOKEN, GITLAB_ACCESS_TOKEN, OAUTH_TOKEN, CI_JOB_TOKEN), which glab would read before its own sign-in, is
- *  dropped, so glab's sign-in for the host is the one credential, as the deliver script reads it (it unsets them).
- *  `base` is the crew child env the CALL SITE builds with `childEnvWithBootEstateDb(process.env)`. Returns a copy. */
-export const GLAB_ENV_TOKENS = ['GITLAB_TOKEN', 'GITLAB_ACCESS_TOKEN', 'OAUTH_TOKEN', 'CI_JOB_TOKEN'] as const;
-export function glabChildEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base };
-  for (const n of GLAB_ENV_TOKENS) delete env[n];
-  return env;
 }
 
 const glabMemo = new Map<string, { at: number; value: Promise<boolean | 'absent' | null> }>();

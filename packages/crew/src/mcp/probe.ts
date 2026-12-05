@@ -24,6 +24,8 @@ import type { AddressConfirmationDetail, McpAuthConfig, McpRestMapping, McpToolA
 import type { PmMarker, ToolboxSourceEntry } from '../knowledge/registry/entry.js';
 import { addressPolicyOf, type AddressPolicy, boundFetch, type DialOptions, DialRedirectRefusedError, DialRefusedError, type DialRefusalCode } from '../sources/dialer.js';
 import { SourceQueryError } from '../sources/drivers/types.js';
+import { gitlabGlabTransport } from '../knowledge/trackers/gitlab-glab.js';
+import { GITLAB_GLAB_COMMAND, gitlabGlabHost } from '../knowledge/trackers/profiles/gitlab.js';
 import { describeSource, type SourceDescription, type SqlSourceConfig } from '../sources/kinds.js';
 import { probeRestServer, type RestEgress } from './rest.js';
 import { scrubSecrets } from './secrets.js';
@@ -156,6 +158,13 @@ export function transportFor(config: McpUpstreamConfig, secret: string | null, d
   if (config.kind === 'rest') throw new Error('a rest upstream is not an MCP server; it has no MCP transport');
   if (config.kind === 'sql' || config.kind === 'graphql') throw new Error(`a ${config.kind} source is not an MCP server; it has no MCP transport`);
   const bound = new ResponseBound();
+  if (config.kind === 'mcp-stdio' && config.command === GITLAB_GLAB_COMMAND) {
+    // (operator order 2026-12-05) A GitLab tracker source: crew's own server over glab's sign-in, in this process. The
+    // reserved command never starts a program, and no secret or env is handed to it.
+    const host = gitlabGlabHost(config);
+    if (host === null) throw new Error(`${GITLAB_GLAB_COMMAND} takes exactly --hostname <host>`);
+    return { transport: gitlabGlabTransport(host), stderrTail: () => '', bound };
+  }
   if (config.kind === 'mcp-stdio') {
     const env: Record<string, string> = { ...getDefaultEnvironment() };
     Object.assign(env, config.env);

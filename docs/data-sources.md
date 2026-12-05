@@ -178,16 +178,34 @@ timed out, ran past the budget, was refused or changed while it was read) keeps 
 agent proposes still waits for you in the review queue. Studio shows the shapes on Understand's **Knowledge map**
 (`GET /knowledge/map`, a person's only).
 
-## Trackers: GitHub Issues and Jira
+## Trackers: GitHub Issues, GitLab, Jira and Azure Boards
 
-A tracker is one project inside one issue tracker: a GitHub repository's issues, or a Jira project on one site.
+A tracker is one project inside one issue tracker: a GitHub repository's issues, a GitLab project's issues, a Jira
+project on one site, or an Azure DevOps project's work items.
 
-- **Register** GitHub Issues or Jira as a source backed by the vendor's own MCP server (GitHub's
-  `github-mcp-server`, Atlassian's remote server), with a token (a GitHub personal access token, an Atlassian API
-  token). Only a person registers one (`pm_source_human_only`). crew stores the token like any source secret, as a
-  keychain or environment reference. Test connection shows the sites or repositories the token reaches, without
-  reading an issue. Only the read tools crew binds to the linked trackers are offered to agents; every other tool of
-  the server (writes, a general search) is not.
+- **Connect by signing in, not by building a token.** Each tracker connects through its vendor's own sign-in where
+  one exists:
+  - **GitLab**: glab's sign-in on the computer crew runs on, the same GitLab connection delivery uses. Run
+    `glab auth login --hostname <host> --web --setup-git-credential-helper` once (GitLab asks you in your browser),
+    then add GitLab on the Data sources page with its host. crew answers the source itself (the entry
+    `wicked-crew-gitlab --hostname <host>`) and reads through `glab api`; it never reads, stores or prints a GitLab
+    token, and glab gets only its own sign-in, never a token from the daemon's environment. Test connection says
+    whether glab is signed in. A comment or a move it sends is pinned to the GitLab account glab was signed in to
+    when you confirmed the card: signed in as someone else since, nothing is sent (`credential_changed`).
+  - **GitHub Issues**: GitHub's `github-mcp-server` with the GitHub CLI's login (`gh auth login --web`), or a token.
+  - **Jira**: Atlassian's remote MCP server with an Atlassian API token.
+  - **Azure DevOps**: Microsoft's MCP server with a personal access token.
+
+  Only a person registers one (`pm_source_human_only`). A token is stored like any source secret, as a keychain or
+  environment reference. Test connection shows the sites, projects or repositories the sign-in or token reaches,
+  without reading an issue. Only the read tools crew binds to the linked trackers are offered to agents; every other
+  tool of the server (writes, a general search) is not. A write tool (a comment, a move, Jira's create) is switched
+  on only by a person: when the source is saved, or later with **Grant** and **Revoke** on the saved source's sheet
+  (`PATCH /mcp/tools/:subject`, 403 `write_grant_human_only` for anyone else).
+- **Check access.** A repository's page checks live, with reads only, what its GitHub or GitLab sign-in can do there:
+  read issues, read the repository, push a branch, open a pull or merge request (`GET /repos/:id/access-check`). Each
+  row is OK or the forge's own words for what is missing (a role too low, issues turned off, an archived project).
+  Signed out, it shows the one sign-in command instead. Nothing is pushed or opened.
 - **Link** trackers to studio projects, to repositories, or both: one or more trackers, from one tool or several.
   Use **Linked trackers** on a project's page or a repository's page. Only a person links or unlinks
   (`/api/v1/tracker-links`; any other actor gets 403 `tracker_links_human_only`).
@@ -211,7 +229,7 @@ A tracker is one project inside one issue tracker: a GitHub repository's issues,
   linked trackers, never through the daemon's own `gh`.
 - Understand's **Knowledge map** draws the links between trackers, projects and repositories.
 
-The trackers crew links are GitHub Issues and Jira.
+The trackers crew links are GitHub Issues, GitLab issues, Jira and Azure Boards.
 
 ## Audit
 

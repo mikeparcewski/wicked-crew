@@ -1,17 +1,40 @@
 /**
- * GitLab issues (work items), on GitLab's own MCP server at `https://<host>/api/v4/mcp` (crew#2011 G1, DES-2011 §7.1).
+ * GitLab issues (work items) through glab's own sign-in (operator order 2026-12-05; was GitLab's MCP server, crew#2011
+ * G1): crew's in-process server (../gitlab-glab.ts), started for one host by the entry `wicked-crew-gitlab --hostname
+ * <host>`. ONE GitLab credential, the one delivery uses; no token is built by hand, read or stored by crew.
  *
- * - The tenant is the host (gitlab.com, or a self-managed host), proved by the entry's own server origin
- *   (`ProjectOpts.tenantHost`, set by the gate): a source on host A never answers for a tracker on host B.
+ * - The tenant is the host (gitlab.com, or a self-managed host), fixed when the entry is started (`tenant.proof:
+ *   'launch'`, `ProjectOpts.launchTenant`): a source started for host A never answers for a tracker on host B.
  * - The tracker key is the project's full path, lower-cased, subgroups kept (`group/sub/project`).
  * - An item is admitted only by its own `webUrl`: `https://<tenant>/<key>/-/(issues|work_items)/<iid>`.
  *
- * Tool arguments follow the server's own tools/list schemas, captured live on GitLab.com through crew's MCP inspector
- * (tests/fixtures/pm/gitlab/), and the answer readers follow its captured answers.
+ * Tool arguments are the server's own tools/list schemas (../gitlab-glab.ts `GITLAB_GLAB_TOOLS`), and the answers keep
+ * the shapes GitLab's MCP server answered, captured on GitLab.com (tests/fixtures/pm/gitlab/), so the readers below are
+ * the ones that read those.
  */
 
 import { isObj, type LinkedTracker, listOf, payloadOf, PICKER_PAGE, pickerCursor, type PickerIo, type PmItem, PM_COMMENTS_MAX, PM_PAGE_MAX, type PmToolBinding, type ProjectOpts, readPayloadWith, refuse, str, trackerLabel, unknownShape, vendorText } from '../binding-kit.js';
 import type { PickerFound, PickerPage, PmProfile, PmTrackerRef } from './types.js';
+
+/** A host as a tracker tenant: lower-case, no port, no userinfo. */
+const HOST = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+/**
+ * The reserved command a GitLab tracker entry names: crew answers it in process (knowledge/trackers/gitlab-glab.ts) and
+ * never starts a program by it. The profile owns its tenant proof (as ado.ts `adoLaunchOrg`), so it imports nothing
+ * that runs glab.
+ */
+export const GITLAB_GLAB_COMMAND = 'wicked-crew-gitlab';
+
+/**
+ * The host a GitLab tracker entry is started for: an `mcp-stdio` entry of {@link GITLAB_GLAB_COMMAND} with exactly
+ * `--hostname <host>`; `null` for anything else (it then proves no host, and no item is admitted).
+ */
+export function gitlabGlabHost(config: { kind: string; command?: string | null; args?: readonly string[] | null }): string | null {
+  if (config.kind !== 'mcp-stdio' || config.command !== GITLAB_GLAB_COMMAND) return null;
+  const args = Array.isArray(config.args) ? config.args : [];
+  return args.length === 2 && args[0] === '--hostname' && typeof args[1] === 'string' && HOST.test(args[1]) ? args[1] : null;
+}
 
 /** One path segment of a GitLab namespace or project (GitLab allows letters, digits, `_`, `-`, `.`). */
 const SEGMENT = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}$/;
@@ -27,9 +50,6 @@ export function gitlabProjectKey(v: unknown): string | null {
   if (parts.length < 2 || parts.length > 21 || !parts.every((p) => SEGMENT.test(p) && !p.endsWith('.git') && !p.endsWith('.atom'))) return null;
   return parts.join('/').toLowerCase();
 }
-
-/** A host as a tracker tenant: lower-case, no port, no userinfo. */
-const HOST = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
 /**
  * The host, project path and iid a GitLab work item URL names (`https://gitlab.com/g/sub/p/-/issues/42`, also
@@ -76,13 +96,13 @@ function gitlabProjectArgs(args: Record<string, unknown>, linked: readonly Linke
   return { ok: true, tracker: hits[0]! };
 }
 
-/** The host the entry's server proves, and that it is this tracker's (GitLab's tenant is its server's own host). */
+/** The host the entry was started for, and that it is this tracker's (GitLab's tenant is its server's own host). */
 function hostProven(opts: ProjectOpts | undefined, tracker: LinkedTracker): boolean {
-  return typeof opts?.tenantHost === 'string' && opts.tenantHost === tracker.tenant.toLowerCase();
+  return typeof opts?.launchTenant === 'string' && opts.launchTenant === tracker.tenant.toLowerCase();
 }
 
-// The work item as GitLab's MCP server answers get_work_item (captured live on GitLab.com 2026-11-29 through crew's MCP
-// inspector; tests/fixtures/pm/gitlab/get_work_item.json): one JSON text block (equal to structuredContent) with
+// The work item as get_work_item answers it (the shape GitLab's MCP server answered, captured live on GitLab.com
+// 2026-11-29; tests/fixtures/pm/gitlab/get_work_item.json): one JSON text block (equal to structuredContent) with
 // `iid` as a string, `state` OPEN/CLOSED, `webUrl` `/-/work_items/<iid>`, `description` and `author` at the top, and
 // labels, assignees and notes inside `widgets[]` by `type` (LABELS, ASSIGNEES, NOTES), each a `nodes` connection.
 const nodes = (v: unknown): unknown[] => (Array.isArray(v) ? v : isObj(v) && Array.isArray(v['nodes']) ? (v['nodes'] as unknown[]) : []);
@@ -93,15 +113,7 @@ const widgetOrNull = (i: Record<string, unknown>, type: string): Record<string, 
 /** The work item's widget of `type`, or `{}`. */
 const widget = (i: Record<string, unknown>, type: string): Record<string, unknown> => widgetOrNull(i, type) ?? {};
 
-/**
- * (crew#2052) GitLab's MCP server answers the LABELS widget with `nodes: []` for an item that has labels when the token's
- * grants hide them, with no refusal and no documented grant that shows them (captured 2026-11-29; `search_labels`
- * answers `[]` too). An empty answer cannot be told from "no labels", so it stays `[]` (what an unlabelled item is) and
- * the item carries this note, so the empty list is never read as certain. A list_work_items row has no widgets at all:
- * its labels and assignees are `null` (not read), with no note.
- */
-export const GITLAB_LABELS_NOTE = "GitLab's MCP server answered no labels for this item. It also answers none to a token it hides labels from, so crew cannot tell no labels from hidden ones: see the item in GitLab.";
-
+// A list_work_items row has no widgets at all: its labels and assignees are `null` (not read).
 function gitlabItemValue(i: Record<string, unknown>, iid: number): Record<string, unknown> {
   const labelsWidget = widgetOrNull(i, 'LABELS');
   const titles = nodes(labelsWidget?.['labels']).map((l) => (isObj(l) ? str(l['title']) : null)).filter((l): l is string => l !== null).slice(0, 20);
@@ -115,7 +127,6 @@ function gitlabItemValue(i: Record<string, unknown>, iid: number): Record<string
     type: isObj(i['workItemType']) ? str(i['workItemType']['name']) : null,
     author: username(i['author']),
     labels,
-    ...(labels !== null && labels.length === 0 ? { labelsNote: GITLAB_LABELS_NOTE } : {}),
     assignees: assigneesWidget === null ? null : nodes(assigneesWidget['assignees']).map(username).filter((x): x is string => x !== null).slice(0, 20),
     created: str(i['createdAt']),
     updated: str(i['updatedAt']),
@@ -229,7 +240,7 @@ const gitlabListWorkItems: PmToolBinding = {
 };
 
 const GITLAB_ERRORS = {
-  refused401: ': GitLab refused this call for the credential (the MCP server takes a fine-grained personal access token with the MCP resource and Execute permission; legacy, project and group tokens are refused)',
+  refused401: ': GitLab refused glab\'s sign-in for this host. Sign in again on the computer crew runs on: glab auth login --hostname <host> --web --setup-git-credential-helper',
 };
 
 const projectOf = (t: PmTrackerRef): { project_id: string } => ({ project_id: t.key });
@@ -238,8 +249,8 @@ const projectOf = (t: PmTrackerRef): { project_id: string } => ({ project_id: t.
 const validGitlabKey = (key: string): boolean => gitlabProjectKey(key) !== null;
 
 
-// One project row from list_projects' `nodes[]` ({fullPath, name, webUrl}) or get_project's answer ({path_with_namespace,
-// web_url}; it has no name, so the label is the full path), as captured on GitLab.com 2026-11-29.
+// One project row from list_projects' `nodes[]` ({fullPath, name, nameWithNamespace, webUrl}) or get_project's answer
+// ({path_with_namespace, name_with_namespace, web_url}).
 function projectRow(x: Record<string, unknown>): { host: string; key: string; label: string } | null {
   const key = gitlabProjectKey(x['fullPath'] ?? x['path_with_namespace']);
   const web = str(x['webUrl'] ?? x['web_url']);
@@ -253,7 +264,15 @@ function projectRow(x: Record<string, unknown>): { host: string; key: string; la
   return { host, key, label: trackerLabel(x['nameWithNamespace'] ?? x['name_with_namespace'] ?? x['name'], key) };
 }
 
+/** The host the entry is started for, which its picker lists and links (never one a vendor answer names). */
+function pickerHost(io: PickerIo): { ok: true; host: string } | { ok: false; code: string; reason: string } {
+  return typeof io.launchTenant === 'string' ? { ok: true, host: io.launchTenant }
+    : { ok: false, code: 'tracker_unknown', reason: `${io.source} is not a GitLab source crew started (wicked-crew-gitlab --hostname <host>), so crew lists and links none of its projects: connect GitLab again` };
+}
+
 async function gitlabList(io: PickerIo, q: string, cursor: Readonly<Record<string, unknown>>, onlyTenant: string | null): Promise<PickerPage> {
+  const at = pickerHost(io);
+  if (!at.ok) return at;
   const args: Record<string, unknown> = { first: Math.min(PICKER_PAGE, 100) };
   const text = q.trim().replace(/[^\w./ -]/g, ' ').slice(0, 100);
   if (text !== '') args['search'] = text;
@@ -262,7 +281,7 @@ async function gitlabList(io: PickerIo, q: string, cursor: Readonly<Record<strin
   if (!r.ok) return r;
   const pr = readPayloadWith(r.result, `${io.source} (list_projects)`, GITLAB_ERRORS);
   if (!pr.ok) return pr;
-  const rows = listOf(pr.payload, 'nodes', 'projects', 'items').map(projectRow).filter((x): x is NonNullable<typeof x> => x !== null && (onlyTenant === null || x.host === onlyTenant));
+  const rows = listOf(pr.payload, 'nodes', 'projects', 'items').map(projectRow).filter((x): x is NonNullable<typeof x> => x !== null && x.host === at.host && (onlyTenant === null || x.host === onlyTenant));
   const page = isObj(pr.payload) && isObj(pr.payload['pageInfo']) ? pr.payload['pageInfo'] : null;
   const after = page !== null && page['hasNextPage'] === true ? str(page['endCursor']) : null;
   return { ok: true, rows: rows.map((x) => ({ tenant: x.host, key: x.key, label: x.label })), next: after === null ? null : pickerCursor({ after }) };
@@ -274,6 +293,9 @@ async function gitlabLookup(io: PickerIo, tenant: string, key: string): Promise<
   // The link route stores the tenant as given, so only the canonical lower-case host is linked: `GITLAB.COM` and
   // `gitlab.com` never become two trackers of one project (which would make its key ambiguous for every call).
   if (tenant !== tenant.toLowerCase() || !HOST.test(tenant)) return { ok: false, status: 422, code: 'tracker_unknown', reason: `a GitLab tenant is its lower-case host name, not ${tenant}` };
+  const at = pickerHost(io);
+  if (!at.ok) return { ...at, status: 422 };
+  if (at.host !== tenant) return { ok: false, status: 422, code: 'tracker_unknown', reason: `${io.source} is started for ${at.host}, not ${tenant}` };
   const r = await io.call('get_project', { project_id: k });
   if (!r.ok) return { ...r, status: 503, code: 'source_unavailable', cause: r.code };
   const pr = readPayloadWith(r.result, `${io.source} (get_project)`, GITLAB_ERRORS);
@@ -287,8 +309,9 @@ async function gitlabLookup(io: PickerIo, tenant: string, key: string): Promise<
 
 export const gitlabProfile: PmProfile = {
   system: 'gitlab',
-  version: 1,
-  tenant: { proof: 'origin' },
+  // 2: read through glab's sign-in (the MCP-token era's stored bindings are no longer in force).
+  version: 2,
+  tenant: { proof: 'launch', of: gitlabGlabHost },
   bindings: [gitlabGetWorkItem, gitlabListWorkItems],
   tools: {
     read: { tool: 'get_work_item' },

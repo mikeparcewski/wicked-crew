@@ -1,0 +1,42 @@
+{
+ "data": {
+  "project": {
+   "workItems": {
+    "pageInfo": {
+     "hasNextPage": true,
+     "endCursor": "eyJpZCI6IjEifQ"
+    },
+    "nodes": [
+     {
+      "id": "gid://gitlab/WorkItem/9003",
+      "iid": "8836",
+      "title": "Sample issue for tracker tests",
+      "state": "OPEN",
+      "createdAt": "2026-12-04T15:27:03Z",
+      "updatedAt": "2026-12-04T20:49:56Z",
+      "closedAt": null,
+      "webUrl": "https://gitlab.com/acme-group/sub/tracker/-/work_items/8836",
+      "reference": "#8836",
+      "workItemType": {
+       "name": "Issue"
+      }
+     },
+     {
+      "id": "gid://gitlab/WorkItem/9004",
+      "iid": "8828",
+      "title": "Sample issue for tracker tests",
+      "state": "OPEN",
+      "createdAt": "2026-12-02T17:00:32Z",
+      "updatedAt": "2026-12-04T16:12:51Z",
+      "closedAt": null,
+      "webUrl": "https://gitlab.com/acme-group/sub/tracker/-/work_items/8828",
+      "reference": "#8828",
+      "workItemType": {
+       "name": "Issue"
+      }
+     }
+    ]
+   }
+  }
+ }
+}

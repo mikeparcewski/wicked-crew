@@ -4,6 +4,8 @@
  *    again by the deliver script before anything is staged;
  *  - `view`: the pull request a revision targets (DES-L9), answered in gh's JSON shape so one parse serves every
  *    adapter (`resolvePullRequest`);
+ *  - `access`: the live access check a person runs after signing in (`GET /repos/:id/access-check`): can the signed-in
+ *    account read issues, read the repository, push a branch and open a pull/merge request, checked with reads only;
  *  - in the script: `same` (the origin still names the consented repository), `pr` (create, or adopt the open one for
  *    exactly this source and target), `state` and `comment` (the revision mode). The ADO helper carries them as verbs
  *    (ado-deliver-helper.ts); the gh adapter as shell functions (deliver.ts).
@@ -43,6 +45,116 @@ export interface CodeAdapter {
   credentials(half: CodeHalf, env: NodeJS.ProcessEnv, probe: GhLoginsProbe, account: string | null, glabProbe: GlabSignInProbe): Promise<DeliverCredentials>;
   /** The pull request `n` of the repository at `repoRoot`, in gh's `pr view --json headRefName,state,isCrossRepository,url` shape. */
   view(half: CodeHalf, originUrl: string, repoRoot: string, n: number, execs: ViewExecs): Promise<{ stdout: string; stderr: string; code: number | null }>;
+  /** The live access check, by reads only (nothing is pushed or opened); `null` when this forge has none. */
+  access(half: CodeHalf, originUrl: string, repoRoot: string, execs: ViewExecs): Promise<AccessCheck | null>;
+  /** The one command that signs this machine in to the forge through its own browser sign-in (`null`: none). */
+  signIn(half: CodeHalf): string | null;
+}
+
+/** One row of the live access check: `ok` true, false, or `null` (it could not be checked), and the words. */
+export interface AccessRow {
+  check: 'read_issues' | 'read_repository' | 'push_branch' | 'open_change';
+  ok: boolean | null;
+  words: string;
+}
+
+/** The live access check of one repository: the account it ran as, and its rows. */
+export interface AccessCheck {
+  /** The repository or project as the forge names it (`owner/repo`, `group/sub/project`). */
+  target: string;
+  /** The account the reads ran as, when the forge said. */
+  account: string | null;
+  rows: AccessRow[];
+}
+
+type Out = { stdout: string; stderr: string; code: number | null };
+
+/** The forge's own words for a failed read: its JSON `message` (or `error_description`, GraphQL `errors`), else the CLI's
+ *  first stderr line. One line, capped; a credential-shaped run of characters is never kept. */
+export function forgeWords(out: Out): string {
+  let said: string | null = null;
+  try {
+    const v = JSON.parse(out.stdout) as unknown;
+    if (typeof v === 'object' && v !== null && !Array.isArray(v)) {
+      const o = v as Record<string, unknown>;
+      const raw = o['message'] ?? o['error_description'] ?? o['error'];
+      if (raw !== undefined && raw !== null) said = typeof raw === 'string' ? raw : JSON.stringify(raw);
+    }
+  } catch {
+    said = null;
+  }
+  const line = said ?? out.stderr.split('\n').map((l) => l.trim()).find((l) => l !== '') ?? (out.code === null ? 'no answer in time' : 'the read failed');
+  return line.replace(/\s+/g, ' ').replace(/[A-Za-z0-9_\-]{32,}/g, '[…]').slice(0, 240);
+}
+
+const json = (out: Out): Record<string, unknown> | null => {
+  if (out.code !== 0) return null;
+  try {
+    const v = JSON.parse(out.stdout) as unknown;
+    return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+};
+
+/** GitLab's roles by access level (docs.gitlab.com, `access_level`). */
+const GITLAB_ROLES: ReadonlyArray<[number, string]> = [[50, 'Owner'], [40, 'Maintainer'], [30, 'Developer'], [20, 'Reporter'], [15, 'Planner'], [10, 'Guest'], [5, 'Minimal Access']];
+const gitlabRole = (level: number): string => GITLAB_ROLES.find(([l]) => level >= l)?.[1] ?? 'no role';
+
+/** (operator order 2026-12-05) GitLab's live access check: three reads through glab's sign-in for the host. */
+async function gitlabAccess(host: string, project: string, repoRoot: string, glab: GlabExec): Promise<AccessCheck> {
+  const p = encodeURIComponent(project);
+  const call = (path: string): Promise<Out> => glab(['api', '--hostname', host, path], { cwd: repoRoot, timeoutMs: 15_000 });
+  const [proj, issues, branches, user] = await Promise.all([call(`projects/${p}`), call(`projects/${p}/issues?per_page=1`), call(`projects/${p}/repository/branches?per_page=1`), call('user')]);
+  const me = json(user);
+  const v = json(proj);
+  const level = (k: string): number => {
+    const perms = v?.['permissions'];
+    const a = typeof perms === 'object' && perms !== null ? (perms as Record<string, unknown>)[k] : null;
+    const n = typeof a === 'object' && a !== null ? (a as Record<string, unknown>)['access_level'] : null;
+    return typeof n === 'number' ? n : 0;
+  };
+  const role = Math.max(level('project_access'), level('group_access'));
+  const off = (k: string): boolean => v?.[k] === 'disabled';
+  const archived = v?.['archived'] === true;
+  const rows: AccessRow[] = [];
+  rows.push(issues.code === 0 && !off('issues_access_level') ? { check: 'read_issues', ok: true, words: 'Reads issues.' }
+    : { check: 'read_issues', ok: false, words: off('issues_access_level') ? 'GitLab: issues are turned off for this project.' : `GitLab: ${forgeWords(issues)}` });
+  rows.push(branches.code === 0 ? { check: 'read_repository', ok: true, words: 'Reads the repository.' } : { check: 'read_repository', ok: false, words: `GitLab: ${forgeWords(branches)}` });
+  const push: AccessRow = v === null ? { check: 'push_branch', ok: false, words: `GitLab: ${forgeWords(proj)}` }
+    : archived ? { check: 'push_branch', ok: false, words: 'GitLab: this project is archived, so it is read-only.' }
+      : off('repository_access_level') ? { check: 'push_branch', ok: false, words: 'GitLab: the repository is turned off for this project.' }
+        : role >= 30 ? { check: 'push_branch', ok: true, words: `Can push a branch (your role: ${gitlabRole(role)}).` }
+          : { check: 'push_branch', ok: false, words: `GitLab: ${role === 0 ? `you are not a member of ${project}` : `your role on ${project} is ${gitlabRole(role)}`}; pushing a branch needs Developer or above.` };
+  rows.push(push);
+  rows.push(push.ok !== true ? { check: 'open_change', ok: false, words: 'Needs a branch it can push first.' }
+    : off('merge_requests_access_level') ? { check: 'open_change', ok: false, words: 'GitLab: merge requests are turned off for this project.' }
+      : { check: 'open_change', ok: true, words: 'Can open a merge request.' });
+  return { target: project, account: me !== null && typeof me['username'] === 'string' ? me['username'] : null, rows };
+}
+
+/** (operator order 2026-12-05) GitHub's live access check: three reads through gh's sign-in (the push identity's). */
+async function githubAccess(half: CodeHalf, repo: string, repoRoot: string, gh: GhExec): Promise<AccessCheck> {
+  // On a declared host the reads go to it, through gh's own sign-in there alone (as `view` does).
+  const pin = half.declared ? { env: { GH_ENTERPRISE_TOKEN: '', GITHUB_ENTERPRISE_TOKEN: '', GH_HOST: half.host } } : {};
+  const host = half.declared ? ['--hostname', half.host] : [];
+  const call = (path: string): Promise<Out> => gh(['api', ...host, path], { cwd: repoRoot, timeoutMs: 15_000, ...pin });
+  const [r, issues, branches, user] = await Promise.all([call(`repos/${repo}`), call(`repos/${repo}/issues?per_page=1`), call(`repos/${repo}/branches?per_page=1`), call('user')]);
+  const me = json(user);
+  const v = json(r);
+  const perms = typeof v?.['permissions'] === 'object' && v['permissions'] !== null ? (v['permissions'] as Record<string, unknown>) : {};
+  const roleName = typeof v?.['role_name'] === 'string' ? (v['role_name'] as string) : perms['push'] === true ? 'write' : 'read';
+  const rows: AccessRow[] = [];
+  rows.push(issues.code === 0 && v?.['has_issues'] !== false ? { check: 'read_issues', ok: true, words: 'Reads issues.' }
+    : { check: 'read_issues', ok: false, words: v?.['has_issues'] === false ? 'GitHub: issues are turned off for this repository.' : `GitHub: ${forgeWords(issues)}` });
+  rows.push(branches.code === 0 ? { check: 'read_repository', ok: true, words: 'Reads the repository.' } : { check: 'read_repository', ok: false, words: `GitHub: ${forgeWords(branches)}` });
+  const push: AccessRow = v === null ? { check: 'push_branch', ok: false, words: `GitHub: ${forgeWords(r)}` }
+    : v['archived'] === true ? { check: 'push_branch', ok: false, words: 'GitHub: this repository is archived, so it is read-only.' }
+      : perms['push'] === true ? { check: 'push_branch', ok: true, words: `Can push a branch (your role: ${roleName}).` }
+        : { check: 'push_branch', ok: false, words: `GitHub: your role on ${repo} is ${roleName}; pushing a branch needs write or above.` };
+  rows.push(push);
+  rows.push(push.ok === true ? { check: 'open_change', ok: true, words: 'Can open a pull request.' } : { check: 'open_change', ok: false, words: 'Needs a branch it can push first.' });
+  return { target: repo, account: me !== null && typeof me['login'] === 'string' ? me['login'] : null, rows };
 }
 
 function present(env: NodeJS.ProcessEnv, name: string): boolean {
@@ -91,10 +203,10 @@ export function gitlabCredentials(signedIn: boolean | 'absent' | null, host: str
     provider: 'gitlab',
     status: 'missing',
     source: null,
-    missing: [`glab auth login --hostname ${host}`],
+    missing: [`glab auth login --hostname ${host} --web --setup-git-credential-helper`],
     message:
       `GitLab credentials not configured: ${signedIn === 'absent' ? 'glab is not installed' : `glab is not signed in to ${host}`}. ` +
-      `Run \`glab auth login --hostname ${host}\` on this machine (a GITLAB_TOKEN in the daemon's environment is not used). The deliver phase refuses before anything is staged and the run waits at the deliver gate with its work kept.`,
+      `Run \`glab auth login --hostname ${host} --web --setup-git-credential-helper\` on this machine: it signs in through GitLab in your browser (a GITLAB_TOKEN in the daemon's environment is not used). The deliver phase refuses before anything is staged and the run waits at the deliver gate with its work kept.`,
   };
 }
 
@@ -122,6 +234,11 @@ const GITLAB: CodeAdapter = {
   async credentials(half, _env, _probe, _account, glabProbe) {
     return gitlabCredentials(await glabProbe(half.host).catch(() => null), half.host);
   },
+  async access(half, originUrl, repoRoot, execs) {
+    const project = gitlabProjectOn(originUrl, half.host);
+    return project === null ? null : gitlabAccess(half.host, project, repoRoot, execs.glab);
+  },
+  signIn: (half) => `glab auth login --hostname ${half.host} --web --setup-git-credential-helper`,
   // The merge request `n` (its iid) of the project the origin names on its host, through glab's sign-in for that host.
   async view(half, originUrl, repoRoot, n, execs) {
     const project = gitlabProjectOn(originUrl, half.host);
@@ -142,6 +259,11 @@ const GITHUB: CodeAdapter = {
     if (present(env, 'GH_TOKEN')) return githubCredentials(env, null, account);
     return githubCredentials(env, await probe('github.com').catch(() => null), account);
   },
+  async access(half, originUrl, repoRoot, execs) {
+    const repo = githubRepoOn(originUrl, half.declared ? half.host : 'github.com');
+    return repo === null ? null : githubAccess(half, repo, repoRoot, execs.gh);
+  },
+  signIn: (half) => (half.declared ? `gh auth login --hostname ${half.host} --web` : 'gh auth login --hostname github.com --web'),
   // On a declared host the read is pinned to the repository the origin names there (`--repo host/owner/repo`), as the
   // script's `gh pr create` is; on github.com the caller's exec pins it (`pinnedGhExec`).
   view(half, originUrl, repoRoot, n, execs) {
@@ -167,6 +289,9 @@ const ADO: CodeAdapter = {
   async credentials(_half, env) {
     return adoCredentials(env);
   },
+  // Azure DevOps signs in with a service principal or a PAT in the daemon's environment: no browser sign-in, no check.
+  access: () => Promise.resolve(null),
+  signIn: () => null,
   // (crew#933) Asked through its REST API with the daemon's own credential (the deliver helper's `view`).
   view(_half, originUrl, _repoRoot, n, execs) {
     const ado = adoRepoOf(originUrl);
@@ -189,4 +314,27 @@ export function deliverAdapterFor(originUrl: string | null | undefined, forgeHos
   // (crew#2011 C2) A GitLab origin whose URL names no project still routes to the adapter: the card and the script
   // refuse it by name rather than fall back to gh.
   return { adapter: DELIVER_ADAPTERS[half.adapter], half };
+}
+
+/** `GET /repos/:id/access-check`'s answer, without the repository id (api-types `RepoAccessCheckResponse`). */
+export interface RepoAccess {
+  provider: DeliverProvider | null;
+  host: string | null;
+  credentials: DeliverCredentials | null;
+  /** The browser sign-in command for this forge, shown while it is not signed in (and to switch accounts). */
+  signIn: string | null;
+  /** The rows, run only while the forge's own sign-in is configured; `null` otherwise, or when the forge has none. */
+  check: AccessCheck | null;
+}
+
+/**
+ * (operator order 2026-12-05) A person connects a forge by its own browser sign-in, then sees what works: the origin's
+ * adapter, its sign-in state (`credentials`, the deliver preflight), and while signed in the live rows (reads only).
+ */
+export async function repoAccessCheck(originUrl: string | null, forgeHosts: readonly ForgeHost[], repoRoot: string, credentials: DeliverCredentials | null, execs: ViewExecs): Promise<RepoAccess> {
+  const found = deliverAdapterFor(originUrl, forgeHosts);
+  if (found === null) return { provider: null, host: null, credentials, signIn: null, check: null };
+  const signIn = found.adapter.signIn(found.half);
+  const check = credentials?.status === 'configured' ? await found.adapter.access(found.half, originUrl ?? '', repoRoot, execs) : null;
+  return { provider: found.adapter.provider, host: found.half.host, credentials, signIn, check };
 }

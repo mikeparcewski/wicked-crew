@@ -7715,6 +7715,31 @@ export interface DeliverTargetResponse {
   credentials?: DeliverCredentials | null;
 }
 
+/** One row of a forge's live access check: `ok` true, false, or `null` (it could not be checked), and the words (the
+ *  forge's own, prefixed `GitHub: ` / `GitLab: `, when it refused). */
+export interface RepoAccessRow {
+  check: 'read_issues' | 'read_repository' | 'push_branch' | 'open_change';
+  ok: boolean | null;
+  words: string;
+}
+
+/**
+ * `GET /repos/:id/access-check` -> 200 (operator order 2026-12-05): connect a forge by its own browser sign-in, then
+ * see what works. Reads only, through the sign-in and push identity the deliver phase uses; nothing is pushed or opened.
+ * `credentials` is the deliver preflight (`DeliverTargetResponse.credentials`); `signIn` is the one command that signs
+ * this machine in through the forge's browser sign-in (`glab auth login --hostname <h> --web
+ * --setup-git-credential-helper`, `gh auth login --hostname <h> --web`), `null` for a forge with none (Azure DevOps);
+ * `check` is run only while that sign-in is configured (else `null`).
+ */
+export interface RepoAccessCheckResponse {
+  repo: string;
+  provider: DeliverCredentials['provider'] | null;
+  host: string | null;
+  credentials: DeliverCredentials | null;
+  signIn: string | null;
+  check: { target: string; account: string | null; rows: RepoAccessRow[] } | null;
+}
+
 /**
  * `GET /repos/:id/graph` → 200 (api-types 0.35.0, F-2R2-005). `graph: null` = the repo's code
  * graph has not been built (nothing at its registered graph path) — and `reason` says WHY, so a

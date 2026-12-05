@@ -1,0 +1,169 @@
+{
+ "data": {
+  "project": {
+   "workItems": {
+    "nodes": [
+     {
+      "id": "gid://gitlab/WorkItem/9000",
+      "iid": "42",
+      "title": "Sample issue for tracker tests",
+      "state": "OPEN",
+      "createdAt": "2026-11-28T17:29:08Z",
+      "updatedAt": "2026-11-30T15:01:19Z",
+      "closedAt": null,
+      "webUrl": "https://gitlab.com/acme-group/sub/tracker/-/work_items/42",
+      "reference": "#42",
+      "workItemType": {
+       "name": "Issue"
+      },
+      "description": "Neutral sample text. This issue exists for automated tracker tests.",
+      "confidential": false,
+      "author": {
+       "username": "gl-user-a"
+      },
+      "widgets": [
+       {
+        "type": "AI_SESSION"
+       },
+       {
+        "type": "ASSIGNEES",
+        "assignees": {
+         "nodes": [
+          {
+           "username": "gl-user-b"
+          }
+         ]
+        }
+       },
+       {
+        "type": "AWARD_EMOJI"
+       },
+       {
+        "type": "CRM_CONTACTS"
+       },
+       {
+        "type": "CURRENT_USER_TODOS"
+       },
+       {
+        "type": "CUSTOM_FIELDS"
+       },
+       {
+        "type": "DESCRIPTION"
+       },
+       {
+        "type": "DESIGNS"
+       },
+       {
+        "type": "DEVELOPMENT"
+       },
+       {
+        "type": "EMAIL_PARTICIPANTS"
+       },
+       {
+        "type": "ERROR_TRACKING"
+       },
+       {
+        "type": "HEALTH_STATUS"
+       },
+       {
+        "type": "HIERARCHY"
+       },
+       {
+        "type": "ITERATION"
+       },
+       {
+        "type": "LABELS",
+        "labels": {
+         "nodes": [
+          {
+           "title": "type::bug"
+          },
+          {
+           "title": "priority::2"
+          },
+          {
+           "title": "sample"
+          }
+         ]
+        }
+       },
+       {
+        "type": "LINKED_ITEMS"
+       },
+       {
+        "type": "MILESTONE"
+       },
+       {
+        "type": "NOTES",
+        "discussions": {
+         "pageInfo": {
+          "hasNextPage": true,
+          "endCursor": "eyJpZCI6IjEifQ"
+         },
+         "nodes": [
+          {
+           "notes": {
+            "nodes": [
+             {
+              "id": "gid://gitlab/Note/9001",
+              "body": "First sample comment.",
+              "system": false,
+              "internal": false,
+              "createdAt": "2026-11-28T18:09:01Z",
+              "author": {
+               "username": "gl-user-c"
+              }
+             }
+            ]
+           }
+          },
+          {
+           "notes": {
+            "nodes": [
+             {
+              "id": "gid://gitlab/DiscussionNote/9002",
+              "body": "Second sample comment.",
+              "system": false,
+              "internal": false,
+              "createdAt": "2026-11-28T19:27:55Z",
+              "author": {
+               "username": "gl-user-d"
+              }
+             }
+            ]
+           }
+          }
+         ]
+        }
+       },
+       {
+        "type": "NOTIFICATIONS"
+       },
+       {
+        "type": "PARTICIPANTS"
+       },
+       {
+        "type": "START_AND_DUE_DATE"
+       },
+       {
+        "type": "TIME_TRACKING"
+       },
+       {
+        "type": "VULNERABILITIES"
+       },
+       {
+        "type": "LINKED_RESOURCES"
+       },
+       {
+        "type": "WEIGHT"
+       },
+       {
+        "type": "STATUS"
+       }
+      ]
+     }
+    ]
+   }
+  }
+ }
+}

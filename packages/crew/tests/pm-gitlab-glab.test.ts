@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: MIT
+// Operator order 2026-12-05: a GitLab tracker source reads through glab's own sign-in, the credential GitLab delivery
+// already uses, instead of GitLab's MCP server and a hand-built fine-grained token. The source is the reserved
+// `mcp-stdio` command `wicked-crew-gitlab --hostname <host>`, answered by crew's in-process server
+// (src/knowledge/trackers/gitlab-glab.ts) through the ONE upstream transport (`transportFor`), so the registry's probe
+// and save and the data gate run unchanged.
+//
+// The route under test is the product's own: McpRegistry.preview/save over `probeMcpServer`, then the PM gate's
+// `vendorRead`/`personCall` over `invokeMcpTool`, with the real `runGlab` running a stub `glab`
+// (fixtures/glab-stub/glab-tracker.mjs) that answers with what GitLab.com answered the server's own queries
+// (fixtures/pm/gitlab/glab/*.json, recorded 2026-12-05 through `glab api`, values swapped for synthetic ones).
+
+import { createHash } from 'node:crypto';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+
+import { deriveToolClass } from '../src/mcp/classify.js';
+import { invokeMcpTool } from '../src/mcp/invoke.js';
+import { probeMcpServer, transportFor, type McpUpstreamConfig } from '../src/mcp/probe.js';
+import { McpRegistry } from '../src/mcp/registry.js';
+import { McpRegistryStore } from '../src/mcp/registry-store.js';
+import type { SecretStore } from '../src/mcp/secrets.js';
+import { bindingFor, launchTenantOf, profileFor, tenantHostOf } from '../src/knowledge/trackers/bindings.js';
+import type { LinkedTracker, PickerIo, PersonRead } from '../src/knowledge/trackers/binding-kit.js';
+import { PmGate } from '../src/knowledge/trackers/gate-pm.js';
+import { glabTrackerEnv } from '../src/knowledge/trackers/gitlab-glab.js';
+import { GITLAB_GLAB_COMMAND, gitlabGlabHost } from '../src/knowledge/trackers/profiles/gitlab.js';
+import type { PmEntry } from '../src/knowledge/trackers/set.js';
+import { removeScratch } from './setup/scratch.js';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const STUB = join(HERE, 'fixtures', 'glab-stub', 'glab-tracker.mjs');
+const FIXTURES = join(HERE, 'fixtures', 'pm', 'gitlab', 'glab');
+const HOST = 'gitlab.com';
+const KEY = 'acme-group/sub/tracker';
+const SUB: LinkedTracker = { trackerId: 'trk_sub', tenant: HOST, key: KEY };
+const config = (args: string[] = ['--hostname', HOST]): McpUpstreamConfig => ({ name: 'gitlab', kind: 'mcp-stdio', command: GITLAB_GLAB_COMMAND, args, url: null, auth: null, pm: { system: 'gitlab' } });
+const sha = (v: string): string => createHash('sha256').update(v).digest('hex');
+// Made-up values in the daemon's environment that must never reach glab (names only are recorded).
+const LEAKS = { GITLAB_TOKEN: 'made-up-forge-value', GH_TOKEN: 'made-up-gh-value', AWS_SECRET_ACCESS_KEY: 'made-up-cloud-value', GLAB_DEBUG_HTTP: '1' };
+
+let base: string;
+let bin: string;
+let record: string;
+const saved: Record<string, string | undefined> = {};
+/**
+ * The `glab` on PATH: the stub, with its own settings written into the shim (crew hands glab an allowlisted environment,
+ * so a setting in the test's environment would never reach it, which is the point). `knobs`: GL_TRACKER_SIGNED_OUT,
+ * GL_TRACKER_USER_ID.
+ */
+const shim = (knobs: Record<string, string> = {}): void => {
+  const set = { GL_TRACKER_RECORD: record, GL_TRACKER_FIXTURES: FIXTURES, GL_TRACKER_WATCH: [...Object.keys(LEAKS), 'HTTPS_PROXY', 'HOME'].join(','), ...knobs };
+  writeFileSync(join(bin, 'glab'), `#!/bin/sh\n${Object.entries(set).map(([k, v]) => `export ${k}='${v}'\n`).join('')}exec '${process.execPath}' '${STUB}' "$@"\n`);
+  chmodSync(join(bin, 'glab'), 0o755);
+};
+beforeAll(() => {
+  base = mkdtempSync(join(tmpdir(), 'crew-gitlab-glab-'));
+  bin = join(base, 'bin');
+  mkdirSync(bin);
+  record = join(base, 'calls.jsonl');
+  for (const k of ['PATH', 'HTTPS_PROXY', ...Object.keys(LEAKS)]) saved[k] = process.env[k];
+  process.env['PATH'] = `${bin}:${process.env['PATH'] ?? ''}`;
+  process.env['HTTPS_PROXY'] = 'http://proxy.example:3128';
+  Object.assign(process.env, LEAKS);
+});
+afterAll(() => {
+  for (const [k, v] of Object.entries(saved)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  removeScratch(base);
+});
+beforeEach(() => {
+  writeFileSync(record, '');
+  shim();
+});
+/** What the stub saw: argv, stdin, and which watched names were set in its environment. */
+const calls = (): Array<{ args: string[]; stdin: string; env: string[] }> => readFileSync(record, 'utf8').split('\n').filter((l) => l !== '').map((l) => JSON.parse(l) as { args: string[]; stdin: string; env: string[] });
+
+describe('the entry: a reserved command crew answers itself, started for one host', () => {
+  /** A GitLab source saved before this change: GitLab's MCP server over http, with a token. */
+  const OLD_HTTP = { kind: 'mcp-http', url: 'https://gitlab.com/api/v4/mcp', command: null, args: [] };
+
+  it('names its host only as exactly `wicked-crew-gitlab --hostname <host>`', () => {
+    expect(gitlabGlabHost(config())).toBe(HOST);
+    expect(gitlabGlabHost(config(['--hostname', 'gitlab.example.org']))).toBe('gitlab.example.org');
+    for (const args of [[], ['--hostname'], ['--hostname', 'GitLab.com'], ['--hostname', 'gitlab.com:8443'], ['--hostname', HOST, '--x'], [HOST]]) expect(gitlabGlabHost(config(args)), JSON.stringify(args)).toBeNull();
+    expect(gitlabGlabHost({ ...config(), command: 'glab' })).toBeNull();
+    expect(gitlabGlabHost(OLD_HTTP)).toBeNull();
+  });
+
+  it('the profile proves its tenant from those start arguments: the old MCP-token http entry proves none', () => {
+    expect(profileFor('gitlab')?.tenant.proof).toBe('launch');
+    expect(launchTenantOf(config(), 'gitlab')).toBe(HOST);
+    expect(launchTenantOf(OLD_HTTP, 'gitlab')).toBeNull();
+    expect(tenantHostOf('gitlab')).toBeNull();
+    expect(tenantHostOf('github')).toBe('github.com');
+    const p = bindingFor('gitlab', 'get_work_item')!.bindArgs({ project_id: KEY, work_item_iid: 42 }, [SUB]);
+    if (!p.ok) throw new Error(p.reason);
+    const answer = { content: [{ type: 'text', text: JSON.stringify({ webUrl: `https://gitlab.com/${KEY}/-/work_items/42`, iid: '42' }) }] };
+    expect(bindingFor('gitlab', 'get_work_item')!.project(answer, p, { launchTenant: null })).toMatchObject({ ok: false, code: 'outside_linked_set' });
+  });
+
+  it('transportFor never starts a program by that name, and refuses any other arguments', async () => {
+    const { transport } = transportFor(config(), null);
+    expect(transport.constructor.name).toBe('InMemoryTransport');
+    await transport.close();
+    expect(() => transportFor(config(['--hostname', HOST, '--evil']), null)).toThrow(/takes exactly --hostname <host>/);
+  });
+
+  it("glab's environment is an allowlist: no forge token, cloud key or debug switch of the daemon reaches it", () => {
+    const env = glabTrackerEnv({ ...LEAKS, HOME: '/home/x', PATH: '/bin', HTTPS_PROXY: 'http://p:1', XDG_CONFIG_HOME: '/cfg', EXTRA: 'y' });
+    expect(env).toMatchObject({ HOME: '/home/x', PATH: '/bin', HTTPS_PROXY: 'http://p:1', XDG_CONFIG_HOME: '/cfg' });
+    for (const k of [...Object.keys(LEAKS), 'EXTRA']) expect(env, k).not.toHaveProperty(k);
+  });
+});
+
+describe('the registry probes and saves it like any MCP source (no token, no secret)', () => {
+  it('lists the profile’s tools; the reads are reads, the writes register switched off until a person grants them', async () => {
+    const dir = join(base, `reg-${Date.now()}`);
+    const secrets = { available: true, has: async () => false, get: async () => null, set: async () => undefined, delete: async () => undefined } as unknown as SecretStore;
+    const registry = new McpRegistry({ store: new McpRegistryStore(join(dir, 'mcp')), secrets, probe: probeMcpServer, discover: () => [], now: () => Date.parse('2026-12-05T17:00:00Z') });
+    const preview = await registry.preview(config());
+    const gl = profileFor('gitlab')!;
+    const named = new Set([gl.tools.read.tool, gl.tools.search.tool, gl.tools.account!.tool, gl.tools.comment.tool, gl.tools.transition.tool, ...gl.picker.tools]);
+    expect(new Set(preview.tools.map((t) => t.name))).toEqual(named);
+    for (const t of preview.tools) expect([t.name, t.class]).toEqual([t.name, ['save_note', 'save_work_item'].includes(t.name) ? 'write' : 'read']);
+    const s = await registry.save(preview.previewHash);
+    expect(s.tools.filter((t) => t.enabled).map((t) => t.name).sort()).toEqual(['get_project', 'get_user', 'get_work_item', 'list_projects', 'list_work_items']);
+    expect(s.tools.find((t) => t.name === 'get_work_item')?.binding).toMatchObject({ policy: 'gitlab/get_work_item@2' });
+    // tools/list ran in process: glab was asked only whether it is signed in (exit status).
+    expect(calls().map((c) => c.args)).toEqual([['auth', 'status', '--hostname', HOST]]);
+    expect(deriveToolClass(preview.tools.find((t) => t.name === 'save_note')!.annotations)).toBe('write');
+  });
+
+  it("glab signed out: the Test fails with the one command to run, and nothing is saved", async () => {
+    shim({ GL_TRACKER_SIGNED_OUT: '1' });
+    const secrets = { available: true, has: async () => false, get: async () => null, set: async () => undefined, delete: async () => undefined } as unknown as SecretStore;
+    const registry = new McpRegistry({ store: new McpRegistryStore(join(base, `reg-out-${Date.now()}`, 'mcp')), secrets, probe: probeMcpServer, discover: () => [], now: () => Date.parse('2026-12-05T17:00:00Z') });
+    await expect(registry.preview(config())).rejects.toThrow(`glab is not signed in to ${HOST} on the computer crew runs on: run glab auth login --hostname ${HOST} --web --setup-git-credential-helper`);
+  });
+});
+
+describe("the gate reads issues through glab's sign-in, and every admission rule holds", () => {
+  const entry = (tools: string[] = ['get_work_item', 'list_work_items', 'list_projects', 'get_project', 'get_user', 'save_note', 'save_work_item']): PmEntry => ({
+    id: 'e-gl', name: 'gitlab', system: 'gitlab', enabled: true, access: { see: true, query: true, projects: [], everyProject: true }, trackers: [],
+    record: { ...config(), tools: tools.map((name) => ({ name, present: true })) } as unknown as PmEntry['record'],
+  });
+  const gate = (identity?: (host: string) => Promise<string | null>): PmGate => new PmGate({
+    store: { read: async () => ({ version: 1, servers: [] }) as never },
+    secret: async () => null,
+    record: { append: async () => undefined },
+    audit: { record: () => undefined },
+    schedulers: { for: () => ({ admit: async () => ({ done: () => undefined }) }) } as never,
+    invoke: invokeMcpTool,
+    ...(identity !== undefined ? { glabIdentity: identity } : {}),
+  });
+
+  it('get_work_item: one graphql call on stdin, then the item admitted by its own webUrl with labels, assignees and comments', async () => {
+    const b = bindingFor('gitlab', 'get_work_item')!;
+    const p = b.bindArgs({ project_id: KEY, work_item_iid: 42, include: ['notes'] }, [SUB]);
+    if (!p.ok) throw new Error(p.reason);
+    const g = gate();
+    const r = await g.vendorRead(entry(), 'get_work_item', p.args, 'unit');
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    const [c] = calls();
+    expect(c!.args).toEqual(['api', '--hostname', HOST, 'graphql', '--input', '-']);
+    expect(JSON.parse(c!.stdin).variables).toEqual({ p: KEY, iid: '42', notes: true, nf: 20, na: null });
+    // Only the allowlisted names reached glab: the proxy and HOME, never a token, key or debug switch.
+    expect(c!.env.sort()).toEqual(['HOME', 'HTTPS_PROXY']);
+    const out = b.project(r.result, p, await g.projectOpts(entry(), r.credential, 'unit'));
+    expect(out).toMatchObject({ ok: true, items: [{ trackerId: 'trk_sub', ref: `${KEY}#42`, value: { iid: 42, state: 'open', type: 'Issue', author: 'gl-user-a', assignees: ['gl-user-b'], labels: ['type::bug', 'priority::2', 'sample'], url: `https://gitlab.com/${KEY}/-/work_items/42` } }] });
+    const value = (out as { items: Array<{ value: Record<string, unknown> }> }).items[0]!.value;
+    expect(value['comments']).toEqual([{ author: expect.any(String), created: expect.any(String), body: 'First sample comment.' }, { author: expect.any(String), created: expect.any(String), body: 'Second sample comment.' }]);
+    expect(value).not.toHaveProperty('labelsNote');
+    // Another linked host's tracker is never answered from this source.
+    const other: LinkedTracker = { trackerId: 'trk_self', tenant: 'gitlab.example.org', key: KEY };
+    const po = b.bindArgs({ project_id: KEY, work_item_iid: 42 }, [other]);
+    if (!po.ok) throw new Error(po.reason);
+    expect(b.project(r.result, po, await g.projectOpts(entry(), r.credential, 'unit'))).toMatchObject({ ok: false, code: 'outside_linked_set' });
+  });
+
+  it('list_work_items admits each row by its own webUrl; unknown arguments never reach glab', async () => {
+    const b = bindingFor('gitlab', 'list_work_items')!;
+    const p = b.bindArgs({ project_id: KEY, search: 'sample', state: 'opened', first: 5 }, [SUB]);
+    if (!p.ok) throw new Error(p.reason);
+    const r = await gate().vendorRead(entry(), 'list_work_items', p.args, 'unit');
+    if (!r.ok) throw new Error(r.reason);
+    expect(JSON.parse(calls()[0]!.stdin).variables).toEqual({ p: KEY, first: 5, search: 'sample', state: 'opened', types: null });
+    const out = b.project(r.result, p, { launchTenant: HOST });
+    expect(out).toMatchObject({ ok: true, next: null });
+    expect((out as { items: Array<{ ref: string }> }).items.map((i) => i.ref)).toEqual([`${KEY}#8836`, `${KEY}#8828`]);
+    writeFileSync(record, '');
+    const bad = await gate().vendorRead(entry(), 'list_work_items', { project_id: KEY, author_username: 'x' }, 'unit');
+    expect(bad.ok && JSON.stringify(bad.result)).toContain('author_username is not an argument of this tool');
+    expect(calls()).toEqual([]);
+  });
+
+  it("glab signed out reads as GitLab's 401, with the sign-in command, never the vendor's other words", async () => {
+    shim({ GL_TRACKER_SIGNED_OUT: '1' });
+    const b = bindingFor('gitlab', 'get_work_item')!;
+    const p = b.bindArgs({ project_id: KEY, work_item_iid: 42 }, [SUB]);
+    if (!p.ok) throw new Error(p.reason);
+    const r = await gate().vendorRead(entry(), 'get_work_item', p.args, 'unit');
+    if (!r.ok) throw new Error(r.reason);
+    const out = b.project(r.result, p, { launchTenant: HOST });
+    expect(out).toMatchObject({ ok: false, code: 'vendor_error' });
+    expect((out as { reason: string }).reason).toContain('(HTTP 401)');
+    expect((out as { reason: string }).reason).toContain('glab auth login --hostname <host> --web --setup-git-credential-helper');
+    expect((out as { reason: string }).reason).not.toMatch(/fine-grained|MCP resource|Execute permission/);
+  });
+
+  it('the picker lists and looks up projects on the host the entry was started for only', async () => {
+    const gl = profileFor('gitlab')!;
+    const g = gate(async () => `${HOST}:7`);
+    const io: PickerIo = {
+      source: 'gitlab',
+      launchTenant: HOST,
+      call: async (tool, args): Promise<PersonRead> => {
+        const r = await g.personCall(entry(), tool, args);
+        return r.ok ? { ok: true, result: r.result } : r;
+      },
+      op: async (): Promise<PersonRead> => ({ ok: false, code: 'pm_tool_not_allowed', reason: 'no op' }),
+    };
+    expect(await gl.picker.list(io, 'track', {}, null)).toEqual({ ok: true, rows: [{ tenant: HOST, key: KEY, label: 'acme-group / sub / tracker' }], next: null });
+    expect(await gl.picker.lookup(io, HOST, KEY)).toMatchObject({ ok: true, key: KEY });
+    expect(await gl.picker.lookup(io, 'gitlab.example.org', KEY)).toMatchObject({ ok: false, status: 422, code: 'tracker_unknown' });
+    expect(await gl.picker.list({ ...io, launchTenant: null }, '', {}, null)).toMatchObject({ ok: false, code: 'tracker_unknown' });
+  });
+});
+
+describe("a person's write is pinned to the account glab is signed in to (codex DES W20)", () => {
+  const entry = (): PmEntry => ({
+    id: 'e-gl', name: 'gitlab', system: 'gitlab', enabled: true, access: { see: true, query: true, projects: [], everyProject: true }, trackers: [],
+    record: { ...config(), tools: [{ name: 'save_note', present: true }, { name: 'get_user', present: true }] } as unknown as PmEntry['record'],
+  });
+  const gate = (): PmGate => new PmGate({
+    store: { read: async () => ({ version: 1, servers: [] }) as never },
+    secret: async () => null,
+    record: { append: async () => undefined },
+    audit: { record: () => undefined },
+    schedulers: { for: () => ({ admit: async () => ({ done: () => undefined }) }) } as never,
+    invoke: invokeMcpTool,
+  });
+  const note = { project_id: KEY, work_item_iid: 42, body: 'A comment.' };
+
+  it('the card reads the account (its credential = glab:<host>:<id>); the write sends only while that account is signed in', async () => {
+    const card = await gate().vendorRead(entry(), 'get_user', { me: true }, 'person');
+    if (!card.ok) throw new Error(card.reason);
+    expect(card.credential).toBe(sha(`glab:${HOST}:7`));
+    writeFileSync(record, '');
+    const sent = await gate().vendorRead(entry(), 'save_note', note, 'person', undefined, card.credential!);
+    expect(sent.ok).toBe(true);
+    const post = calls().find((c) => c.args.includes('POST'))!;
+    expect(post.args).toEqual(['api', '--hostname', HOST, '--method', 'POST', `projects/${encodeURIComponent(KEY)}/issues/42/notes`, '--header', 'Content-Type: application/json', '--input', '-']);
+    expect(JSON.parse(post.stdin)).toEqual({ body: 'A comment.' });
+  });
+
+  it('glab switched to another account after the card: nothing is sent (credential_changed)', async () => {
+    const card = await gate().vendorRead(entry(), 'get_user', { me: true }, 'person');
+    if (!card.ok) throw new Error(card.reason);
+    shim({ GL_TRACKER_USER_ID: '8' });
+    writeFileSync(record, '');
+    expect(await gate().vendorRead(entry(), 'save_note', note, 'person', undefined, card.credential!)).toMatchObject({ ok: false, code: 'credential_changed' });
+    expect(calls().some((c) => c.args.includes('POST'))).toBe(false);
+  });
+
+  it('glab signed out: nothing is sent, and the refusal names the sign-in command', async () => {
+    shim({ GL_TRACKER_SIGNED_OUT: '1' });
+    const r = await gate().vendorRead(entry(), 'save_note', note, 'person', undefined, sha(`glab:${HOST}:7`));
+    expect(r).toMatchObject({ ok: false, code: 'glab_signed_out' });
+    expect((r as { reason: string }).reason).toContain(`glab auth login --hostname ${HOST} --web --setup-git-credential-helper`);
+    expect(calls().some((c) => c.args.includes('POST'))).toBe(false);
+  });
+});

@@ -40,6 +40,8 @@ import { ghCliErrorOf } from '../../mcp/secrets.js';
 import { GateBusyError, type GateSchedulers, DEFAULT_LIMITS } from '../gate/scheduler.js';
 import { effectiveDisclosure } from '../registry/entry.js';
 import { atlassianSiteIdsOf, bindingInForce, launchTenantOf, type PersonRead, type PickerIo, type PmItem, profileFor, type ProjectOpts, readPayload, tenantHostOf, vendorBindsTenant } from './bindings.js';
+import { glabIdentity } from './gitlab-glab.js';
+import { gitlabGlabHost } from './profiles/gitlab.js';
 import { linkedSetOf, type PmEntry, pmEntriesOf, type TrackerScope, type TrackerSetEntry, trackerSetOf, unitRepos } from './set.js';
 
 export interface PmGateDeps {
@@ -56,6 +58,8 @@ export interface PmGateDeps {
   deadlineMs?: number;
   /** TESTS ONLY: runs once the vendor answered, before the release check. */
   afterRead?: () => Promise<void>;
+  /** The account glab is signed in to for a host (gitlab-glab.ts `glabIdentity`); tests give a stub. */
+  glabIdentity?: (host: string) => Promise<string | null>;
 }
 
 /** Thrown by a dispatch check that no longer holds: the call is not sent. */
@@ -169,7 +173,7 @@ export class PmGate {
    */
   async projectOpts(e: PmEntry, credential: string | null, cls: 'unit' | 'person' = 'person'): Promise<ProjectOpts> {
     // (crew#2011 G1) Set only for a profile whose tenant is its server's host, so the other profiles' opts are unchanged.
-    const host = tenantHostOf(configOf(e.record), e.system);
+    const host = tenantHostOf(e.system);
     if (host !== null) return { vendorBindsTenant: false, soleSite: null, tenantHost: host };
     // (crew#2011 A2) Set only for a profile whose tenant is fixed when its server starts: what its start arguments name.
     if (profileFor(e.system)?.tenant.proof === 'launch') return { vendorBindsTenant: false, soleSite: null, launchTenant: launchTenantOf(configOf(e.record), e.system) };
@@ -430,7 +434,19 @@ export class PmGate {
           return { ok: false, code: 'secret_missing', reason: `${e.name}'s credential is not set; nothing was sent unauthenticated` };
         }
       }
-      const credential = secret === null ? null : createHash('sha256').update(secret).digest('hex');
+      let credential = secret === null ? null : createHash('sha256').update(secret).digest('hex');
+      // A GitLab source signs in through glab, so it holds no secret: a person's call (a card's account read, a governed
+      // write, publish) is pinned to the account glab is signed in to NOW, read just before it is sent. A glab sign-in
+      // switched to another account after a card was shown then sends nothing (credential_changed below).
+      const glabHost = gitlabGlabHost(config);
+      if (glabHost !== null && cls === 'person') {
+        const who = await (this.deps.glabIdentity ?? glabIdentity)(glabHost).catch(() => null);
+        if (who === null) {
+          lease.done({ outcome: 'ok' });
+          return { ok: false, code: 'glab_signed_out', reason: `glab could not say which GitLab account it is signed in to on ${glabHost}: run glab auth login --hostname ${glabHost} --web --setup-git-credential-helper on the computer crew runs on; nothing was sent` };
+        }
+        credential = createHash('sha256').update(`glab:${who}`).digest('hex');
+      }
       if (expectCredential !== undefined && credential !== expectCredential) {
         lease.done({ outcome: 'ok' });
         return { ok: false, code: 'credential_changed', reason: `${e.name}'s credential changed since the card was shown, so it would post as someone else; nothing was sent` };

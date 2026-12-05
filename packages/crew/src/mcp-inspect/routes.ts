@@ -25,6 +25,8 @@ import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 
+import { gitlabGlabTransport } from '../knowledge/trackers/gitlab-glab.js';
+import { GITLAB_GLAB_COMMAND, gitlabGlabHost } from '../knowledge/trackers/profiles/gitlab.js';
 import { LOCAL_ACTOR, trustAtLeast } from '../api/auth.js';
 import type { Actor, McpInspectLogResponse, McpInspectRpcResponse, McpInspectStartResponse } from '../core/types.js';
 import type { McpUpstreamConfig } from '../mcp/probe.js';
@@ -84,6 +86,12 @@ export type TransportOpener = (spec: ConnectSpec) => OpenedTransport;
 
 /** The real opener: the SDK's transports. */
 export const openTransport: TransportOpener = (spec) => {
+  // A GitLab tracker source is crew's own in-process server (knowledge/trackers/gitlab-glab.ts), never a program.
+  if (spec.kind === 'stdio' && spec.command === GITLAB_GLAB_COMMAND) {
+    const host = gitlabGlabHost({ kind: 'mcp-stdio', command: spec.command, args: spec.args ?? [] });
+    if (host === null) throw new Error(`${GITLAB_GLAB_COMMAND} takes exactly --hostname <host>`);
+    return { transport: gitlabGlabTransport(host), stderr: null, pid: () => null };
+  }
   if (spec.kind === 'stdio') {
     const t = new StdioClientTransport({
       command: spec.command ?? '',

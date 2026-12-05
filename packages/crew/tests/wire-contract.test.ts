@@ -96,6 +96,7 @@ import type { SeatGovernanceMode } from '../src/api/seat-governance.js';
 import { resolveEnforcement } from '../src/qe/conformance.js';
 import type { DeliveryState } from '../src/api/delivery-index.js';
 import type { DeliverTargetView } from '../src/core/deliver.js';
+import type { RepoAccess } from '../src/core/deliver-adapters.js';
 import type { AcpCliFold, RecentError, StoreFileEntry } from '../src/api/diagnostics.js';
 import type {
   GovernanceDeadletters,
@@ -712,6 +713,9 @@ respondsWith<string | undefined, Wire.AgentSession['guidance']>();
 respondsWith<Wire.AgentSession['delivery'], DeliveryState['delivery']>();
 // R3 (ship-prove-3): `GET /repos/:id/deliver-target` answers `{ repo, ...deliverTargetView(origin) }`.
 respondsWith<Wire.DeliverTargetResponse, { repo: string } & DeliverTargetView>();
+// (operator order 2026-12-05) `GET /repos/:id/access-check` answers `{ repo, ...repoAccessCheck(...) }`, both directions.
+respondsWith<Wire.RepoAccessCheckResponse, { repo: string } & RepoAccess>();
+respondsWith<{ repo: string } & RepoAccess, Wire.RepoAccessCheckResponse>();
 respondsWith<DeliveryState['delivery'] | undefined, Wire.AgentSession['delivery']>();
 respondsWith<Wire.ResumeRefusal, { error: string; recovery: 'retry' | 'deliver' }>();
 
