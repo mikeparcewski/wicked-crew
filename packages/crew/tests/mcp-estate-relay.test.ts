@@ -220,15 +220,27 @@ describe('the broker relays mcp:estate/<tool>', () => {
     expect(r.body.callId).toBe(rec?.spanId);
   });
 
-  it("(wicked-garden#1652) relays ExportScope with the seat's head and cursor untouched, and hands estate's refusal back as a tool error", async () => {
+  it("(wicked-garden#1652) relays a real ExportScope page whole, with the seat's head and cursor untouched, and estate's refusal as a tool error", async () => {
     await boot();
-    const args = { name: 'Order', file: 'src/app.py', import_like: '%.Order', edge_kinds: ['calls'], depth: 5, head: 'a'.repeat(40), cursor: 'p1.3-0.00ff' };
-    answer = async () => ({ result: envelope({ nodes: [], edges: [], next_cursor: null }) });
+    // Page 1 of 3 exactly as wicked-estate-mcp wrote it (40-hex head and revision, a cursor, 74 node records, the
+    // STALENESS line): the scrub must hand it over unchanged, or garden refuses the scope.
+    const page = JSON.parse(readFileSync(new URL('./fixtures/estate-export-scope/hub-page-1.json', import.meta.url), 'utf8')) as {
+      args: Record<string, unknown>;
+      envelope: Record<string, unknown>;
+    };
+    const args = { ...page.args, cursor: 'p1.74-0.349e54fe2c2ffdf7' };
+    answer = async () => ({ result: page.envelope });
     const ok = await call('mcp:estate/ExportScope', args);
     expect(ok.body.outcome).toBe('ok');
+    expect(ok.body.result).toEqual(page.envelope);
     expect(invocations[0]?.tool).toBe('ExportScope');
     expect(invocations[0]?.args).toEqual(args);
     expect(invocations[0]?.scope).toEqual(SCOPED);
+    expect(recorded().at(-1)?.outcome).toBe('ok');
+    // The relay's depth cap still applies: a deeper request reaches estate at 12, and estate's echo says 12, which
+    // garden refuses as a changed request.
+    await call('mcp:estate/ExportScope', { ...args, depth: 14 });
+    expect(invocations[1]?.args['depth']).toBe(ARG_CAPS['depth']);
     const refusal = 'ExportScope refused: stale graph: it was indexed at b, and your tree is at a';
     answer = async () => ({ result: { content: [{ type: 'text', text: refusal }], isError: true } });
     const stale = await call('mcp:estate/ExportScope', args);

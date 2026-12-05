@@ -12,7 +12,7 @@ mentioned only where a daemon release depends on them.
 
 ### Changed
 
-- **The broker relays estate's `ExportScope` (wicked-garden#1652).** It is a read-only graph lookup on the run's code graph, like `TraverseGraph`. Garden's patch flow on a container seat builds its db from it, for exactly one target, change and depth, checked against the seat's HEAD. Estate refuses a stale or oversized scope and pages a large one under its reply budget, so the 512 KB result bound never cuts it. A refusal reaches the seat as a tool error.
+- **The broker relays estate's `ExportScope` (wicked-garden#1652).** It is a read-only graph lookup on the run's code graph, like `TraverseGraph`. Garden's patch flow on a container seat builds its db from it, for exactly one target, change and depth, checked against the seat's HEAD. Estate refuses a stale or oversized scope and pages a large one under its reply budget. The relay's own rules still apply: `depth` is capped at 12, the scrub runs, and a page over 512 KB (only a single record that wide) is withheld. Garden refuses any of those answers rather than patch from them, and estate's own refusal reaches the seat as a tool error.
 
 ## [0.25.1] — 2026-12-01
 
