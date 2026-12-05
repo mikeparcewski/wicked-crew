@@ -406,13 +406,16 @@ data and cited `src:<source>@<time>#<hash>`, and a job's gates and delivery say 
 read. Each database's structure is also projected, value-free, into wicked-estate's knowledge store, so
 recall finds tables beside code, only for projects allowed to see them.
 
-**Trackers.** Register GitHub Issues or Jira through the vendor's own MCP server, with a token crew stores
-like any source secret, and link trackers (a GitHub repository's issues, a Jira project) to studio projects, to
-repositories, or both. A job or chat in a project sees its project's trackers plus its repositories'
+**Trackers.** Connect each tracker by its vendor's own sign-in, not a token you build by hand: GitLab
+through glab's sign-in (`glab auth login --hostname <host> --web --setup-git-credential-helper`, the one GitLab
+connection, which delivery uses too), GitHub Issues through the GitHub CLI's login, Jira through Atlassian's own sign-in (an
+Atlassian API token stays as the fallback). Then link trackers (a GitHub repository's issues, a GitLab project, a Jira project) to studio projects, to
+repositories, or both. A repository's access check (`GET /repos/:id/access-check`) reads, live and without writing, whether its GitHub or GitLab
+sign-in can read issues, read the repository, push a branch and open a pull or merge request, in the forge's own words. A job or chat in a project sees its project's trackers plus its repositories'
 trackers, under the source's switches, and every tracker call is held to that set. You can start a job from
 an issue, the delivery names the issues it closes in each tracker's own form, and at delivery crew can
 comment on an issue or move it, only after you confirm the card it shows. The trackers crew links are GitHub
-Issues and Jira.
+Issues, GitLab issues, Jira and Azure Boards.
 
 The details, limits and routes are in [docs/data-sources.md](docs/data-sources.md); who may change what is
 in [docs/auth.md](docs/auth.md#non-human-actors).

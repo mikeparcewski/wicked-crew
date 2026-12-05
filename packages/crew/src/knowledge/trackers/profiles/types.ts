@@ -71,9 +71,10 @@ export type PickerFound =
 
 /**
  * How the vendor's server proves the tenant a call ran on:
- * - `origin`: the server's own host is the tenant (GitHub, GitLab);
+ * - `origin`: the server's own host is the tenant (GitHub);
  * - `arg`: a call argument the gate sets from the linked tracker (Jira's `cloudId`), trusted only on `vendorOrigins`;
- * - `launch`: fixed when the server starts (Azure DevOps' organization), read from the entry's own start arguments.
+ * - `launch`: fixed when the server starts (Azure DevOps' organization, GitLab's host), read from the entry's own start
+ *   arguments.
  */
 export type PmTenantProof =
   | {
@@ -86,8 +87,8 @@ export type PmTenantProof =
     }
   | {
       proof: 'origin';
-      /** The one host every server of this system runs on (GitHub's `github.com`); absent: the entry URL's host. */
-      host?: string;
+      /** The one host every server of this system runs on (GitHub's `github.com`). */
+      host: string;
     }
   | {
       proof: 'arg';

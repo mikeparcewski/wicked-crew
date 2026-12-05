@@ -98,7 +98,8 @@ import { ADO_RAW_ENV, FSMONITOR_OFF_PARAMETER, gitChildEnv, withAdoCredential } 
 import type { PhaseDef, WorkflowDef } from './types.js';
 import { ADO_HELPER_JS } from './ado-deliver-helper.js';
 import { prChecksJs } from './pr-checks-helper.js';
-import { ADO_PAT_ENV, ADO_SP_ENV, DELIVER_CREDENTIALS_MISSING_MARKER, GLAB_ENV_TOKENS, adoRepoOf, glabChildEnv, type AdoRepo, type DeliverCredentials } from './deliver-credentials.js';
+import { GLAB_ENV_TOKENS, glabChildEnv } from './glab-env.js';
+import { ADO_PAT_ENV, ADO_SP_ENV, DELIVER_CREDENTIALS_MISSING_MARKER, adoRepoOf, type AdoRepo, type DeliverCredentials } from './deliver-credentials.js';
 import { DELIVER_ADAPTERS, deliverAdapterFor, type GlabExec } from './deliver-adapters.js';
 import { codeHalfOf, unknownForgeHostOf, type ForgeHost } from './providers.js';
 import { DELIVER_NOT_SHIPPED_HEADING, DELIVER_STRANDED_SENTINEL, ENV_TEMPLATE_SAFE_LINE_ERE, HOME_SLUG_SEGMENT_ERE, SCRATCH_DIRS, SEAT_TEMP_DIR_ERE, TOOL_ARTIFACT_DIRS } from './deliver-exclusions.js';
@@ -912,8 +913,8 @@ export function gitlabPreflightLines(glHost: string): string[] {
     `unset ${GLAB_ENV_TOKENS.join(' ')}`,
     '[ -n "$GLPROJ" ] || { echo "deliver: origin on $GLHOST names no project there; nothing was staged, committed or pushed. The project is fixed when the delivery is composed, so a retry refuses the same way: reject, point origin at <group>/<project> on $GLHOST, and relaunch"; exit 1; }',
     '[ -x "$GLNODE" ] || { echo "deliver: no node binary to read GitLab\'s answers; nothing was staged, committed or pushed"; exit 1; }',
-    `command -v glab >/dev/null 2>&1 || _credmissing "gitlab $GLHOST" "GitLab credentials not configured: glab is not installed, so no merge request can be opened on $GLHOST. Install glab and run glab auth login --hostname $GLHOST on this machine."`,
-    `glab auth status --hostname "$GLHOST" >/dev/null 2>&1 || _credmissing "gitlab $GLHOST" "GitLab credentials not configured: glab is not signed in to $GLHOST. Run glab auth login --hostname $GLHOST on this machine."`,
+    `command -v glab >/dev/null 2>&1 || _credmissing "gitlab $GLHOST" "GitLab credentials not configured: glab is not installed, so no merge request can be opened on $GLHOST. Install glab and run glab auth login --hostname $GLHOST --web --setup-git-credential-helper on this machine."`,
+    `glab auth status --hostname "$GLHOST" >/dev/null 2>&1 || _credmissing "gitlab $GLHOST" "GitLab credentials not configured: glab is not signed in to $GLHOST. Run glab auth login --hostname $GLHOST --web --setup-git-credential-helper on this machine."`,
     // The push goes to the consented project's canonical https URL with glab's sign-in (`_gnet`), never through origin's
     // configured URLs. A `url.*.insteadOf` that rewrites it would send it elsewhere: refused before staging (the GitHub rule).
     'GLGIT="https://$GLHOST/$GLPROJ.git"; NETGIT="$GLGIT"',
@@ -2547,7 +2548,7 @@ export function deliverGateInstructions(opts: DeliverScriptOptions): string {
       cred !== null && cred.status === 'configured'
         ? `${cred.message} `
         : cred === null
-          ? `Credential: glab's sign-in for ${gl.host} (glab auth login --hostname ${gl.host}); a GITLAB_TOKEN in the daemon environment is not used, and the phase refuses before staging anything without the sign-in. `
+          ? `Credential: glab's sign-in for ${gl.host} (glab auth login --hostname ${gl.host} --web --setup-git-credential-helper); a GITLAB_TOKEN in the daemon environment is not used, and the phase refuses before staging anything without the sign-in. `
           : '';
     const push = project !== null ? `git fetches and pushes https://${gl.host}/${project} with glab's sign-in, not git's own credential helpers.` : `git pushes with glab's sign-in for ${gl.host}.`;
     return `${glTarget} ${credSentence}${how}${push} It refuses if origin no longer points at that project.${commits}${noreply}`.replace(/\s+$/, '');

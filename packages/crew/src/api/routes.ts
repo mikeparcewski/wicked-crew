@@ -24,7 +24,7 @@ import {
 import { DOMAIN_EXTRACTION_WORKFLOW, domainScopeJsonOf, domainScopeOfWords, rulingAnswerOf, rulingRequestOf } from './domain-model.js';
 import { scopeCardFor } from './domain-scope.js';
 import { randomUUID } from 'node:crypto';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { readFileSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { promises as fsp } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -282,7 +282,9 @@ import {
 import {
   deliverAuthorOf,
   deliverIdentityFor,
+  defaultAdoHelperExec,
   defaultGhExec,
+  defaultGlabExec,
   deliverRepoFor,
   deliverTargetView,
   isGitHubLogin,
@@ -295,6 +297,7 @@ import {
   type PullRequestResolution,
 } from '../core/deliver.js';
 import { deliverCredentialsProbe, missingCredentialsIn } from '../core/deliver-credentials.js';
+import { repoAccessCheck, type ViewExecs } from '../core/deliver-adapters.js';
 import { forgeHostsFrom, type ForgeHost } from '../core/providers.js';
 import { codebaseArchiveUrl, type CodebaseArchive, type CodebaseArchiveStore } from './codebase-archive.js';
 import { projectRepoCandidates, type DocGroundingStore } from '../interactive/doc-grounding.js';
@@ -1559,6 +1562,8 @@ interface RuntimeServices {
   resolvePullRequest?: (repoRoot: string, number: number) => Promise<PullRequestResolution>;
   /** Review provenance must be testable without contacting GitHub or mutating a real clone. */
   reviewChange?: Partial<Pick<ReviewChangeDeps, 'gh' | 'git'>>;
+  /** The access check's gh/glab (tests answer without a forge); production: the push identity's gh and glab's sign-in. */
+  accessExecs?: ViewExecs;
   /** studio#1324: where the start-on-login read looks (tests); production reads this host's platform and home. */
   startOnLogin?: { platform?: ServicePlatform; home?: string };
   /** crew#627: how the issues a launch's intent links are read (`gh issue view`, 5 s each).
@@ -10880,6 +10885,32 @@ export function registerRoutes(
       const identity = pushIdentityOf(configured);
       const credentials = await deliverCredentialsProbe(originUrl, process.env, undefined, identity, forgeHosts);
       return reply.send({ repo: repo.id, ...deliverTargetView(originUrl, forgeHosts), credentials });
+    },
+  );
+
+  // (operator order 2026-12-05) Connect a forge by its own sign-in, then check access live: reads only, through the same
+  // sign-in and push identity the deliver phase uses (nothing is pushed or opened).
+  app.get(
+    `${V}/repos/:id/access-check`,
+    // A person's only (api/auth.ts HUMAN_ONLY_RULES): it reads what the daemon's forge sign-in can do.
+    { config: { manifest: { responseType: 'RepoAccessCheckResponse', statusCodes: [200, 403, 404] } } },
+    async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const repo = deliverRepoFor(await adapter.listRepos(), id);
+      if (repo === undefined) return reply.code(404).send({ error: `Repo ${id} not found` });
+      const originUrl = repo.root_path === '' ? null : await readDeliverOriginUrl(repo.root_path);
+      let configured = '';
+      try {
+        configured = deliverIdentityFor(await adapter.getSettings(), repo.id).login;
+      } catch {
+        configured = '';
+      }
+      const forgeHosts = await declaredForgeHosts();
+      const identity = pushIdentityOf(configured);
+      const credentials = await deliverCredentialsProbe(originUrl, process.env, undefined, identity, forgeHosts);
+      // gh as the push identity the preflight just judged; glab with its allowlisted environment (core/glab-env.ts).
+      const execs = runtime.accessExecs ?? { gh: pinnedGhExec(async () => identity), ado: defaultAdoHelperExec, glab: defaultGlabExec };
+      return reply.send({ repo: repo.id, ...(await repoAccessCheck(originUrl, forgeHosts ?? [], repo.root_path === '' ? tmpdir() : repo.root_path, credentials, execs)) });
     },
   );
 

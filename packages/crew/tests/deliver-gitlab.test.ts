@@ -272,13 +272,13 @@ describe('crew#2011 C2 GitLab: provider table, setting, closing verbs, URLs (pur
     const configured = await probeWith(ORIGIN, {}, gh, null, [], async (host: string) => host === 'gitlab.com');
     expect(configured).toMatchObject({ provider: 'gitlab', status: 'configured' });
     const missing = await probeWith(SELF_ORIGIN, {}, gh, null, DECLARED_SELF, async () => false);
-    expect(missing).toMatchObject({ provider: 'gitlab', status: 'missing', missing: [`glab auth login --hostname ${SELF}`] });
+    expect(missing).toMatchObject({ provider: 'gitlab', status: 'missing', missing: [`glab auth login --hostname ${SELF} --web --setup-git-credential-helper`] });
     const absent = await probeWith(ORIGIN, { GITLAB_TOKEN: 'x' }, gh, null, [], async () => 'absent');
     expect(absent).toMatchObject({ provider: 'gitlab', status: 'missing' });
     expect(await probeWith(ORIGIN, {}, gh, null, [], async () => null)).toMatchObject({ provider: 'gitlab', status: 'unknown' });
     const line = `deliver: CREDENTIALS-MISSING gitlab ${SELF}; deliver: PUSH-REJECTED`;
     expect(credentialsMissingIn(line)).toBe('gitlab');
-    expect(missingCredentialsIn(line)).toMatchObject({ provider: 'gitlab', missing: [`glab auth login --hostname ${SELF}`] });
+    expect(missingCredentialsIn(line)).toMatchObject({ provider: 'gitlab', missing: [`glab auth login --hostname ${SELF} --web --setup-git-credential-helper`] });
   });
 });
 
@@ -381,7 +381,7 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
     const r = await runDeliver(fx, {}, { GL_STUB_SIGNED_OUT: '1' });
     expect(r.outcome, r.output).toBe('rejected');
     expect(credentialsMissingIn(r.output)).toBe('gitlab');
-    expect(missingCredentialsIn(r.output)).toMatchObject({ provider: 'gitlab', missing: ['glab auth login --hostname gitlab.com'] });
+    expect(missingCredentialsIn(r.output)).toMatchObject({ provider: 'gitlab', missing: ['glab auth login --hostname gitlab.com --web --setup-git-credential-helper'] });
     expectNothingStaged(fx);
   });
 

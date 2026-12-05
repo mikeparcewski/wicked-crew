@@ -174,7 +174,7 @@ const BENEFIT_3 = {
 // model with no minimum and your rulings (#1930, garden 12.69.0). A card is cut, never softened, if its item did not ship.
 const NEW = [
   { name: 'GitLab merge requests', line: 'A repository on gitlab.com, or on a self-managed GitLab host you declare, is delivered as a merge request through glab, with glab’s own sign-in for that host. crew never reads or prints a GitLab token.' },
-  { name: 'GitLab issues', line: 'GitLab issues work as a tracker through GitLab’s own MCP server, on GitLab.com and self-managed. An item shows only when it belongs to the linked project.' },
+  { name: 'GitLab issues', line: 'GitLab issues work as a tracker through glab’s own sign-in, the one GitLab connection delivery uses, on GitLab.com and self-managed. No token to build. An item shows only when it belongs to the linked project.' },
   { name: 'A token as user:token', line: 'An MCP source’s secret can be sent as a user:token pair, the form the Azure DevOps MCP server reads in its PAT mode. You paste the raw token.' },
   { name: 'Publish to Jira', line: 'A product plan publishes to a Jira project linked as a tracker, as it does to a GitHub repository, including a plan you edited at its gate without a note. The card lists every issue crew would create, in order, and the site and account it posts as. Nothing is sent until you confirm.' },
   { name: 'Advanced settings', line: 'Seventeen more settings, among them the time limits for a step, a question, a chat turn and the delivery checks, each with its default. A variable already set in the daemon’s environment wins, and is shown as pinned.' },

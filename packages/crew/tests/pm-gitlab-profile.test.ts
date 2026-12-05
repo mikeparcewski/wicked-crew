@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: MIT
-// crew#2011 G1 (DES-2011 §7.1): GitLab issues as a PM profile, on GitLab's own MCP server (`https://<host>/api/v4/mcp`).
-// The tenant is the host and the entry's own server proves it (`ProjectOpts.tenantHost`, set by the gate); the tracker
-// key is the project's full path with its subgroups; an item is admitted only by its own webUrl.
+// crew#2011 G1 (DES-2011 §7.1): GitLab issues as a PM profile; since 2026-12-05 read through glab's own sign-in by
+// crew's in-process server (src/knowledge/trackers/gitlab-glab.ts; its end-to-end route: pm-gitlab-glab.test.ts). The
+// tenant is the host the entry was started for (`ProjectOpts.launchTenant`); the tracker key is the project's full path
+// with its subgroups; an item is admitted only by its own webUrl.
 //
-// The answers keep the exact shape of GitLab's own, captured live on GitLab.com (2026-11-29) through crew's MCP
-// inspector on the registered source, with every value from the capture's private group swapped for a synthetic one
-// (group path, account, ids, cursors, text): get_work_item.json, list_work_items.json, get_user.json, get_project.json
-// and list_projects.json under tests/fixtures/pm/gitlab/ (each tool result as crew received it), access_denied.json
-// (list_work_items refused for a token without Namespace: Read) and tools-list-subset.json (the server's input schemas
-// for the tools this profile names). The capture's LABELS widget came back empty (crew#2052: [] with a note that it may be
-// hidden), so the one label node below is added by hand.
+// The answers keep the exact shape GitLab's MCP server answered, captured live on GitLab.com (2026-11-29) with every
+// value swapped for a synthetic one: get_work_item.json, list_work_items.json, get_user.json, get_project.json and
+// list_projects.json under tests/fixtures/pm/gitlab/ (each tool result as crew received it). crew's server answers in
+// those shapes; the input schemas are the server's own (`GITLAB_GLAB_TOOLS`). The capture's LABELS widget came back
+// empty, so the one label node below is added by hand.
 
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -18,8 +17,9 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 import { accountOf } from '../src/knowledge/trackers/actions.js';
-import { bindingFor, profileFor, tenantHostOf } from '../src/knowledge/trackers/bindings.js';
+import { bindingFor, profileFor } from '../src/knowledge/trackers/bindings.js';
 import { type LinkedTracker, type PersonRead, pickerCursor, type PickerIo, type Prepared, type ProjectOpts } from '../src/knowledge/trackers/binding-kit.js';
+import { GITLAB_GLAB_TOOLS } from '../src/knowledge/trackers/gitlab-glab.js';
 import { gitlabProjectKey, gitlabUrlIdentity } from '../src/knowledge/trackers/profiles/gitlab.js';
 import { decodePickerCursor } from '../src/knowledge/trackers/routes.js';
 
@@ -27,13 +27,13 @@ const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pm',
 const fixture = (name: string): Record<string, unknown> => JSON.parse(readFileSync(join(FIXTURES, name), 'utf8')) as Record<string, unknown>;
 const CAPTURED = fixture('get_work_item.json');
 const CAPTURED_ITEM = JSON.parse((CAPTURED['content'] as Array<{ text: string }>)[0]!.text) as Record<string, unknown>;
-const SCHEMAS = new Map((fixture('tools-list-subset.json')['tools'] as Array<{ name: string; inputSchema: { properties: Record<string, { enum?: unknown[] }> } }>).map((t) => [t.name, t.inputSchema]));
+const SCHEMAS = new Map(GITLAB_GLAB_TOOLS.map((t) => [t.name as string, t.inputSchema as unknown as { properties: Record<string, { enum?: unknown[] }> }]));
 
 const HOST = 'gitlab.com';
 const KEY = 'acme-group/sub/tracker';
 const SUB: LinkedTracker = { trackerId: 'trk_sub', tenant: HOST, key: KEY };
 const OTHER_HOST: LinkedTracker = { trackerId: 'trk_self', tenant: 'gitlab.example.org', key: KEY };
-const PROVEN: ProjectOpts = { vendorBindsTenant: false, soleSite: null, tenantHost: HOST };
+const PROVEN: ProjectOpts = { vendorBindsTenant: false, soleSite: null, launchTenant: HOST };
 const text = (payload: unknown): Record<string, unknown> => ({ content: [{ type: 'text', text: JSON.stringify(payload) }] });
 /** The captured work item, with fields changed. */
 const item = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ ...CAPTURED_ITEM, ...over });
@@ -65,23 +65,15 @@ describe('crew#2011 G1: GitLab references keep their subgroups', () => {
   });
 });
 
-describe('crew#2011 G1: the origin proves the tenant (one mechanism, ProjectOpts.tenantHost)', () => {
-  it("the host is the https entry URL's for GitLab, and GitHub's constant for GitHub", () => {
-    expect(tenantHostOf({ kind: 'mcp-http', url: 'https://gitlab.com/api/v4/mcp' }, 'gitlab')).toBe(HOST);
-    expect(tenantHostOf({ kind: 'mcp-http', url: 'https://GitLab.Example.org/api/v4/mcp' }, 'gitlab')).toBe('gitlab.example.org');
-    expect(tenantHostOf({ kind: 'mcp-http', url: 'http://gitlab.com/api/v4/mcp' }, 'gitlab')).toBeNull();
-    expect(tenantHostOf({ kind: 'mcp-http', url: 'https://u:p@gitlab.com/api/v4/mcp' }, 'gitlab')).toBeNull();
-    expect(tenantHostOf({ kind: 'mcp-http', url: 'https://gitlab.com:8443/api/v4/mcp' }, 'gitlab')).toBeNull();
-    expect(tenantHostOf({ kind: 'mcp-stdio', url: null }, 'gitlab')).toBeNull();
-    expect(tenantHostOf({ kind: 'mcp-stdio', url: null }, 'github')).toBe('github.com');
-    expect(tenantHostOf({ kind: 'mcp-http', url: 'https://mcp.atlassian.com/v1/sse' }, 'jira')).toBeNull();
-    expect(profileFor('gitlab')?.tenant).toEqual({ proof: 'origin' });
+describe("crew#2011 G1: the entry's start arguments prove the tenant (one mechanism, ProjectOpts.launchTenant)", () => {
+  it('the tenant is fixed when the entry is started (wicked-crew-gitlab --hostname <host>)', () => {
+    expect(profileFor('gitlab')?.tenant.proof).toBe('launch');
   });
 
   it("an answer is shown only when the entry's server is the tracker's host", () => {
     const p = prep(get, { project_id: SUB.key, work_item_iid: 1 });
     expect(get.project(text(item()), p, PROVEN)).toMatchObject({ ok: true, items: [{ trackerId: 'trk_sub', ref: `${KEY}#1` }] });
-    for (const opts of [undefined, {}, { tenantHost: null }, { tenantHost: 'gitlab.example.org' }] as Array<ProjectOpts | undefined>) {
+    for (const opts of [undefined, {}, { launchTenant: null }, { launchTenant: 'gitlab.example.org' }, { tenantHost: HOST }] as Array<ProjectOpts | undefined>) {
       expect(get.project(text(item()), p, opts)).toMatchObject({ ok: false, code: 'outside_linked_set' });
     }
   });
@@ -89,9 +81,9 @@ describe('crew#2011 G1: the origin proves the tenant (one mechanism, ProjectOpts
   it('a self-managed tracker is proven by its own host, never by gitlab.com', () => {
     const p = prep(get, { project_id: OTHER_HOST.key, work_item_iid: 1 }, [OTHER_HOST]);
     const self = item({ webUrl: 'https://gitlab.example.org/acme-group/sub/tracker/-/work_items/1' });
-    expect(get.project(text(self), p, { tenantHost: 'gitlab.example.org' })).toMatchObject({ ok: true });
+    expect(get.project(text(self), p, { launchTenant: 'gitlab.example.org' })).toMatchObject({ ok: true });
     expect(get.project(text(self), p, PROVEN)).toMatchObject({ ok: false, code: 'outside_linked_set' });
-    expect(get.project(text(item()), p, { tenantHost: 'gitlab.example.org' })).toMatchObject({ ok: false, code: 'outside_linked_set' });
+    expect(get.project(text(item()), p, { launchTenant: 'gitlab.example.org' })).toMatchObject({ ok: false, code: 'outside_linked_set' });
   });
 });
 
@@ -133,14 +125,7 @@ describe('crew#2011 G1: get_work_item is bound to one linked project', () => {
     expect(get.project(text({ data: 'not a work item' }), p, PROVEN)).toMatchObject({ ok: false, code: 'unknown_shape' });
   });
 
-  it("a refusal for a missing token permission is a vendor error, without GitLab's words (captured)", () => {
-    const p = prep(list, { project_id: SUB.key });
-    const r = list.project(fixture('access_denied.json'), p, PROVEN);
-    expect(r).toMatchObject({ ok: false, code: 'vendor_error' });
-    expect(JSON.stringify(r)).not.toContain('Namespace');
-  });
-
-  it("every argument object crew sends fits the server's own captured input schema", () => {
+  it("every argument object crew sends fits the server's own input schema", () => {
     const gl = profileFor('gitlab')!;
     const t = { tenant: HOST, key: KEY };
     const sent: Array<[string, Record<string, unknown>]> = [
@@ -184,26 +169,17 @@ describe('crew#2011 G1: list_work_items lists one linked project', () => {
   });
 });
 
-describe('crew#2052: labels GitLab may have hidden are never read as certain', () => {
-  // GitLab's MCP server answered the captured item's LABELS widget with `nodes: []` although the issue has a label, with
-  // no refusal; a token's grants can hide labels and the answer cannot tell that from "none". The empty list stays what
-  // an unlabelled item reads, and the item says it may be hidden.
-  it('an empty LABELS widget (captured get_work_item) reads [] with a note that it may be hidden', () => {
+describe('labels and assignees read as GitLab answers them', () => {
+  // crew#2052's "may be hidden" note is gone with GitLab's MCP server: it hid labels from a fine-grained token, while
+  // glab's sign-in reads them (pm-gitlab-glab.test.ts reads three).
+  it('an empty LABELS widget reads [] with no note; a label node reads by title', () => {
     const p = prep(get, { project_id: SUB.key, work_item_iid: 1 });
-    const ok = get.project(CAPTURED, p, PROVEN) as { ok: true; items: Array<{ value: Record<string, unknown> }> };
-    const value = ok.items[0]!.value;
+    const value = (get.project(CAPTURED, p, PROVEN) as { ok: true; items: Array<{ value: Record<string, unknown> }> }).items[0]!.value;
     expect(value['labels']).toEqual([]);
-    expect(value['labelsNote']).toMatch(/cannot tell no labels from hidden ones/);
-    // The rest of the item is read as before.
-    expect(value).toMatchObject({ author: 'gl-user-a', assignees: ['gl-user-a'], state: 'open' });
-  });
-
-  it('a returned label node reads by title, with no note', () => {
-    const p = prep(get, { project_id: SUB.key, work_item_iid: 1 });
-    const widgets = (CAPTURED_ITEM['widgets'] as Array<Record<string, unknown>>).map((w) => (w['type'] === 'LABELS' ? { ...w, labels: { nodes: [{ id: 'gid://gitlab/ProjectLabel/1', title: 'sample' }] } } : w));
-    const value = (get.project(text(item({ widgets })), p, PROVEN) as { items: Array<{ value: Record<string, unknown> }> }).items[0]!.value;
-    expect(value['labels']).toEqual(['sample']);
     expect(value).not.toHaveProperty('labelsNote');
+    expect(value).toMatchObject({ author: 'gl-user-a', assignees: ['gl-user-a'], state: 'open' });
+    const widgets = (CAPTURED_ITEM['widgets'] as Array<Record<string, unknown>>).map((w) => (w['type'] === 'LABELS' ? { ...w, labels: { nodes: [{ id: 'gid://gitlab/ProjectLabel/1', title: 'sample' }] } } : w));
+    expect((get.project(text(item({ widgets })), p, PROVEN) as { items: Array<{ value: Record<string, unknown> }> }).items[0]!.value['labels']).toEqual(['sample']);
   });
 
   it('a list_work_items row (captured: no widgets at all) reads labels and assignees unknown, not empty', () => {
@@ -212,7 +188,6 @@ describe('crew#2052: labels GitLab may have hidden are never read as certain', (
     const value = r.items[0]!.value;
     expect(value['labels']).toBeNull();
     expect(value['assignees']).toBeNull();
-    expect(value).not.toHaveProperty('labelsNote');
   });
 });
 
@@ -251,6 +226,7 @@ describe("crew#2011 G1: the picker reads GitLab's captured project answers", () 
     const calls: Array<[string, Record<string, unknown>]> = [];
     return {
       source: 'gl-src',
+      launchTenant: HOST,
       calls,
       call: async (tool, args): Promise<PersonRead> => {
         calls.push([tool, args]);

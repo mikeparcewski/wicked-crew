@@ -42,6 +42,8 @@ import { ghCliErrorOf } from '../../mcp/secrets.js';
 import { GateBusyError, type GateSchedulers, DEFAULT_LIMITS } from '../gate/scheduler.js';
 import { effectiveDisclosure } from '../registry/entry.js';
 import { atlassianSiteIdsOf, bindingInForce, launchTenantOf, type PersonRead, type PickerIo, type PmItem, profileFor, type ProjectOpts, readPayload, tenantHostOf, vendorBindsTenant } from './bindings.js';
+import { glabIdentity } from './gitlab-glab.js';
+import { gitlabGlabHost } from './profiles/gitlab.js';
 import { linkedSetOf, type PmEntry, pmEntriesOf, type TrackerScope, type TrackerSetEntry, trackerSetOf, unitRepos } from './set.js';
 
 export interface PmGateDeps {
@@ -63,6 +65,16 @@ export interface PmGateDeps {
   deadlineMs?: number;
   /** TESTS ONLY: runs once the vendor answered, before the release check. */
   afterRead?: () => Promise<void>;
+  /** The account glab is signed in to for a host (gitlab-glab.ts `glabIdentity`); tests give a stub. */
+  glabIdentity?: (host: string) => Promise<string | null>;
+}
+
+/** (crew#2082) glab's signed-in account differs from the one the call was pinned to, read just before tools/call. */
+export class GlabAccountChangedError extends Error {
+  static readonly MARK = 'wicked-pm-glab-account-changed';
+  constructor() {
+    super(GlabAccountChangedError.MARK);
+  }
 }
 
 /** Thrown by a dispatch check that no longer holds: the call is not sent. */
@@ -176,7 +188,7 @@ export class PmGate {
    */
   async projectOpts(e: PmEntry, credential: string | null, cls: 'unit' | 'person' = 'person'): Promise<ProjectOpts> {
     // (crew#2011 G1) Set only for a profile whose tenant is its server's host, so the other profiles' opts are unchanged.
-    const host = tenantHostOf(configOf(e.record), e.system);
+    const host = tenantHostOf(e.system);
     if (host !== null) return { vendorBindsTenant: false, soleSite: null, tenantHost: host };
     // (crew#2011 A2) Set only for a profile whose tenant is fixed when its server starts: what its start arguments name.
     if (profileFor(e.system)?.tenant.proof === 'launch') return { vendorBindsTenant: false, soleSite: null, launchTenant: launchTenantOf(configOf(e.record), e.system) };
@@ -440,15 +452,37 @@ export class PmGate {
       // (DES-MCP-OAUTH) A sign-in is pinned by its grant, which a refresh does not change (its tokens do, hourly).
       // A kept sign-in goes through the sign-in path even on an entry not marked as one: there it is refused, never sent.
       const signedIn = config.auth?.oauth === true || (secret !== null && parseOAuthStored(secret) !== null);
-      const credential = secret === null ? null : createHash('sha256').update(signedIn ? oauthIdentity(secret) : secret).digest('hex');
+      let credential = secret === null ? null : createHash('sha256').update(signedIn ? oauthIdentity(secret) : secret).digest('hex');
+      // A GitLab source signs in through glab, so it holds no secret: a person's call (a card's account read, a governed
+      // write, publish) is pinned to the account glab is signed in to NOW, read just before it is sent. A glab sign-in
+      // switched to another account after a card was shown then sends nothing (credential_changed below).
+      const glabHost = gitlabGlabHost(config);
+      const glabPin = async (host: string): Promise<string | null> => {
+        const who = await (this.deps.glabIdentity ?? glabIdentity)(host).catch(() => null);
+        return who === null ? null : createHash('sha256').update(`glab:${who}`).digest('hex');
+      };
+      if (glabHost !== null && cls === 'person') {
+        const who = await (this.deps.glabIdentity ?? glabIdentity)(glabHost).catch(() => null);
+        if (who === null) {
+          lease.done({ outcome: 'ok' });
+          return { ok: false, code: 'glab_signed_out', reason: `glab could not say which GitLab account it is signed in to on ${glabHost}: run glab auth login --hostname ${glabHost} --web --setup-git-credential-helper on the computer crew runs on; nothing was sent` };
+        }
+        credential = createHash('sha256').update(`glab:${who}`).digest('hex');
+      }
       if (expectCredential !== undefined && credential !== expectCredential) {
         lease.done({ outcome: 'ok' });
         return { ok: false, code: 'credential_changed', reason: `${e.name}'s credential changed since the card was shown, so it would post as someone else; nothing was sent` };
       }
       // Once the server is up, immediately before tools/call: the admission is read again (a slow start is the
       // server's to choose, and a link removed meanwhile sends nothing).
-      const beforeCall = beforeDispatch === undefined ? undefined : async (): Promise<void> => {
-        if ((await beforeDispatch()) === null) throw new DispatchRevokedError();
+      // (crew#2082) A person's GitLab call reads glab's account again right before tools/call and right after it: glab
+      // reads its sign-in again for the call itself, so a switch since the check above sends nothing, and a switch
+      // during the call is reported, never shown as sent. The instant between the last read and glab's own is the
+      // remaining window (a known limit, crew#2082).
+      const pinned = glabHost !== null && cls === 'person' ? credential : null;
+      const beforeCall = beforeDispatch === undefined && pinned === null ? undefined : async (): Promise<void> => {
+        if (beforeDispatch !== undefined && (await beforeDispatch()) === null) throw new DispatchRevokedError();
+        if (pinned !== null && (await glabPin(glabHost!)) !== pinned) throw new GlabAccountChangedError();
       };
       // (crew#2011) The value as it is sent (`auth.encode`); the credential's hash above stays the stored value's.
       let sent: string | null = null;
@@ -463,6 +497,10 @@ export class PmGate {
         }
       } else if (secret !== null) sent = injectedSecret(config.auth, secret);
       const result = await this.invoke(config, sent, tool, args, this.deps.deadlineMs ?? MCP_CALL_TIMEOUT_MS, null, undefined, beforeCall);
+      if (pinned !== null && (await glabPin(glabHost!)) !== pinned) {
+        lease.done({ outcome: 'ok' });
+        return { ok: false, code: 'credential_changed', reason: `glab's GitLab account on ${glabHost} changed while ${tool} was sent, so it may have gone out as another account: check it on GitLab` };
+      }
       lease.done({ outcome: 'ok' });
       // (crew#2011 A2, xreview r2) A projector turns vendor text into crew's (HTML to text, entities decoded, tags
       // dropped), which can put back together a credential the answer's scrub saw only in pieces: what a projector
@@ -470,6 +508,9 @@ export class PmGate {
       return { ok: true, result: scrubDecoded(result, sent), credential, scrub: <T>(v: T): T => (sent === null ? v : scrubSecrets(v, [sent])) };
     } catch (err) {
       lease.done({ outcome: 'error' });
+      if (err instanceof GlabAccountChangedError || (err instanceof Error && err.message.includes(GlabAccountChangedError.MARK))) {
+        return { ok: false, code: 'credential_changed', reason: `glab's GitLab account changed since the card was shown, so it would post as someone else; nothing was sent` };
+      }
       if (err instanceof DispatchRevokedError || (err instanceof Error && err.message.includes(DispatchRevokedError.MARK))) {
         return { ok: false, code: 'changed', reason: `${e.name} or this issue's link changed before the call was sent; nothing was sent` };
       }

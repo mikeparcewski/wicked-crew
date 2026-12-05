@@ -20,7 +20,8 @@ import { resolveLinkedIssues, type PmLinkedIssueReader } from '../src/core/linke
 import type { McpRegistryFile } from '../src/mcp/registry-store.js';
 import { trackerIdOf, trackerLinkIdOf } from '../src/knowledge/registry/entry.js';
 import { registerTrackerActionRoutes } from '../src/knowledge/trackers/actions.js';
-import { bindingFor, bindingPolicy } from '../src/knowledge/trackers/bindings.js';
+import { bindingFor, bindingPolicy, launchTenantOf } from '../src/knowledge/trackers/bindings.js';
+import { configOf } from '../src/mcp/registry.js';
 import { candidatesFor, githubRef, pmRegistered, readPmIssues, takenRef } from '../src/knowledge/trackers/issues.js';
 import { githubMcp } from './fixtures/pm/recorded-shapes.js';
 import { type PmEntry, pmEntriesOf, trackerSetOf } from '../src/knowledge/trackers/set.js';
@@ -61,14 +62,14 @@ function registry(gitlab: Trk[], github: Trk[] = [], selfManaged: Trk[] = [], sm
   };
   const glId = '11111111-0000-4000-8000-0000000g1b01';
   const gl = {
-    ...gh, id: glId, name: 'gitlab', kind: 'mcp-http', command: null, args: [], url: `https://${HOST}/api/v4/mcp`,
-    auth: { ref: 'env:PM_X', into: 'Authorization', prefix: 'Bearer' }, pm: { system: 'gitlab' },
+    ...gh, id: glId, name: 'gitlab', kind: 'mcp-stdio', command: 'wicked-crew-gitlab', args: ['--hostname', HOST], url: null,
+    auth: null, pm: { system: 'gitlab' },
     tools: ['get_work_item', 'list_work_items', 'get_user', 'save_note', 'save_work_item'].map(tool),
     trackers: gitlab.map((t) => stored(glId, t)),
   };
-  // A second GitLab source, on a self-managed host (a GitLab source's host is its server's own).
+  // A second GitLab source, started for a self-managed host (a GitLab source's host is the one it is started for).
   const smId = '11111111-0000-4000-8000-0000000g1b02';
-  const sm = { ...gl, id: smId, name: 'gitlab-self', url: `https://${smHost}/api/v4/mcp`, trackers: selfManaged.map((t) => stored(smId, t)) };
+  const sm = { ...gl, id: smId, name: 'gitlab-self', args: ['--hostname', smHost], trackers: selfManaged.map((t) => stored(smId, t)) };
   file.servers = selfManaged.length > 0 ? [gh, gl, sm] : [gh, gl];
   return file as unknown as McpRegistryFile;
 }
@@ -86,8 +87,8 @@ function stubPm(calls: Array<{ tool: string; args: Record<string, unknown> }>, a
       calls.push({ tool: name, args: inputs });
       return answer(name);
     },
-    // The gate proves a GitLab entry's host from its own server URL.
-    projectOpts: async (e: PmEntry) => (e.system === 'gitlab' ? { vendorBindsTenant: false, soleSite: null, tenantHost: new URL(String(e.record.url)).hostname } : {}),
+    // The gate proves a GitLab entry's host from the arguments it is started with.
+    projectOpts: async (e: PmEntry) => (e.system === 'gitlab' ? { vendorBindsTenant: false, soleSite: null, launchTenant: launchTenantOf(configOf(e.record), 'gitlab') } : {}),
   };
 }
 

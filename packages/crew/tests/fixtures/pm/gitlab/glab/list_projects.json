@@ -1,0 +1,21 @@
+{
+ "data": {
+  "projects": {
+   "pageInfo": {
+    "hasNextPage": false,
+    "endCursor": "eyJpZCI6IjEifQ"
+   },
+   "nodes": [
+    {
+     "id": "gid://gitlab/Project/9005",
+     "fullPath": "acme-group/sub/tracker",
+     "name": "tracker",
+     "nameWithNamespace": "acme-group / sub / tracker",
+     "webUrl": "https://gitlab.com/acme-group/sub/tracker",
+     "visibility": "private",
+     "archived": false
+    }
+   ]
+  }
+ }
+}

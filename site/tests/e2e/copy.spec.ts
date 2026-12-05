@@ -86,7 +86,8 @@ test.describe('the reviewed messaging', () => {
     const news = (await page.locator('.news-list li').allTextContents()).map((t) => t.replace(/\s+/g, ' ').trim());
     expect(news.length).toBe(6);
     expect(news[0]).toMatch(/^01 GitLab merge requests A repository on gitlab\.com, or on a self-managed GitLab host you declare/);
-    expect(news[1]).toMatch(/^02 GitLab issues GitLab issues work as a tracker through GitLab’s own MCP server/);
+    expect(news[1]).toMatch(/^02 GitLab issues GitLab issues work as a tracker through glab’s own sign-in, the one GitLab connection delivery uses/);
+    expect(news[1]).toContain('No token to build.');
     expect(news[2]).toMatch(/^03 A token as user:token An MCP source’s secret can be sent as a user:token pair/);
     expect(news[3]).toMatch(/^04 Publish to Jira A product plan publishes to a Jira project linked as a tracker/);
     expect(news[4]).toMatch(/^05 Advanced settings Seventeen more settings/);

@@ -45,13 +45,12 @@ export interface ProjectOpts {
   vendorBindsTenant?: boolean;
   soleSite?: string | null;
   /**
-   * (crew#2011 G1) For a profile whose tenant is its server's host (`tenant.proof: 'origin'`): the host the entry's own
-   * server proves, the profile's fixed `tenant.host` or the https server URL's host (`null`: it proves none).
+   * (crew#2011 G1) For a profile whose tenant is its server's one fixed host (`tenant.proof: 'origin'`): that host.
    */
   tenantHost?: string | null;
   /**
    * (crew#2011 A2) For a profile whose tenant is fixed when its server starts (`tenant.proof: 'launch'`): the tenant the
-   * entry's own start arguments name (Azure DevOps' organization, lower-cased; `null`: they name none).
+   * entry's own start arguments name (Azure DevOps' organization, GitLab's host; lower-case; `null`: they name none).
    */
   launchTenant?: string | null;
 }

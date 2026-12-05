@@ -178,24 +178,53 @@ timed out, ran past the budget, was refused or changed while it was read) keeps 
 agent proposes still waits for you in the review queue. Studio shows the shapes on Understand's **Knowledge map**
 (`GET /knowledge/map`, a person's only).
 
-## Trackers: GitHub Issues and Jira
+## Trackers: GitHub Issues, GitLab, Jira and Azure Boards
 
-A tracker is one project inside one issue tracker: a GitHub repository's issues, or a Jira project on one site.
+A tracker is one project inside one issue tracker: a GitHub repository's issues, a GitLab project's issues, a Jira
+project on one site, or an Azure DevOps project's work items.
 
-- **Register** GitHub Issues or Jira as a source backed by the vendor's own MCP server (GitHub's
-  `github-mcp-server`, Atlassian's remote server), with a token (a GitHub personal access token, an Atlassian API
-  token). Only a person registers one (`pm_source_human_only`). crew stores the token like any source secret, as a
-  keychain or environment reference. **Jira signs in instead:** studio's Sign in with Atlassian (from the studio
-  release that carries it; until then `POST /api/v1/mcp/oauth/signins`) opens Atlassian's own
-  page in your browser; crew runs the MCP authorization flow (OAuth 2.1: discovery from the server's 401, dynamic
-  client registration, PKCE, a redirect back to the daemon at `127.0.0.1`), keeps the sign-in in the source's own
-  keychain entry, renews it before it expires, and never shows a token. It asks Atlassian only for what crew's Jira
-  tools need (Jira read, search and write, your account and its sites, and staying signed in: 6 of the 40 scopes the
-  server lists), and refuses to start if Atlassian stops listing one of them. Sign out revokes it at Atlassian and deletes
-  it. Any `mcp-http` server that answers 401 with OAuth metadata can be signed in to the same way (`auth.oauth`). The
-  API token stays as the fallback ("Use an API token instead"), for an org whose admin blocked local sign-ins. Test connection shows the sites or repositories the token reaches, without
-  reading an issue. Only the read tools crew binds to the linked trackers are offered to agents; every other tool of
-  the server (writes, a general search) is not.
+- **Connect by signing in, not by building a token.** Each tracker connects through its vendor's own sign-in where
+  one exists:
+  - **GitLab**: glab's sign-in on the computer crew runs on, the same GitLab connection delivery uses. Run
+    `glab auth login --hostname <host> --web --setup-git-credential-helper` once (GitLab asks you in your browser),
+    then register the source with its host: the `mcp-stdio` entry `wicked-crew-gitlab --hostname <host>` (studio's
+    Data sources page adds it from a host once studio carries the GitLab sheet). crew answers the source itself and
+    reads through `glab api`; it never reads, stores or prints a GitLab token, and glab gets only its own sign-in,
+    never a token from the daemon's environment. Testing the source (the registry's preview) says whether glab is
+    signed in. A comment or a move it sends is checked against the GitLab account glab was signed in to when you
+    confirmed the card, again just before it is sent and once more right after: signed in as someone else before
+    the send, nothing is sent (`credential_changed`); a switch while it was being sent is reported as maybe sent as
+    another account, never as sent. glab reads its sign-in once more for the send itself, so the instant between
+    crew's last read and glab's own is not covered (crew#2082). A comment holding anything shaped like a credential
+    (a token prefix, an auth header, a 64-character hex key) is refused, and such values are masked in what crew
+    reads back.
+  - **GitHub Issues**: GitHub's `github-mcp-server` with the GitHub CLI's login (`gh auth login --web`), or a token.
+  - **Jira**: Atlassian's remote MCP server, signed in through Atlassian: studio's Sign in with Atlassian (from the
+    studio release that carries it; until then `POST /api/v1/mcp/oauth/signins`) opens Atlassian's own page in your
+    browser. crew runs the MCP authorization flow (OAuth 2.1: discovery from the server's 401, dynamic client
+    registration, PKCE, a redirect back to the daemon at `127.0.0.1`), keeps the sign-in in the source's own keychain
+    entry, renews it before it expires, and never shows a token. It asks Atlassian only for what crew's Jira tools need
+    (Jira read, search and write, your account and its sites, and staying signed in: 6 of the 40 scopes the server
+    lists), and refuses to start if Atlassian stops listing one of them. Sign out revokes it at Atlassian and deletes
+    it. Any `mcp-http` server that answers 401 with OAuth metadata can be signed in to the same way (`auth.oauth`).
+    An Atlassian API token stays as the fallback ("Use an API token instead"), for an org whose admin blocked local
+    sign-ins.
+  - **Azure DevOps**: Microsoft's MCP server with a personal access token.
+
+  Only a person registers one (`pm_source_human_only`). A token is stored like any source secret, as a keychain or
+  environment reference. Test connection shows the sites, projects or repositories the sign-in or token reaches,
+  without reading an issue. Only the read tools crew binds to the linked trackers are offered to agents; every other
+  tool of the server (writes, a general search) is not. A write tool (a comment, a move, Jira's create) is switched
+  on only by a person: when the source is saved, or later with **Grant** and **Revoke** on the saved source's sheet
+  (`PATCH /mcp/tools/:subject`, 403 `write_grant_human_only` for anyone else).
+- **Check access.** `GET /repos/:id/access-check` checks live, with reads only, what a repository's GitHub or GitLab
+  sign-in can do there: read issues, read the repository, push a branch, open a pull or merge request (studio shows
+  it on a repository's settings tab once studio carries the card). Each
+  row is OK, the forge's own words for what is missing (a role too low, issues turned off, an archived project), or
+  "Not checked" when the forge did not answer. Push is judged by the account's role: branch protection rules are not
+  read. Signed out, it shows the one sign-in command instead. Nothing is pushed or opened. Only a person runs it (any
+  other actor gets 403 `human_only`). A GitLab comment crew posts never carries a quick action: a line starting with
+  `/` is refused before anything is sent.
 - **Link** trackers to studio projects, to repositories, or both: one or more trackers, from one tool or several.
   Use **Linked trackers** on a project's page or a repository's page. Only a person links or unlinks
   (`/api/v1/tracker-links`; any other actor gets 403 `tracker_links_human_only`).
@@ -219,7 +248,7 @@ A tracker is one project inside one issue tracker: a GitHub repository's issues,
   linked trackers, never through the daemon's own `gh`.
 - Understand's **Knowledge map** draws the links between trackers, projects and repositories.
 
-The trackers crew links are GitHub Issues and Jira.
+The trackers crew links are GitHub Issues, GitLab issues, Jira and Azure Boards.
 
 ## Audit
 

@@ -49,7 +49,7 @@ describe('crew#2011 P1: the profile registry', () => {
 
   it('a malformed list throws when it loads', () => {
     const b = (system: string, tool: string) => ({ system, tool, disclosure: 'rows', bindArgs: () => ({ ok: false, code: 'x', reason: 'x' }), project: () => ({ ok: false, code: 'x', reason: 'x' }) });
-    const p = (over: Record<string, unknown> = {}) => ({ system: 'gitlab', version: 1, tenant: { proof: 'origin' }, bindings: [b('gitlab', 't'), b('gitlab', 'find')], tools: VERBS, actions: {}, picker: { tools: ['list_projects'] }, ...over }) as unknown as PmProfile;
+    const p = (over: Record<string, unknown> = {}) => ({ system: 'gitlab', version: 1, tenant: { proof: 'origin', host: 'vendor.example' }, bindings: [b('gitlab', 't'), b('gitlab', 'find')], tools: VERBS, actions: {}, picker: { tools: ['list_projects'] }, ...over }) as unknown as PmProfile;
     const verbs = (over: Record<string, unknown>) => ({ tools: { ...VERBS, ...over } });
     expect(() => checkProfiles([p()])).not.toThrow();
     expect(() => checkProfiles(PROFILES)).not.toThrow();
@@ -60,6 +60,8 @@ describe('crew#2011 P1: the profile registry', () => {
     expect(() => checkProfiles([p({ bindings: [b('jira', 't')] })])).toThrow(/binding of jira/);
     expect(() => checkProfiles([p({ bindings: [b('gitlab', 't'), b('gitlab', 't')] })])).toThrow(/twice/);
     expect(() => checkProfiles([p({ tenant: { proof: 'arg', arg: 'org', vendorOrigins: ['http://vendor.example'] } })])).toThrow(/vendor origins/);
+    // An origin proof names its one host: the entry URL's host is no longer read (GitLab proves its host at launch).
+    for (const host of [undefined, '', 'not a host']) expect(() => checkProfiles([p({ tenant: { proof: 'origin', host } })])).toThrow(/tenant host is not a host/);
     expect(() => checkProfiles([p({ tenant: { proof: 'arg', arg: '', vendorOrigins: ['https://vendor.example'] } })])).toThrow(/tenant argument/);
     // crew#2011 P2: the picker names its reads, each once, none of them a write verb's.
     for (const tools of [undefined, [], [''], ['a', 'a'], [3]]) expect(() => checkProfiles([p({ picker: { tools } })])).toThrow(/picker tools/);

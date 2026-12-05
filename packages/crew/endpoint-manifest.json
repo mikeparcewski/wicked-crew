@@ -2180,6 +2180,17 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/repos/:id/access-check",
+      "requestType": null,
+      "responseType": "RepoAccessCheckResponse",
+      "statusCodes": [
+        200,
+        403,
+        404
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/repos/:id/contributors",
       "requestType": null,
       "responseType": null,

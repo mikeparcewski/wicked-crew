@@ -33,7 +33,7 @@ export function checkProfiles(list: readonly PmProfile[]): void {
     if (systems.has(p.system)) throw new Error(`PM profiles: ${p.system} has two profiles`);
     systems.add(p.system);
     if (!Number.isSafeInteger(p.version) || p.version < 1) throw new Error(`PM profiles: ${p.system} has no valid version`);
-    if (p.tenant.proof === 'origin' && p.tenant.host !== undefined && !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(p.tenant.host)) throw new Error(`PM profiles: ${p.system}'s tenant host is not a host`);
+    if (p.tenant.proof === 'origin' && (typeof p.tenant.host !== 'string' || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(p.tenant.host))) throw new Error(`PM profiles: ${p.system}'s tenant host is not a host`);
     if (p.tenant.proof === 'arg' && (p.tenant.arg === '' || p.tenant.vendorOrigins.some((o) => !o.startsWith('https://')))) throw new Error(`PM profiles: ${p.system}'s tenant argument or vendor origins are not valid`);
     if (p.tenant.proof === 'launch' && typeof p.tenant.of !== 'function') throw new Error(`PM profiles: ${p.system} proves its tenant at launch with no way to read it`);
     const tools = new Set<string>();
