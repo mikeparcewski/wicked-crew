@@ -209,10 +209,14 @@ project on one site, or an Azure DevOps project's work items.
     are masked in what crew reads back, and in the forge's words of the repository access check. A self-managed GitLab's
     custom token prefix is caught too when the source names it (`--token-prefix`; GitLab shows the prefix only to its
     administrators, and every token made on that instance starts with it): the prefix, then 20 or more token characters
-    with a capital letter among them, as GitLab's random token bodies have, so a lower-case project path, branch or
-    host name that starts with the same word is kept. If crew cannot read its data sources, the access check answers
-    503 and reads nothing. A token with no known prefix and no name,
-    such as a bare token from another system, is not detected: neither refused nor masked.
+    with a capital letter among them, so a lower-case project path, branch or host name that starts with the same word
+    is kept. GitLab's token bodies are random mixed case, so about 1 token in 12,000 has no capital letter and is not
+    caught. Nor is a token right after a `.` or `-` (`.token.`). A mixed-case name that starts with the prefix and has
+    20 or more characters after it is masked, and a comment naming it is refused; such a project cannot be listed or
+    linked (#2089). A prefix holding `+ = / @ :`, starting with `_ . -`, or of one character cannot be named. GitLab
+    17.10's instance-wide prefix (`<prefix>-glpat-…`) is caught as `glpat-` and needs no `--token-prefix`. If crew
+    cannot read its data sources, the access check answers 503 and reads nothing. A token with no known prefix and no
+    name, such as a bare token from another system, is not detected: neither refused nor masked.
   - **GitHub Issues**: GitHub's `github-mcp-server` with the GitHub CLI's login (`gh auth login --web`), or a token.
   - **Jira**: Atlassian's remote MCP server, signed in through Atlassian: studio's Sign in with Atlassian (from the
     studio release that carries it; until then `POST /api/v1/mcp/oauth/signins`) opens Atlassian's own page in your

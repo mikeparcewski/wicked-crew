@@ -38,8 +38,8 @@ export function glabChildEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  * it; GitLab shows it to administrators only). It matches as the prefix, not right after a
  * letter, digit, `.` or `-` (so not inside `my-acme-…` or a host name, but after `_`, as in Markdown `_acme-…_`), then
  * 20 or more token characters with a capital letter among them. GitLab's token bodies are random mixed-case
- * characters, while a project path, branch or host name that starts with the same word is lower-case. A prefix is
- * matched as plain text, never as a pattern.
+ * characters, so most have one (about 1 in 12,000 has none and is not caught), while a project path, branch or host
+ * name that starts with the same word is usually lower-case. A prefix is matched as plain text, never as a pattern.
  */
 export function maskInstanceTokens(text: string, prefixes: readonly string[]): string {
   const own = [...new Set(prefixes.filter((x) => x !== ''))];
