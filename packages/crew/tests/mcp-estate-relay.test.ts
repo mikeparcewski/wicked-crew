@@ -300,23 +300,42 @@ describe('the broker relays mcp:estate/<tool>', () => {
       payload: { content: billing, tier: 'semantic', reach: 'project' },
       facets: { project: 'proj_a', repo: 'tiny-math-sui' },
     });
-    expect([a.body.outcome, b.body.outcome]).toEqual(['ok', 'ok']);
+    // And project B's run on the SAME repo learns something private to B.
+    const sameRepo = 'Project B only: its sum() callers pass a pre-counted list.';
+    scope = { unit: { ...UNIT, runId: 'run-b2' }, projectId: 'proj_b', repoId: 'tiny-math-sui', codeGraphDb: null };
+    const b2 = await call('mcp:estate/proposal.submit', {
+      kind_type: 'memory',
+      payload: { content: sameRepo, tier: 'semantic', reach: 'project' },
+      facets: { project: 'tiny-math-sui.wicked', repo: 'tiny-math-sui' },
+    });
+    expect([a.body.outcome, b.body.outcome, b2.body.outcome]).toEqual(['ok', 'ok', 'ok']);
+    expect(filed.map((f) => f.facets)).toEqual([{ repo: 'tiny-math-sui' }, { project: 'proj_b', repo: 'billing-svc' }, { project: 'proj_b', repo: 'tiny-math-sui' }]);
     // Both approved, then every later launch reads the store through the launch hook.
     const memoryList = async (tool: string) => {
       expect(tool).toBe('memory.list');
       return { items: filed.map((f, i) => ({ memory_id: `proposal:${f.id}`, content: f.content, facets: f.facets, created_at: i + 1 })) };
     };
     const brief = async (repo: string | null, project: string | null) => (await recallLearnings(memoryList, 'Is the sum() loop right?', repo, project)).problem;
-    // Project A holds the repo: the capture's learning is in its brief, B's is not.
+    // Project A on the repo: the capture's learning is in its brief; neither of B's is, the one on the same repo included.
     const inA = await brief('tiny-math-sui', 'proj_a');
     expect(inA).toContain(sum);
     expect(inA).not.toContain(billing);
-    // Project B's own run gets B's learning, never the other one.
+    expect(inA).not.toContain(sameRepo);
+    // Project B on the same repo gets the capture's learning and its own; on its other repo, only that repo's.
+    const inBSame = await brief('tiny-math-sui', 'proj_b');
+    expect(inBSame).toContain(sum);
+    expect(inBSame).toContain(sameRepo);
+    expect(inBSame).not.toContain(billing);
     const inB = await brief('billing-svc', 'proj_b');
     expect(inB).toContain(billing);
     expect(inB).not.toContain(sum);
-    // Neither reaches a run on another repo, a repo-less run in either project, or a run filed in no project.
-    for (const [repo, project] of [['other-repo', 'proj_c'], [null, 'proj_a'], [null, 'proj_b'], [null, null], ['other-repo', null]] as const) {
+    expect(inB).not.toContain(sameRepo);
+    // A run on the repo filed into no project gets the repo's learning, never a project's.
+    const unfiled = await brief('tiny-math-sui', null);
+    expect(unfiled).toContain(sum);
+    expect(unfiled).not.toContain(sameRepo);
+    // None reaches a run on another repo, a repo-less run in any project, or a repo-less run filed in no project.
+    for (const [repo, project] of [['other-repo', 'proj_c'], ['other-repo', 'proj_a'], [null, 'proj_a'], [null, 'proj_b'], [null, null], ['other-repo', null]] as const) {
       expect(await brief(repo, project), `${repo} in ${project}`).toBe('Is the sum() loop right?');
     }
   });
