@@ -83,6 +83,15 @@ describe('scopeEstateArgs: the run decides project and repo, never the worker', 
     expect(out['facets']).toEqual({ project: 'wicked' });
   });
 
+  it('crew#2099: a relayed memory proposal is filed with reach "project", whatever the worker asked (only the operator widens one, at accept)', () => {
+    for (const reach of ['operator', 'pattern', 'project', undefined]) {
+      const payload = { content: 'c', tier: 'semantic', ...(reach !== undefined ? { reach } : {}) };
+      const out = scopeEstateArgs('proposal.submit', { kind_type: 'memory', payload, facets: {} }, SCOPED);
+      expect(out['payload'], String(reach)).toEqual({ content: 'c', tier: 'semantic', reach: 'project' });
+      expect(out['facets']).toEqual({ project: 'proj_abc', repo: 'repo-core' });
+    }
+  });
+
   it('lowers every capped size argument to its cap and leaves smaller ones alone', () => {
     const out = scopeEstateArgs('BlastRadius', { symbol: 's', depth: 99, limit: 5, token_budget: 1e9 }, SCOPED);
     expect(out).toEqual({ symbol: 's', depth: ARG_CAPS['depth'], limit: 5, token_budget: ARG_CAPS['token_budget'] });
@@ -306,6 +315,34 @@ describe('the broker relays mcp:estate/<tool>', () => {
     expect(graph.body.ruleIds).toEqual(['estate:no-code-graph']);
     expect(invocations).toEqual([]);
     expect(recorded().map((r) => r.outcome)).toEqual(['denied', 'denied']);
+  });
+
+  it('crew#2099 + wicked-program#3: a seat cannot widen its memory proposal: reach is forced to "project", and an unscoped run files none', async () => {
+    answer = async () => ({ result: envelope({ id: 'prop-9' }) });
+    await boot();
+    const widened = await call('mcp:estate/proposal.submit', { kind_type: 'memory', payload: { content: 'Project ABC uses the presign flow', tier: 'semantic', reach: 'operator' }, facets: {} });
+    expect(widened.body.outcome).toBe('ok');
+    expect(invocations[0]?.args['payload']).toEqual({ content: 'Project ABC uses the presign flow', tier: 'semantic', reach: 'project' });
+    expect(invocations[0]?.args['facets']).toEqual({ project: 'proj_abc', repo: 'repo-core' });
+    // A run filed into no project and on no repo has nothing to scope a memory to: refused, nothing reaches estate.
+    scope = BARE;
+    const unscoped = await call('mcp:estate/proposal.submit', { kind_type: 'memory', payload: { content: 'x is y because z' }, facets: {} });
+    expect(unscoped.status).toBe(403);
+    expect(unscoped.body.outcome).toBe('denied');
+    expect(unscoped.body.ruleIds).toEqual(['estate:unscoped-memory']);
+    expect(unscoped.body.remedy).toMatch(/output/);
+    expect(invocations).toHaveLength(1);
+    expect(landed).toHaveLength(1);
+    // A policy from such a run still reaches the queue: its project is resolved when it lands (crew#1774).
+    const policy = await call('mcp:estate/proposal.submit', { kind_type: 'policy:architecture', payload: { rule: 'r' }, facets: { project: 'wicked' } });
+    expect(policy.body.outcome).toBe('ok');
+    expect(invocations).toHaveLength(2);
+    // And a memory from a run on a repo, or in a project, is relayed.
+    for (const s of [{ ...BARE, repoId: 'repo-core' }, { ...BARE, projectId: 'proj_abc' }]) {
+      scope = s;
+      expect((await call('mcp:estate/proposal.submit', { kind_type: 'memory', payload: { content: 'c' }, facets: {} })).body.outcome).toBe('ok');
+    }
+    expect(invocations).toHaveLength(4);
   });
 
   it('refuses a proposal when the daemon has no memory store yet', async () => {
