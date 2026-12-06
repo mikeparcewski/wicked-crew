@@ -33,22 +33,16 @@ export function glabChildEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /**
- * (crew#2083) A token prefix a self-managed GitLab's administrator set in place of `glpat-` (Admin > Settings > General >
- * Account and limit; project and group access tokens inherit it). GitLab exposes it to administrators only
- * (`GET /application/settings`), so the GitLab source names it (`wicked-crew-gitlab --token-prefix <p>`). Two to 20
- * characters, starting with a letter or digit.
- */
-export const TOKEN_PREFIX = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,19}$/;
-
-/**
- * (crew#2083) A token with an instance's own prefix ({@link TOKEN_PREFIX}) masked in `text`: the prefix, not right after a
+ * (crew#2083) A token with an instance's own prefix masked in `text`. The prefix is one a self-managed GitLab's
+ * administrator set in place of `glpat-`, as the GitLab source names it (profiles/gitlab.ts `gitlabGlabEntry` validates
+ * it; GitLab shows it to administrators only). It matches as the prefix, not right after a
  * letter, digit, `.` or `-` (so not inside `my-acme-…` or a host name, but after `_`, as in Markdown `_acme-…_`), then
  * 20 or more token characters with a capital letter among them. GitLab's token bodies are random mixed-case
- * characters, while a project path, branch or host name that starts with the same word is lower-case. A prefix that is
- * not a {@link TOKEN_PREFIX} is ignored.
+ * characters, while a project path, branch or host name that starts with the same word is lower-case. A prefix is
+ * matched as plain text, never as a pattern.
  */
 export function maskInstanceTokens(text: string, prefixes: readonly string[]): string {
-  const own = [...new Set(prefixes.filter((x) => TOKEN_PREFIX.test(x)))];
+  const own = [...new Set(prefixes.filter((x) => x !== ''))];
   if (own.length === 0) return text;
   // One pass over each run of token characters (a lookahead per candidate would rescan the rest of a long run each
   // time: quadratic on text an issue's author controls). Within a run only `_` may precede the prefix; the earliest such

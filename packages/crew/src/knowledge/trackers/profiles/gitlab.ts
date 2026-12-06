@@ -15,7 +15,6 @@
 
 import { isObj, type LinkedTracker, listOf, payloadOf, PICKER_PAGE, pickerCursor, type PickerIo, type PmItem, PM_COMMENTS_MAX, PM_PAGE_MAX, type PmToolBinding, type ProjectOpts, readPayloadWith, refuse, str, trackerLabel, unknownShape, vendorText } from '../binding-kit.js';
 import type { PickerFound, PickerPage, PmProfile, PmTrackerRef } from './types.js';
-import { TOKEN_PREFIX } from '../../../core/glab-env.js';
 
 /** A host as a tracker tenant: lower-case, no port, no userinfo. */
 const HOST = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
@@ -26,6 +25,13 @@ const HOST = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z
  * that runs glab.
  */
 export const GITLAB_GLAB_COMMAND = 'wicked-crew-gitlab';
+
+/**
+ * (crew#2083) A token prefix a self-managed GitLab's administrator set in place of `glpat-` (project and group access
+ * tokens inherit it). GitLab shows it to administrators only (`GET /application/settings`), so the source names it.
+ * Two to 20 characters, starting with a letter or digit.
+ */
+export const TOKEN_PREFIX = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,19}$/;
 
 /**
  * A GitLab tracker entry: an `mcp-stdio` entry of {@link GITLAB_GLAB_COMMAND} with exactly `--hostname <host>`, then

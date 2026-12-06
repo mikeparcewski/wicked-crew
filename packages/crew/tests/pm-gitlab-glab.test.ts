@@ -555,7 +555,7 @@ describe("crew#2083: an instance's own token prefix, named by the source", () =>
     // A dot in a prefix is a dot, not any character.
     expect(maskKnownCredentials(`corpXpat_${'Q9x'.repeat(7)}`, ['corp.pat_'])).toBe(`corpXpat_${'Q9x'.repeat(7)}`);
     expect(maskKnownCredentials(`corp.pat_${'Q9x'.repeat(7)}`, ['corp.pat_'])).toBe('[…]');
-    // A prefix that is not one is ignored, never a regular expression.
+    // A prefix is plain text, never a regular expression.
     expect(maskKnownCredentials('anything (.*) here', ['(.*)'])).toBe('anything (.*) here');
   });
 
