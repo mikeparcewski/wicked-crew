@@ -156,9 +156,50 @@ const PRE_WRITE_BUDGET_MS = 8_000;
  */
 export const GITLAB_GLAB_WRITES: ReadonlySet<string> = new Set(['save_note', 'save_work_item']);
 
+/**
+ * (crew#2089) Where a tool's answer carries a project's or a work item's own identity, by its place in the answer (an
+ * array of object keys, with `0` for any array index), and what shape it must have there: `path` a project full path
+ * ({@link PATH}), `project` that project's URL `https://<host>/<path>`, `item` a work item's URL
+ * `https://<host>/<path>/-/(issues|work_items)/<iid>`. GitLab generates these from paths it validated, so the instance's
+ * own token prefix is not masked in them: a project `eng/acme-Customer-Billing-Service2` on an instance whose prefix is
+ * `acme-` is listed, linked and read (the profile admits a project by its path and an item by its own `webUrl`). A value
+ * at any other place, or not of its exact shape (another host, a query, userinfo, a dot segment), keeps the full mask;
+ * the built-in credential shapes are masked in every value.
+ */
+type IdentityKind = 'path' | 'project' | 'item';
+type IdentityAt = ReadonlyMap<string, IdentityKind>;
+const place = (...at: Array<string | 0>): string => JSON.stringify(at);
+const IDENTITY_AT: ReadonlyMap<string, IdentityAt> = new Map([
+  ['list_projects', new Map<string, IdentityKind>([[place('nodes', 0, 'fullPath'), 'path'], [place('nodes', 0, 'webUrl'), 'project']])],
+  ['get_project', new Map<string, IdentityKind>([[place('path_with_namespace'), 'path'], [place('web_url'), 'project']])],
+  ['get_work_item', new Map<string, IdentityKind>([[place('webUrl'), 'item']])],
+  ['list_work_items', new Map<string, IdentityKind>([[place('work_items', 0, 'webUrl'), 'item']])],
+]);
+const NO_IDENTITY: IdentityAt = new Map();
+function identityShaped(kind: IdentityKind, v: string, host: string): boolean {
+  if (kind === 'path') return PATH.test(v);
+  if (host === '') return false;
+  const origin = `https://${host.toLowerCase()}/`;
+  if (v.slice(0, origin.length).toLowerCase() !== origin) return false;
+  const tail = v.slice(origin.length);
+  const path = kind === 'project' ? tail : kind === 'item' ? /^(.+)\/-\/(?:issues|work_items)\/[1-9][0-9]{0,9}$/.exec(tail)?.[1] : undefined;
+  return path !== undefined && PATH.test(path);
+}
+/** Every string in `v` masked for known credential formats and the instance's `prefixes`, except a value at one of
+ *  `identity`'s places and of its shape, which keeps the built-in shapes only. `at` is the value's place in the answer. */
+function maskAnswer(v: unknown, prefixes: readonly string[], identity: IdentityAt, host: string, at: ReadonlyArray<string | 0> = []): unknown {
+  if (typeof v === 'string') {
+    const kind = identity.get(JSON.stringify(at));
+    return maskKnownCredentials(v, kind !== undefined && identityShaped(kind, v, host) ? [] : prefixes);
+  }
+  if (Array.isArray(v)) return v.map((x) => maskAnswer(x, prefixes, identity, host, [...at, 0]));
+  if (isObj(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [maskKnownCredentials(k, prefixes), maskAnswer(x, prefixes, identity, host, [...at, k])]));
+  return v;
+}
+
 /** A tool answer. Every string in it is masked for known credential formats (a token someone pasted into an issue, or
- *  one a GitLab server echoes back), since crew never holds glab's token to scrub it by value. */
-const text = (v: unknown, isError = false, prefixes: readonly string[] = []): CallToolResult => ({ content: [{ type: 'text', text: JSON.stringify(maskStrings(v, (x) => maskKnownCredentials(x, prefixes))) }], ...(isError ? { isError: true } : {}) });
+ *  one a GitLab server echoes back), since crew never holds glab's token to scrub it by value ({@link maskAnswer}). */
+const text = (v: unknown, isError = false, prefixes: readonly string[] = [], identity: IdentityAt = NO_IDENTITY, host = ''): CallToolResult => ({ content: [{ type: 'text', text: JSON.stringify(maskAnswer(v, prefixes, identity, host)) }], ...(isError ? { isError: true } : {}) });
 
 /**
  * A failed glab run as `{status, message}` (an HTTP status read from glab's own `(HTTP <status>)` line, and GitLab's
@@ -214,6 +255,8 @@ export async function glabIdentity(host: string, run: GlabRun = runGlab): Promis
 export function gitlabGlabServer(host: string, run: GlabRun = runGlab, tokenPrefix: string | null = null): Server {
   const prefixes = tokenPrefix === null ? [] : [tokenPrefix];
   const say = (v: unknown, isError = false): CallToolResult => text(v, isError, prefixes);
+  /** A tool's successful answer, its own identity values ({@link IDENTITY_AT}) kept for the instance's prefix. */
+  const sayAs = (tool: string, v: unknown): CallToolResult => text(v, false, prefixes, IDENTITY_AT.get(tool) ?? NO_IDENTITY, host);
   const server = new Server({ name: 'wicked-crew-gitlab', version: '1' }, { capabilities: { tools: {} } });
   const api = (args: readonly string[], input: string | null): Promise<GlabOut> => run(['api', '--hostname', host, ...args], input, GLAB_TIMEOUT_MS);
   const graphql = async (query: string, variables: Record<string, unknown>): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; result: CallToolResult }> => {
@@ -232,12 +275,12 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab, tokenPref
     if (Array.isArray(body['errors']) && body['errors'].length > 0) return { ok: false, result: say({ status: 502, message: vendorMessage(out.stdout, prefixes) ?? 'GitLab answered errors' }, true) };
     return { ok: true, data: body['data'] };
   };
-  const rest = async (args: readonly string[], input: Record<string, unknown> | null, pick: (v: Record<string, unknown>) => Record<string, unknown>): Promise<CallToolResult> => {
+  const rest = async (args: readonly string[], input: Record<string, unknown> | null, pick: (v: Record<string, unknown>) => Record<string, unknown>, tool = ''): Promise<CallToolResult> => {
     const out = await api(input === null ? args : [...args, '--header', 'Content-Type: application/json', '--input', '-'], input === null ? null : JSON.stringify(input));
     if (out.code !== 0) return glabFailure(out, host, prefixes);
     try {
       const v = JSON.parse(out.stdout) as unknown;
-      return isObj(v) ? say(pick(v)) : say({ status: 502, message: 'GitLab answered an unexpected shape' }, true);
+      return isObj(v) ? sayAs(tool, pick(v)) : say({ status: 502, message: 'GitLab answered an unexpected shape' }, true);
     } catch {
       return say({ status: 502, message: 'GitLab answered something that is not JSON' }, true);
     }
@@ -300,7 +343,7 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab, tokenPref
             const flat = (Array.isArray(d['nodes']) ? (d['nodes'] as unknown[]) : []).flatMap((x) => (isObj(x) && isObj(x['notes']) && Array.isArray(x['notes']['nodes']) ? (x['notes']['nodes'] as unknown[]) : []));
             return { type: 'NOTES', notes: { pageInfo: d['pageInfo'] ?? null, nodes: flat } };
           }) : [];
-          return say({ ...item, widgets });
+          return sayAs('get_work_item', { ...item, widgets });
         }
         case 'list_work_items': {
           only(a, ['project_id', 'first', 'search', 'state', 'types']);
@@ -313,19 +356,19 @@ export function gitlabGlabServer(host: string, run: GlabRun = runGlab, tokenPref
           if (!r.ok) return r.result;
           const project = r.data['project'];
           if (!isObj(project) || !isObj(project['workItems'])) return noProject(p);
-          return say({ work_items: Array.isArray(project['workItems']['nodes']) ? project['workItems']['nodes'] : [], pageInfo: project['workItems']['pageInfo'] ?? null });
+          return sayAs('list_work_items', { work_items: Array.isArray(project['workItems']['nodes']) ? project['workItems']['nodes'] : [], pageInfo: project['workItems']['pageInfo'] ?? null });
         }
         case 'list_projects': {
           only(a, ['first', 'search', 'after']);
           const r = await graphql(LIST_PROJECTS, { first: intArg(a, 'first', 100, false) ?? 50, search: strArg(a, 'search', 100) ?? null, after: strArg(a, 'after', 200) ?? null });
           if (!r.ok) return r.result;
           const projects = r.data['projects'];
-          return say({ pageInfo: isObj(projects) ? projects['pageInfo'] ?? null : null, nodes: isObj(projects) && Array.isArray(projects['nodes']) ? projects['nodes'] : [] });
+          return sayAs('list_projects', { pageInfo: isObj(projects) ? projects['pageInfo'] ?? null : null, nodes: isObj(projects) && Array.isArray(projects['nodes']) ? projects['nodes'] : [] });
         }
         case 'get_project': {
           only(a, ['project_id']);
           const p = pathArg(a);
-          return rest([`projects/${enc(p)}`], null, (v) => ({ id: v['id'], path_with_namespace: v['path_with_namespace'], name_with_namespace: v['name_with_namespace'], default_branch: v['default_branch'], visibility: v['visibility'], web_url: v['web_url'] }));
+          return rest([`projects/${enc(p)}`], null, (v) => ({ id: v['id'], path_with_namespace: v['path_with_namespace'], name_with_namespace: v['name_with_namespace'], default_branch: v['default_branch'], visibility: v['visibility'], web_url: v['web_url'] }), 'get_project');
         }
         case 'get_user': {
           only(a, ['me']);

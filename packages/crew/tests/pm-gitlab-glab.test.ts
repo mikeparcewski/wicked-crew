@@ -331,6 +331,127 @@ describe("the gate reads issues through glab's sign-in, and every admission rule
   });
 });
 
+describe("crew#2089: a project whose path starts with the instance's prefix is still listed, linked and read", () => {
+  // A mixed-case path segment that starts with the named prefix and has 20 or more characters after it: the shape the
+  // instance-prefix mask catches. GitLab validated it as a path, so it is a name, never a credential.
+  const PATH2 = 'eng/acme-Customer-Billing-Service2';
+  const KEY2 = PATH2.toLowerCase();
+  const tok = `acme-${'Q9x'.repeat(7)}`; // made up, built at run time
+  /** A captured glab answer with the fixture project's path replaced by PATH2. */
+  const answer = (name: string): string => readFileSync(join(FIXTURES, `${name}.json`), 'utf8').replaceAll(KEY, PATH2);
+  /** The tracker server started with `--token-prefix acme-`, glab answering each call from `pick`. */
+  const io = (pick: (args: string[]) => string, code = 0): PickerIo => ({
+    source: 'gitlab',
+    launchTenant: HOST,
+    call: async (tool, args): Promise<PersonRead> => {
+      const client = new Client({ name: 'test', version: '1' });
+      await client.connect(gitlabGlabTransport(HOST, async (a) => ({ code, stderr: code === 0 ? '' : 'glab: 404 Not Found (HTTP 404)', stdout: pick([...a]) }), 'acme-'));
+      try {
+        return { ok: true, result: await client.callTool({ name: tool, arguments: args }) };
+      } finally {
+        await client.close();
+      }
+    },
+    op: async (): Promise<PersonRead> => ({ ok: false, code: 'pm_tool_not_allowed', reason: 'no op' }),
+  });
+
+  it('the picker lists and looks it up on the captured project answers', async () => {
+    const gl = profileFor('gitlab')!;
+    const pio = io((a) => (a.includes('graphql') ? answer('list_projects') : answer('get_project')));
+    expect(await gl.picker.list(pio, '', {}, null)).toMatchObject({ ok: true, rows: [{ tenant: HOST, key: KEY2 }] });
+    expect(await gl.picker.lookup(pio, HOST, KEY2)).toMatchObject({ ok: true, key: KEY2 });
+  });
+
+  it('a work item in it is admitted by its own webUrl, and a token in its text is still masked', async () => {
+    const item = JSON.parse(answer('get_work_item')) as { data: { project: { workItems: { nodes: Array<Record<string, unknown>> } } } };
+    item.data.project.workItems.nodes[0]!['description'] = `pasted ${tok} by mistake`;
+    const r = await io(() => JSON.stringify(item)).call('get_work_item', { project_id: PATH2, work_item_iid: 42 });
+    if (!r.ok) throw new Error(r.reason);
+    const b = bindingFor('gitlab', 'get_work_item')!;
+    const p = b.bindArgs({ project_id: KEY2, work_item_iid: 42 }, [{ trackerId: 'trk_2', tenant: HOST, key: KEY2 }]);
+    if (!p.ok) throw new Error(p.reason);
+    const out = b.project(r.result, p, { launchTenant: HOST });
+    expect(out).toMatchObject({ ok: true });
+    expect(JSON.stringify(out)).toContain('pasted […] by mistake');
+    expect(JSON.stringify(out)).not.toContain(tok);
+  });
+
+  it('list_work_items: each item in it is admitted by its own webUrl', async () => {
+    const r = await io(() => answer('list_work_items')).call('list_work_items', { project_id: PATH2 });
+    if (!r.ok) throw new Error(r.reason);
+    const b = bindingFor('gitlab', 'list_work_items')!;
+    const p = b.bindArgs({ project_id: KEY2 }, [{ trackerId: 'trk_2', tenant: HOST, key: KEY2 }]);
+    if (!p.ok) throw new Error(p.reason);
+    const out = b.project(r.result, p, { launchTenant: HOST }) as { ok: boolean; items?: unknown[] };
+    expect(out).toMatchObject({ ok: true });
+    expect(JSON.stringify(out)).toContain(`https://${HOST}/${PATH2}/-/`);
+  });
+
+  /** One tool's answer through the server started with `--token-prefix acme-`, glab answering `stdout`. */
+  const said = async (tool: string, args: Record<string, unknown>, stdout: string): Promise<unknown> => {
+    const r = await io(() => stdout).call(tool, args);
+    if (!r.ok) throw new Error(r.reason);
+    return JSON.parse((r.result as { content: Array<{ text: string }> }).content[0]!.text);
+  };
+
+  it('xreview: only a value of the exact identity shape, at its own place in its own tool answer, keeps the prefix', async () => {
+    const node = (over: Record<string, unknown>): string => JSON.stringify({ data: { projects: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ id: 'gid://gitlab/Project/1', fullPath: PATH2, name: 'n', nameWithNamespace: 'n', webUrl: `https://${HOST}/${PATH2}`, visibility: 'private', archived: false, ...over }] } } });
+    const listed = async (over: Record<string, unknown>): Promise<Record<string, unknown>> => ((await said('list_projects', {}, node(over))) as { nodes: Array<Record<string, unknown>> }).nodes[0]!;
+    expect(await listed({})).toMatchObject({ fullPath: PATH2, webUrl: `https://${HOST}/${PATH2}` });
+    // Not an identity place: the full mask.
+    expect((await listed({ name: tok }))['name']).toBe('[…]');
+    expect(JSON.stringify(await listed({ extra: { fullPath: `eng/${tok}`, webUrl: `https://${HOST}/eng/${tok}` }, more: [{ fullPath: `eng/${tok}` }] }))).not.toContain(tok);
+    expect(JSON.stringify(await listed({ [tok]: 'v' }))).not.toContain(tok);
+    expect(JSON.stringify(await listed({ fullPath: [`eng/${tok}`] }))).not.toContain(tok);
+    // An identity place, not the identity's exact shape: the full mask.
+    for (const fullPath of [`eng/x ${tok}`, `eng/../${tok}`, `${tok}`, `eng/${tok}\nx`, `eng\\${tok}`]) expect(JSON.stringify(await listed({ fullPath })), fullPath).not.toContain(tok);
+    for (const webUrl of [`https://${HOST}/eng/x ${tok}`, `https://${HOST}/eng/p\n${tok}`, `https://${HOST}/eng/p%3Ft=${tok}`, `https://${HOST}/${tok}/../eng/p`, `https://${HOST}/eng/p?t=${tok}`,
+      `https://${HOST}/eng/p#${tok}`, `https://u:${tok}@${HOST}/eng/p`, `http://${HOST}/eng/${tok}`, `https://attacker.example/eng/${tok}`, `https://${tok}/eng/p`, `https://${HOST}/${tok}`,
+      `https://${HOST}/eng/${tok}/-/work_items/1`]) expect(JSON.stringify(await listed({ webUrl })), webUrl).not.toContain(tok);
+    // The built-in shapes are masked at an identity place too.
+    const gl = `glpat-${'Q9x'.repeat(7)}`;
+    expect(JSON.stringify(await listed({ fullPath: `eng/${gl}`, webUrl: `https://${HOST}/eng/${gl}` }))).not.toContain(gl);
+    // get_project: its own places only, and a URL on another host is masked.
+    const project = (over: Record<string, unknown>): string => JSON.stringify({ id: 1, path_with_namespace: PATH2, name_with_namespace: `eng / ${tok}`, default_branch: 'main', visibility: 'private', web_url: `https://${HOST}/${PATH2}`, ...over });
+    expect(await said('get_project', { project_id: PATH2 }, project({}))).toMatchObject({ path_with_namespace: PATH2, web_url: `https://${HOST}/${PATH2}`, name_with_namespace: 'eng / […]' });
+    expect(JSON.stringify(await said('get_project', { project_id: PATH2 }, project({ web_url: `https://attacker.example/eng/${tok}`, path_with_namespace: `eng/x ${tok}` })))).not.toContain(tok);
+    // A work item: its own webUrl only, never a nested one or a project URL in its place.
+    const item = (top: Record<string, unknown>): string => {
+      const v = JSON.parse(answer('get_work_item')) as { data: { project: { workItems: { nodes: Array<Record<string, unknown>> } } } };
+      Object.assign(v.data.project.workItems.nodes[0]!, top);
+      return JSON.stringify(v);
+    };
+    const read = async (top: Record<string, unknown>): Promise<string> => JSON.stringify(await said('get_work_item', { project_id: PATH2, work_item_iid: 42 }, item(top)));
+    const itemUrl = `https://${HOST}/eng/${tok}/-/work_items/42`;
+    expect(await read({ author: { webUrl: itemUrl } })).not.toContain(tok);
+    // round 2: a key an object inherits (`constructor`, `toString`, `__proto__`), or an empty key, is no identity place.
+    for (const k of ['constructor', 'toString', 'valueOf', '__proto__']) expect(await read({ [k]: itemUrl }), k).not.toContain(tok);
+    expect(await read({ '': { webUrl: itemUrl } })).not.toContain(tok);
+    expect(await read({ widgets: [{ webUrl: itemUrl }] })).not.toContain(tok);
+    expect(await read({ webUrl: `https://${HOST}/eng/${tok}` })).not.toContain(tok);
+    expect(await read({ webUrl: `https://${HOST}/${tok}/../eng/p/-/work_items/42` })).not.toContain(tok);
+    // list_work_items: each item's own webUrl only.
+    const listedItems = async (over: Record<string, unknown>): Promise<string> => {
+      const v = JSON.parse(answer('list_work_items')) as { data: { project: { workItems: { nodes: Array<Record<string, unknown>> } } } };
+      Object.assign(v.data.project.workItems.nodes[0]!, over);
+      return JSON.stringify(await said('list_work_items', { project_id: PATH2 }, JSON.stringify(v)));
+    };
+    for (const over of [{ author: { webUrl: itemUrl } }, { webUrl: `https://attacker.example/eng/${tok}/-/work_items/42` }, { webUrl: `https://${HOST}/eng/${tok}` }, { constructor: itemUrl }])
+      expect(await listedItems(over), JSON.stringify(Object.keys(over))).not.toContain(tok);
+    // round 2: an error answer (glab failed, or GraphQL errors) keeps the full mask: GitLab's words stay, the token does not.
+    const failed = await io(() => JSON.stringify({ message: `no ${itemUrl}` }), 1).call('get_project', { project_id: PATH2 });
+    if (!failed.ok) throw new Error(failed.reason);
+    expect(failed.result).toMatchObject({ isError: true });
+    expect(JSON.stringify(failed.result)).toContain(`no https://${HOST}/eng/[…]/-/work_items/42`);
+    expect(JSON.stringify(failed.result)).not.toContain(tok);
+    const refused = await io(() => JSON.stringify({ data: { project: null }, errors: [{ message: `denied ${itemUrl}` }] })).call('get_work_item', { project_id: PATH2, work_item_iid: 42 });
+    if (!refused.ok) throw new Error(refused.reason);
+    expect(refused.result).toMatchObject({ isError: true });
+    expect(JSON.stringify(refused.result)).toContain('denied https://');
+    expect(JSON.stringify(refused.result)).not.toContain(tok);
+  });
+});
+
 describe("a person's write is pinned to the account glab is signed in to (codex DES W20)", () => {
   const entry = (): PmEntry => ({
     id: 'e-gl', name: 'gitlab', system: 'gitlab', enabled: true, access: { see: true, query: true, projects: [], everyProject: true }, trackers: [],
