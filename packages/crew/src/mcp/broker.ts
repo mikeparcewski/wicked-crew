@@ -440,7 +440,7 @@ export class McpBroker {
     span.kind = 'mcp-stdio';
     span.verdict = { decision: 'allow', subject: body.subject, class: write ? 'write' : 'read', ruleIds: [], obligations: [], claimId: '', unit: scope.unit };
     if (await this.fenced(scope.unit.runId)) return this.refuse(span, 'denied', 'deny', FENCE_RULE, [FENCE_RULE], FENCE_REASON, FENCE_REMEDY, null, null);
-    const refused = relay.refusal(tool, scope);
+    const refused = relay.refusal(tool, scope, body.args ?? {});
     if (refused !== null) return this.refuse(span, 'denied', 'deny', refused.ruleId, [refused.ruleId], refused.reason, refused.remedy, null, null);
 
     const unitKey = `${scope.unit.runId}:${scope.unit.ord}:${scope.unit.attempt}`;

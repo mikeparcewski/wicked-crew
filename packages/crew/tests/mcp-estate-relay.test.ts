@@ -116,6 +116,15 @@ describe('estateRefusal: what the relay never makes', () => {
     expect(estateRefusal('ExportScope', SCOPED, '/m.db', store(true))).toBeNull();
     expect(estateRefusal('ExportScope', BARE, '/m.db', store(true))?.ruleId).toBe('estate:no-code-graph');
   });
+  it('crew#2099: refuses a memory proposal from a run with no project and no repo (it would apply in every project once approved)', () => {
+    const memory = { kind_type: 'memory', payload: { content: 'c' } };
+    expect(estateRefusal('proposal.submit', BARE, '/m.db', store(true), memory)?.ruleId).toBe('estate:unscoped-memory');
+    expect(estateRefusal('proposal.submit', { ...BARE, repoId: 'r' }, '/m.db', store(true), memory)).toBeNull();
+    expect(estateRefusal('proposal.submit', { ...BARE, projectId: 'proj_a' }, '/m.db', store(true), memory)).toBeNull();
+    expect(estateRefusal('proposal.submit', BARE, '/m.db', store(true), { kind_type: 'policy:architecture', payload: {} })).toBeNull();
+    expect(estateRefusal('memory.recall', BARE, '/m.db', store(true), memory)).toBeNull();
+  });
+
   it('refuses a proposal when this daemon has no memory store for it to land in', () => {
     expect(estateRefusal('proposal.submit', SCOPED, '/m.db', store(false))?.ruleId).toBe('estate:no-memory-store');
     expect(estateRefusal('proposal.submit', SCOPED, '/m.db', store(true))).toBeNull();
