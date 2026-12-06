@@ -9,12 +9,14 @@
 // Not Found (HTTP 404)` on stderr), GitHub's repository read (`permissions.{push,...}`, `role_name` null for a
 // non-member, `has_issues`, `archived`) and gh's 404 (`{"message":"Not Found",...}`, `gh: Not Found (HTTP 404)`).
 
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import Fastify from 'fastify';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { registerAuthHooks } from '../src/api/auth.js';
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
@@ -25,6 +27,8 @@ import type { Actor } from '../src/core/types.js';
 
 import { forgeWords, gitlabCredentials, repoAccessCheck, type ViewExecs } from '../src/core/deliver-adapters.js';
 import type { DeliverCredentials } from '../src/core/deliver-credentials.js';
+import { forgeHostsFrom } from '../src/core/providers.js';
+import type { McpRegistryStore } from '../src/mcp/registry-store.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const GL_PROJECT = JSON.parse(readFileSync(join(HERE, 'fixtures', 'pm', 'gitlab', 'glab', 'get_project.json'), 'utf8')) as Record<string, unknown>;
@@ -143,6 +147,12 @@ describe('GitHub: the same check through gh’s sign-in', () => {
     ...over,
   });
 
+  it('crew#2083 round 2: a saved GitLab token prefix is masked in GitHub’s words too', async () => {
+    const tok = `acme-${'Q9x'.repeat(7)}`; // a made-up value, built at run time
+    const ex = execs(github(repo(), { 'repos/acme/widgets/issues?per_page=1': { code: 1, stdout: JSON.stringify({ message: `Forbidden for ${tok}` }), stderr: 'gh: Forbidden (HTTP 403)' } }));
+    expect(rows(await repoAccessCheck(GH_ORIGIN, [], '/tmp', configured('github'), ex, ['acme-']))['read_issues']).toEqual([false, 'GitHub: Forbidden for […]']);
+  });
+
   it('read-only access (captured shape: push false, role_name null) reads but cannot push or open a pull request', async () => {
     const r = await repoAccessCheck(GH_ORIGIN, [], '/tmp', configured('github'), execs(github(repo())));
     expect(r).toMatchObject({ provider: 'github', host: 'github.com', signIn: 'gh auth login --hostname github.com --web', check: { target: 'acme/widgets', account: 'gh-user' } });
@@ -212,6 +222,16 @@ describe('the forge’s words are one line, capped, and keep no credential-shape
     expect(forgeWords({ code: null, stdout: '', stderr: '' })).toBe('no answer in time');
   });
 
+  it("crew#2083: a token with an instance prefix a GitLab source names is masked in the forge's words, before the cut", async () => {
+    // Made-up values, built at run time. 26 characters: below the 32-character long-run rule.
+    const tok = `acme-${'Q9x'.repeat(7)}`;
+    const refusal = { code: 1, stdout: JSON.stringify({ message: `403 Forbidden for ${tok}` }), stderr: 'glab: 403 Forbidden (HTTP 403)' };
+    const ex = execs(gitlab(GL_PROJECT, { [`${P}/issues?per_page=1`]: refusal }));
+    expect(rows(await repoAccessCheck(GL_ORIGIN, [], '/tmp', configured('gitlab'), ex, ['acme-']))['read_issues']).toEqual([false, 'GitLab: 403 Forbidden for […]']);
+    expect(rows(await repoAccessCheck(GL_ORIGIN, [], '/tmp', configured('gitlab'), ex))['read_issues']).toEqual([false, `GitLab: 403 Forbidden for ${tok}`]);
+    expect(forgeWords({ code: 1, stdout: JSON.stringify({ message: `${'x '.repeat(110)}${tok}` }), stderr: '' }, ['acme-'])).not.toMatch(/Q9x/);
+  });
+
   it('Azure DevOps and an origin with no forge have no check', async () => {
     expect(await repoAccessCheck('https://dev.azure.com/org/proj/_git/repo', [], '/tmp', { provider: 'azure_devops', status: 'configured', source: 'pat', missing: [], message: '' }, execs({}))).toMatchObject({ provider: 'azure_devops', signIn: null, check: null });
     expect(await repoAccessCheck('/srv/git/repo.git', [], '/tmp', null, execs({}))).toEqual({ provider: null, host: null, credentials: null, signIn: null, check: null });
@@ -246,4 +266,71 @@ describe('GET /repos/:id/access-check is a person’s check', () => {
       await app.close();
     }
   });
+});
+
+describe('crew#2083: GET /repos/:id/access-check masks the token prefix its saved GitLab sources name', () => {
+  // A self-managed host (declared), a repository whose origin is on it, and a glab that says it is signed in (exit 0).
+  const SELF = 'gl.prefix-check.example';
+  const tok = `acme-${'Q9x'.repeat(7)}`; // a made-up value, built at run time
+  const TOKENS: Record<string, Actor> = { person: { id: 'op-1', kind: 'human', trust: 'operator' } };
+  let dir = '';
+  let path0: string | undefined;
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), 'gl-prefix-'));
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    execFileSync('git', ['remote', 'add', 'origin', `https://${SELF}/acme-group/sub/tracker.git`], { cwd: dir });
+    mkdirSync(join(dir, 'bin'));
+    // It records every call, so the 503 case can show glab was never asked.
+    writeFileSync(join(dir, 'bin', 'glab'), `#!/bin/sh\necho "$*" >> '${join(dir, 'glab-calls.log')}'\nexit 0\n`);
+    chmodSync(join(dir, 'bin', 'glab'), 0o755);
+    path0 = process.env['PATH'];
+    process.env['PATH'] = `${join(dir, 'bin')}${delimiter}${path0 ?? ''}`;
+  });
+  afterAll(() => {
+    process.env['PATH'] = path0;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const declared = forgeHostsFrom([{ host: SELF, kind: 'gitlab' }]);
+  const serve = async (ex: ViewExecs, store: Pick<McpRegistryStore, 'read'>) => {
+    const app = Fastify({ logger: false });
+    registerAuthHooks(app, { mode: 'required', verifiers: [{ name: 'test', verify: async (t) => TOKENS[t] ?? null }], allowedOrigins: null });
+    const adapter = { listRepos: async () => [{ id: 'r-gl', name: 'tracker', root_path: dir }], getSettings: async () => ({}), declaredForgeHosts: async () => (declared.ok ? declared.value : []) } as unknown as CoreAdapter;
+    registerRoutes(app, adapter, new GateCache(), new ElicitationCache(), undefined, undefined, { accessExecs: ex, mcpRegistryStore: store as McpRegistryStore });
+    await app.ready();
+    return app;
+  };
+  // The saved record's start arguments, as the registry stores them (pm-gitlab-glab.test.ts saves one through McpRegistry).
+  const saved = { name: 'gitlab', kind: 'mcp-stdio', command: 'wicked-crew-gitlab', args: ['--hostname', SELF, '--token-prefix', 'acme-'], url: null, auth: null };
+  const refusal = { code: 1, stdout: JSON.stringify({ message: `403 Forbidden for ${tok}` }), stderr: 'glab: 403 Forbidden (HTTP 403)' };
+
+  it('sources crew cannot read leave the prefix unknown: 503, and no forge read', async () => {
+    const ex = execs(gitlab(GL_PROJECT));
+    const app = await serve(ex, { read: async () => Promise.reject(new Error('registry.json is not valid JSON')) } as never);
+    try {
+      rmSync(join(dir, 'glab-calls.log'), { force: true });
+      const r = await app.inject({ method: 'GET', url: '/api/v1/repos/r-gl/access-check', headers: { authorization: 'Bearer person' } });
+      expect(r.statusCode).toBe(503);
+      expect(r.json()).toMatchObject({ error: expect.stringContaining('could not read its data sources') });
+      expect(ex.calls).toEqual([]);
+      // round 2: not even glab's sign-in is probed (this runs first: the sign-in probe is memoized per host).
+      expect(existsSync(join(dir, 'glab-calls.log'))).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('the forge words hide a token with that prefix; without a saved prefix they would not (the disclosed limit)', async () => {
+    for (const [servers, words] of [[[saved], 'GitLab: 403 Forbidden for […]'], [[], `GitLab: 403 Forbidden for ${tok}`]] as const) {
+      const ex = execs(gitlab(GL_PROJECT, { [`${P}/issues?per_page=1`]: refusal }));
+      const app = await serve(ex, { read: async () => ({ version: 1, servers }) } as never);
+      try {
+        const r = await app.inject({ method: 'GET', url: '/api/v1/repos/r-gl/access-check', headers: { authorization: 'Bearer person' } });
+        expect(r.statusCode, r.body).toBe(200);
+        expect(rows(r.json())['read_issues']).toEqual([false, words]);
+      } finally {
+        await app.close();
+      }
+    }
+  });
+
 });

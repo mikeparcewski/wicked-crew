@@ -21,7 +21,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import { defaultGlabExec } from '../src/core/deliver.js';
 import { glabSignedIn } from '../src/core/deliver-credentials.js';
-import { glabChildEnv, maskCredentials } from '../src/core/glab-env.js';
+import { glabChildEnv, holdsCredential, maskCredentials, maskKnownCredentials } from '../src/core/glab-env.js';
 
 import { deriveToolClass } from '../src/mcp/classify.js';
 import { invokeMcpTool } from '../src/mcp/invoke.js';
@@ -33,7 +33,7 @@ import { bindingFor, launchTenantOf, profileFor, tenantHostOf } from '../src/kno
 import type { LinkedTracker, PickerIo, PersonRead } from '../src/knowledge/trackers/binding-kit.js';
 import { PmGate } from '../src/knowledge/trackers/gate-pm.js';
 import { gitlabGlabTransport, runGlab, type GlabRun } from '../src/knowledge/trackers/gitlab-glab.js';
-import { GITLAB_GLAB_COMMAND, gitlabGlabHost } from '../src/knowledge/trackers/profiles/gitlab.js';
+import { GITLAB_GLAB_COMMAND, gitlabGlabEntry, gitlabGlabHost, gitlabTokenPrefixes } from '../src/knowledge/trackers/profiles/gitlab.js';
 import type { PmEntry } from '../src/knowledge/trackers/set.js';
 import { removeScratch } from './setup/scratch.js';
 
@@ -115,7 +115,18 @@ describe('the entry: a reserved command crew answers itself, started for one hos
     const { transport } = transportFor(config(), null);
     expect(transport.constructor.name).toBe('InMemoryTransport');
     await transport.close();
-    expect(() => transportFor(config(['--hostname', HOST, '--evil']), null)).toThrow(/takes exactly --hostname <host>/);
+    expect(() => transportFor(config(['--hostname', HOST, '--evil']), null)).toThrow(/takes --hostname <host>, then optionally --token-prefix <prefix>/);
+    expect(() => transportFor(config(['--hostname', HOST, '--token-prefix', '-x']), null)).toThrow(/takes --hostname <host>/);
+    // xreview: the registry's own transport carries the prefix to the server: a comment holding such a token is refused.
+    const named = new Client({ name: 'test', version: '1' });
+    await named.connect(transportFor(config(['--hostname', HOST, '--token-prefix', 'acme-']), null).transport);
+    try {
+      const r = await named.callTool({ name: 'save_note', arguments: { project_id: KEY, work_item_iid: 42, body: `pasted acme-${'Q9x'.repeat(7)}` } }); // made-up value
+      expect(r.isError).toBe(true);
+      expect(JSON.stringify(r.content)).toContain('credential-shaped value');
+    } finally {
+      await named.close();
+    }
   });
 
   it("glab's environment is an allowlist: no forge token, cloud key or debug switch of the daemon reaches it", () => {
@@ -209,6 +220,18 @@ describe('the registry probes and saves it like any MCP source (no token, no sec
     // tools/list ran in process: glab was asked only whether it is signed in (exit status).
     expect(calls().map((c) => c.args)).toEqual([['auth', 'status', '--hostname', HOST]]);
     expect(deriveToolClass(preview.tools.find((t) => t.name === 'save_note')!.annotations)).toBe('write');
+  });
+
+  it('crew#2083: a source naming its instance token prefix is saved with it, and the access check reads it from the saved record', async () => {
+    const dir = join(base, `reg-prefix-${Date.now()}`);
+    const store = new McpRegistryStore(join(dir, 'mcp'));
+    const secrets = { available: true, has: async () => false, get: async () => null, set: async () => undefined, delete: async () => undefined } as unknown as SecretStore;
+    const registry = new McpRegistry({ store, secrets, probe: probeMcpServer, discover: () => [], now: () => Date.parse('2026-12-05T17:00:00Z') });
+    await registry.save((await registry.preview(config(['--hostname', HOST, '--token-prefix', 'acme-']))).previewHash);
+    const servers = (await store.read()).servers;
+    expect(servers.map((x) => x.args)).toEqual([['--hostname', HOST, '--token-prefix', 'acme-']]);
+    expect(gitlabTokenPrefixes(servers)).toEqual(['acme-']);
+    expect(gitlabTokenPrefixes([config()])).toEqual([]);
   });
 
   it("glab signed out: the Test fails with the one command to run, and nothing is saved", async () => {
@@ -490,5 +513,86 @@ describe("a person's write is pinned to the account glab is signed in to (codex 
     expect(r).toMatchObject({ ok: false, code: 'glab_signed_out' });
     expect((r as { reason: string }).reason).toContain(`glab auth login --hostname ${HOST} --web --setup-git-credential-helper`);
     expect(calls().some((c) => c.args.includes('POST'))).toBe(false);
+  });
+});
+
+describe("crew#2083: an instance's own token prefix, named by the source", () => {
+  // Made-up values, built at run time.
+  const tok = `acme-${'Q9x'.repeat(7)}`;
+
+  it('the entry takes --hostname, then optionally one --token-prefix of 2 to 20 token characters', () => {
+    expect(gitlabGlabEntry(config())).toEqual({ host: HOST, tokenPrefix: null });
+    expect(gitlabGlabEntry(config(['--hostname', HOST, '--token-prefix', 'acme-']))).toEqual({ host: HOST, tokenPrefix: 'acme-' });
+    expect(gitlabGlabEntry(config(['--hostname', HOST, '--token-prefix', 'corp.pat_']))).toEqual({ host: HOST, tokenPrefix: 'corp.pat_' });
+    for (const args of [['--hostname', HOST, '--token-prefix'], ['--hostname', HOST, '--token-prefix', 'a'], ['--hostname', HOST, '--token-prefix', '-acme'], ['--hostname', HOST, '--token-prefix', 'a b'],
+      ['--hostname', HOST, '--token-prefix', 'x'.repeat(21)], ['--hostname', HOST, '--token-prefix', 'acme-', '--x'], ['--token-prefix', 'acme-', '--hostname', HOST]]) expect(gitlabGlabEntry(config(args)), JSON.stringify(args)).toBeNull();
+    expect(gitlabGlabHost(config(['--hostname', HOST, '--token-prefix', 'acme-']))).toBe(HOST);
+  });
+
+  it('the shared mask catches the named prefix (20+ token characters after it), and only when it is named', () => {
+    expect(maskKnownCredentials(`use ${tok} now`, ['acme-'])).toBe('use […] now');
+    expect(maskCredentials(`use ${tok} now`, ['acme-'])).toBe('use […] now');
+    expect(holdsCredential(`use ${tok} now`, ['acme-'])).toBe(true);
+    // Not named: a 26-character value is below the 32-character long-run rule, so it is the disclosed limit.
+    expect(maskCredentials(`use ${tok} now`)).toBe(`use ${tok} now`);
+    // The prefix alone, with a short tail, or with a lower-case one (a project path, branch or host name), is a name: kept.
+    // So is the prefix inside a longer name (`my-acme-…`). xreview: long paths, branches with numbers, the host itself.
+    for (const kept of ['acme-group/sub/tracker', 'see acme-widgets', `acme-${'Q'.repeat(19)}`, 'acme-platform-infrastructure/tracker', 'feat/acme-feature-1234-user-authentication',
+      'https://acme-gitlab.corp.example.com/g/p', 'my-acme-Customer-Billing-Service2', 'eng/acme-customer-billing-service']) {
+      expect(maskKnownCredentials(kept, ['acme-']), kept).toBe(kept);
+      expect(holdsCredential(kept, ['acme-']), kept).toBe(false);
+    }
+    // xreview: Markdown emphasis or a quote around it does not hide it.
+    for (const wrapped of [`_${tok}_`, `*${tok}*`, `"${tok}"`, `(${tok})`, `\`${tok}\``]) expect(holdsCredential(wrapped, ['acme-']), wrapped).toBe(true);
+    // One mask per prefix, however many sources name it.
+    expect(maskKnownCredentials(`use ${tok} now`, ['acme-', 'acme-'])).toBe('use […] now');
+    // round 2: one pass over the text. Many candidate starts in one run of token characters, none with a capital after
+    // it, took quadratic time with a lookahead per candidate.
+    const hostile = '_acme-'.repeat(200_000);
+    const began = performance.now();
+    expect(maskKnownCredentials(hostile, ['acme-'])).toBe(hostile);
+    expect(performance.now() - began).toBeLessThan(1_000);
+    // A dot in a prefix is a dot, not any character.
+    expect(maskKnownCredentials(`corpXpat_${'Q9x'.repeat(7)}`, ['corp.pat_'])).toBe(`corpXpat_${'Q9x'.repeat(7)}`);
+    expect(maskKnownCredentials(`corp.pat_${'Q9x'.repeat(7)}`, ['corp.pat_'])).toBe('[…]');
+    // A prefix is plain text, never a regular expression.
+    expect(maskKnownCredentials('anything (.*) here', ['(.*)'])).toBe('anything (.*) here');
+  });
+
+  /** One call to a server whose entry names `prefix`, with glab answering `stdout`; the glab calls it made. */
+  const callNamed = async (prefix: string | null, stdout: string, name: string, args: Record<string, unknown>, code = 0): Promise<{ isError: boolean; body: unknown; ran: string[][] }> => {
+    const ran: string[][] = [];
+    const run: GlabRun = async (a) => {
+      ran.push([...a]);
+      return { code, stderr: code === 0 ? '' : 'glab: 403 Forbidden (HTTP 403)', stdout };
+    };
+    const client = new Client({ name: 'test', version: '1' });
+    await client.connect(gitlabGlabTransport(HOST, run, prefix));
+    try {
+      const r = await client.callTool({ name, arguments: args });
+      return { isError: r.isError === true, body: JSON.parse((r.content as Array<{ text: string }>)[0]!.text), ran };
+    } finally {
+      await client.close();
+    }
+  };
+
+  it('a comment holding a token with the named prefix is refused before glab runs; without the name it is posted (the disclosed limit)', async () => {
+    const body = `the deploy token is ${tok}`;
+    const refused = await callNamed('acme-', '{}', 'save_note', { project_id: KEY, work_item_iid: 42, body });
+    expect(refused.isError).toBe(true);
+    expect(JSON.stringify(refused.body)).toContain('credential-shaped value');
+    expect(refused.ran).toEqual([]);
+    const posted = await callNamed(null, JSON.stringify({ id: 1, body, author: { id: 7, username: 'u' }, noteable_iid: 42 }), 'save_note', { project_id: KEY, work_item_iid: 42, body });
+    expect(posted.isError).toBe(false);
+    expect(posted.ran.some((a) => a.includes('POST'))).toBe(true);
+  });
+
+  it('read answers and GitLab error words mask a token with the named prefix', async () => {
+    const item = JSON.parse(readFileSync(join(FIXTURES, 'get_work_item.json'), 'utf8')) as { data: { project: { workItems: { nodes: Array<Record<string, unknown>> } } } };
+    item.data.project.workItems.nodes[0]!['description'] = `pasted ${tok} by mistake`;
+    const read = await callNamed('acme-', JSON.stringify(item), 'get_work_item', { project_id: KEY, work_item_iid: 42 });
+    expect((read.body as Record<string, unknown>)['description']).toBe('pasted […] by mistake');
+    const failed = await callNamed('acme-', JSON.stringify({ message: `403 Forbidden for ${tok}` }), 'get_project', { project_id: KEY }, 1);
+    expect(failed).toMatchObject({ isError: true, body: { status: 403, message: '403 Forbidden for […]' } });
   });
 });

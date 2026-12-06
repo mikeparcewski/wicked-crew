@@ -32,6 +32,7 @@ import type {
   McpInspectSessionView,
   McpInspectState,
 } from '../core/types.js';
+import { maskInstanceTokens } from '../core/glab-env.js';
 import { redactString } from '../mcp/redact.js';
 import { scrubSecrets, SECRET_REDACTION } from '../mcp/secrets.js';
 
@@ -94,11 +95,12 @@ export function secretForms(secrets: readonly string[]): string[] {
   return [...out].sort((a, b) => b.length - a.length);
 }
 
-/** Scrub exact secrets (every form), then credential shapes, from any JSON value or string. */
-export function scrub<T>(value: T, forms: readonly string[]): T {
+/** Scrub exact secrets (every form), then credential shapes, from any JSON value or string. `prefixes`: a GitLab source's
+ *  own token prefix (crew#2083), masked by the same rule as its tracker server's ({@link maskInstanceTokens}). */
+export function scrub<T>(value: T, forms: readonly string[], prefixes: readonly string[] = []): T {
   const exact = scrubSecrets(value, forms);
   const walk = (v: unknown): unknown => {
-    if (typeof v === 'string') return redactString(v);
+    if (typeof v === 'string') return maskInstanceTokens(redactString(v), prefixes);
     if (Array.isArray(v)) return v.map(walk);
     if (v !== null && typeof v === 'object') {
       const out: Record<string, unknown> = {};
@@ -181,6 +183,7 @@ export class InspectSession {
     secrets: readonly string[],
     private readonly now: () => number = Date.now,
     private readonly callTimeoutMs: number = CALL_TIMEOUT_MS,
+    private readonly prefixes: readonly string[] = [],
   ) {
     this.forms = secretForms(secrets);
     this.startedAt = new Date(now()).toISOString();
@@ -189,12 +192,12 @@ export class InspectSession {
 
   /** The target as anyone outside may see it: a secret the operator also typed into an argument is scrubbed (codex r1). */
   get target(): TargetDescription {
-    return scrub(this.rawTarget, this.forms);
+    return scrub(this.rawTarget, this.forms, this.prefixes);
   }
 
   /** Scrub a message meant for a reply, an error or a daemon log line. */
   scrubText(text: string): string {
-    return scrub(text, this.forms);
+    return scrub(text, this.forms, this.prefixes);
   }
 
   view(): McpInspectSessionView {
@@ -309,7 +312,7 @@ export class InspectSession {
       if (p !== undefined) {
         this.pending.delete(id);
         clearTimeout(p.timer);
-        const scrubbed = scrub(isError ? { error: msg['error'] } : { result: msg['result'] }, this.forms) as McpInspectRpcResponse['response'];
+        const scrubbed = scrub(isError ? { error: msg['error'] } : { result: msg['result'] }, this.forms, this.prefixes) as McpInspectRpcResponse['response'];
         const raw = JSON.stringify(scrubbed);
         const truncated = raw.length > REPLY_MAX_CHARS;
         p.resolve({ response: truncated ? { result: { truncated: true, text: raw.slice(0, REPLY_MAX_CHARS) } } : scrubbed, ms: ms ?? 0, truncated: truncated || entry.truncated === true });
@@ -358,7 +361,7 @@ export class InspectSession {
    * the serialized text missed escaped secrets), and so are `method` and `rpcId`.
    */
   private append(e: Omit<McpInspectLogEntry, 'seq' | 'at' | 'text'> & { text?: string }, message?: Msg): McpInspectLogEntry {
-    const clean = scrub({ ...e, ...(message !== undefined ? { text: JSON.stringify(scrub(message, this.forms)) } : {}) }, this.forms);
+    const clean = scrub({ ...e, ...(message !== undefined ? { text: JSON.stringify(scrub(message, this.forms, this.prefixes)) } : {}) }, this.forms, this.prefixes);
     const { text, truncated } = cap(clean.text ?? '', ENTRY_MAX_CHARS);
     this.seq += 1;
     const entry: McpInspectLogEntry = { ...clean, seq: this.seq, at: new Date(this.now()).toISOString(), text, ...(truncated ? { truncated: true } : {}) };

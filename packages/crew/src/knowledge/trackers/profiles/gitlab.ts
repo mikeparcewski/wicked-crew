@@ -27,13 +27,37 @@ const HOST = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z
 export const GITLAB_GLAB_COMMAND = 'wicked-crew-gitlab';
 
 /**
- * The host a GitLab tracker entry is started for: an `mcp-stdio` entry of {@link GITLAB_GLAB_COMMAND} with exactly
- * `--hostname <host>`; `null` for anything else (it then proves no host, and no item is admitted).
+ * (crew#2083) A token prefix a self-managed GitLab's administrator set in place of `glpat-` (project and group access
+ * tokens inherit it). GitLab shows it to administrators only (`GET /application/settings`), so the source names it.
+ * Two to 20 characters, starting with a letter or digit.
  */
-export function gitlabGlabHost(config: { kind: string; command?: string | null; args?: readonly string[] | null }): string | null {
+export const TOKEN_PREFIX = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,19}$/;
+
+/**
+ * A GitLab tracker entry: an `mcp-stdio` entry of {@link GITLAB_GLAB_COMMAND} with exactly `--hostname <host>`, then
+ * optionally `--token-prefix <p>` (crew#2083: the instance's own token prefix, a {@link TOKEN_PREFIX}, masked and refused
+ * with the built-in `gl*-` ones); `null` for anything else (it then proves no host, and no item is admitted).
+ */
+export function gitlabGlabEntry(config: { kind: string; command?: string | null; args?: readonly string[] | null }): { host: string; tokenPrefix: string | null } | null {
   if (config.kind !== 'mcp-stdio' || config.command !== GITLAB_GLAB_COMMAND) return null;
   const args = Array.isArray(config.args) ? config.args : [];
-  return args.length === 2 && args[0] === '--hostname' && typeof args[1] === 'string' && HOST.test(args[1]) ? args[1] : null;
+  if (args[0] !== '--hostname' || typeof args[1] !== 'string' || !HOST.test(args[1])) return null;
+  if (args.length === 2) return { host: args[1], tokenPrefix: null };
+  return args.length === 4 && args[2] === '--token-prefix' && typeof args[3] === 'string' && TOKEN_PREFIX.test(args[3]) ? { host: args[1], tokenPrefix: args[3] } : null;
+}
+
+/** (crew#2083) The instance token prefixes the registered GitLab sources name, once each: what the access check masks
+ *  too. Every host's prefix is masked in every check's words: hiding more in error words costs nothing. */
+export function gitlabTokenPrefixes(entries: ReadonlyArray<{ kind: string; command?: string | null; args?: readonly string[] | null }>): string[] {
+  return [...new Set(entries.flatMap((e) => {
+    const p = gitlabGlabEntry(e)?.tokenPrefix ?? null;
+    return p === null ? [] : [p];
+  }))];
+}
+
+/** The host a GitLab tracker entry is started for ({@link gitlabGlabEntry}), or `null`. */
+export function gitlabGlabHost(config: { kind: string; command?: string | null; args?: readonly string[] | null }): string | null {
+  return gitlabGlabEntry(config)?.host ?? null;
 }
 
 /** One path segment of a GitLab namespace or project (GitLab allows letters, digits, `_`, `-`, `.`). */

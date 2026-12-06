@@ -7731,7 +7731,8 @@ export interface RepoAccessRow {
  * this machine in through the forge's browser sign-in (`glab auth login --hostname <h> --web
  * --setup-git-credential-helper`, `gh auth login --hostname <h> --web`), `null` for a forge with none (Azure DevOps);
  * `check` is run only while that sign-in is configured (else `null`). A person's only: any other actor gets 403
- * `human_only`.
+ * `human_only`. 503 (crew#2083) when crew cannot read its data sources, so it cannot tell which instance token prefixes
+ * to mask in the forge's words: nothing is checked.
  */
 export interface RepoAccessCheckResponse {
   repo: string;
