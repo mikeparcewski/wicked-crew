@@ -10,6 +10,46 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+## [0.27.0] — 2026-12-06
+
+Ships with wicked-crew-api-types 0.241.0 and wicked-studio 0.23.0. The changes add an optional token prefix for self-managed GitLab sources and keep projects whose paths resemble those tokens available to select, link and read.
+
+### Added
+
+- **Custom GitLab token prefixes** (issue [#2083](https://github.com/mikeparcewski/wicked-crew/issues/2083), PR [#2088](https://github.com/mikeparcewski/wicked-crew/pull/2088)): a GitLab source can name its instance's personal, project and group access-token prefix with `--token-prefix`. Matching tokens are masked in source responses, errors, inspector logs and repository access-check messages, and refused in comments before they are sent. If crew cannot read the saved source settings, the repository access check returns HTTP 503 without probing sign-in or repository access.
+
+### Fixed
+
+- **GitLab write-account checks** (issue [#2082](https://github.com/mikeparcewski/wicked-crew/issues/2082), PR [#2085](https://github.com/mikeparcewski/wicked-crew/pull/2085)): before sending a comment or state change, crew checks the signed-in account against the one confirmed on the card. A detected account change returns `credential_changed` and sends nothing. After a write, crew checks the account GitLab recorded performing it; a different or unproven actor returns `sent_as_other` and asks you to check GitLab.
+- **Named secrets in GitLab comments** (issue [#2083](https://github.com/mikeparcewski/wicked-crew/issues/2083), PR [#2085](https://github.com/mikeparcewski/wicked-crew/pull/2085)): comments containing a secret-labelled value of at least 16 token characters are refused before sending. Read masking and comment refusal also recognize the built-in `gljsrt-` and `glwt-` prefixes.
+- **GitLab projects with paths that resemble custom-prefix tokens** (issue [#2089](https://github.com/mikeparcewski/wicked-crew/issues/2089), PR [#2091](https://github.com/mikeparcewski/wicked-crew/pull/2091)): those projects now appear in the picker, resolve by path, and allow their work items to be linked and read. A project's own path and URL, and a work item's own URL, retain the configured prefix when they have the expected shape on the source's host. Other text and built-in credential shapes remain masked.
+
+### Changed
+
+- **Bundled Studio 0.23.0** (wicked-crew issues [#2081](https://github.com/mikeparcewski/wicked-crew/issues/2081), [#2011](https://github.com/mikeparcewski/wicked-crew/issues/2011), [#2083](https://github.com/mikeparcewski/wicked-crew/issues/2083); wicked-studio issue [#1552](https://github.com/mikeparcewski/wicked-studio/issues/1552)): the default UI adds Jira browser sign-in, GitLab connections and GitLab/GitHub repository access checks, the custom token-prefix field, and links from publish write rows to the finished Compose job's Publish the plan block. The release build includes Studio 0.23.0.
+- **API contract for unavailable source settings** (issue [#2083](https://github.com/mikeparcewski/wicked-crew/issues/2083), PR [#2088](https://github.com/mikeparcewski/wicked-crew/pull/2088)): wicked-crew-api-types 0.241.0 documents the HTTP 503 response from `GET /repos/:id/access-check`; the endpoint manifest records it too.
+- **Selftest and release smoke checks** (wicked-ci PR [#101](https://github.com/mikeparcewski/wicked-ci/pull/101); crew PR [#2090](https://github.com/mikeparcewski/wicked-crew/pull/2090)): both workflows use the fixed shared harness, so the S04 check receives its input correctly.
+
+### Known limits
+
+- **Bundled Studio sign-in and publish links** (wicked-crew #2081, #2011; wicked-studio #1552):
+  - To replace a saved Jira API token with browser sign-in, use Add Jira under the same source name, then turn helper reads back on. There is no direct replacement button.
+  - Access checks do not attempt a push or open a request; Azure DevOps shows credential state only. Environment-supplied credentials are identified without offering a browser sign-in that would leave them unchanged.
+  - Ready-plan links require a saved source with its publish write granted and inspect only the eight newest finished Compose runs. Archived chat-launched runs open their chat page without the job panel. Changes to publish-tool names require a matching Studio update.
+  - Non-publish write descriptions also point unused Jira tools to the deliver gate, although crew requests only comments and moves there.
+- **GitLab write-account checks** (issue #2082):
+  - A write reported as made by another or unproven account has already been sent; crew cannot undo it. Concurrent state changes can prevent crew from proving the actor even when its own write used the right account.
+  - Crew sends no state change when the preceding history read fails, includes 999 or more events, or takes more than eight seconds.
+  - If both history reads lag behind GitLab while another account moves the issue the opposite way at the same moment, crew can answer that the issue was already in that state (`unchanged`) without proving who moved it. The issue's history on GitLab shows who moved it.
+- **Secret-labelled prose** (issue #2083):
+  - A secret label followed by a long ordinary identifier can be refused as a credential; reword the comment to send it.
+- **Custom GitLab token prefixes** (issue #2083):
+  - The source must name the prefix; it is not discovered automatically. Changing a saved prefix requires adding the source again. One source accepts one prefix of 2–20 token characters, beginning with a letter or digit. Prefixes containing `+`, `=`, `/`, `@` or `:`, beginning with `_`, `.` or `-`, or only one character long cannot be configured.
+  - Matching needs at least 20 token characters after the prefix, including a capital letter. About one in 12,000 random 20-character GitLab token bodies has no capital letter and is missed. A token immediately after `.` or `-` is also missed.
+  - A bare token with no known prefix and no secret label, such as a token from another system, is not detected.
+- **Names in free text** (issue #2089):
+  - A comment naming a path that matches the custom-token rule is still refused. Such names remain masked in issue text and project display names; the project's key and link remain usable.
+
 ## [0.26.0] — 2026-12-05
 
 Minor release on main dd989b0a, carrying 3 PRs since 0.25.1: #2078, #2080 and #2079. The minor bump is for MCP sign-in (OAuth 2.1, new routes; #2078) and the GitLab tracker source through glab's sign-in with a live forge access check (new route, GitLab profile version 2; #2080). The #2078 and #2079 entries were on main under [Unreleased], each from its PR, and this cut adds the PR numbers; the #2080 entries are written here from its PR description. Ships with wicked-crew-api-types 0.240.0 (tag api-types-v0.240.0; #2078 adds the MCP sign-in fields and routes, #2080 adds `RepoAccessCheckResponse` and `RepoAccessRow`), pins wicked-core-ts ^0.18.7 (wicked-core#2085: the pre-deliver lift fetches a private gitlab.com origin through glab's sign-in, part of wicked-core#2084) and bundles wicked-studio 0.22.2 (wicked-studio#1545: a GitLab deliver card reads as a merge request, part of wicked-studio#1543; wicked-studio#1546: a saved PM source's sheet grants or revokes its write tools, part of wicked-studio#1544).
@@ -34,7 +74,7 @@ Patch release on the train-24 cut 189dafe4 (main has no commits since 0.25.0). I
 
 ### Changed
 
-- **engine (wicked-core-ts 0.18.4)**: a gate read reuses the skills generation it verified and reads its record on a pooled connection (part of crew#1950, wicked-core#2073). On a run parked at an escalation gate on a step that names a skill, `GET /runs/:id/gate` re-loaded and re-verified the whole published skills generation on every read, and opened the store file for its record; under endpoint load that took seconds. The advisory gate read now keeps one verified generation per process (keyed by the generation path plus a stat of its root and `snapshot.json`; a failed load is never kept), and reads the record through the engine's read model. The decision paths (answering the gate, launch, spawn) still resolve the skills fresh. Side by side on two daemons under a release cargo build: reads of 2 s or more 26 -> 0, p95 3.664 -> 0.051 s. crew#1950 stays open until the train-24 re-sample on the certification daemon. Limits: a file edited in place under a generation whose index is untouched is not noticed by the gate read (crew never does that); a `judge_unavailable` gate still re-reads the run once (W6).
+- **engine (wicked-core-ts 0.18.4)**: a gate read reuses the skills generation it verified and reads its record on a pooled connection (part of crew#1950, wicked-core#2073). On a run parked at an escalation gate on a step that names a skill, `GET /runs/:id/gate` re-loaded and re-verified the whole published skills generation on every read, and opened the store file for its record; under endpoint load that took seconds. The advisory gate read now keeps one verified generation per process (keyed by the generation path plus a stat of its root and `snapshot.json`; a failed load is never kept), and reads the record through the engine's read model. The decision paths (answering the gate, launch, spawn) still resolve the skills fresh. Side by side on two daemons under a release cargo build: reads of 2 s or more 26 -> 0, p95 3.664 -> 0.051 s. crew#1950 stays open until the train-24 re-sample on the certification daemon. Limits: a file edited in place under a generation whose index is untouched is not noticed by the gate read (crew never does that); a `judge_unavailable` gate still re-reads the run once.
 - **bundled studio (wicked-studio 0.22.1)**: a tracker action card that crew refuses before sending anything says nothing was sent, for `pm_writes_unavailable` (the AB# card on an Azure DevOps work item), `registry_unavailable` and `bad_request` (part of wicked-studio#1538, wicked-studio#1539). See wicked-studio's CHANGELOG [0.22.1].
 
 ## [0.25.0] — 2026-11-30
@@ -43,7 +83,7 @@ Minor release on the train-23 cut 47fb6c30 (main has no commits since 0.24.0). I
 
 ### Changed
 
-- **engine (wicked-core-ts 0.18.2)**: a gate read now scans the run's records a fixed 3 times instead of once per candidate answer (70 before), and reads the session and the skills tree once (26 and 6 before) (part of crew#1950, wicked-core#2063). `GET /runs/:id/gate` on a run parked at an escalation gate spent seconds in the engine's `gateActions` read under endpoint load; on a copy of a real escalation gate's records (debug build, stand-in references and output records) one read went from 917 ms to 66 ms, and the action list is unchanged. crew#1950 stays open until the train-23 sampler re-run with an escalation gate. Limit: a `judge_unavailable` gate with an eligible judge still re-reads the run once (W6).
+- **engine (wicked-core-ts 0.18.2)**: a gate read now scans the run's records a fixed 3 times instead of once per candidate answer (70 before), and reads the session and the skills tree once (26 and 6 before) (part of crew#1950, wicked-core#2063). `GET /runs/:id/gate` on a run parked at an escalation gate spent seconds in the engine's `gateActions` read under endpoint load; on a copy of a real escalation gate's records (debug build, stand-in references and output records) one read went from 917 ms to 66 ms, and the action list is unchanged. crew#1950 stays open until the train-23 sampler re-run with an escalation gate. Limit: a `judge_unavailable` gate with an eligible judge still re-reads the run once.
 - **bundled studio (wicked-studio 0.22.0)**: a partial 7-day seat week says so on every `/system` surface (part of wicked-studio#1528, wicked-studio#1529; it reads `SystemCliStats.gapped` from #2054); the Data sources page can add an Azure DevOps project-management source (part of crew#2011 A2, wicked-studio#1533); Jira publish binds every issue page to the site crew names (part of crew#1999, wicked-studio#1527; the page half of #2049). See wicked-studio's CHANGELOG [0.22.0].
 
 ## [0.24.0] — 2026-11-30
