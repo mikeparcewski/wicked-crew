@@ -340,12 +340,12 @@ describe("crew#2089: a project whose path starts with the instance's prefix is s
   /** A captured glab answer with the fixture project's path replaced by PATH2. */
   const answer = (name: string): string => readFileSync(join(FIXTURES, `${name}.json`), 'utf8').replaceAll(KEY, PATH2);
   /** The tracker server started with `--token-prefix acme-`, glab answering each call from `pick`. */
-  const io = (pick: (args: string[]) => string): PickerIo => ({
+  const io = (pick: (args: string[]) => string, code = 0): PickerIo => ({
     source: 'gitlab',
     launchTenant: HOST,
     call: async (tool, args): Promise<PersonRead> => {
       const client = new Client({ name: 'test', version: '1' });
-      await client.connect(gitlabGlabTransport(HOST, async (a) => ({ code: 0, stderr: '', stdout: pick([...a]) }), 'acme-'));
+      await client.connect(gitlabGlabTransport(HOST, async (a) => ({ code, stderr: code === 0 ? '' : 'glab: 404 Not Found (HTTP 404)', stdout: pick([...a]) }), 'acme-'));
       try {
         return { ok: true, result: await client.callTool({ name: tool, arguments: args }) };
       } finally {
@@ -422,12 +422,33 @@ describe("crew#2089: a project whose path starts with the instance's prefix is s
       return JSON.stringify(v);
     };
     const read = async (top: Record<string, unknown>): Promise<string> => JSON.stringify(await said('get_work_item', { project_id: PATH2, work_item_iid: 42 }, item(top)));
-    expect(await read({ author: { webUrl: `https://${HOST}/eng/${tok}` } })).not.toContain(tok);
+    const itemUrl = `https://${HOST}/eng/${tok}/-/work_items/42`;
+    expect(await read({ author: { webUrl: itemUrl } })).not.toContain(tok);
+    // round 2: a key an object inherits (`constructor`, `toString`, `__proto__`), or an empty key, is no identity place.
+    for (const k of ['constructor', 'toString', 'valueOf', '__proto__']) expect(await read({ [k]: itemUrl }), k).not.toContain(tok);
+    expect(await read({ '': { webUrl: itemUrl } })).not.toContain(tok);
+    expect(await read({ widgets: [{ webUrl: itemUrl }] })).not.toContain(tok);
     expect(await read({ webUrl: `https://${HOST}/eng/${tok}` })).not.toContain(tok);
     expect(await read({ webUrl: `https://${HOST}/${tok}/../eng/p/-/work_items/42` })).not.toContain(tok);
-    // An error answer keeps the full mask.
-    const failed = await io(() => JSON.stringify({ message: `no https://${HOST}/eng/${tok}` })).call('get_project', { project_id: PATH2 });
-    expect(JSON.stringify(failed)).not.toContain(tok);
+    // list_work_items: each item's own webUrl only.
+    const listedItems = async (over: Record<string, unknown>): Promise<string> => {
+      const v = JSON.parse(answer('list_work_items')) as { data: { project: { workItems: { nodes: Array<Record<string, unknown>> } } } };
+      Object.assign(v.data.project.workItems.nodes[0]!, over);
+      return JSON.stringify(await said('list_work_items', { project_id: PATH2 }, JSON.stringify(v)));
+    };
+    for (const over of [{ author: { webUrl: itemUrl } }, { webUrl: `https://attacker.example/eng/${tok}/-/work_items/42` }, { webUrl: `https://${HOST}/eng/${tok}` }, { constructor: itemUrl }])
+      expect(await listedItems(over), JSON.stringify(Object.keys(over))).not.toContain(tok);
+    // round 2: an error answer (glab failed, or GraphQL errors) keeps the full mask: GitLab's words stay, the token does not.
+    const failed = await io(() => JSON.stringify({ message: `no ${itemUrl}` }), 1).call('get_project', { project_id: PATH2 });
+    if (!failed.ok) throw new Error(failed.reason);
+    expect(failed.result).toMatchObject({ isError: true });
+    expect(JSON.stringify(failed.result)).toContain(`no https://${HOST}/eng/[…]/-/work_items/42`);
+    expect(JSON.stringify(failed.result)).not.toContain(tok);
+    const refused = await io(() => JSON.stringify({ data: { project: null }, errors: [{ message: `denied ${itemUrl}` }] })).call('get_work_item', { project_id: PATH2, work_item_iid: 42 });
+    if (!refused.ok) throw new Error(refused.reason);
+    expect(refused.result).toMatchObject({ isError: true });
+    expect(JSON.stringify(refused.result)).toContain('denied https://');
+    expect(JSON.stringify(refused.result)).not.toContain(tok);
   });
 });
 
