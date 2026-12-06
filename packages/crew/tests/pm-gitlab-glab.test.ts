@@ -376,24 +376,58 @@ describe("crew#2089: a project whose path starts with the instance's prefix is s
     expect(JSON.stringify(out)).not.toContain(tok);
   });
 
-  it('only an identity-shaped value under an identity key skips the instance prefix; every other string keeps it', async () => {
+  it('list_work_items: each item in it is admitted by its own webUrl', async () => {
+    const r = await io(() => answer('list_work_items')).call('list_work_items', { project_id: PATH2 });
+    if (!r.ok) throw new Error(r.reason);
+    const b = bindingFor('gitlab', 'list_work_items')!;
+    const p = b.bindArgs({ project_id: KEY2 }, [{ trackerId: 'trk_2', tenant: HOST, key: KEY2 }]);
+    if (!p.ok) throw new Error(p.reason);
+    const out = b.project(r.result, p, { launchTenant: HOST }) as { ok: boolean; items?: unknown[] };
+    expect(out).toMatchObject({ ok: true });
+    expect(JSON.stringify(out)).toContain(`https://${HOST}/${PATH2}/-/`);
+  });
+
+  /** One tool's answer through the server started with `--token-prefix acme-`, glab answering `stdout`. */
+  const said = async (tool: string, args: Record<string, unknown>, stdout: string): Promise<unknown> => {
+    const r = await io(() => stdout).call(tool, args);
+    if (!r.ok) throw new Error(r.reason);
+    return JSON.parse((r.result as { content: Array<{ text: string }> }).content[0]!.text);
+  };
+
+  it('xreview: only a value of the exact identity shape, at its own place in its own tool answer, keeps the prefix', async () => {
     const node = (over: Record<string, unknown>): string => JSON.stringify({ data: { projects: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ id: 'gid://gitlab/Project/1', fullPath: PATH2, name: 'n', nameWithNamespace: 'n', webUrl: `https://${HOST}/${PATH2}`, visibility: 'private', archived: false, ...over }] } } });
-    const listed = async (over: Record<string, unknown>): Promise<Record<string, unknown>> => {
-      const r = await io(() => node(over)).call('list_projects', {});
-      if (!r.ok) throw new Error(r.reason);
-      const body = JSON.parse((r.result as { content: Array<{ text: string }> }).content[0]!.text) as { nodes: Array<Record<string, unknown>> };
-      return body.nodes[0]!;
-    };
+    const listed = async (over: Record<string, unknown>): Promise<Record<string, unknown>> => ((await said('list_projects', {}, node(over))) as { nodes: Array<Record<string, unknown>> }).nodes[0]!;
     expect(await listed({})).toMatchObject({ fullPath: PATH2, webUrl: `https://${HOST}/${PATH2}` });
-    // Not an identity key, or not the identity's shape: the full mask.
+    // Not an identity place: the full mask.
     expect((await listed({ name: tok }))['name']).toBe('[…]');
-    expect((await listed({ fullPath: `eng/x ${tok}` }))['fullPath']).toBe('eng/x […]');
-    expect((await listed({ webUrl: `https://${HOST}/${PATH2}?t=${tok}` }))['webUrl']).not.toContain(tok);
-    expect((await listed({ webUrl: `https://u:${tok}@${HOST}/${PATH2}` }))['webUrl']).not.toContain(tok);
-    expect((await listed({ webUrl: `http://${HOST}/${tok}` }))['webUrl']).not.toContain(tok);
-    // The built-in shapes are masked in an identity value too.
+    expect(JSON.stringify(await listed({ extra: { fullPath: `eng/${tok}`, webUrl: `https://${HOST}/eng/${tok}` }, more: [{ fullPath: `eng/${tok}` }] }))).not.toContain(tok);
+    expect(JSON.stringify(await listed({ [tok]: 'v' }))).not.toContain(tok);
+    expect(JSON.stringify(await listed({ fullPath: [`eng/${tok}`] }))).not.toContain(tok);
+    // An identity place, not the identity's exact shape: the full mask.
+    for (const fullPath of [`eng/x ${tok}`, `eng/../${tok}`, `${tok}`, `eng/${tok}\nx`, `eng\\${tok}`]) expect(JSON.stringify(await listed({ fullPath })), fullPath).not.toContain(tok);
+    for (const webUrl of [`https://${HOST}/eng/x ${tok}`, `https://${HOST}/eng/p\n${tok}`, `https://${HOST}/eng/p%3Ft=${tok}`, `https://${HOST}/${tok}/../eng/p`, `https://${HOST}/eng/p?t=${tok}`,
+      `https://${HOST}/eng/p#${tok}`, `https://u:${tok}@${HOST}/eng/p`, `http://${HOST}/eng/${tok}`, `https://attacker.example/eng/${tok}`, `https://${tok}/eng/p`, `https://${HOST}/${tok}`,
+      `https://${HOST}/eng/${tok}/-/work_items/1`]) expect(JSON.stringify(await listed({ webUrl })), webUrl).not.toContain(tok);
+    // The built-in shapes are masked at an identity place too.
     const gl = `glpat-${'Q9x'.repeat(7)}`;
-    expect((await listed({ fullPath: `eng/${gl}` }))['fullPath']).not.toContain(gl);
+    expect(JSON.stringify(await listed({ fullPath: `eng/${gl}`, webUrl: `https://${HOST}/eng/${gl}` }))).not.toContain(gl);
+    // get_project: its own places only, and a URL on another host is masked.
+    const project = (over: Record<string, unknown>): string => JSON.stringify({ id: 1, path_with_namespace: PATH2, name_with_namespace: `eng / ${tok}`, default_branch: 'main', visibility: 'private', web_url: `https://${HOST}/${PATH2}`, ...over });
+    expect(await said('get_project', { project_id: PATH2 }, project({}))).toMatchObject({ path_with_namespace: PATH2, web_url: `https://${HOST}/${PATH2}`, name_with_namespace: 'eng / […]' });
+    expect(JSON.stringify(await said('get_project', { project_id: PATH2 }, project({ web_url: `https://attacker.example/eng/${tok}`, path_with_namespace: `eng/x ${tok}` })))).not.toContain(tok);
+    // A work item: its own webUrl only, never a nested one or a project URL in its place.
+    const item = (top: Record<string, unknown>): string => {
+      const v = JSON.parse(answer('get_work_item')) as { data: { project: { workItems: { nodes: Array<Record<string, unknown>> } } } };
+      Object.assign(v.data.project.workItems.nodes[0]!, top);
+      return JSON.stringify(v);
+    };
+    const read = async (top: Record<string, unknown>): Promise<string> => JSON.stringify(await said('get_work_item', { project_id: PATH2, work_item_iid: 42 }, item(top)));
+    expect(await read({ author: { webUrl: `https://${HOST}/eng/${tok}` } })).not.toContain(tok);
+    expect(await read({ webUrl: `https://${HOST}/eng/${tok}` })).not.toContain(tok);
+    expect(await read({ webUrl: `https://${HOST}/${tok}/../eng/p/-/work_items/42` })).not.toContain(tok);
+    // An error answer keeps the full mask.
+    const failed = await io(() => JSON.stringify({ message: `no https://${HOST}/eng/${tok}` })).call('get_project', { project_id: PATH2 });
+    expect(JSON.stringify(failed)).not.toContain(tok);
   });
 });
 
