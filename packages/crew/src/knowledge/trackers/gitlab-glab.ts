@@ -156,9 +156,36 @@ const PRE_WRITE_BUDGET_MS = 8_000;
  */
 export const GITLAB_GLAB_WRITES: ReadonlySet<string> = new Set(['save_note', 'save_work_item']);
 
+/**
+ * (crew#2089) The keys under which GitLab answers a project's or a work item's identity: its full path, or its URL.
+ * GitLab validated the path as a name, so the instance's own token prefix is not masked in it: a project
+ * `eng/acme-Customer-Billing-Service2` on an instance whose prefix is `acme-` is listed, linked and read (the profile
+ * admits a project by its path and an item by its own `webUrl`). Only a value of the identity's own shape is exempt (a
+ * path as {@link PATH}, or an https URL with no userinfo, query or fragment), and the built-in credential shapes are
+ * still masked in it.
+ */
+const IDENTITY_KEYS: ReadonlySet<string> = new Set(['fullPath', 'path_with_namespace', 'webUrl', 'web_url']);
+function identityShaped(key: string, v: string): boolean {
+  if (key === 'fullPath' || key === 'path_with_namespace') return PATH.test(v);
+  try {
+    const u = new URL(v);
+    return u.protocol === 'https:' && u.username === '' && u.password === '' && u.search === '' && u.hash === '' && !v.includes('?') && !v.includes('#');
+  } catch {
+    return false;
+  }
+}
+/** Every string in `v` masked for known credential formats and the instance's `prefixes`, except an identity value
+ *  ({@link IDENTITY_KEYS}), which keeps the built-in shapes only. */
+function maskAnswer(v: unknown, prefixes: readonly string[], key: string | null = null): unknown {
+  if (typeof v === 'string') return maskKnownCredentials(v, key !== null && IDENTITY_KEYS.has(key) && identityShaped(key, v) ? [] : prefixes);
+  if (Array.isArray(v)) return v.map((x) => maskAnswer(x, prefixes));
+  if (isObj(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [maskKnownCredentials(k, prefixes), maskAnswer(x, prefixes, k)]));
+  return v;
+}
+
 /** A tool answer. Every string in it is masked for known credential formats (a token someone pasted into an issue, or
- *  one a GitLab server echoes back), since crew never holds glab's token to scrub it by value. */
-const text = (v: unknown, isError = false, prefixes: readonly string[] = []): CallToolResult => ({ content: [{ type: 'text', text: JSON.stringify(maskStrings(v, (x) => maskKnownCredentials(x, prefixes))) }], ...(isError ? { isError: true } : {}) });
+ *  one a GitLab server echoes back), since crew never holds glab's token to scrub it by value ({@link maskAnswer}). */
+const text = (v: unknown, isError = false, prefixes: readonly string[] = []): CallToolResult => ({ content: [{ type: 'text', text: JSON.stringify(maskAnswer(v, prefixes)) }], ...(isError ? { isError: true } : {}) });
 
 /**
  * A failed glab run as `{status, message}` (an HTTP status read from glab's own `(HTTP <status>)` line, and GitLab's

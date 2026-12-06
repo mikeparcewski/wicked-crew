@@ -204,19 +204,20 @@ project on one site, or an Azure DevOps project's work items.
     crew can answer that the issue was already in that state (`unchanged`) without proving who moved it; the issue's
     history on GitLab shows it. A state history crew cannot read in full before the change (a failed read, 999 or more
     events, or a read slower than 8 seconds) sends nothing.
-    A comment holding a credential is refused: any GitLab or GitHub token prefix, an auth header, a 64-character hex key,
-    or a value of 16 or more characters named as a token, secret, password or key (`GITLAB_TOKEN=…`). The known shapes
-    are masked in what crew reads back, and in the forge's words of the repository access check. A self-managed GitLab's
-    custom token prefix is caught too when the source names it (`--token-prefix`; GitLab shows the prefix only to its
-    administrators, and every personal, project and group access token made on that instance starts with it): the
+    A comment holding a credential is refused: any GitLab or GitHub token prefix, an auth header, a 64-character hex
+    key, or a value of 16 or more characters named as a token, secret, password or key (`GITLAB_TOKEN=…`). The known
+    shapes are masked in what crew reads back, and in the forge's words of the repository access check. A self-managed
+    GitLab's custom token prefix is caught too when the source names it (`--token-prefix`; GitLab shows the prefix only
+    to its administrators, and every personal, project and group access token made on that instance starts with it): the
     prefix, then 20 or more token characters with a capital letter among them, so a lower-case project path, branch or
-    host name that starts with the same word is kept. GitLab's token bodies are random mixed case, so about 1 token in 12,000 has no capital letter and is not
-    caught. Nor is a token right after a `.` or `-` (`.token.`). A mixed-case name that starts with the prefix and has
-    20 or more characters after it is masked, and a comment naming it is refused; such a project cannot be listed or
-    linked (#2089). A prefix holding `+ = / @ :`, starting with `_ . -`, or of one character cannot be named. GitLab
-    17.10's instance-wide prefix (`<prefix>-glpat-…`) is caught as `glpat-` and needs no `--token-prefix`. If crew
-    cannot read its data sources, the access check answers 503 and reads nothing. A token with no known prefix and no
-    name, such as a bare token from another system, is not detected: neither refused nor masked.
+    host name that starts with the same word is kept. GitLab's token bodies are random mixed case, so about 1 token in
+    12,000 has no capital letter and is not caught. Nor is a token right after a `.` or `-` (`.token.`). A mixed-case
+    name that starts with the prefix and has 20 or more characters after it is masked in issue text, and a comment
+    naming it is refused; a project with such a path is still listed, linked and read, since a project's path and URL in
+    GitLab's answers keep the prefix (#2089). A prefix holding `+ = / @ :`, starting with `_ . -`, or of one character
+    cannot be named. GitLab 17.10's instance-wide prefix (`<prefix>-glpat-…`) is caught as `glpat-` and needs no
+    `--token-prefix`. If crew cannot read its data sources, the access check answers 503 and reads nothing. A token with
+    no known prefix and no name, such as a bare token from another system, is not detected: neither refused nor masked.
   - **GitHub Issues**: GitHub's `github-mcp-server` with the GitHub CLI's login (`gh auth login --web`), or a token.
   - **Jira**: Atlassian's remote MCP server, signed in through Atlassian: studio's Sign in with Atlassian (from the
     studio release that carries it; until then `POST /api/v1/mcp/oauth/signins`) opens Atlassian's own page in your
