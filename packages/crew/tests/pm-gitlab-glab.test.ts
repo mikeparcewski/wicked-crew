@@ -546,6 +546,12 @@ describe("crew#2083: an instance's own token prefix, named by the source", () =>
     for (const wrapped of [`_${tok}_`, `*${tok}*`, `"${tok}"`, `(${tok})`, `\`${tok}\``]) expect(holdsCredential(wrapped, ['acme-']), wrapped).toBe(true);
     // One mask per prefix, however many sources name it.
     expect(maskKnownCredentials(`use ${tok} now`, ['acme-', 'acme-'])).toBe('use […] now');
+    // round 2: one pass over the text. Many candidate starts in one run of token characters, none with a capital after
+    // it, took quadratic time with a lookahead per candidate.
+    const hostile = '_acme-'.repeat(200_000);
+    const began = performance.now();
+    expect(maskKnownCredentials(hostile, ['acme-'])).toBe(hostile);
+    expect(performance.now() - began).toBeLessThan(1_000);
     // A dot in a prefix is a dot, not any character.
     expect(maskKnownCredentials(`corpXpat_${'Q9x'.repeat(7)}`, ['corp.pat_'])).toBe(`corpXpat_${'Q9x'.repeat(7)}`);
     expect(maskKnownCredentials(`corp.pat_${'Q9x'.repeat(7)}`, ['corp.pat_'])).toBe('[…]');

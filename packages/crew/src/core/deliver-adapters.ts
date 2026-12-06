@@ -169,7 +169,7 @@ async function gitlabAccess(host: string, project: string, repoRoot: string, gla
 
 /** (operator order 2026-12-05) GitHub's live access check: four reads (repository, issues, branches, account) through
  *  gh's sign-in (the push identity's). Push is judged by permission: branch rules are not read, and the words say so. */
-async function githubAccess(half: CodeHalf, repo: string, repoRoot: string, gh: GhExec): Promise<AccessCheck> {
+async function githubAccess(half: CodeHalf, repo: string, repoRoot: string, gh: GhExec, prefixes: readonly string[]): Promise<AccessCheck> {
   // Every read names its host, so an ambient GH_HOST never sends a github.com check elsewhere. On a declared host the
   // reads go to it, through gh's own sign-in there alone (as `view` does).
   const pin = half.declared ? { env: { GH_ENTERPRISE_TOKEN: '', GITHUB_ENTERPRISE_TOKEN: '', GH_HOST: half.host } } : { env: { GH_HOST: 'github.com' } };
@@ -183,9 +183,9 @@ async function githubAccess(half: CodeHalf, repo: string, repoRoot: string, gh: 
   const perms = typeof v?.['permissions'] === 'object' && v['permissions'] !== null ? (v['permissions'] as Record<string, unknown>) : {};
   const roleName = typeof v?.['role_name'] === 'string' ? (v['role_name'] as string) : perms['push'] === true ? 'write' : 'read';
   const rows: AccessRow[] = [];
-  rows.push(v?.['has_issues'] === false ? { check: 'read_issues', ok: false, words: 'GitHub: issues are turned off for this repository.' } : readRow('read_issues', 'GitHub', issues, 'Reads issues.'));
-  rows.push(readRow('read_repository', 'GitHub', branches, 'Reads the repository.'));
-  const push: AccessRow = v === null ? unread('push_branch', 'GitHub', r)
+  rows.push(v?.['has_issues'] === false ? { check: 'read_issues', ok: false, words: 'GitHub: issues are turned off for this repository.' } : readRow('read_issues', 'GitHub', issues, 'Reads issues.', prefixes));
+  rows.push(readRow('read_repository', 'GitHub', branches, 'Reads the repository.', prefixes));
+  const push: AccessRow = v === null ? unread('push_branch', 'GitHub', r, prefixes)
     : v['archived'] === true ? { check: 'push_branch', ok: false, words: 'GitHub: this repository is archived, so it is read-only.' }
       : perms['push'] === true ? { check: 'push_branch', ok: true, words: `Your role (${roleName}) can push a branch; branch protection rules are not checked.` }
         : { check: 'push_branch', ok: false, words: `GitHub: your role on ${repo} is ${roleName}; pushing a branch needs write or above.` };
@@ -296,10 +296,10 @@ const GITHUB: CodeAdapter = {
     if (present(env, 'GH_TOKEN')) return githubCredentials(env, null, account);
     return githubCredentials(env, await probe('github.com').catch(() => null), account);
   },
-  async access(half, originUrl, repoRoot, execs) {
+  async access(half, originUrl, repoRoot, execs, tokenPrefixes) {
     // A github.com origin is read as delivery reads it (`githubRepoOf`: github.com and its ssh-over-443 ssh.github.com).
     const repo = half.declared ? githubRepoOn(originUrl, half.host) : githubRepoOf(originUrl);
-    return repo === null ? null : githubAccess(half, repo, repoRoot, execs.gh);
+    return repo === null ? null : githubAccess(half, repo, repoRoot, execs.gh, tokenPrefixes);
   },
   signIn: (half) => (half.declared ? `gh auth login --hostname ${half.host} --web` : 'gh auth login --hostname github.com --web'),
   // On a declared host the read is pinned to the repository the origin names there (`--repo host/owner/repo`), as the

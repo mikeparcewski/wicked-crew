@@ -48,8 +48,21 @@ export const TOKEN_PREFIX = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,19}$/;
  * not a {@link TOKEN_PREFIX} is ignored.
  */
 export function maskInstanceTokens(text: string, prefixes: readonly string[]): string {
-  const own = [...new Set(prefixes.filter((x) => TOKEN_PREFIX.test(x)))].map((x) => x.replace(/[.]/g, '\\.'));
-  return own.length === 0 ? text : text.replace(new RegExp(`(?<![A-Za-z0-9.-])(?:${own.join('|')})(?=[A-Za-z0-9._-]*[A-Z])[A-Za-z0-9._-]{20,}`, 'g'), '[…]');
+  const own = [...new Set(prefixes.filter((x) => TOKEN_PREFIX.test(x)))];
+  if (own.length === 0) return text;
+  // One pass over each run of token characters (a lookahead per candidate would rescan the rest of a long run each
+  // time: quadratic on text an issue's author controls). Within a run only `_` may precede the prefix; the earliest such
+  // start has the longest tail, so it is the only one to check.
+  return text.replace(/[A-Za-z0-9._-]+/g, (run) => {
+    for (let i = 0; i < run.length; i++) {
+      if (i > 0 && run[i - 1] !== '_') continue;
+      const p = own.find((x) => run.startsWith(x, i));
+      if (p === undefined) continue;
+      const tail = run.slice(i + p.length);
+      return tail.length >= 20 && /[A-Z]/.test(tail) ? `${run.slice(0, i)}[…]` : run;
+    }
+    return run;
+  });
 }
 
 /**

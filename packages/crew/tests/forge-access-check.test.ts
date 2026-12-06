@@ -10,7 +10,7 @@
 // non-member, `has_issues`, `archived`) and gh's 404 (`{"message":"Not Found",...}`, `gh: Not Found (HTTP 404)`).
 
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -147,6 +147,12 @@ describe('GitHub: the same check through gh’s sign-in', () => {
     ...over,
   });
 
+  it('crew#2083 round 2: a saved GitLab token prefix is masked in GitHub’s words too', async () => {
+    const tok = `acme-${'Q9x'.repeat(7)}`; // a made-up value, built at run time
+    const ex = execs(github(repo(), { 'repos/acme/widgets/issues?per_page=1': { code: 1, stdout: JSON.stringify({ message: `Forbidden for ${tok}` }), stderr: 'gh: Forbidden (HTTP 403)' } }));
+    expect(rows(await repoAccessCheck(GH_ORIGIN, [], '/tmp', configured('github'), ex, ['acme-']))['read_issues']).toEqual([false, 'GitHub: Forbidden for […]']);
+  });
+
   it('read-only access (captured shape: push false, role_name null) reads but cannot push or open a pull request', async () => {
     const r = await repoAccessCheck(GH_ORIGIN, [], '/tmp', configured('github'), execs(github(repo())));
     expect(r).toMatchObject({ provider: 'github', host: 'github.com', signIn: 'gh auth login --hostname github.com --web', check: { target: 'acme/widgets', account: 'gh-user' } });
@@ -274,7 +280,8 @@ describe('crew#2083: GET /repos/:id/access-check masks the token prefix its save
     execFileSync('git', ['init', '-q'], { cwd: dir });
     execFileSync('git', ['remote', 'add', 'origin', `https://${SELF}/acme-group/sub/tracker.git`], { cwd: dir });
     mkdirSync(join(dir, 'bin'));
-    writeFileSync(join(dir, 'bin', 'glab'), '#!/bin/sh\nexit 0\n');
+    // It records every call, so the 503 case can show glab was never asked.
+    writeFileSync(join(dir, 'bin', 'glab'), `#!/bin/sh\necho "$*" >> '${join(dir, 'glab-calls.log')}'\nexit 0\n`);
     chmodSync(join(dir, 'bin', 'glab'), 0o755);
     path0 = process.env['PATH'];
     process.env['PATH'] = `${join(dir, 'bin')}${delimiter}${path0 ?? ''}`;
@@ -296,29 +303,34 @@ describe('crew#2083: GET /repos/:id/access-check masks the token prefix its save
   const saved = { name: 'gitlab', kind: 'mcp-stdio', command: 'wicked-crew-gitlab', args: ['--hostname', SELF, '--token-prefix', 'acme-'], url: null, auth: null };
   const refusal = { code: 1, stdout: JSON.stringify({ message: `403 Forbidden for ${tok}` }), stderr: 'glab: 403 Forbidden (HTTP 403)' };
 
-  it('the forge words hide a token with that prefix; without a saved prefix they would not (the disclosed limit)', async () => {
-    const ex = execs(gitlab(GL_PROJECT, { [`${P}/issues?per_page=1`]: refusal }));
-    const app = await serve(ex, { read: async () => ({ version: 1, servers: [saved] }) } as never);
+  it('sources crew cannot read leave the prefix unknown: 503, and no forge read', async () => {
+    const ex = execs(gitlab(GL_PROJECT));
+    const app = await serve(ex, { read: async () => Promise.reject(new Error('registry.json is not valid JSON')) } as never);
     try {
+      rmSync(join(dir, 'glab-calls.log'), { force: true });
       const r = await app.inject({ method: 'GET', url: '/api/v1/repos/r-gl/access-check', headers: { authorization: 'Bearer person' } });
-      expect(r.statusCode, r.body).toBe(200);
-      expect(r.body).not.toContain('Q9xQ9x');
-      expect(rows(r.json())['read_issues']).toEqual([false, 'GitLab: 403 Forbidden for […]']);
+      expect(r.statusCode).toBe(503);
+      expect(r.json()).toMatchObject({ error: expect.stringContaining('could not read its data sources') });
+      expect(ex.calls).toEqual([]);
+      // round 2: not even glab's sign-in is probed (this runs first: the sign-in probe is memoized per host).
+      expect(existsSync(join(dir, 'glab-calls.log'))).toBe(false);
     } finally {
       await app.close();
     }
   });
 
-  it('sources crew cannot read leave the prefix unknown: 503, and no forge read', async () => {
-    const ex = execs(gitlab(GL_PROJECT));
-    const app = await serve(ex, { read: async () => Promise.reject(new Error('registry.json is not valid JSON')) } as never);
-    try {
-      const r = await app.inject({ method: 'GET', url: '/api/v1/repos/r-gl/access-check', headers: { authorization: 'Bearer person' } });
-      expect(r.statusCode).toBe(503);
-      expect(r.json()).toMatchObject({ error: expect.stringContaining('could not read its data sources') });
-      expect(ex.calls).toEqual([]);
-    } finally {
-      await app.close();
+  it('the forge words hide a token with that prefix; without a saved prefix they would not (the disclosed limit)', async () => {
+    for (const [servers, words] of [[[saved], 'GitLab: 403 Forbidden for […]'], [[], `GitLab: 403 Forbidden for ${tok}`]] as const) {
+      const ex = execs(gitlab(GL_PROJECT, { [`${P}/issues?per_page=1`]: refusal }));
+      const app = await serve(ex, { read: async () => ({ version: 1, servers }) } as never);
+      try {
+        const r = await app.inject({ method: 'GET', url: '/api/v1/repos/r-gl/access-check', headers: { authorization: 'Bearer person' } });
+        expect(r.statusCode, r.body).toBe(200);
+        expect(rows(r.json())['read_issues']).toEqual([false, words]);
+      } finally {
+        await app.close();
+      }
     }
   });
+
 });
