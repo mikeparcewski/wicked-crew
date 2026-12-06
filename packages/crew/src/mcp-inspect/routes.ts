@@ -257,7 +257,9 @@ export function registerMcpInspectRoutes(app: FastifyInstance, deps: InspectRout
         } catch (err) {
           throw new InspectError(400, 'bad_target', `could not open the connection: ${err instanceof Error ? err.message : String(err)}`);
         }
-        const session = new InspectSession(describe, opened, secrets, Date.now, deps.callTimeoutMs);
+        // (crew#2083) A GitLab source's own token prefix is masked in the session's log and replies too.
+        const tokenPrefix = spec.kind === 'stdio' ? gitlabGlabEntry({ kind: 'mcp-stdio', command: spec.command ?? null, args: spec.args ?? [] })?.tokenPrefix ?? null : null;
+        const session = new InspectSession(describe, opened, secrets, Date.now, deps.callTimeoutMs, tokenPrefix === null ? [] : [tokenPrefix]);
         sessions.add(session);
         if (registered !== undefined) connectedTo.set(session, registered);
         await session.start();

@@ -41,6 +41,18 @@ export function glabChildEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 export const TOKEN_PREFIX = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,19}$/;
 
 /**
+ * (crew#2083) A token with an instance's own prefix ({@link TOKEN_PREFIX}) masked in `text`: the prefix, not right after a
+ * letter, digit, `.` or `-` (so not inside `my-acme-…` or a host name, but after `_`, as in Markdown `_acme-…_`), then
+ * 20 or more token characters with a capital letter among them. GitLab's token bodies are random mixed-case
+ * characters, while a project path, branch or host name that starts with the same word is lower-case. A prefix that is
+ * not a {@link TOKEN_PREFIX} is ignored.
+ */
+export function maskInstanceTokens(text: string, prefixes: readonly string[]): string {
+  const own = [...new Set(prefixes.filter((x) => TOKEN_PREFIX.test(x)))].map((x) => x.replace(/[.]/g, '\\.'));
+  return own.length === 0 ? text : text.replace(new RegExp(`(?<![A-Za-z0-9.-])(?:${own.join('|')})(?=[A-Za-z0-9._-]*[A-Z])[A-Za-z0-9._-]{20,}`, 'g'), '[…]');
+}
+
+/**
  * Known credential formats masked in `text`: GitLab tokens (`glpat-…`, `gldt-…`, routable `glpat-<a>.<b>.<c>`), GitHub
  * tokens (`ghp_…`, `github_pat_…`), a URL's userinfo password (`https://user:pass@host`), an Authorization /
  * PRIVATE-TOKEN / access_token value (header, JSON key or query parameter), and a `Bearer`/`Basic`/`token` value that is
@@ -48,12 +60,10 @@ export const TOKEN_PREFIX = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,19}$/;
  * characters: the shape of a GitLab OAuth access or refresh token, which glab's browser sign-in holds and which carries
  * no prefix (crew never reads glab's token, so it cannot scrub it by value). A git commit SHA (40 hex) is kept: this
  * runs on the issues a successful read answers ({@link maskStrings}). `prefixes` are an instance's own token prefixes
- * ({@link TOKEN_PREFIX}): such a prefix followed by 20 or more token characters (a GitLab token body is at least 20) is
- * masked too. A prefix that is not a {@link TOKEN_PREFIX} is ignored.
+ * ({@link maskInstanceTokens}).
  */
 export function maskKnownCredentials(text: string, prefixes: readonly string[] = []): string {
-  const own = prefixes.filter((x) => TOKEN_PREFIX.test(x)).map((x) => x.replace(/[.]/g, '\\.'));
-  const masked = own.length === 0 ? text : text.replace(new RegExp(`\\b(?:${own.join('|')})[A-Za-z0-9._-]{20,}`, 'g'), '[…]');
+  const masked = maskInstanceTokens(text, prefixes);
   return masked
     .replace(/\b([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)[^/\s@]+@/gi, '$1[…]@')
     .replace(/\b(authorization|private[-_]token|job[-_]token|access[-_]token)("?\s*[:=]\s*"?)[^\s",}&]+(?:\s+[^\s",}&]+)?/gi, '$1$2[…]')

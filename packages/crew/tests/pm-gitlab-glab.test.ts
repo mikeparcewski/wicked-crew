@@ -117,9 +117,16 @@ describe('the entry: a reserved command crew answers itself, started for one hos
     await transport.close();
     expect(() => transportFor(config(['--hostname', HOST, '--evil']), null)).toThrow(/takes --hostname <host>, then optionally --token-prefix <prefix>/);
     expect(() => transportFor(config(['--hostname', HOST, '--token-prefix', '-x']), null)).toThrow(/takes --hostname <host>/);
-    const named = transportFor(config(['--hostname', HOST, '--token-prefix', 'acme-']), null).transport;
-    expect(named.constructor.name).toBe('InMemoryTransport');
-    await named.close();
+    // xreview: the registry's own transport carries the prefix to the server: a comment holding such a token is refused.
+    const named = new Client({ name: 'test', version: '1' });
+    await named.connect(transportFor(config(['--hostname', HOST, '--token-prefix', 'acme-']), null).transport);
+    try {
+      const r = await named.callTool({ name: 'save_note', arguments: { project_id: KEY, work_item_iid: 42, body: `pasted acme-${'Q9x'.repeat(7)}` } }); // made-up value
+      expect(r.isError).toBe(true);
+      expect(JSON.stringify(r.content)).toContain('credential-shaped value');
+    } finally {
+      await named.close();
+    }
   });
 
   it("glab's environment is an allowlist: no forge token, cloud key or debug switch of the daemon reaches it", () => {
@@ -528,8 +535,17 @@ describe("crew#2083: an instance's own token prefix, named by the source", () =>
     expect(holdsCredential(`use ${tok} now`, ['acme-'])).toBe(true);
     // Not named: a 26-character value is below the 32-character long-run rule, so it is the disclosed limit.
     expect(maskCredentials(`use ${tok} now`)).toBe(`use ${tok} now`);
-    // The prefix alone, or with a short tail, is a word: kept.
-    for (const kept of ['acme-group/sub/tracker', 'see acme-widgets', `acme-${'q'.repeat(19)}`]) expect(maskKnownCredentials(kept, ['acme-']), kept).toBe(kept);
+    // The prefix alone, with a short tail, or with a lower-case one (a project path, branch or host name), is a name: kept.
+    // So is the prefix inside a longer name (`my-acme-…`). xreview: long paths, branches with numbers, the host itself.
+    for (const kept of ['acme-group/sub/tracker', 'see acme-widgets', `acme-${'Q'.repeat(19)}`, 'acme-platform-infrastructure/tracker', 'feat/acme-feature-1234-user-authentication',
+      'https://acme-gitlab.corp.example.com/g/p', 'my-acme-Customer-Billing-Service2', 'eng/acme-customer-billing-service']) {
+      expect(maskKnownCredentials(kept, ['acme-']), kept).toBe(kept);
+      expect(holdsCredential(kept, ['acme-']), kept).toBe(false);
+    }
+    // xreview: Markdown emphasis or a quote around it does not hide it.
+    for (const wrapped of [`_${tok}_`, `*${tok}*`, `"${tok}"`, `(${tok})`, `\`${tok}\``]) expect(holdsCredential(wrapped, ['acme-']), wrapped).toBe(true);
+    // One mask per prefix, however many sources name it.
+    expect(maskKnownCredentials(`use ${tok} now`, ['acme-', 'acme-'])).toBe('use […] now');
     // A dot in a prefix is a dot, not any character.
     expect(maskKnownCredentials(`corpXpat_${'Q9x'.repeat(7)}`, ['corp.pat_'])).toBe(`corpXpat_${'Q9x'.repeat(7)}`);
     expect(maskKnownCredentials(`corp.pat_${'Q9x'.repeat(7)}`, ['corp.pat_'])).toBe('[…]');

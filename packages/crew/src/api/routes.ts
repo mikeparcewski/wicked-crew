@@ -10894,7 +10894,7 @@ export function registerRoutes(
   app.get(
     `${V}/repos/:id/access-check`,
     // A person's only (api/auth.ts HUMAN_ONLY_RULES): it reads what the daemon's forge sign-in can do.
-    { config: { manifest: { responseType: 'RepoAccessCheckResponse', statusCodes: [200, 403, 404] } } },
+    { config: { manifest: { responseType: 'RepoAccessCheckResponse', statusCodes: [200, 403, 404, 503] } } },
     async (req, reply) => {
       const { id } = req.params as { id: string };
       const repo = deliverRepoFor(await adapter.listRepos(), id);
@@ -10912,7 +10912,13 @@ export function registerRoutes(
       // gh as the push identity the preflight just judged; glab with its allowlisted environment (core/glab-env.ts).
       const execs = runtime.accessExecs ?? { gh: pinnedGhExec(async () => identity), ado: defaultAdoHelperExec, glab: defaultGlabExec };
       // (crew#2083) A self-managed GitLab's own token prefix, as its GitLab sources name it, is masked in the forge's words.
-      const tokenPrefixes = gitlabTokenPrefixes((await runtime.mcpRegistryStore?.read().catch(() => null))?.servers ?? []);
+      // Sources crew cannot read leave that prefix unknown: no forge words are read then, rather than read unmasked.
+      let tokenPrefixes: string[];
+      try {
+        tokenPrefixes = gitlabTokenPrefixes((await runtime.mcpRegistryStore?.read())?.servers ?? []);
+      } catch {
+        return reply.code(503).send({ error: 'crew could not read its data sources, so it cannot tell which token prefixes to hide in the forge’s words; nothing was checked' });
+      }
       return reply.send({ repo: repo.id, ...(await repoAccessCheck(originUrl, forgeHosts ?? [], repo.root_path === '' ? tmpdir() : repo.root_path, credentials, execs, tokenPrefixes)) });
     },
   );

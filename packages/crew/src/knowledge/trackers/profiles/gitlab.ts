@@ -40,12 +40,13 @@ export function gitlabGlabEntry(config: { kind: string; command?: string | null;
   return args.length === 4 && args[2] === '--token-prefix' && typeof args[3] === 'string' && TOKEN_PREFIX.test(args[3]) ? { host: args[1], tokenPrefix: args[3] } : null;
 }
 
-/** (crew#2083) The instance token prefixes the registered GitLab sources name: what the access check masks too. */
+/** (crew#2083) The instance token prefixes the registered GitLab sources name, once each: what the access check masks
+ *  too. Every host's prefix is masked in every check's words: hiding more in error words costs nothing. */
 export function gitlabTokenPrefixes(entries: ReadonlyArray<{ kind: string; command?: string | null; args?: readonly string[] | null }>): string[] {
-  return entries.flatMap((e) => {
+  return [...new Set(entries.flatMap((e) => {
     const p = gitlabGlabEntry(e)?.tokenPrefix ?? null;
     return p === null ? [] : [p];
-  });
+  }))];
 }
 
 /** The host a GitLab tracker entry is started for ({@link gitlabGlabEntry}), or `null`. */
