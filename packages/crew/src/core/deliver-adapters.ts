@@ -46,8 +46,9 @@ export interface CodeAdapter {
   credentials(half: CodeHalf, env: NodeJS.ProcessEnv, probe: GhLoginsProbe, account: string | null, glabProbe: GlabSignInProbe): Promise<DeliverCredentials>;
   /** The pull request `n` of the repository at `repoRoot`, in gh's `pr view --json headRefName,state,isCrossRepository,url` shape. */
   view(half: CodeHalf, originUrl: string, repoRoot: string, n: number, execs: ViewExecs): Promise<{ stdout: string; stderr: string; code: number | null }>;
-  /** The live access check, by reads only (nothing is pushed or opened); `null` when this forge has none. */
-  access(half: CodeHalf, originUrl: string, repoRoot: string, execs: ViewExecs): Promise<AccessCheck | null>;
+  /** The live access check, by reads only (nothing is pushed or opened); `null` when this forge has none.
+   *  `tokenPrefixes`: the instance token prefixes the GitLab sources name (crew#2083), masked in the forge's words. */
+  access(half: CodeHalf, originUrl: string, repoRoot: string, execs: ViewExecs, tokenPrefixes: readonly string[]): Promise<AccessCheck | null>;
   /** The one command that signs this machine in to the forge through its own browser sign-in (`null`: none). */
   signIn(half: CodeHalf): string | null;
 }
@@ -71,8 +72,10 @@ export interface AccessCheck {
 type Out = { stdout: string; stderr: string; code: number | null };
 
 /** The forge's own words for a failed read: its JSON `message` (or `error_description`, `error`), else the CLI's first
- *  stderr line. One line; credentials masked (`maskCredentials`), then cut to 240 characters. */
-export function forgeWords(out: Out): string {
+ *  stderr line. One line; credentials masked (`maskCredentials`, with an instance's own token `prefixes`), then cut to
+ *  240 characters. */
+export function forgeWords(out: Out, prefixes: readonly string[] = []): string {
+  const mask = (x: string): string => maskCredentials(x, prefixes);
   let said: string | null = null;
   try {
     const v = JSON.parse(out.stdout) as unknown;
@@ -80,13 +83,13 @@ export function forgeWords(out: Out): string {
       const o = v as Record<string, unknown>;
       const raw = o['message'] ?? o['error_description'] ?? o['error'];
       // Each string is masked before an object is stringified: a token after an escaped newline would hide from the mask.
-      if (raw !== undefined && raw !== null) said = typeof raw === 'string' ? maskCredentials(raw) : JSON.stringify(maskStrings(raw, maskCredentials));
+      if (raw !== undefined && raw !== null) said = typeof raw === 'string' ? mask(raw) : JSON.stringify(maskStrings(raw, mask));
     }
   } catch {
     said = null;
   }
   const line = said ?? out.stderr.split('\n').map((l) => l.trim()).find((l) => l !== '') ?? (out.code === null ? 'no answer in time' : 'the read failed');
-  return maskCredentials(line.replace(/\s+/g, ' ')).slice(0, 240);
+  return mask(line.replace(/\s+/g, ' ')).slice(0, 240);
 }
 
 /** A failed read the forge itself refused (401, 403, 404, 410 or 451 on gh's or glab's stderr, `(HTTP <status>)`). Any
@@ -104,14 +107,14 @@ const listed = (out: Out): boolean => {
 };
 
 /** A list read's row: OK, refused in the forge's words, or not checked (`null`) with what was said. */
-const readRow = (check: AccessRow['check'], forge: string, out: Out, okWords: string): AccessRow =>
+const readRow = (check: AccessRow['check'], forge: string, out: Out, okWords: string, prefixes: readonly string[] = []): AccessRow =>
   out.code === 0 ? (listed(out) ? { check, ok: true, words: okWords } : { check, ok: null, words: `Not known: ${forge} answered something that is not a list.` })
-    : refused(out) ? { check, ok: false, words: `${forge}: ${forgeWords(out)}` } : { check, ok: null, words: `Not checked: ${forgeWords(out)}` };
+    : refused(out) ? { check, ok: false, words: `${forge}: ${forgeWords(out, prefixes)}` } : { check, ok: null, words: `Not checked: ${forgeWords(out, prefixes)}` };
 
 /** The repository read's verdict when it gave no repository with its permissions: refused (false) or not known (null). */
-const unread = (check: AccessRow['check'], forge: string, out: Out): AccessRow =>
+const unread = (check: AccessRow['check'], forge: string, out: Out, prefixes: readonly string[] = []): AccessRow =>
   out.code === 0 ? { check, ok: null, words: `Not known: ${forge} did not answer the repository with its permissions.` }
-    : refused(out) ? { check, ok: false, words: `${forge}: ${forgeWords(out)}` } : { check, ok: null, words: `Not checked: ${forgeWords(out)}` };
+    : refused(out) ? { check, ok: false, words: `${forge}: ${forgeWords(out, prefixes)}` } : { check, ok: null, words: `Not checked: ${forgeWords(out, prefixes)}` };
 
 /** Opening a change follows the push row: not known while push is not known. */
 const openRow = (push: AccessRow, ok: AccessRow): AccessRow =>
@@ -133,7 +136,7 @@ const gitlabRole = (level: number): string => GITLAB_ROLES.find(([l]) => level >
 
 /** (operator order 2026-12-05) GitLab's live access check: four reads (project, issues, branches, account) through
  *  glab's sign-in for the host. Push is judged by role: protected-branch rules are not read, and the words say so. */
-async function gitlabAccess(host: string, project: string, repoRoot: string, glab: GlabExec): Promise<AccessCheck> {
+async function gitlabAccess(host: string, project: string, repoRoot: string, glab: GlabExec, prefixes: readonly string[]): Promise<AccessCheck> {
   const p = encodeURIComponent(project);
   const call = (path: string): Promise<Out> => glab(['api', '--hostname', host, path], { cwd: repoRoot, timeoutMs: 15_000 });
   const [proj, issues, branches, user] = await Promise.all([call(`projects/${p}`), call(`projects/${p}/issues?per_page=1`), call(`projects/${p}/repository/branches?per_page=1`), call('user')]);
@@ -151,9 +154,9 @@ async function gitlabAccess(host: string, project: string, repoRoot: string, gla
   const off = (k: string): boolean => v?.[k] === 'disabled';
   const archived = v?.['archived'] === true;
   const rows: AccessRow[] = [];
-  rows.push(off('issues_access_level') ? { check: 'read_issues', ok: false, words: 'GitLab: issues are turned off for this project.' } : readRow('read_issues', 'GitLab', issues, 'Reads issues.'));
-  rows.push(readRow('read_repository', 'GitLab', branches, 'Reads the repository.'));
-  const push: AccessRow = v === null ? unread('push_branch', 'GitLab', proj)
+  rows.push(off('issues_access_level') ? { check: 'read_issues', ok: false, words: 'GitLab: issues are turned off for this project.' } : readRow('read_issues', 'GitLab', issues, 'Reads issues.', prefixes));
+  rows.push(readRow('read_repository', 'GitLab', branches, 'Reads the repository.', prefixes));
+  const push: AccessRow = v === null ? unread('push_branch', 'GitLab', proj, prefixes)
     : archived ? { check: 'push_branch', ok: false, words: 'GitLab: this project is archived, so it is read-only.' }
       : off('repository_access_level') ? { check: 'push_branch', ok: false, words: 'GitLab: the repository is turned off for this project.' }
         : role >= 30 ? { check: 'push_branch', ok: true, words: `Your role (${gitlabRole(role)}) can push a branch; protected-branch rules are not checked.` }
@@ -268,9 +271,9 @@ const GITLAB: CodeAdapter = {
   async credentials(half, _env, _probe, _account, glabProbe) {
     return gitlabCredentials(await glabProbe(half.host).catch(() => null), half.host);
   },
-  async access(half, originUrl, repoRoot, execs) {
+  async access(half, originUrl, repoRoot, execs, tokenPrefixes) {
     const project = gitlabProjectOn(originUrl, half.host);
-    return project === null ? null : gitlabAccess(half.host, project, repoRoot, execs.glab);
+    return project === null ? null : gitlabAccess(half.host, project, repoRoot, execs.glab, tokenPrefixes);
   },
   signIn: (half) => `glab auth login --hostname ${half.host} --web --setup-git-credential-helper`,
   // The merge request `n` (its iid) of the project the origin names on its host, through glab's sign-in for that host.
@@ -366,10 +369,10 @@ export interface RepoAccess {
  * (operator order 2026-12-05) A person connects a forge by its own browser sign-in, then sees what works: the origin's
  * adapter, its sign-in state (`credentials`, the deliver preflight), and while signed in the live rows (reads only).
  */
-export async function repoAccessCheck(originUrl: string | null, forgeHosts: readonly ForgeHost[], repoRoot: string, credentials: DeliverCredentials | null, execs: ViewExecs): Promise<RepoAccess> {
+export async function repoAccessCheck(originUrl: string | null, forgeHosts: readonly ForgeHost[], repoRoot: string, credentials: DeliverCredentials | null, execs: ViewExecs, tokenPrefixes: readonly string[] = []): Promise<RepoAccess> {
   const found = deliverAdapterFor(originUrl, forgeHosts);
   if (found === null) return { provider: null, host: null, credentials, signIn: null, check: null };
   const signIn = found.adapter.signIn(found.half);
-  const check = credentials?.status === 'configured' ? await found.adapter.access(found.half, originUrl ?? '', repoRoot, execs) : null;
+  const check = credentials?.status === 'configured' ? await found.adapter.access(found.half, originUrl ?? '', repoRoot, execs, tokenPrefixes) : null;
   return { provider: found.adapter.provider, host: found.half.host, credentials, signIn, check };
 }

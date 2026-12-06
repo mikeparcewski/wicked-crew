@@ -402,3 +402,21 @@ describe('the MCP inspector bridge', () => {
     expect(commandName('/opt/bin/my-server', [])).toBe('my-server');
   });
 });
+
+describe('crew#2083: a GitLab source with its own token prefix, inspected', () => {
+  it('the inspector opens the in-process server with the prefix: a comment holding such a token is refused, and the token is in no log entry', async () => {
+    // Made-up value, built at run time.
+    const tok = `acme-${'Q9x'.repeat(7)}`;
+    const h = await harness();
+    const res = await h.start({ command: 'wicked-crew-gitlab', args: ['--hostname', 'gitlab.com', '--token-prefix', 'acme-'] });
+    expect(res.statusCode, res.body).toBe(201);
+    const { session } = res.json() as McpInspectStartResponse;
+    const called = (await h.rpc(session.id, 'tools/call', { name: 'save_note', arguments: { project_id: 'acme-group/sub/tracker', work_item_iid: 42, body: `pasted ${tok}` } })).json() as McpInspectRpcResponse;
+    expect(JSON.stringify(called.response)).toContain('credential-shaped value');
+    const l = (await h.log(session.id)).json() as McpInspectLogResponse;
+    expect(l.entries.some((e) => e.kind === 'request' && e.method === 'tools/call')).toBe(true);
+    expect(JSON.stringify(l.entries)).not.toContain('Q9xQ9x');
+    expect(JSON.stringify(l.entries)).toContain('acme-group/sub/tracker');
+    expect((await h.start({ command: 'wicked-crew-gitlab', args: ['--hostname', 'gitlab.com', '--token-prefix', '-x'] })).statusCode).toBe(400);
+  });
+});
