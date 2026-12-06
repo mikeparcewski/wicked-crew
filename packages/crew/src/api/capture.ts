@@ -346,10 +346,11 @@ async function acceptEdited(
   } else if (edit.reach === 'project' && facets['project'] === undefined) {
     const runId = row.provenance?.['run_id'];
     const project = runId === undefined ? undefined : projectOf(runId);
-    if (project === undefined) {
-      return { status: 400, body: { error: `proposal ${id} names no project to keep it in, and no project files the run that proposed it` } };
+    // crew#2096: a learning from a run filed into no project (a repository's capture) is kept on its repo.
+    if (project !== undefined) facets['project'] = project;
+    else if (facets['repo'] === undefined) {
+      return { status: 400, body: { error: `proposal ${id} names no project or repo to keep it in, and no project files the run that proposed it` } };
     }
-    facets['project'] = project;
   }
   const sameFacets =
     Object.keys(facets).length === Object.keys(row.facets).length &&

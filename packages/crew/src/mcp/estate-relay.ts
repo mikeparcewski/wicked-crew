@@ -207,9 +207,9 @@ function scopeFacets(facets: unknown, scope: EstateUnitScope): Record<string, un
  * such a run on a repo (a repository's capture, crew#2096): it is keyed on the run's repo alone, as
  * the daemon's own learnings filer keys one, because launch recall admits a project facet only when
  * it is the run's project id, so a worker's name for its project would leave the approved learning
- * recalled nowhere. A memory from a run with neither keeps the worker's facet: dropping it would
- * make the approved memory apply in every project. A policy's project facet is resolved when it
- * lands (policy-landing.ts, crew#1774).
+ * recalled nowhere. A proposal from a run with neither is left as the worker filed it, as before
+ * (the person approving it sees its facets; one filed with none applies in every project once
+ * approved). A policy's project facet is resolved when it lands (policy-landing.ts, crew#1774).
  */
 export function scopeEstateArgs(tool: string, args: Record<string, unknown>, scope: EstateUnitScope, visible: readonly string[] = []): Record<string, unknown> {
   const out = clampArgs(args);
