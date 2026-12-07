@@ -204,13 +204,14 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
   );
 
   /** (crew#2108) Whether every word of `text` is in the issue's title or body (any letter case: GitHub's own search reads
-   *  both) or names its number (`#12`, `12`). */
+   *  both) or names its number (`#12`, `12`). A quoted phrase counts as its words. */
   const wordsMatch = (key: string, words: string, text: string): boolean => {
     const number = /#(\d+)$/.exec(key)?.[1] ?? null;
     const lower = words.toLowerCase();
     return text
       .toLowerCase()
-      .split(' ')
+      .replace(/"/g, ' ')
+      .split(/\s+/)
       .filter((w) => w !== '')
       .every((w) => lower.includes(w) || (number !== null && w.replace(/^#/, '') === number));
   };

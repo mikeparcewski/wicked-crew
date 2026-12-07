@@ -469,6 +469,8 @@ describe('(iv) removing the link removes access (controls: T(u) cached at launch
     expect(await found('first')).toEqual(['owner/app#1']);
     expect(await found('README')).toEqual(['owner/app#11']);
     expect(await found('SUM README')).toEqual(['owner/app#11']);
+    // A quoted phrase is its words; any space between them.
+    expect(await found('"sum"  README')).toEqual(['owner/app#11']);
     // GitHub's own search reads bodies too: its count for this word was 6 (GraphQL search, 2026-12-07).
     expect(await found('Fixture')).toEqual(['owner/app#18', 'owner/app#14', 'owner/app#13', 'owner/app#12', 'owner/app#11', 'owner/app#10']);
     expect(await found('#10')).toEqual(['owner/app#10']);
