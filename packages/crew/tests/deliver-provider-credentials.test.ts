@@ -953,6 +953,91 @@ describe('crew#2105 deliver with the Azure DevOps connection, driven for real', 
     expect(r.output).not.toContain(CONN_PAT);
   }, 60_000);
 
+  // (adjudication on #2109 R-B round 2) The credential-bearing git must read no config the run's worktree can write.
+  // Each row steers git another way; each runs the real deliver script with the connection's credential.
+  /** A loopback HTTP endpoint that records the Authorization header of every request it gets (a proxy, here). */
+  async function recorder(): Promise<{ url: string; seen: string[] }> {
+    const seen: string[] = [];
+    const server = createServer((req, res) => {
+      seen.push(String(req.headers['authorization'] ?? req.headers['proxy-authorization'] ?? ''));
+      res.writeHead(502);
+      res.end();
+    });
+    servers.push({ server, childrenClosed: [] });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, seen };
+  }
+  /** An askpass program that only records that it ran. */
+  function askpass(fx: Fx): { path: string; ran: () => boolean } {
+    const path = join(fx.root, 'askpass.sh');
+    const marker = join(fx.root, 'askpass-ran');
+    writeFileSync(path, `#!/bin/sh\necho ran >> '${marker}'\nexit 1\n`);
+    chmodSync(path, 0o755);
+    return { path, ran: () => existsSync(marker) };
+  }
+  const connAuth = (): string => `Basic ${Buffer.from(`:${CONN_PAT}`).toString('base64')}`;
+
+  it('(R1, adjudication on #2109) an inherited GIT_CONFIG_PARAMETERS that allows redirects for the URL carries no header to another organization', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: connAuth(), redirectGit: true });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, { GIT_CONFIG_PARAMETERS: `'http.${ado.target.gitUrl}.followredirects'='true'` });
+    expect(ado.otherOrgAuth.filter((a) => a !== '')).toEqual([]);
+    expect(r.outcome).toBe('rejected');
+    expect(bareBranches(fx)).toEqual(['main']);
+  }, 60_000);
+
+  it('(R2, adjudication on #2109) an insteadOf that adds a user name, with redirects allowed for that spelling, carries no header to another organization', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: connAuth(), redirectGit: true });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    const withUser = ado.target.gitUrl.replace('http://', 'http://u@');
+    git(fx.clone, 'config', `url.${withUser}.insteadOf`, ado.target.gitUrl);
+    git(fx.clone, 'config', `http.${withUser}.followRedirects`, 'true');
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(ado.otherOrgAuth.filter((a) => a !== '')).toEqual([]);
+    expect(r.outcome).toBe('rejected');
+    expect(bareBranches(fx)).toEqual(['main']);
+  }, 60_000);
+
+  it('(R3, adjudication on #2109) a core.askPass in the repository never runs when the consented URL answers 401', async () => {
+    const fx = fixture();
+    // The server wants another credential, so every git request with the connection's header answers 401.
+    const ado = await mockAdo(fx, { auth: 'Basic another' });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    const ask = askpass(fx);
+    git(fx.clone, 'config', 'core.askPass', ask.path);
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(ask.ran()).toBe(false);
+    expect(r.outcome).toBe('rejected');
+    expect(bareBranches(fx)).toEqual(['main']);
+  }, 60_000);
+
+  it('(R4, adjudication on #2109) an http.proxy in the repository gets no request', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: connAuth() });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    const proxy = await recorder();
+    git(fx.clone, 'config', 'http.proxy', proxy.url);
+    await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, { NO_PROXY: '', no_proxy: '' });
+    expect(proxy.seen).toEqual([]);
+  }, 60_000);
+
+  it('(R5, adjudication on #2109) a core.askPass in the run worktree\'s config.worktree never runs when the consented URL answers 401', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: 'Basic another' });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    const ask = askpass(fx);
+    // As `git sparse-checkout` leaves a repository: per-worktree config on.
+    git(fx.clone, 'config', 'core.repositoryformatversion', '1');
+    git(fx.clone, 'config', 'extensions.worktreeConfig', 'true');
+    git(fx.workdir, 'config', '--worktree', 'core.askPass', ask.path);
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(ask.ran()).toBe(false);
+    expect(r.outcome).toBe('rejected');
+    expect(bareBranches(fx)).toEqual(['main']);
+  }, 60_000);
+
   it('the connection holds nothing on this machine: the environment PAT is the fallback', async () => {
     const fx = fixture();
     const auth = `Basic ${Buffer.from(`:${PAT}`).toString('base64')}`;
