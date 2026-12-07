@@ -346,7 +346,8 @@ export const githubProfile: PmProfile = {
     // (crew#2108) GitHub's hosted MCP server answers `search_issues` with its semantic search (REST `search_type=semantic`,
     // recorded 2026-12-07 in tests/fixtures/pm/github-search-issues-remote-2026-12-07.json's test): a sentence finds an
     // issue by meaning, a single keyword next to the qualifiers usually nothing. The picker sends the words as before (20)
-    // and also lists the open issues (one page of 50, no text) and matches the words in their titles and bodies.
+    // and also lists the open issues (one page of 50, no text) and matches the words in their titles and bodies; the
+    // semantic hits come first, uncut, then the word matches not among them fill up to 20.
     searchArgs: (text, t) => ({ query: `${text} is:issue is:open`.trim(), ...ownerRepo(t), perPage: text === '' ? PM_PAGE_MAX : 20 }),
     wordsMatchedHere: true,
     view(v) {

@@ -279,8 +279,8 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
           };
         };
         // (crew#2108) A profile whose search tool is no keyword search (GitHub's is semantic) still sends the words to it,
-        // as before, and also lists with no text and matches the words here: the word matches first, then the search's
-        // own hits not already listed, at most 20.
+        // as before, and also lists with no text and matches the words here: the search's own hits first, all of them in
+        // its order (main's answer), then the word matches not among them, up to 20.
         const here = profile.issue.wordsMatchedHere === true;
         const asked = here && text === '' ? null : await read(text);
         if (asked !== null && 'error' in asked) {
@@ -292,13 +292,16 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
           continue;
         }
         const all = await read('');
+        const sem = (asked?.listed ?? []).map((i) => i.issue);
         if ('error' in all) {
+          // The semantic read is main's answer: kept, and the row says the rest could not be listed.
           row.error = all.error;
+          row.issues = sem;
           continue;
         }
-        const matched = all.listed.filter((i) => wordsMatch(i.issue.key, i.words, q.data.q ?? '')).map((i) => i.issue);
-        const seen = new Set(matched.map((i) => i.key));
-        row.issues = [...matched, ...(asked?.listed ?? []).map((i) => i.issue).filter((i) => !seen.has(i.key))].slice(0, 20);
+        const seen = new Set(sem.map((i) => i.key));
+        const matched = all.listed.filter((i) => !seen.has(i.issue.key) && wordsMatch(i.issue.key, i.words, q.data.q ?? '')).map((i) => i.issue);
+        row.issues = [...sem, ...matched.slice(0, Math.max(0, 20 - sem.length))];
       }
       const body: TrackerIssuesResponse = { trackers: out };
       return body;

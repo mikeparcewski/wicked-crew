@@ -487,9 +487,9 @@ describe('(iv) removing the link removes access (controls: T(u) cached at launch
       { tool: 'search_issues', args: { query: 'Edit demo narration per chapter as a take is:issue is:open repo:owner/app', perPage: 20 } },
       { tool: 'search_issues', args: { query: 'is:issue is:open repo:owner/app', perPage: 50 } },
     ]);
-    // Word matches first, then the semantic hits not already listed, once each.
+    // The semantic hits first, in GitHub's order, then the word matches not among them, once each.
     expect(await found('sum skips the first element')).toEqual(['owner/app#1']);
-    expect(await found('end-to-end check of a studio workflow')).toEqual(['owner/app#14', 'owner/app#13', 'owner/app#12', 'owner/app#11', 'owner/app#10']);
+    expect(await found('end-to-end check of a studio workflow')).toEqual(['owner/app#14', 'owner/app#13', 'owner/app#11', 'owner/app#10', 'owner/app#12']);
   });
 
   it('(crew#2110) either GitHub read failing shows the tracker unavailable, never a partial list as if complete', async () => {
