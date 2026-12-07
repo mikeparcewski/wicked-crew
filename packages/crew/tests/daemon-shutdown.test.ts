@@ -6,9 +6,15 @@
 // plain exit path calls it too.
 
 import { EventEmitter } from 'node:events';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { Core } from 'wicked-core-ts';
 
+import { CoreAdapter } from '../src/core/adapter.js';
 import { installDaemonShutdown } from '../src/core/shutdown.js';
+import { removeScratch } from './setup/scratch.js';
 
 function rig(core: { shutdownEditorConformance?: () => string }) {
   const proc = new EventEmitter();
@@ -100,57 +106,117 @@ describe('crew#1835 daemon shutdown stops the install-time conformance harness',
     expect(stops).toBe(1);
   });
 
-  // wicked-core#2101: the daemon ends with process.exit, where no engine handle is dropped, so the engine's actor never
-  // drained the output it held (a line inside the throttle's window, a redaction carry) into the durable log. The
-  // graceful path now asks the engine to stop and waits for its answer (bounded at 4 s by the binding) before the exit.
-  it('a signal stops the engine and waits for it before the exit, beside the reap (wicked-core#2101)', async () => {
-    const proc = new EventEmitter();
+});
+
+/** A promise and its resolver, so a test decides when a step ends (no wall-clock races). */
+function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void } {
+  let resolve: (v: T) => void = () => undefined;
+  const promise = new Promise<T>((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+/** The daemon's handlers over a fake process, with the engine stop and the reap as given. */
+function engineRig(opts: {
+  stopEngine?: (() => Promise<boolean | undefined>) | undefined;
+  reap?: () => Promise<void>;
+  warn?: (m: string) => void;
+  deadlineMs?: number;
+}) {
+  const proc = new EventEmitter();
+  const order: string[] = [];
+  const warned: string[] = [];
+  let exited: () => void = () => undefined;
+  const done = new Promise<void>((r) => { exited = r; });
+  const deps = {
+    on: (event: 'SIGTERM' | 'SIGINT' | 'exit', fn: () => void) => { proc.on(event, fn); },
+    core: {},
+    reap: opts.reap ?? (async () => { order.push('reap'); }),
+    ...(opts.stopEngine ? { stopEngine: opts.stopEngine } : {}),
+    warn: opts.warn ?? ((m: string) => { warned.push(m); }),
+    sweepSync: () => undefined,
+    close: () => { order.push('close'); },
+    exit: (code: number) => { order.push(`exit ${code}`); exited(); },
+    ...(opts.deadlineMs !== undefined ? { deadlineMs: opts.deadlineMs } : {}),
+  };
+  installDaemonShutdown(deps);
+  return { proc, order, warned, done };
+}
+
+// wicked-core#2101: the daemon ends with process.exit, where no engine handle is dropped, so the engine's actor never
+// drained the output it held (a line inside the throttle's window, a redaction carry) into the durable log. The graceful
+// path now asks the engine to stop and waits for its answer (bounded at 4 s by the binding) before the exit.
+describe('wicked-core#2101 the daemon stops the engine before the exit', () => {
+  it('a signal starts the engine stop before the reap and waits for both before the close and the exit', async () => {
+    const stop = deferred<boolean>();
+    const reap = deferred<void>();
     const order: string[] = [];
-    const warned: string[] = [];
-    let exited: () => void = () => undefined;
-    const done = new Promise<void>((r) => { exited = r; });
-    const deps = {
-      on: (event: 'SIGTERM' | 'SIGINT' | 'exit', fn: () => void) => { proc.on(event, fn); },
-      core: {},
-      reap: async () => { await new Promise((r) => setTimeout(r, 20)); order.push('reap'); },
-      stopEngine: async () => {
-        order.push('stop engine');
-        await new Promise((r) => setTimeout(r, 50));
-        order.push('engine stopped');
-        return false;
-      },
-      warn: (m: string) => { warned.push(m); },
-      sweepSync: () => undefined,
-      close: () => { order.push('close'); },
-      exit: (code: number) => { order.push(`exit ${code}`); exited(); },
-    };
-    installDaemonShutdown(deps);
-    proc.emit('SIGTERM');
-    await done;
-    expect(order).toEqual(['stop engine', 'reap', 'engine stopped', 'close', 'exit 0']);
-    expect(warned).toEqual([expect.stringContaining('may not be on disk (wicked-core#2101)')]);
+    const r = engineRig({
+      stopEngine: async () => { order.push('stop engine'); const kept = await stop.promise; order.push('engine stopped'); return kept; },
+      // The reaper's process discovery is synchronous (spawnSync) before its first await: the stop must already be sent.
+      reap: async () => { order.push('reap start'); await reap.promise; order.push('reap done'); },
+    });
+    r.proc.emit('SIGTERM');
+    expect(order).toEqual(['stop engine', 'reap start']);
+    reap.resolve();
+    await new Promise((res) => setImmediate(res));
+    expect(r.order).toEqual([]);
+    stop.resolve(false);
+    await r.done;
+    expect(order).toEqual(['stop engine', 'reap start', 'reap done', 'engine stopped']);
+    expect(r.order).toEqual(['close', 'exit 0']);
+    expect(r.warned).toEqual([expect.stringContaining('may not be on disk (wicked-core#2101)')]);
   });
 
-  it('an engine whose stop throws, or that has none, never blocks the exit (wicked-core#2101)', async () => {
-    for (const stopEngine of [async () => { throw new Error('boom'); }, async () => undefined]) {
-      const proc = new EventEmitter();
-      const order: string[] = [];
-      let exited: () => void = () => undefined;
-      const done = new Promise<void>((r) => { exited = r; });
-      const deps = {
-        on: (event: 'SIGTERM' | 'SIGINT' | 'exit', fn: () => void) => { proc.on(event, fn); },
-        core: {},
-        reap: async () => { order.push('reap'); },
-        stopEngine,
-        warn: (m: string) => { order.push(m); },
-        sweepSync: () => undefined,
-        close: () => { order.push('close'); },
-        exit: (code: number) => { order.push(`exit ${code}`); exited(); },
-      };
-      installDaemonShutdown(deps);
-      proc.emit('SIGINT');
-      await done;
-      expect(order).toEqual(['reap', 'close', 'exit 0']);
+  it('an engine that confirms its output is written gives no warning', async () => {
+    const r = engineRig({ stopEngine: async () => true });
+    r.proc.emit('SIGINT');
+    await r.done;
+    expect(r.order).toEqual(['reap', 'close', 'exit 0']);
+    expect(r.warned).toEqual([]);
+  });
+
+  it('a stop that throws is warned and never blocks the exit', async () => {
+    const r = engineRig({ stopEngine: async () => { throw new Error('boom'); } });
+    r.proc.emit('SIGTERM');
+    await r.done;
+    expect(r.order).toEqual(['reap', 'close', 'exit 0']);
+    expect(r.warned).toEqual([expect.stringMatching(/stop failed: boom.*may not be on disk \(wicked-core#2101\)/)]);
+  });
+
+  it('an addon without the stop (no call, or an undefined answer) exits as before, with no warning', async () => {
+    for (const stopEngine of [undefined, async () => undefined]) {
+      const r = engineRig({ stopEngine });
+      r.proc.emit('SIGTERM');
+      await r.done;
+      expect(r.order).toEqual(['reap', 'close', 'exit 0']);
+      expect(r.warned).toEqual([]);
+    }
+  });
+
+  it('a stop that never answers is cut off by the deadline, and the deadline warning reaches the same sink', async () => {
+    const r = engineRig({ stopEngine: () => new Promise<boolean>(() => undefined), deadlineMs: 50 });
+    r.proc.emit('SIGTERM');
+    await r.done;
+    expect(r.order).toEqual(['reap', 'exit 0']);
+    expect(r.warned).toEqual([expect.stringContaining('exiting anyway')]);
+  });
+
+  it('a warning that throws (stderr gone) never skips the close or the exit', async () => {
+    const r = engineRig({ stopEngine: async () => false, warn: () => { throw new Error('EPIPE'); } });
+    r.proc.emit('SIGTERM');
+    await r.done;
+    expect(r.order).toEqual(['reap', 'close', 'exit 0']);
+  });
+
+  it('CoreAdapter.stopEngine reaches the engine binding through the adapter\'s handle', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'crew-stop-engine-'));
+    const adapter = new CoreAdapter({ dbPath: join(dir, 'core.db'), stub: true });
+    try {
+      // `true` once the engine has the call (core-ts with Core.shutdown); `undefined` on an addon without it.
+      expect(await adapter.stopEngine()).toBe('shutdown' in Core.prototype ? true : undefined);
+    } finally {
+      adapter.close();
+      removeScratch(dir);
     }
   });
 });
