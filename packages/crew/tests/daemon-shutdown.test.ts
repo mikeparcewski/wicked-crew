@@ -9,11 +9,11 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Core } from 'wicked-core-ts';
 
 import { CoreAdapter } from '../src/core/adapter.js';
-import { installDaemonShutdown } from '../src/core/shutdown.js';
+import { installDaemonShutdown, SHUTDOWN_DEADLINE_MS } from '../src/core/shutdown.js';
 import { removeScratch } from './setup/scratch.js';
 
 function rig(core: { shutdownEditorConformance?: () => string }) {
@@ -206,6 +206,41 @@ describe('wicked-core#2101 the daemon stops the engine before the exit', () => {
     r.proc.emit('SIGTERM');
     await r.done;
     expect(r.order).toEqual(['reap', 'close', 'exit 0']);
+  });
+
+  // R-B (coord): the binding bounds its own wait at 4 s, but its answer comes back through the libuv pool, which a busy
+  // daemon can hold past crew's 5 s. The exit used to cut the answer off there, so a drain still finishing was lost and
+  // no one was told. The exit now waits for the stop to settle within a longer bound of its own.
+  it('the exit waits for an engine stop that settles after the 5 s deadline, and warns its false answer', async () => {
+    vi.useFakeTimers();
+    try {
+      const r = engineRig({
+        stopEngine: () => new Promise<boolean>((res) => { setTimeout(() => res(false), SHUTDOWN_DEADLINE_MS + 1_000); }),
+      });
+      r.proc.emit('SIGTERM');
+      await vi.advanceTimersByTimeAsync(SHUTDOWN_DEADLINE_MS + 1_000);
+      await r.done;
+      expect(r.order).toEqual(['reap', 'close', 'exit 0']);
+      expect(r.warned).toEqual([expect.stringContaining('may not be on disk (wicked-core#2101)')]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('an engine stop that never settles still ends in an exit, after the 5 s deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const r = engineRig({ stopEngine: () => new Promise<boolean>(() => undefined) });
+      r.proc.emit('SIGTERM');
+      await vi.advanceTimersByTimeAsync(SHUTDOWN_DEADLINE_MS + 1);
+      expect(r.order).toEqual(['reap']);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await r.done;
+      expect(r.order).toEqual(['reap', 'exit 0']);
+      expect(r.warned).toEqual([expect.stringContaining('exiting anyway')]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('CoreAdapter.stopEngine reaches the engine binding through the adapter\'s handle', async () => {
