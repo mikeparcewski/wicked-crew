@@ -151,13 +151,13 @@ interface Run {
   gitCreds: string[];
 }
 
-async function runDeliver(fx: Fx, script: DeliverScriptOptions, env: Record<string, string> = {}, intent = 'feat: crew#2011 GitLab delivery'): Promise<Run> {
+async function runDeliver(fx: Fx, script: DeliverScriptOptions, env: Record<string, string> = {}, intent = 'feat: crew#2011 GitLab delivery', bash = 'bash'): Promise<Run> {
   const tag = Math.random().toString(16).slice(2);
   const glabRec = join(fx.root, `glab-${tag}`);
   const ghRec = join(fx.root, `gh-${tag}`);
   const res = await new Promise<{ status: number; out: string }>((resolve) => {
     execFile(
-      'bash',
+      bash,
       ['-lc', deliverPrScript(intent, { runId: RUN_ID, nonce: NONCE, originUrl: ORIGIN, ...script })],
       {
         cwd: fx.workdir,
@@ -249,7 +249,7 @@ describe('crew#2011 C2 GitLab: provider table, setting, closing verbs, URLs (pur
     for (const originUrl of ['https://github.com/o/r.git', 'git@github.com:o/r.git', 'https://forge.example.test/o/r.git', 'https://dev.azure.com/org/proj/_git/repo']) {
       expect(deliverPrScript('feat: x', { runId: RUN_ID, nonce: NONCE, originUrl }), originUrl).not.toMatch(/glab|GLGIT/);
     }
-    expect(deliverPrScript('feat: x', { runId: RUN_ID, nonce: NONCE, originUrl: ORIGIN })).toContain('-c "credential.https://$GLHOST.helper=!glab auth git-credential"');
+    expect(deliverPrScript('feat: x', { runId: RUN_ID, nonce: NONCE, originUrl: ORIGIN })).toContain('C="credential.https://$GLHOST.helper=!glab auth git-credential"');
   });
 
   it('a merge request URL is a delivered URL', () => {
@@ -299,6 +299,32 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
     expect((mr as Mr & { remove_source_branch?: unknown }).remove_source_branch).toBe(false);
     expect(remoteHas(fx, `wicked/${RUN_ID}`)).toBe(true);
     expect(r.gh).toEqual([]);
+  });
+
+  it('(crew#2115 row c) the system /bin/bash (3.2.57 on macOS) delivers with glab\'s sign-in', async () => {
+    const fx = fixture();
+    const r = await runDeliver(fx, {}, {}, undefined, '/bin/bash');
+    expect(r.outcome, r.output).toBe('pr');
+    expect(r.status).toBe(0);
+    expect(lastLine(r)).toBe(MR_URL(1));
+    expect(r.gitCreds.some((c) => c.startsWith('push gitlab.com '))).toBe(true);
+    expect(remoteHas(fx, `wicked/${RUN_ID}`)).toBe(true);
+  });
+
+  it('(crew#2115 row d) a second delivery after the first opened the merge request adopts it through glab\'s sign-in', async () => {
+    const fx = fixture();
+    const first = await runDeliver(fx, {});
+    expect(first.outcome, first.output).toBe('pr');
+    expect(creates(first)).toHaveLength(1);
+    const head = git(fx.bare, 'rev-parse', `wicked/${RUN_ID}`).trim();
+    const again = await runDeliver(fx, {});
+    expect(again.outcome, again.output).toBe('pr');
+    expect(again.status).toBe(0);
+    expect(lastLine(again)).toBe(MR_URL(1));
+    expect(creates(again)).toEqual([]);
+    expect(mrsOf(fx)).toHaveLength(1);
+    expect(again.gitCreds.some((c) => c.startsWith('push gitlab.com '))).toBe(true);
+    expect(git(fx.bare, 'rev-parse', `wicked/${RUN_ID}`).trim()).toBe(head);
   });
 
   it('(crew#2115) a hook of the run\'s repository never gets glab\'s sign-in as a credential helper it can call', async () => {
@@ -361,7 +387,8 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
     expect(r.outcome, r.output).toBe('pr');
     expect(r.glab.length).toBeGreaterThan(2);
     for (const c of r.glab) for (const n of TOKENS) expect(c, c).not.toContain(`[${n}]`);
-    expect(readFileSync(hookLog, 'utf8').trim()).toBe('pre-push:');
+    // (crew#2115) No hook of the run's repository runs on the push at all: it runs from a bare repository the script owns.
+    expect(existsSync(hookLog)).toBe(false);
   });
 
   it('git fetches and pushes the canonical https URL with glab\'s sign-in only: no inherited helper, GIT_CONFIG_PARAMETERS or header, and no other host gets it', async () => {

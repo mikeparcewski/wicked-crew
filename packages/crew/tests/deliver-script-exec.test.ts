@@ -198,6 +198,8 @@ async function runDeliver(
     /** A `git` shim (its full text, given the real git's path) for a test that must make one git
      *  call misbehave; every other call reaches the real git. */
     gitShim?: (realGit: string) => string;
+    /** (crew#2115 row c) The shell that runs the script (default: the `bash` on PATH). */
+    bash?: string;
   } = {},
 ): Promise<{ status: number; output: string; lastLine: string; outcome: string | null; pr: PrCreateCall | null; comment: string | null; ghCalls: string[]; gitCreds: string[]; prToken: string | null }> {
   const nonce = opts.script?.nonce ?? TEST_NONCE;
@@ -311,7 +313,7 @@ async function runDeliver(
 
   const res = await new Promise<{ status: number; stdout: string; stderr: string }>((resolve) => {
     execFile(
-      'bash',
+      opts.bash ?? 'bash',
       ['-lc', deliverPrScript(opts.intent, { ...script, nonce })],
       {
         cwd: fx.workdir,
@@ -1042,6 +1044,42 @@ describe('deliver script, driven for real (crew#317)', () => {
       await new Promise<void>((r) => proxy.close(() => r()));
     }
   }, 60_000);
+
+  it('(crew#2115 row c) the system /bin/bash (3.2.57 on macOS) delivers with the pinned GitHub token', async () => {
+    const fx = fixture();
+    writeFileSync(join(fx.workdir, 'work.ts'), 'export const z = 3;\n');
+    const r = await runDeliver(fx, {
+      githubOrigin: true,
+      gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' },
+      env: { GH_ACCOUNT: 'release-bot' },
+      script: { runId: RUN_ID },
+      bash: '/bin/bash',
+    });
+    expect(r.status, r.output).toBe(0);
+    expect(r.outcome).toBe('pr');
+    expect(r.gitCreds.some((c) => c.startsWith('push '))).toBe(true);
+    expect(r.gitCreds.every((c) => c.endsWith(' tok-release-bot allow=https')), r.gitCreds.join('\n')).toBe(true);
+    expect(originBranches(fx)).toContain(`wicked/${RUN_ID}`);
+  }, 60_000);
+
+  it('(crew#2115 row d) a second delivery after the first opened the PR adopts it, with the pinned token on every network git', async () => {
+    const fx = fixture();
+    writeFileSync(join(fx.workdir, 'work.ts'), 'export const z = 3;\n');
+    const pinned = { githubOrigin: true, env: { GH_ACCOUNT: 'release-bot' }, script: { runId: RUN_ID } };
+    const first = await runDeliver(fx, { ...pinned, gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' } });
+    expect(first.status, first.output).toBe(0);
+    expect(first.lastLine).toBe('https://github.com/o/r/pull/7');
+    const head = git(fx.origin, 'rev-parse', `wicked/${RUN_ID}`).trim();
+    const exists = `a pull request for branch "wicked/${RUN_ID}" into branch "main" already exists:\nhttps://github.com/o/r/pull/7`;
+    const again = await runDeliver(fx, { ...pinned, gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot', failWith: exists } });
+    expect(again.status, again.output).toBe(0);
+    expect(again.outcome).toBe('pr');
+    expect(again.lastLine).toBe('https://github.com/o/r/pull/7');
+    expect(again.output).toContain(`deliver: pull request https://github.com/o/r/pull/7 already exists for wicked/${RUN_ID}`);
+    expect(again.gitCreds.some((c) => c.startsWith('push '))).toBe(true);
+    expect(again.gitCreds.every((c) => c.endsWith(' tok-release-bot allow=https')), again.gitCreds.join('\n')).toBe(true);
+    expect(git(fx.origin, 'rev-parse', `wicked/${RUN_ID}`).trim()).toBe(head);
+  }, 120_000);
 
   it('REVISION: pushes exactly the run’s commits onto the PR’s branch, opens no PR, comments the record, prints the PR URL last', async () => {
     const fx = fixture({ worktree: false });
