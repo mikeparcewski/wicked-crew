@@ -137,7 +137,7 @@ function write(w: World): void {
   ];
   writeFileSync(join(mcpDir, 'registry.json'), JSON.stringify({ version: 1, servers }));
   members = w.members ?? { [P]: ['r'], [Q]: ['r'] };
-  for (const d of Object.values(logs)) for (const f of ['calls.ndjson', 'overbroad', 'body.txt', 'siteform', 'commenterror', 'nosites', 'semantic', 'semanticlimit', 'listlimit']) rmSync(join(d, f), { force: true });
+  for (const d of Object.values(logs)) for (const f of ['calls.ndjson', 'overbroad', 'body.txt', 'siteform', 'commenterror', 'nosites', 'semantic', 'semanticlimit', 'listlimit', 'manylogin']) rmSync(join(d, f), { force: true });
 }
 
 const calls = (which: keyof typeof logs): Array<{ tool: string; args: Record<string, unknown> }> =>
@@ -501,10 +501,21 @@ describe('(iv) removing the link removes access (controls: T(u) cached at launch
     writeFileSync(join(logs.github, 'semanticlimit'), '');
     expect(await row('sum')).toMatchObject({ error: 'unavailable', issues: [] });
     rmSync(join(logs.github, 'semanticlimit'));
-    // The listing is rate-limited: the semantic hits are not shown alone either.
+    // The listing is rate-limited after the semantic read answered: main's answer (the semantic hits) is kept, flagged.
     writeFileSync(join(logs.github, 'listlimit'), '');
-    expect(await row('sum skips the first element')).toMatchObject({ error: 'unavailable', issues: [] });
+    expect(await row('sum skips the first element')).toMatchObject({ error: 'unavailable', issues: [{ key: 'owner/app#1' }] });
     expect(await row('')).toMatchObject({ error: 'unavailable', issues: [] });
+  });
+
+  it('(crew#2110) 20 or more word matches never push out a semantic hit main showed', async () => {
+    write({ github: [tracker(GH_ID, 'github.com', 'owner/app', [{ kind: 'repo', id: 'r' }])] });
+    writeFileSync(join(logs.github, 'semantic'), '');
+    writeFileSync(join(logs.github, 'manylogin'), '');
+    const r = (await app.inject({ method: 'GET', url: `/api/v1/tracker-links/issues?project=${P}&repo=r&q=login` })).json() as { trackers: Array<{ error?: string; issues: Array<{ key: string }> }> };
+    expect(r.trackers[0]!.error).toBeUndefined();
+    const keys = r.trackers[0]!.issues.map((i) => i.key);
+    expect(keys[0]).toBe('owner/app#1117');
+    expect(keys).toHaveLength(20);
   });
 
   it('the issues route admits Jira issues in the site address form through the site host confirmed at link', async () => {

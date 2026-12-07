@@ -19,7 +19,9 @@
 // JSON), `createhost` / `createpull` (store it, answer a url on another host / a pull-request url), `createrefuse`
 // (answer isError and store nothing), `login` (get_me answers that account instead). A stored issue with `deleted: true` reads as GitHub's not-found tool error.
 // `semantic` (crew#2108): search_issues answers as the hosted server's semantic search does (see the case below);
-// with `semanticlimit` / `listlimit` a worded / wordless search answers the server's rate-limit error instead.
+// with `semanticlimit` / `listlimit` a worded / wordless search answers the server's rate-limit error instead; with
+// `manylogin` (crew#2110 adjudication R1) the wordless listing is 25 open issues titled with `login` (#100-#124, the
+// recorded item shape) and `login` answers by meaning with the recorded #1117.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -102,6 +104,18 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           return { isError: true, content: [{ type: 'text', text: 'failed to search issues: GET https://api.github.com/search/issues?page=1&per_page=20&q=is%3Aissue&search_type=semantic: 403 API rate limit exceeded' }] };
         }
         const recorded = (name) => JSON.parse(readFileSync(new URL(`./${name}`, import.meta.url), 'utf8'));
+        if (on('manylogin')) {
+          const listing = recorded('github-search-issues-remote-2026-12-07.json');
+          const shape = listing.items[0];
+          if (words.length === 0) {
+            const items = Array.from({ length: 25 }, (_, k) => {
+              const n = 100 + k;
+              return { ...JSON.parse(JSON.stringify(shape).split(`/issues/${shape.number}`).join(`/issues/${n}`)), number: n, id: 1000 + n, node_id: `I_owner_app_${n}`, title: `Fix the login form (${n})`, body: 'Synthetic.' };
+            });
+            return json({ total_count: items.length, incomplete_results: false, items });
+          }
+          if (words.join(' ') === 'login') return json(recorded('github-search-issues-semantic-2026-12-07.json')['Edit demo narration per chapter as a take']);
+        }
         if (words.length === 0) return json(recorded('github-search-issues-remote-2026-12-07.json'));
         return json(recorded('github-search-issues-semantic-2026-12-07.json')[words.join(' ')] ?? { total_count: 0, incomplete_results: false, items: [] });
       }
