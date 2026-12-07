@@ -474,6 +474,11 @@ describe('(iv) removing the link removes access (controls: T(u) cached at launch
     // GitHub's own search reads bodies too: its count for this word was 6 (GraphQL search, 2026-12-07).
     expect(await found('Fixture')).toEqual(['owner/app#18', 'owner/app#14', 'owner/app#13', 'owner/app#12', 'owner/app#11', 'owner/app#10']);
     expect(await found('#10')).toEqual(['owner/app#10']);
+    expect(await found('#1')).toEqual(['owner/app#1']);
+    // The key as the picker shows it, pasted back.
+    expect(await found('owner/app#14')).toEqual(['owner/app#14']);
+    // A word with a colon in it is a word, not a qualifier.
+    expect(await found('node:test')).toEqual(['owner/app#18']);
     expect(await found('nothing-like-this')).toEqual([]);
   });
 

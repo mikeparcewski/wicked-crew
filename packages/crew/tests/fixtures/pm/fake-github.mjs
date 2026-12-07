@@ -94,7 +94,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       // matching", REST `search/issues?…&search_type=semantic`) answered on 2026-12-07: a keyword next to the qualifiers
       // matches nothing; the qualifiers alone list the repository's open issues (the recorded answer, repo renamed).
       if (on('semantic')) {
-        const words = String(args.query ?? '').split(/\s+/).filter((w) => w !== '' && !/^-?[a-z_]+:/i.test(w));
+        const words = String(args.query ?? '').split(/\s+/).filter((w) => w !== '' && !/^-?(?:is|repo|org|user|in|state|type|label|author|assignee|no|sort):/i.test(w));
         return json(words.length > 0 ? { total_count: 0, incomplete_results: false, items: [] } : JSON.parse(readFileSync(new URL('./github-search-issues-remote-2026-12-07.json', import.meta.url), 'utf8')));
       }
       return json({ total_count: 4, incomplete_results: false, items: [issue('owner/app', 1), issue('owner/other', 1), issue('owner/app', 2), issue('owner/other', 2)] });

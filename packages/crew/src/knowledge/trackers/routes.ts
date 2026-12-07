@@ -204,7 +204,9 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
   );
 
   /** (crew#2108) Whether every word of `text` is in the issue's title or body (any letter case: GitHub's own search reads
-   *  both) or names its number (`#12`, `12`). A quoted phrase counts as its words. */
+   *  both) or names it: its key as the picker shows it (`owner/app#12`), or its number (`12`; `#12` names only the
+   *  number, so `#1` is not `#10`). A quoted phrase counts as its words. `text` is the person's words as typed: nothing
+   *  of it is sent, so it keeps the `/` and `:` the query sanitizer drops (`owner/app#12`, `node:test`). */
   const wordsMatch = (key: string, words: string, text: string): boolean => {
     const number = /#(\d+)$/.exec(key)?.[1] ?? null;
     const lower = words.toLowerCase();
@@ -213,7 +215,7 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
       .replace(/"/g, ' ')
       .split(/\s+/)
       .filter((w) => w !== '')
-      .every((w) => lower.includes(w) || (number !== null && w.replace(/^#/, '') === number));
+      .every((w) => w === key.toLowerCase() || (/^#\d+$/.test(w) ? w.slice(1) === number : lower.includes(w) || w === number));
   };
 
   // §6 step 1: the issues of a launch's tracker set, for "Start a job from an issue" (a person's live read, bound).
@@ -279,7 +281,7 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
           const issue = { key: i.ref, ref: takenRef(t, set, i.ref), title: String(shown.title ?? ''), state: shown.state };
           return { issue, words: `${issue.title}\n${typeof shown.body === 'string' ? shown.body : ''}` };
         });
-        row.issues = (here ? listed.filter((i) => wordsMatch(i.issue.key, i.words, text)).slice(0, 20) : listed).map((i) => i.issue);
+        row.issues = (here ? listed.filter((i) => wordsMatch(i.issue.key, i.words, q.data.q ?? '')).slice(0, 20) : listed).map((i) => i.issue);
       }
       const body: TrackerIssuesResponse = { trackers: out };
       return body;
