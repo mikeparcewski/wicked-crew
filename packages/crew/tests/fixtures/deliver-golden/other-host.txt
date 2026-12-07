@@ -16,21 +16,24 @@ ADOWEB=''
 ADOLOGIN=''
 ADOPROTO=''
 ADOHDR=''
+ADOREF=''
 ADOWI=''
 GHT=''
 GHPIN=''
 GHGIT=''
 NETGIT=''
 _gh() { if [ -n "$GHT" ]; then GH_TOKEN="$GHT" GH_HOST=github.com GH_REPO="github.com/$GHREPO" gh "$@"; else gh "$@"; fi; }
-_gnet() { if [ -n "$ADOHDR" ]; then GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_2="Authorization: $ADOHDR" GIT_CONFIG_KEY_3=http.followRedirects GIT_CONFIG_VALUE_3=false GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL="$ADOPROTO" git -c core.hooksPath=/dev/null -c credential.helper= "$@"; elif [ -n "$GHGIT" ]; then GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$GHGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2=http.followRedirects GIT_CONFIG_VALUE_2=false GIT_CONFIG_KEY_3="http.$GHGIT.followRedirects" GIT_CONFIG_VALUE_3=false GIT_ALLOW_PROTOCOL=https GH_TOKEN="$GHT" GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.https://github.com.helper=!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f' "$@"; else git "$@"; fi; }
+_gnet() { if [ -n "$ADOHDR" ]; then GIT_CONFIG_COUNT=5 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_2="Authorization: $ADOHDR" GIT_CONFIG_KEY_3=http.followRedirects GIT_CONFIG_VALUE_3=false GIT_CONFIG_KEY_4="http.$ADOGIT.followRedirects" GIT_CONFIG_VALUE_4=false GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL="$ADOPROTO" git -c core.hooksPath=/dev/null -c credential.helper= "$@"; elif [ -n "$GHGIT" ]; then GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$GHGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2=http.followRedirects GIT_CONFIG_VALUE_2=false GIT_CONFIG_KEY_3="http.$GHGIT.followRedirects" GIT_CONFIG_VALUE_3=false GIT_ALLOW_PROTOCOL=https GH_TOKEN="$GHT" GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.https://github.com.helper=!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f' "$@"; else git "$@"; fi; }
 if [ -n "$ADOGIT" ]; then
-  echo "deliver: Azure DevOps origin — $ADOWEB (the push and the pull request use the daemon's Azure DevOps credential; gh is not used)"
-  if ! { [ -n "${AZURE_DEVOPS_EXT_PAT:-}" ] || { [ -n "${CREW_ADO_TENANT_ID:-}" ] && [ -n "${CREW_ADO_CLIENT_ID:-}" ] && [ -n "${CREW_ADO_CLIENT_SECRET:-}" ]; }; }; then _credmissing azure_devops "Azure DevOps credentials not configured: set CREW_ADO_TENANT_ID, CREW_ADO_CLIENT_ID, CREW_ADO_CLIENT_SECRET (a service principal) or AZURE_DEVOPS_EXT_PAT in the daemon's environment and restart it."; fi
+  echo "deliver: Azure DevOps origin — $ADOWEB (the push and the pull request use the Azure DevOps connection's credential, else the daemon's; gh is not used)"
+  if [ -z "$ADOREF" ] && ! { [ -n "${AZURE_DEVOPS_EXT_PAT:-}" ] || { [ -n "${CREW_ADO_TENANT_ID:-}" ] && [ -n "${CREW_ADO_CLIENT_ID:-}" ] && [ -n "${CREW_ADO_CLIENT_SECRET:-}" ]; }; }; then _credmissing azure_devops 'Azure DevOps credentials not configured: no Azure DevOps connection for this organization holds a credential on this machine, and neither CREW_ADO_TENANT_ID, CREW_ADO_CLIENT_ID, CREW_ADO_CLIENT_SECRET (a service principal) nor AZURE_DEVOPS_EXT_PAT is set in the daemon'\''s environment. Connect Azure DevOps for the organization under Data sources, or set one of them and restart the daemon.'; fi
   ADONODE=$(command -v node || true); [ -n "$ADONODE" ] || ADONODE='<NODE>'
   [ -x "$ADONODE" ] || { echo "deliver: no node binary to run the Azure DevOps step; nothing was staged, committed or pushed"; exit 1; }
   TD=$(mktemp -d "${TMPDIR:-/tmp}/wicked-deliver.XXXXXX")
   "$ADONODE" "$TD/ado.mjs" same "$ADOGIT" "$(git remote get-url --push --all origin 2>/dev/null | sed -E "s#^(https?://)[^@/]*@#\1#" || true)" || { echo "deliver: origin no longer points at $ADOWEB alone, the repository this delivery was approved for — nothing was staged, committed or pushed. Point origin back at it, or reject and relaunch against the new remote"; exit 1; }
-  if ! ADOHDR=$(export AZURE_DEVOPS_EXT_PAT CREW_ADO_TENANT_ID CREW_ADO_CLIENT_ID CREW_ADO_CLIENT_SECRET; "$ADONODE" "$TD/ado.mjs" header "$ADOLOGIN"); then VERDICT=rejected; : > .wicked-crew-delivery-stranded || true; echo "deliver: could not obtain the Azure DevOps credential (above) — nothing was staged, committed or pushed; fix the credential, then approve to retry the deliver phase; deliver: PUSH-REJECTED"; exit 1; fi
+  ADORC=0; ADOHDR=$(export AZURE_DEVOPS_EXT_PAT CREW_ADO_TENANT_ID CREW_ADO_CLIENT_ID CREW_ADO_CLIENT_SECRET; "$ADONODE" "$TD/ado.mjs" header "$ADOLOGIN" "$ADOREF") || ADORC=$?
+  if [ "$ADORC" = 4 ]; then _credmissing azure_devops 'Azure DevOps credentials not configured: no Azure DevOps connection for this organization holds a credential on this machine, and neither CREW_ADO_TENANT_ID, CREW_ADO_CLIENT_ID, CREW_ADO_CLIENT_SECRET (a service principal) nor AZURE_DEVOPS_EXT_PAT is set in the daemon'\''s environment. Connect Azure DevOps for the organization under Data sources, or set one of them and restart the daemon.'; fi
+  if [ "$ADORC" != 0 ]; then VERDICT=rejected; : > .wicked-crew-delivery-stranded || true; echo "deliver: could not obtain the Azure DevOps credential (above) — nothing was staged, committed or pushed; fix the credential, then approve to retry the deliver phase; deliver: PUSH-REJECTED"; exit 1; fi
   unset AZURE_DEVOPS_EXT_PAT CREW_ADO_TENANT_ID CREW_ADO_CLIENT_ID CREW_ADO_CLIENT_SECRET
   NETGIT="$ADOGIT"
 else

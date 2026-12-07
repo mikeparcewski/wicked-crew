@@ -296,7 +296,8 @@ import {
   unverifiedTreesFrom,
   type PullRequestResolution,
 } from '../core/deliver.js';
-import { deliverCredentialsProbe, missingCredentialsIn } from '../core/deliver-credentials.js';
+import { deliverCredentialsProbe, missingCredentialsIn, type AdoConnection } from '../core/deliver-credentials.js';
+import { adoDeliverConnection } from '../core/ado-connection.js';
 import { repoAccessCheck, type ViewExecs } from '../core/deliver-adapters.js';
 import { forgeHostsFrom, type ForgeHost } from '../core/providers.js';
 import { codebaseArchiveUrl, type CodebaseArchive, type CodebaseArchiveStore } from './codebase-archive.js';
@@ -2416,10 +2417,16 @@ export function registerRoutes(
   });
   /** DES-L9: PR number → head branch, through `gh pr view` as the repository's push identity (crew#1792) unless the
    *  runtime injected an answerer. */
-  const resolvePullRequest = async (repoRoot: string, number: number, repoRef: string): Promise<PullRequestResolution> =>
-    runtime.resolvePullRequest !== undefined
-      ? runtime.resolvePullRequest(repoRoot, number)
-      : resolvePullRequestViaGh(repoRoot, number, pinnedGhExec(readIdentityOf(repoRef)), undefined, await declaredForgeHosts());
+  const resolvePullRequest = async (repoRoot: string, number: number, repoRef: string): Promise<PullRequestResolution> => {
+    if (runtime.resolvePullRequest !== undefined) return runtime.resolvePullRequest(repoRoot, number);
+    const forgeHosts = await declaredForgeHosts();
+    // (crew#2105) An Azure DevOps pull request is read with the origin's connection first, as the delivery pushes.
+    const adoConnection = await adoConnectionFor(await readDeliverOriginUrl(repoRoot).catch(() => null), forgeHosts);
+    return resolvePullRequestViaGh(repoRoot, number, pinnedGhExec(readIdentityOf(repoRef)), undefined, forgeHosts, undefined, adoConnection);
+  };
+  /** (crew#2105) The Azure DevOps connection for an origin, from this daemon's own sources. */
+  const adoConnectionFor = (originUrl: string | null, forgeHosts: ForgeHost[] | null): Promise<AdoConnection | null> =>
+    adoDeliverConnection(originUrl, forgeHosts, runtime.mcpRegistryStore !== undefined ? () => runtime.mcpRegistryStore!.read() : undefined);
   /** (crew#2011) The operator-declared forge hosts. (crew#2032) `null` = unknown: a settings read that cannot establish
    *  them, or fails outright, never reads as "none declared" (a delivery to a host that is not built in refuses). */
   const declaredForgeHosts = async (): Promise<ForgeHost[] | null> => {
@@ -5529,6 +5536,8 @@ export function registerRoutes(
             const reports = await seatReports(run);
             // (DES-PM-001 §6 step 3) The post-hoc PR links back in each tracker's own form, as the deliver phase's does.
             const trackerRefs = ((await runtime.trackerAddresses?.of(id).catch(() => [])) ?? []).map((a) => ({ system: a.system, ref: a.ref, ...(a.asked !== undefined ? { asked: a.asked } : {}) }));
+            const postHocOrigin = await readDeliverOriginUrl(workdir);
+            const postHocHosts = await declaredForgeHosts();
             result = await deliverExec(workdir, s.problem ?? undefined, {
               runId: id,
               apiOrigin: origin,
@@ -5544,9 +5553,11 @@ export function registerRoutes(
               // R1 (Copilot on crew#736): the post-hoc delivery binds `gh pr create --repo` to the
               // origin's GitHub repository too, read now from the worktree (it shares its repo's
               // remotes), so the PR opens where origin points rather than where gh's default does.
-              originUrl: await readDeliverOriginUrl(workdir),
+              originUrl: postHocOrigin,
               // crew#2011: the declared forge hosts, so the origin routes to the same adapter as at launch.
-              forgeHosts: await declaredForgeHosts(),
+              forgeHosts: postHocHosts,
+              // crew#2105: the Azure DevOps connection whose credential the push uses first, as at launch.
+              adoConnection: await adoConnectionFor(postHocOrigin, postHocHosts),
             });
             // crew#720: the final-codebase zip, taken while this checkout (perhaps a throwaway)
             // still exists — whatever the script's verdict.
@@ -10897,7 +10908,7 @@ export function registerRoutes(
       // (crew#2011) The declared forge hosts decide the origin's adapter, as at launch; (crew#2032) `null` = unknown.
       const forgeHosts = await declaredForgeHosts();
       const identity = pushIdentityOf(configured);
-      const credentials = await deliverCredentialsProbe(originUrl, process.env, undefined, identity, forgeHosts);
+      const credentials = await deliverCredentialsProbe(originUrl, process.env, undefined, identity, forgeHosts, undefined, await adoConnectionFor(originUrl, forgeHosts));
       return reply.send({ repo: repo.id, ...deliverTargetView(originUrl, forgeHosts), credentials });
     },
   );
@@ -10929,7 +10940,7 @@ export function registerRoutes(
       }
       const forgeHosts = await declaredForgeHosts();
       const identity = pushIdentityOf(configured);
-      const credentials = await deliverCredentialsProbe(originUrl, process.env, undefined, identity, forgeHosts);
+      const credentials = await deliverCredentialsProbe(originUrl, process.env, undefined, identity, forgeHosts, undefined, await adoConnectionFor(originUrl, forgeHosts));
       // gh as the push identity the preflight just judged; glab with its allowlisted environment (core/glab-env.ts).
       const execs = runtime.accessExecs ?? { gh: pinnedGhExec(async () => identity), ado: defaultAdoHelperExec, glab: defaultGlabExec };
       return reply.send({ repo: repo.id, ...(await repoAccessCheck(originUrl, forgeHosts ?? [], repo.root_path === '' ? tmpdir() : repo.root_path, credentials, execs, tokenPrefixes)) });
