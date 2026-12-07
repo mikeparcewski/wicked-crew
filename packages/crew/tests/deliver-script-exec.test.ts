@@ -2612,6 +2612,41 @@ describe('deliver script — no seat temp path in ANY pushed commit (wicked-core
     expect(paths).toContain('fix.ts');
   }, 90_000);
 
+  it('REVISION (wicked-core#2098): a revise base that merged main keeps main\'s commits and files; only the run\'s own are scrubbed', async () => {
+    const fx = fixture({ worktree: false });
+    const prHead = prBranchOnOrigin(fx.root, fx.origin);
+    // Main moves after the PR forked: it adds a fixture under a seat-temp-looking directory.
+    mkdirSync(join(fx.clone, 'fixtures', 'claude-1000'), { recursive: true });
+    writeFileSync(join(fx.clone, 'fixtures', 'claude-1000', 'README.md'), 'a fixture main keeps\n');
+    git(fx.clone, 'add', '-A');
+    git(fx.clone, 'commit', '-qm', 'main: a fixture dir');
+    git(fx.clone, 'push', '-q', 'origin', 'main');
+    const mainTip = git(fx.clone, 'rev-parse', 'HEAD').trim();
+    git(fx.clone, 'fetch', '-q', 'origin');
+    const revised = { ...fx, workdir: join(fx.root, RUN_ID) };
+    // The engine mints the revision on the PR head with main merged in (wicked-core#2098).
+    git(fx.clone, 'worktree', 'add', '-q', '-b', `wicked/${RUN_ID}`, revised.workdir, `origin/${PR_BRANCH}`);
+    const wt = revised.workdir;
+    git(wt, 'merge', '-q', '--no-ff', '--no-edit', 'origin/main');
+    // The run's work, with a seat temp file of its own.
+    writeFileSync(join(wt, 'fix.ts'), 'export const fixed = true;\n');
+    mkdirSync(join(wt, 'tmp', 'claude-1000'), { recursive: true });
+    writeFileSync(join(wt, 'tmp', 'claude-1000', 'run.output'), 'seat temp\n');
+    git(wt, 'add', '-A');
+    git(wt, 'commit', '-qm', 'fix: the product');
+
+    const r = await runDeliver(revised, { intent: 'Revise PR #273', script: { runId: RUN_ID, revisesPr: PR } });
+
+    expect(r.status, r.output).toBe(0);
+    expect(r.output).toContain("deliver: SCRUBBED (seat-temp) from the run's commits: tmp/claude-1000/run.output");
+    expect(r.output).not.toContain('fixtures/claude-1000/README.md');
+    // Main's commit is on the PR as it is on main, so the PR carries main and merges into it.
+    expect(git(fx.origin, 'rev-list', PR_BRANCH).split('\n')).toContain(mainTip);
+    expect(git(fx.origin, 'show', `${PR_BRANCH}:fixtures/claude-1000/README.md`)).toBe('a fixture main keeps\n');
+    expect(git(fx.origin, 'ls-tree', '-r', '--name-only', PR_BRANCH)).not.toContain('run.output');
+    expect(git(fx.origin, 'merge-base', '--is-ancestor', prHead, PR_BRANCH)).toBe('');
+  }, 90_000);
+
   it("a repository's own tracked tmp/ source is not touched, and a clean history is pushed as committed", async () => {
     const fx = fixture({ worktree: false });
     // The base really holds source under a tmp-named directory.

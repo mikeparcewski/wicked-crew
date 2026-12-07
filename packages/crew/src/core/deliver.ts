@@ -1883,13 +1883,18 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     `_seatscratch() { RN=""; local re1=${shellSingleQuote(SEAT_TEMP_DIR_ERE)} re2=${shellSingleQuote(HOME_SLUG_SEGMENT_ERE)}; if [[ $1 =~ $re1 ]]; then RN="seat-temp"; return 0; fi; if [[ $1 =~ $re2 ]]; then RN="home-derived"; return 0; fi; case "$HH" in /?*/?*) case "/$1" in *"/$HS"*|*"$HH/"*) RN="home-derived";; esac;; esac; return 0; }`,
     'HH=${HOME:-}; HH=${HH%/}; HS=${HH//\\//-}',
     'SB=$D; [ -z "$TARGET" ] || SB="origin/$TARGET"',
+    // (wicked-core#2098) A revision's base may be the engine's merge of the default branch into the PR
+    // head, so `$SB..$B` reaches main's own commits too. They are not the run's: the range leaves out
+    // everything the default branch holds (SBX), and a path the default tip holds is the repository's,
+    // like one the PR head holds. Rewriting them would drop main's ancestry and the PR would conflict again.
+    'SBX=""; [ -z "$TARGET" ] || ! git rev-parse --verify -q "$D^{commit}" >/dev/null || SBX="$D"',
     'TL=$(git rev-parse --verify -q "$B^{tree}" || true)',
     'NSU=0; HFAIL="deliver: the history scrub could not read the run\'s commits; nothing was pushed"',
-    'git rev-list --reverse --topo-order --parents "$SB..$B" > "$TD/hlist" || { echo "$HFAIL"; exit 1; }',
+    'git rev-list --reverse --topo-order --parents "$B" "^$SB" ${SBX:+"^$SBX"} > "$TD/hlist" || { echo "$HFAIL"; exit 1; }',
     'git diff-tree --stdin -r -z --name-only --no-renames --no-commit-id -m --root --diff-filter=AMT < "$TD/hlist" > "$TD/hraw" || { echo "$HFAIL"; exit 1; }',
     // …and what a pushed commit INHERITS from a merged-in ancestor other than the base (a side branch
     // cut from an older commit carries that commit's files without changing them).
-    'git rev-list --boundary "$SB..$B" > "$TD/hbnd" || { echo "$HFAIL"; exit 1; }',
+    'git rev-list --boundary "$B" "^$SB" ${SBX:+"^$SBX"} > "$TD/hbnd" || { echo "$HFAIL"; exit 1; }',
     'HSBC=$(git rev-parse "$SB^{commit}")',
     'while read -r HX; do case "$HX" in -*) HX=${HX#-}; [ "$HX" = "$HSBC" ] || git diff-tree -r -z --name-only --no-renames --diff-filter=AMT "$HSBC" "$HX" >> "$TD/hraw" || { echo "$HFAIL"; exit 1; };; esac; done < "$TD/hbnd"',
     'sort -z -u "$TD/hraw" > "$TD/hent.u"; : > "$TD/hstrip"; : > "$TD/hwhy"',
@@ -1899,6 +1904,7 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // The base's own file, symlink or submodule at exactly this path is the repository's.
     '  HBT=$(GIT_LITERAL_PATHSPECS=1 git ls-tree --full-tree "$SB" -- "$HP") || { echo "$HFAIL"; exit 1; }',
     '  HBT=${HBT#* }; HBT=${HBT%% *}; case "$HBT" in blob|commit) continue;; esac',
+    '  if [ -n "$SBX" ]; then HDT=$(GIT_LITERAL_PATHSPECS=1 git ls-tree --full-tree "$SBX" -- "$HP") || { echo "$HFAIL"; exit 1; }; HDT=${HDT#* }; HDT=${HDT%% *}; case "$HDT" in blob|commit) continue;; esac; fi',
     '  printf "%s\\0" "$HP" >> "$TD/hstrip"; printf "%s\\n" "$RN" >> "$TD/hwhy"',
     '  echo "deliver: SCRUBBED ($RN) from the run\'s commits: $(printf "%s" "$HP" | tr "\\n\\r\\t" "???")"',
     'done < "$TD/hent.u"',
