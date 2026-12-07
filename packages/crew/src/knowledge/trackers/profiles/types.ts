@@ -302,6 +302,12 @@ export interface PmProfile {
     commentsOf?(payload: unknown, n: number, t: PmTrackerRef): Array<{ author: string | null; created: string | null; body: string | null }> | null;
     /** The arguments `tools.search` takes for a person's search text (cleaned by the caller), at most 20 issues. */
     searchArgs(text: string, t: PmTrackerRef): Record<string, unknown>;
+    /**
+     * (crew#2108) `true` when `tools.search` is no keyword search, so the person's words are matched here instead: the
+     * issue picker lists with no text (`searchArgs('', t)`, which may ask for more than 20) and keeps the issues whose
+     * title or body holds every word, or whose number one names (`#12`), at most 20.
+     */
+    wordsMatchedHere?: true;
     view(value: Record<string, unknown>): PmIssueView;
   };
   actions: {

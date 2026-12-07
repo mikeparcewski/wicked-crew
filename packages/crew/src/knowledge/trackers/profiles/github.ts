@@ -343,7 +343,11 @@ export const githubProfile: PmProfile = {
   issue: {
     key: (n, t) => `${t.key}#${n}`,
     readArgs: (n, t) => ({ method: 'get', ...ownerRepo(t), issue_number: n }),
-    searchArgs: (text, t) => ({ query: `${text} is:issue is:open`.trim(), ...ownerRepo(t), perPage: 20 }),
+    // (crew#2108) GitHub's hosted MCP server answers `search_issues` with its semantic search (REST `search_type=semantic`,
+    // recorded 2026-12-07 in tests/fixtures/pm/github-search-issues-remote-2026-12-07.json's test): a keyword next to the
+    // qualifiers matches nothing. The picker lists the open issues (one page of 50) and matches the words in their titles and bodies.
+    searchArgs: (text, t) => ({ query: `${text} is:issue is:open`.trim(), ...ownerRepo(t), perPage: PM_PAGE_MAX }),
+    wordsMatchedHere: true,
     view(v) {
       const state = typeof v['state'] === 'string' ? v['state'] : null;
       return { title: v['title'], state, category: state === 'closed' ? 'done' : state === 'open' ? 'todo' : null, body: v['body'] };

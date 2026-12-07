@@ -203,6 +203,18 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
     },
   );
 
+  /** (crew#2108) Whether every word of `text` is in the issue's title or body (any letter case: GitHub's own search reads
+   *  both) or names its number (`#12`, `12`). */
+  const wordsMatch = (key: string, words: string, text: string): boolean => {
+    const number = /#(\d+)$/.exec(key)?.[1] ?? null;
+    const lower = words.toLowerCase();
+    return text
+      .toLowerCase()
+      .split(' ')
+      .filter((w) => w !== '')
+      .every((w) => lower.includes(w) || (number !== null && w.replace(/^#/, '') === number));
+  };
+
   // §6 step 1: the issues of a launch's tracker set, for "Start a job from an issue" (a person's live read, bound).
   app.get(
     `${V}/tracker-links/issues`,
@@ -245,7 +257,9 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
           row.error = 'tool_unbound';
           continue;
         }
-        const args = toolArgs(profile.tools.search, profile.issue.searchArgs(text, t));
+        // (crew#2108) A profile whose search tool is no keyword search lists with no text; its words are matched below.
+        const here = profile.issue.wordsMatchedHere === true;
+        const args = toolArgs(profile.tools.search, profile.issue.searchArgs(here ? '' : text, t));
         const prepared = args.ok ? binding.bindArgs(args.args, [{ trackerId: t.trackerId, tenant: t.tenant, key: t.key, siteHost: t.siteHost }]) : args;
         if (!prepared.ok) {
           row.error = prepared.code;
@@ -259,10 +273,12 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
         }
         const p = r.ok && r.scrub !== undefined ? { ...answered, items: r.scrub(answered.items) } : answered;
         // A key two trackers of this set share is qualified, so the reference a launch takes is never ambiguous.
-        row.issues = p.items.map((i) => {
+        const listed = p.items.map((i) => {
           const shown = profile.issue.view(i.value);
-          return { key: i.ref, ref: takenRef(t, set, i.ref), title: String(shown.title ?? ''), state: shown.state };
+          const issue = { key: i.ref, ref: takenRef(t, set, i.ref), title: String(shown.title ?? ''), state: shown.state };
+          return { issue, words: `${issue.title}\n${typeof shown.body === 'string' ? shown.body : ''}` };
         });
+        row.issues = (here ? listed.filter((i) => wordsMatch(i.issue.key, i.words, text)).slice(0, 20) : listed).map((i) => i.issue);
       }
       const body: TrackerIssuesResponse = { trackers: out };
       return body;
