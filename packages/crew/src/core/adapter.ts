@@ -672,6 +672,9 @@ type CoreHandleFull = CoreHandle &
     unregisterRepo?: (repoId: string) => Promise<string>;
     /** wicked-core#2023 (core#1043 part 3): a repo's own seat base image; `null` clears it. */
     setRepoSeatBaseImage?: (repoId: string, image?: string | null) => Promise<string>;
+    /** wicked-core#2101: stop the engine and wait (at most 4 s) until its held output is on disk; absent on an older
+     *  addon. */
+    shutdown?: () => Promise<boolean>;
   };
 
 /**
@@ -4849,6 +4852,15 @@ export class CoreAdapter {
       this.syncEngineQeSetting(true);
     }
     return next;
+  }
+
+  /**
+   * (wicked-core#2101) Stop the engine and wait until the output each run held is in its durable log. For the daemon's
+   * exit: `process.exit` drops no engine handle, so nothing else drains it. `true` when it is on disk, `false` when it
+   * may not be, `undefined` on an addon without the call.
+   */
+  async stopEngine(): Promise<boolean | undefined> {
+    return this.core.shutdown?.();
   }
 
   /**

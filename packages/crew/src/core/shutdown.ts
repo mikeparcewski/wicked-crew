@@ -54,6 +54,13 @@ export interface DaemonShutdownDeps {
   core: ConformanceStopper;
   /** Reap the bridge children (`bridgeReaper.shutdown`). */
   reap: () => Promise<void>;
+  /**
+   * (wicked-core#2101) Stop the engine and wait until the output it held is in its durable log (`Core.shutdown`, at most
+   * 4 s): `true` when it is, `false` when it may not be, `undefined` on an addon without the call.
+   */
+  stopEngine?: () => Promise<boolean | undefined>;
+  /** Where the shutdown's warnings go (`console.warn`). */
+  warn?: (message: string) => void;
   /** The synchronous reap an `exit` handler can still do (`bridgeReaper.sweepSync`). */
   sweepSync: () => void;
   /** Close the engine subscription. */
@@ -99,12 +106,29 @@ export function installDaemonShutdown(deps: DaemonShutdownDeps): void {
     // Before the deadline is armed (review r1): the stop is synchronous native work no JS timer can bound, so it must not
     // eat the reap's budget (its ~2 s grace before SIGKILL) or the subscription close.
     stopOnce();
+    const warn = deps.warn ?? ((m: string) => console.warn(m));
     shutdownWithDeadline(async () => {
-      // Reap bridge children BEFORE this process goes away — the last actor that can still find them. Best-effort.
-      try {
-        await deps.reap();
-      } catch {
-        /* reaping is best-effort */
+      const [, kept] = await Promise.all([
+        // Reap bridge children BEFORE this process goes away — the last actor that can still find them. Best-effort.
+        (async () => {
+          try {
+            await deps.reap();
+          } catch {
+            /* reaping is best-effort */
+          }
+        })(),
+        // (wicked-core#2101) Beside the reap, so both fit the deadline: `process.exit` drops no engine handle, so
+        // without this the engine never drains the output it held into the durable log. Best-effort.
+        (async () => {
+          try {
+            return await deps.stopEngine?.();
+          } catch {
+            return undefined;
+          }
+        })(),
+      ]);
+      if (kept === false) {
+        warn('[daemon] the engine did not confirm its last output was written: it may not be on disk (wicked-core#2101)');
       }
       // Close the single subscription so the pump thread + tsfn release and the process can exit on its own.
       try {
@@ -112,7 +136,7 @@ export function installDaemonShutdown(deps: DaemonShutdownDeps): void {
       } catch {
         /* already closed */
       }
-    }, deps.exit, deps.deadlineMs);
+    }, deps.exit, deps.deadlineMs, warn);
   };
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     deps.on(signal, () => {
