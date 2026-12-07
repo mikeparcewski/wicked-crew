@@ -303,7 +303,7 @@ describe('deliverPrScript (the hardened field script)', () => {
   it('pins the engine-verified base: refuses when origin/<default> moved past WICKED_DELIVER_VERIFIED_BASE, before staging (wicked-core#431)', () => {
     // DES-L9: new-PR mode only — a revision keeps the PR's history (the engine's lift is Skipped for
     // a branch with its own commits, so no verified base is pinned there).
-    expect(script).toContain('if [ -n "${WICKED_DELIVER_VERIFIED_BASE:-}" ] && [ -z "$TARGET" ]; then');
+    expect(script).toContain('if [ -n "${WICKED_DELIVER_VERIFIED_BASE:-}" ]; then');
     expect(script).toContain('T=$(git rev-parse --verify -q "$D^{commit}" || true)');
     expect(script).toMatch(
       /\[ "\$T" = "\$WICKED_DELIVER_VERIFIED_BASE" \] \|\| \{ echo "deliver: the engine verified this work against[^\n]*exit 1; \}/,
@@ -421,9 +421,11 @@ describe('deliverPrScript (the hardened field script)', () => {
     expect(rev).toContain('the run added no commit on top of PR #$PRNUM');
     expect(rev).toContain('_gh pr comment "$PRNUM" ${GHREPO:+--repo "github.com/$GHREPO"} --body-file "$TD/body"');
     expect(rev).toContain('_gh pr view "$PRNUM" ${GHREPO:+--repo "github.com/$GHREPO"} --json state -q .state');
-    // The rebase onto the default branch and the verified-base check are new-PR-mode only.
+    // The rebase onto the default branch is new-PR-mode only; the verified-base pin holds in both
+    // modes (wicked-crew#2098).
     expect(rev).toContain('if [ -z "$TARGET" ]; then\nif ! git rebase "$D" "$B"; then');
-    expect(rev).toContain('if [ -n "${WICKED_DELIVER_VERIFIED_BASE:-}" ] && [ -z "$TARGET" ]; then');
+    expect(rev).toContain('if [ -n "${WICKED_DELIVER_VERIFIED_BASE:-}" ]; then');
+    expect(rev).not.toContain('if [ -n "${WICKED_DELIVER_VERIFIED_BASE:-}" ] && [ -z "$TARGET" ]; then');
     // No revision ⇒ empty inputs, byte-identical script otherwise.
     expect(script).toContain("PRNUM=''");
     expect(script).toContain("TARGET=''");
