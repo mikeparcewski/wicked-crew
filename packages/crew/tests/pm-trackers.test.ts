@@ -137,7 +137,7 @@ function write(w: World): void {
   ];
   writeFileSync(join(mcpDir, 'registry.json'), JSON.stringify({ version: 1, servers }));
   members = w.members ?? { [P]: ['r'], [Q]: ['r'] };
-  for (const d of Object.values(logs)) for (const f of ['calls.ndjson', 'overbroad', 'body.txt', 'siteform', 'commenterror', 'nosites', 'semantic', 'semanticlimit', 'listlimit', 'manylogin']) rmSync(join(d, f), { force: true });
+  for (const d of Object.values(logs)) for (const f of ['calls.ndjson', 'overbroad', 'body.txt', 'siteform', 'commenterror', 'nosites', 'semantic', 'semanticlimit', 'listlimit', 'manylogin', 'lexical']) rmSync(join(d, f), { force: true });
 }
 
 const calls = (which: keyof typeof logs): Array<{ tool: string; args: Record<string, unknown> }> =>
@@ -516,6 +516,42 @@ describe('(iv) removing the link removes access (controls: T(u) cached at launch
     const keys = r.trackers[0]!.issues.map((i) => i.key);
     expect(keys[0]).toBe('owner/app#1117');
     expect(keys).toHaveLength(20);
+  });
+
+  it('(crew#2110 row c) on a keyword search_issues (github-mcp-server before semantic search, or on a GHES host), each match shows once', async () => {
+    write({ github: [tracker(GH_ID, 'github.com', 'owner/app', [{ kind: 'repo', id: 'r' }])] });
+    writeFileSync(join(logs.github, 'lexical'), '');
+    const found = async (q: string): Promise<string[]> => {
+      const r = (await app.inject({ method: 'GET', url: `/api/v1/tracker-links/issues?project=${P}&repo=r${q === '' ? '' : `&q=${encodeURIComponent(q)}`}` })).json() as { trackers: Array<{ error?: string; issues: Array<{ key: string }> }> };
+      expect(r.trackers[0]!.error).toBeUndefined();
+      return r.trackers[0]!.issues.map((i) => i.key);
+    };
+    // The worded search already holds the word matches: the listing adds none of them a second time.
+    expect(await found('sum')).toEqual(['owner/app#11', 'owner/app#1']);
+    expect(await found('clamp')).toEqual(['owner/app#14', 'owner/app#11']);
+    expect(await found('Fixture')).toEqual(['owner/app#18', 'owner/app#14', 'owner/app#13', 'owner/app#12', 'owner/app#11', 'owner/app#10']);
+    expect(await found('')).toHaveLength(7);
+    expect(calls('github').slice(-3).map((c) => c.args)).toEqual([
+      { query: 'Fixture is:issue is:open repo:owner/app', perPage: 20 },
+      { query: 'is:issue is:open repo:owner/app', perPage: 50 },
+      { query: 'is:issue is:open repo:owner/app', perPage: 50 },
+    ]);
+  });
+
+  it('(crew#2110 row d) the same search again after one that answered gives the same answer, through the same two reads', async () => {
+    write({ github: [tracker(GH_ID, 'github.com', 'owner/app', [{ kind: 'repo', id: 'r' }])] });
+    writeFileSync(join(logs.github, 'semantic'), '');
+    const once = async (q: string) => {
+      const before = calls('github').length;
+      const r = (await app.inject({ method: 'GET', url: `/api/v1/tracker-links/issues?project=${P}&repo=r&q=${encodeURIComponent(q)}` })).json() as { trackers: Array<{ error?: string; issues: Array<{ key: string }> }> };
+      return { row: r.trackers[0], calls: calls('github').slice(before) };
+    };
+    for (const q of ['end-to-end check of a studio workflow', 'sum']) {
+      const first = await once(q);
+      expect(first.row!.error).toBeUndefined();
+      expect(first.calls).toHaveLength(2);
+      expect(await once(q)).toEqual(first);
+    }
   });
 
   it('the issues route admits Jira issues in the site address form through the site host confirmed at link', async () => {

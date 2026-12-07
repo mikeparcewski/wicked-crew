@@ -21,7 +21,10 @@
 // `semantic` (crew#2108): search_issues answers as the hosted server's semantic search does (see the case below);
 // with `semanticlimit` / `listlimit` a worded / wordless search answers the server's rate-limit error instead; with
 // `manylogin` (crew#2110 adjudication R1) the wordless listing is 25 open issues titled with `login` (#100-#124, the
-// recorded item shape) and `login` answers by meaning with the recorded #1117.
+// recorded item shape) and `login` answers by meaning with the recorded #1117. `lexical` (crew#2110 row c): search_issues
+// is GitHub's keyword search over the same recorded open issues, as github-mcp-server's search_issues was before it
+// went semantic and still is on a GHES host (pkg/github/issues.go: `if cfg.hostType == utils.HostTypeGHES { mode =
+// searchModeLexical }`): every word in the title or body, any letter case.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -97,6 +100,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       // matching", REST `search/issues?…&search_type=semantic`) answered on 2026-12-07: the qualifiers alone list the
       // repository's open issues (the recorded answer, repo renamed); words answer by meaning, as recorded for these words
       // (github-search-issues-semantic-2026-12-07.json; a single keyword such as `clamp` matched nothing), else nothing.
+      if (on('lexical')) {
+        const words = String(args.query ?? '').split(/\s+/).filter((w) => w !== '' && !/^-?(?:is|repo|org|user|in|state|type|label|author|assignee|no|sort):/i.test(w));
+        const listing = JSON.parse(readFileSync(new URL('./github-search-issues-remote-2026-12-07.json', import.meta.url), 'utf8'));
+        const items = listing.items.filter((i) => words.every((w) => `${i.title}\n${i.body ?? ''}`.toLowerCase().includes(w.toLowerCase())));
+        return json({ total_count: items.length, incomplete_results: false, items });
+      }
       if (on('semantic')) {
         const words = String(args.query ?? '').split(/\s+/).filter((w) => w !== '' && !/^-?(?:is|repo|org|user|in|state|type|label|author|assignee|no|sort):/i.test(w));
         // The error text the hosted server answered on 2026-12-07 when GitHub rate-limited a semantic search (ids removed).
