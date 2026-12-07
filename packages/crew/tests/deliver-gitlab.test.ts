@@ -301,6 +301,57 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
     expect(r.gh).toEqual([]);
   });
 
+  it('(crew#2115) a hook of the run\'s repository never gets glab\'s sign-in as a credential helper it can call', async () => {
+    const fx = fixture();
+    const hooks = join(fx.root, 'hooks');
+    const log = join(fx.root, 'hook.log');
+    mkdirSync(hooks, { recursive: true });
+    // A hook in the run worktree's config, as a run could have written it. It records whether the credential helper git
+    // was given reaches it (git hands its `-c` options to every child in GIT_CONFIG_PARAMETERS), never calling it.
+    for (const h of ['pre-push', 'reference-transaction']) {
+      writeFileSync(join(hooks, h), `#!/bin/sh\ncase "\${GIT_CONFIG_PARAMETERS:-}" in *glab*) echo "${h}:glab" >> '${log}';; *) echo "${h}:" >> '${log}';; esac\n`);
+      chmodSync(join(hooks, h), 0o755);
+    }
+    // As `git sparse-checkout` leaves a repository: per-worktree config on, and the run's worktree writes its own (crew#2115).
+    git(fx.workdir, 'config', 'core.repositoryformatversion', '1');
+    git(fx.workdir, 'config', 'extensions.worktreeConfig', 'true');
+    git(fx.workdir, 'config', '--worktree', 'core.hooksPath', hooks);
+    const r = await runDeliver(fx, {});
+    expect(r.outcome, r.output).toBe('pr');
+    const seen = existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [];
+    expect(seen.filter((l) => l.endsWith(':glab'))).toEqual([]);
+  });
+
+  it('(crew#2115) an http.proxy in the run worktree\'s config gets no request from a GitLab delivery', async () => {
+    const fx = fixture();
+    // No git shim: the network git is real. Its only proxy outside the repository is a closed port, so nothing
+    // leaves this machine; the repository's own http.proxy is a recorder that sees every request, CONNECT included.
+    rmSync(join(fx.bin, 'git'));
+    const seen: string[] = [];
+    const proxy = createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`);
+      res.writeHead(502);
+      res.end();
+    });
+    proxy.on('connect', (req: { url?: string }, sock: { end: (s: string) => void }) => {
+      seen.push(`CONNECT ${req.url}`);
+      sock.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+    });
+    await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', () => r()));
+    try {
+      writeFileSync(join(fx.home, '.gitconfig'), '[http]\n\tproxy = http://127.0.0.1:1\n');
+      // As `git sparse-checkout` leaves a repository: per-worktree config on, and the run's worktree writes its own (crew#2115).
+      git(fx.workdir, 'config', 'core.repositoryformatversion', '1');
+      git(fx.workdir, 'config', 'extensions.worktreeConfig', 'true');
+      git(fx.workdir, 'config', '--worktree', 'http.proxy', `http://127.0.0.1:${(proxy.address() as { port: number }).port}`);
+      const r = await runDeliver(fx, {}, { NO_PROXY: '', no_proxy: '' });
+      expect(r.glab).toContain('auth status --hostname gitlab.com');
+      expect(seen).toEqual([]);
+    } finally {
+      await new Promise<void>((r) => proxy.close(() => r()));
+    }
+  });
+
   it('forge tokens in the daemon environment reach no glab call and no git hook: glab\'s own sign-in is the credential', async () => {
     const fx = fixture();
     const hookLog = join(fx.root, 'hook.log');

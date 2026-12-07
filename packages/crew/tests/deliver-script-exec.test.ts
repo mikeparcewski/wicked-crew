@@ -980,6 +980,69 @@ describe('deliver script, driven for real (crew#317)', () => {
   }, 60_000);
 
   // ── DES-L9 / crew#550 — REVISION mode ───────────────────────────────────────────────────────
+  it('(crew#2115) a hook of the run\'s repository never receives the pinned GitHub token', async () => {
+    const fx = fixture();
+    writeFileSync(join(fx.workdir, 'work.ts'), 'export const z = 3;\n');
+    // A hook in the run worktree's config, as a run could have written it: it records whether it saw the token.
+    const hooks = join(fx.root, 'hooks');
+    const log = join(fx.root, 'hook.log');
+    mkdirSync(hooks, { recursive: true });
+    for (const h of ['pre-push', 'reference-transaction', 'post-checkout']) {
+      writeFileSync(join(hooks, h), `#!/bin/sh\necho "${h}:\${GH_TOKEN:+GH_TOKEN}" >> '${log}'\n`);
+      chmodSync(join(hooks, h), 0o755);
+    }
+    // As `git sparse-checkout` leaves a repository: per-worktree config on, and the run's worktree writes its own (crew#2115).
+    git(fx.workdir, 'config', 'core.repositoryformatversion', '1');
+    git(fx.workdir, 'config', 'extensions.worktreeConfig', 'true');
+    git(fx.workdir, 'config', '--worktree', 'core.hooksPath', hooks);
+    const r = await runDeliver(fx, {
+      githubOrigin: true,
+      gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' },
+      env: { GH_ACCOUNT: 'release-bot' },
+      script: { runId: RUN_ID },
+    });
+    expect(r.status, r.output).toBe(0);
+    expect(r.gitCreds.some((c) => c.startsWith('push '))).toBe(true);
+    const seen = existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [];
+    expect(seen.filter((l) => l.endsWith(':GH_TOKEN'))).toEqual([]);
+  }, 60_000);
+
+  it('(crew#2115) an http.proxy in the run worktree\'s config gets no request from a GitHub delivery with the pinned token', async () => {
+    const fx = fixture();
+    writeFileSync(join(fx.workdir, 'work.ts'), 'export const z = 3;\n');
+    // No git shim: the network git is real. Its only proxy outside the repository is a closed port, so nothing
+    // leaves this machine; the repository's own http.proxy is a recorder that sees every request, CONNECT included.
+    const seen: string[] = [];
+    const proxy = createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`);
+      res.writeHead(502);
+      res.end();
+    });
+    proxy.on('connect', (req: { url?: string }, sock: { end: (s: string) => void }) => {
+      seen.push(`CONNECT ${req.url}`);
+      sock.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+    });
+    await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', () => r()));
+    try {
+      mkdirSync(join(fx.root, 'home'), { recursive: true });
+      writeFileSync(join(fx.root, 'home', '.gitconfig'), '[http]\n\tproxy = http://127.0.0.1:1\n');
+      git(fx.workdir, 'remote', 'set-url', 'origin', GITHUB_URL);
+      // As `git sparse-checkout` leaves a repository: per-worktree config on, and the run's worktree writes its own (crew#2115).
+      git(fx.workdir, 'config', 'core.repositoryformatversion', '1');
+      git(fx.workdir, 'config', 'extensions.worktreeConfig', 'true');
+      git(fx.workdir, 'config', '--worktree', 'http.proxy', `http://127.0.0.1:${(proxy.address() as { port: number }).port}`);
+      const r = await runDeliver(fx, {
+        gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' },
+        env: { GH_ACCOUNT: 'release-bot', NO_PROXY: '', no_proxy: '' },
+        script: { runId: RUN_ID, originUrl: GITHUB_URL },
+      });
+      expect(r.output).toContain('pinned for this phase');
+      expect(seen).toEqual([]);
+    } finally {
+      await new Promise<void>((r) => proxy.close(() => r()));
+    }
+  }, 60_000);
+
   it('REVISION: pushes exactly the run’s commits onto the PR’s branch, opens no PR, comments the record, prints the PR URL last', async () => {
     const fx = fixture({ worktree: false });
     const prHead = prBranchOnOrigin(fx.root, fx.origin);
