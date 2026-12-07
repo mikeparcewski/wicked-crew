@@ -835,7 +835,10 @@ describe('crew#720 codex r1 regressions', () => {
     git(fx.clone, 'config', `url.ext::${capture}.insteadOf`, ado.target.gitUrl);
     git(fx.clone, 'config', 'protocol.ext.allow', 'always');
     const r = await runDeliver(fx, { adoTarget: ado.target }, { AZURE_DEVOPS_EXT_PAT: PAT });
-    expect(r.status).toBe(1);
+    // (adjudication on #2109) The credential-bearing git reads none of the clone's config, so the rewrite is never
+    // applied: the delivery goes to the consented URL itself (it used to be refused by GIT_ALLOW_PROTOCOL).
+    expect(r.status, r.output).toBe(0);
+    expect(r.outcome).toBe('pr');
     expect(r.output).not.toContain('origin no longer points at');
     expect(existsSync(leak)).toBe(false);
     expectNoSecret(r.output);

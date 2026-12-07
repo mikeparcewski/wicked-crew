@@ -39,7 +39,8 @@ export function adoConnectionsOf(servers: readonly McpServerRecord[], org: strin
 
 /**
  * The connection a delivery to `originUrl` uses, when it is an Azure DevOps origin: the first for its organization whose
- * credential is set on this machine (presence only: the secret store entry's attributes). `null` otherwise, and whenever
+ * credential is set on this machine (the store's own `has()`: on macOS the entry's attributes, on Linux `secret-tool
+ * lookup`, which reads the value and keeps it in that call; nothing of it leaves this module). `null` otherwise, and whenever
  * the sources cannot be read: the delivery then reads the daemon's environment, as before.
  */
 export async function adoDeliverConnection(

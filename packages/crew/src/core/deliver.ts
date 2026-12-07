@@ -831,6 +831,13 @@ export const GITHUB_CREDENTIAL_LINES: readonly string[] = [
  * filter or fsmonitor daemon of one, reads `core.fsmonitor=false` last. Every spelling of the names is unexported, in
  * any letter case: a Windows child reads `Azure_Devops_Ext_Pat` as the same variable (`withoutAdoCredential`).
  */
+/**
+ * The Azure DevOps arm of `_gnet` as a script composed for another origin carries it: unreachable there (ADOHDR is set
+ * only under a composed Azure DevOps origin), kept byte for byte so those scripts do not move. An Azure DevOps script
+ * calls `_adonet` instead (adjudication on #2109).
+ */
+const ADO_GNET_ARM_UNREACHABLE = 'GIT_CONFIG_COUNT=5 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_2="Authorization: $ADOHDR" GIT_CONFIG_KEY_3=http.followRedirects GIT_CONFIG_VALUE_3=false GIT_CONFIG_KEY_4="http.$ADOGIT.followRedirects" GIT_CONFIG_VALUE_4=false GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL="$ADOPROTO" git -c core.hooksPath=/dev/null -c credential.helper= "$@"';
+
 export const SCRIPT_GIT_ENV_LINES: readonly string[] = [
   `export -n ${ADO_RAW_ENV.join(' ')}`,
   `for _v in $(compgen -e); do case "$_v" in ${ADO_RAW_ENV.map((n) => n.replace(/[A-Za-z]/g, (c) => `[${c.toLowerCase()}${c.toUpperCase()}]`)).join('|')}) export -n "$_v";; esac; done`,
@@ -1326,13 +1333,26 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     "NETGIT=''",
     // Pinned, gh talks to github.com whatever GH_HOST / GH_REPO the daemon inherited (codex r2).
     GH_CALL_LINE,
-    // Plain `git` outside Azure DevOps mode; in it, the network calls carry the auth header ONE-SHOT
-    // in the child's environment, scoped to the exact repository URL (`http.<url>.extraHeader`),
-    // after an empty entry resets any ambient extra header; redirects are refused, globally and for that exact URL (a
-    // URL-specific `http.<url>.followRedirects` in the clone beats a global one in git: R-B on #2109), hooks and
-    // credential helpers are off. The header lives in an UNEXPORTED shell variable: no file, no
-    // argv, no log, and no other child of this script inherits it.
-    `_gnet() { if [ -n "$ADOHDR" ]; then GIT_CONFIG_COUNT=5 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_2="Authorization: $ADOHDR" GIT_CONFIG_KEY_3=http.followRedirects GIT_CONFIG_VALUE_3=false GIT_CONFIG_KEY_4="http.$ADOGIT.followRedirects" GIT_CONFIG_VALUE_4=false GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL="$ADOPROTO" git -c core.hooksPath=/dev/null -c credential.helper= "$@"; elif [ -n "$GHGIT" ]; then GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$GHGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2=http.followRedirects GIT_CONFIG_VALUE_2=false GIT_CONFIG_KEY_3="http.$GHGIT.followRedirects" GIT_CONFIG_VALUE_3=false GIT_ALLOW_PROTOCOL=https GH_TOKEN="$GHT" GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.https://github.com.helper=!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f' "$@";${glGnetArm} else git "$@"; fi; }`,
+    // Plain `git` outside Azure DevOps mode; in it, every network call is `_adonet` (below): the auth header rides
+    // ONE-SHOT in the child's environment, scoped to the exact repository URL (`http.<url>.extraHeader`), from a bare
+    // repository the script owns, so no config the run's worktree can write steers it. The header lives in an
+    // UNEXPORTED shell variable: no file, no argv, no log, and no other child of this script inherits it. A script
+    // composed for another origin never sets ADOHDR (it is set only under its composed, non-empty ADOGIT), so its
+    // `_gnet` keeps that arm's old text, unreachable, byte for byte.
+    `_gnet() { if [ -n "$ADOHDR" ]; then ${ado === null ? ADO_GNET_ARM_UNREACHABLE : '_adonet "$@"'}; elif [ -n "$GHGIT" ]; then GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$GHGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2=http.followRedirects GIT_CONFIG_VALUE_2=false GIT_CONFIG_KEY_3="http.$GHGIT.followRedirects" GIT_CONFIG_VALUE_3=false GIT_ALLOW_PROTOCOL=https GH_TOKEN="$GHT" GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.https://github.com.helper=!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f' "$@";${glGnetArm} else git "$@"; fi; }`,
+    // (adjudication on #2109 R-B round 2) `_adonet` runs each credential-bearing Azure DevOps fetch, push and ls-remote
+    // with GIT_DIR set to a bare repository under $TD (the worktree's objects through alternates, its remote-tracking
+    // refs copied in so a fetch sends only the delta), and GIT_CONFIG_PARAMETERS reset to the fsmonitor pin. git then
+    // reads no local or per-worktree config of the run, whatever its precedence: no askPass, proxy, insteadOf or
+    // redirect setting there reaches the header. The operator's global and system config still apply. Tracing,
+    // askpass and repository-location variables are dropped for that git. A push names the commit the worktree
+    // resolved; a fetch lands in the bare repository, then the worktree fetches it from there without the header.
+    ...(ado === null
+      ? []
+      : [
+          `_adonet() { local N="$TD/net.git" op="$1" spec sha; shift; if [ ! -d "$N" ]; then git init -q --bare "$N" >/dev/null && printf '%s\\n' "$(git rev-parse --path-format=absolute --git-common-dir)/objects" > "$N/objects/info/alternates" && git for-each-ref --format='update %(refname) %(objectname)' refs/remotes/origin | GIT_DIR="$N" git update-ref --stdin || { echo "deliver: could not set up the transfer repository for Azure DevOps"; return 1; }; fi; case "$op" in push) spec="$2"; sha=$(git rev-parse --verify -q "\${spec%%:*}^{commit}") || return 1; _adogit "$N" push "$1" "$sha:\${spec#*:}";; fetch) spec="\${!#}"; _adogit "$N" fetch "$@" && git fetch -q "$N" "+\${spec#*:}:\${spec#*:}";; *) _adogit "$N" "$op" "$@";; esac; }`,
+          `_adogit() ( N="$1"; shift; for _v in $(compgen -e); do case "$_v" in GIT_TRACE*|GIT_CURL_VERBOSE|GIT_SSL_NO_VERIFY|GIT_ASKPASS|SSH_ASKPASS|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_NAMESPACE) unset "$_v";; esac; done; GIT_DIR="$N" GIT_CONFIG_PARAMETERS="${FSMONITOR_OFF_PARAMETER}" GIT_TRACE_REDACT=1 GIT_CONFIG_COUNT=10 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_2="Authorization: $ADOHDR" GIT_CONFIG_KEY_3=http.followRedirects GIT_CONFIG_VALUE_3=false GIT_CONFIG_KEY_4="http.$ADOGIT.followRedirects" GIT_CONFIG_VALUE_4=false GIT_CONFIG_KEY_5=core.askPass GIT_CONFIG_VALUE_5= GIT_CONFIG_KEY_6=credential.interactive GIT_CONFIG_VALUE_6=false GIT_CONFIG_KEY_7=core.alternateRefsCommand GIT_CONFIG_VALUE_7=true GIT_CONFIG_KEY_8=fetch.recurseSubmodules GIT_CONFIG_VALUE_8=false GIT_CONFIG_KEY_9=maintenance.auto GIT_CONFIG_VALUE_9=false GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL="$ADOPROTO" git -c core.hooksPath=/dev/null -c credential.helper= "$@" )`,
+        ]),
     'if [ -n "$ADOGIT" ]; then',
     '  echo "deliver: Azure DevOps origin — $ADOWEB (the push and the pull request use the Azure DevOps connection\'s credential, else the daemon\'s; gh is not used)"',
     // (crew#2105) With a connection, the helper reads its credential (then the environment's) when it mints the header,
