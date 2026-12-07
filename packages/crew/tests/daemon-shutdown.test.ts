@@ -13,7 +13,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { Core } from 'wicked-core-ts';
 
 import { CoreAdapter } from '../src/core/adapter.js';
-import { installDaemonShutdown, SHUTDOWN_DEADLINE_MS } from '../src/core/shutdown.js';
+import { ENGINE_STOP_BOUND_MS, installDaemonShutdown, SHUTDOWN_DEADLINE_MS } from '../src/core/shutdown.js';
 import { removeScratch } from './setup/scratch.js';
 
 function rig(core: { shutdownEditorConformance?: () => string }) {
@@ -234,7 +234,7 @@ describe('wicked-core#2101 the daemon stops the engine before the exit', () => {
       r.proc.emit('SIGTERM');
       await vi.advanceTimersByTimeAsync(SHUTDOWN_DEADLINE_MS + 1);
       expect(r.order).toEqual(['reap']);
-      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.advanceTimersByTimeAsync(ENGINE_STOP_BOUND_MS - SHUTDOWN_DEADLINE_MS);
       await r.done;
       expect(r.order).toEqual(['reap', 'exit 0']);
       expect(r.warned).toEqual([expect.stringContaining('exiting anyway')]);

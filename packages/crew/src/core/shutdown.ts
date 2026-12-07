@@ -11,6 +11,14 @@
 export const SHUTDOWN_DEADLINE_MS = 5_000;
 
 /**
+ * (wicked-core#2101) The same, when the engine has a stop to wait for. The binding bounds its own wait at 4 s, but its
+ * answer comes back through the libuv pool, which a busy daemon can hold past {@link SHUTDOWN_DEADLINE_MS}; exiting then
+ * cuts off a drain still finishing, unreported. 10 s leaves that answer room and stays well inside launchd's 20 s exit
+ * timeout.
+ */
+export const ENGINE_STOP_BOUND_MS = 10_000;
+
+/**
  * Run `steps`, then `exit(0)`, and `exit(0)` at `deadlineMs` if the steps are still running.
  * A step that throws never blocks the exit. `exit` is called exactly once.
  */
@@ -56,7 +64,8 @@ export interface DaemonShutdownDeps {
   reap: () => Promise<void>;
   /**
    * (wicked-core#2101) Stop the engine and wait until the output it held is in its durable log (`Core.shutdown`, at most
-   * 4 s): `true` when it is, `false` when it may not be, `undefined` on an addon without the call.
+   * 4 s, though a busy pool can delay its answer): `true` when it is, `false` when it may not be, `undefined` on an addon
+   * without the call. With it, the exit waits up to {@link ENGINE_STOP_BOUND_MS} instead of {@link SHUTDOWN_DEADLINE_MS}.
    */
   stopEngine?: () => Promise<boolean | undefined>;
   /** Where the shutdown's warnings go (`console.warn`). */
@@ -147,7 +156,7 @@ export function installDaemonShutdown(deps: DaemonShutdownDeps): void {
       } catch {
         /* already closed */
       }
-    }, deps.exit, deps.deadlineMs, warn);
+    }, deps.exit, deps.deadlineMs ?? (deps.stopEngine ? ENGINE_STOP_BOUND_MS : SHUTDOWN_DEADLINE_MS), warn);
   };
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     deps.on(signal, () => {
