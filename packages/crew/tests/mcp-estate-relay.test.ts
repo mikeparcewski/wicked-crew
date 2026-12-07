@@ -84,6 +84,15 @@ describe('scopeEstateArgs: the run decides project and repo, never the worker', 
     expect(out['facets']).toEqual({ project: 'wicked' });
   });
 
+  it('crew#2099: a relayed memory proposal is filed with reach "project", whatever the worker asked (only the operator widens one, at accept)', () => {
+    for (const reach of ['operator', 'pattern', 'project', undefined]) {
+      const payload = { content: 'c', tier: 'semantic', ...(reach !== undefined ? { reach } : {}) };
+      const out = scopeEstateArgs('proposal.submit', { kind_type: 'memory', payload, facets: {} }, SCOPED);
+      expect(out['payload'], String(reach)).toEqual({ content: 'c', tier: 'semantic', reach: 'project' });
+      expect(out['facets']).toEqual({ project: 'proj_abc', repo: 'repo-core' });
+    }
+  });
+
   it("crew#2096: a memory from a run filed into no project but on a repo is keyed on the run's repo alone, never the worker's project", () => {
     const capture: EstateUnitScope = { ...BARE, repoId: 'tiny-math-sui' };
     const facets = { project: 'tiny-math-sui.wicked', repo: 'tiny-math-sui' };
@@ -116,6 +125,17 @@ describe('estateRefusal: what the relay never makes', () => {
     expect(estateRefusal('ExportScope', SCOPED, '/m.db', store(true))).toBeNull();
     expect(estateRefusal('ExportScope', BARE, '/m.db', store(true))?.ruleId).toBe('estate:no-code-graph');
   });
+  it('crew#2099: refuses a memory proposal from a run with no project and no repo (it would apply in every project once approved)', () => {
+    const memory = { kind_type: 'memory', payload: { content: 'c' } };
+    expect(estateRefusal('proposal.submit', BARE, '/m.db', store(true), memory)?.ruleId).toBe('estate:unscoped-memory');
+    // Named before a missing store: creating the store would not let it land.
+    expect(estateRefusal('proposal.submit', BARE, '/m.db', store(false), memory)?.ruleId).toBe('estate:unscoped-memory');
+    expect(estateRefusal('proposal.submit', { ...BARE, repoId: 'r' }, '/m.db', store(true), memory)).toBeNull();
+    expect(estateRefusal('proposal.submit', { ...BARE, projectId: 'proj_a' }, '/m.db', store(true), memory)).toBeNull();
+    expect(estateRefusal('proposal.submit', BARE, '/m.db', store(true), { kind_type: 'policy:architecture', payload: {} })).toBeNull();
+    expect(estateRefusal('memory.recall', BARE, '/m.db', store(true), memory)).toBeNull();
+  });
+
   it('refuses a proposal when this daemon has no memory store for it to land in', () => {
     expect(estateRefusal('proposal.submit', SCOPED, '/m.db', store(false))?.ruleId).toBe('estate:no-memory-store');
     expect(estateRefusal('proposal.submit', SCOPED, '/m.db', store(true))).toBeNull();
@@ -272,7 +292,7 @@ describe('the broker relays mcp:estate/<tool>', () => {
     expect(recorded()[0]?.attrs['mcp.class']).toBe('write');
   });
 
-  it("crew#2096 + wicked-program#3: a repo capture's approved learning comes back on that repo in a project, and no project's learning crosses into another", async () => {
+  it("crew#2096 + wicked-program#3: a repo capture's approved learning comes back in every run on that repo (in any project, or in none), and no project's learning crosses into another", async () => {
     // Estate stores what the relay sends: approving a memory proposal writes the memory `proposal:<id>` with the
     // proposal's facets as filed (wicked-estate crates/wicked-estate-memory/src/proposal.rs approve_proposal, reach
     // "project"); memory.list then reads it back (the :7742 sweep row: proposal:01a24cf0, its facets as filed).
@@ -383,6 +403,39 @@ describe('the broker relays mcp:estate/<tool>', () => {
     expect(graph.body.ruleIds).toEqual(['estate:no-code-graph']);
     expect(invocations).toEqual([]);
     expect(recorded().map((r) => r.outcome)).toEqual(['denied', 'denied']);
+  });
+
+  it('crew#2099 + wicked-program#3: a seat cannot widen its memory proposal: reach is forced to "project", and an unscoped run files none', async () => {
+    answer = async () => ({ result: envelope({ id: 'prop-9' }) });
+    await boot();
+    const widened = await call('mcp:estate/proposal.submit', { kind_type: 'memory', payload: { content: 'Project ABC uses the presign flow', tier: 'semantic', reach: 'operator' }, facets: {} });
+    expect(widened.body.outcome).toBe('ok');
+    expect(invocations[0]?.args['payload']).toEqual({ content: 'Project ABC uses the presign flow', tier: 'semantic', reach: 'project' });
+    expect(invocations[0]?.args['facets']).toEqual({ project: 'proj_abc', repo: 'repo-core' });
+    // A run filed into no project and on no repo has nothing to scope a memory to: refused, nothing reaches estate.
+    scope = BARE;
+    const unscoped = await call('mcp:estate/proposal.submit', { kind_type: 'memory', payload: { content: 'x is y because z' }, facets: {} });
+    expect(unscoped.status).toBe(403);
+    expect(unscoped.body.outcome).toBe('denied');
+    expect(unscoped.body.ruleIds).toEqual(['estate:unscoped-memory']);
+    expect(unscoped.body.remedy).toMatch(/output/);
+    // Nor with a project of the worker's naming and an operator reach.
+    const forged = await call('mcp:estate/proposal.submit', { kind_type: 'memory', payload: { content: 'x is y because z', reach: 'operator' }, facets: { project: 'proj_victim' } });
+    expect(forged.body.ruleIds).toEqual(['estate:unscoped-memory']);
+    expect(invocations).toHaveLength(1);
+    expect(landed).toHaveLength(1);
+    // A policy from such a run still reaches the queue as filed: its project is resolved when it lands (crew#1774).
+    const policy = await call('mcp:estate/proposal.submit', { kind_type: 'policy:architecture', payload: { rule: 'r', reach: 'operator' }, facets: { project: 'wicked' } });
+    expect(policy.body.outcome).toBe('ok');
+    expect(invocations[1]?.args['payload']).toEqual({ rule: 'r', reach: 'operator' });
+    expect(invocations[1]?.args['facets']).toEqual({ project: 'wicked' });
+    // And a memory from a run on a repo, or in a project, is relayed: reach forced, the worker's project replaced.
+    for (const s of [{ ...BARE, repoId: 'repo-core' }, { ...BARE, projectId: 'proj_abc' }]) {
+      scope = s;
+      expect((await call('mcp:estate/proposal.submit', { kind_type: 'memory', payload: { content: 'c', reach: 'operator' }, facets: { project: 'proj_victim' } })).body.outcome).toBe('ok');
+    }
+    expect(invocations.slice(2).map((i) => i.args['payload'])).toEqual([{ content: 'c', reach: 'project' }, { content: 'c', reach: 'project' }]);
+    expect(invocations.slice(2).map((i) => i.args['facets'])).toEqual([{ repo: 'repo-core' }, { project: 'proj_abc' }]);
   });
 
   it('refuses a proposal when the daemon has no memory store yet', async () => {

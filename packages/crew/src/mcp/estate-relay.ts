@@ -32,7 +32,9 @@
  *   (`ids`) or whole ({@link rulesRecallAnswer}); garden's shim sends it here from every governed seat.
  * - **Which project**: a recall's facet intent and a proposal's facets are set to the run's
  *   project and repo (and a project or repo the run does not have is removed), so a worker
- *   neither reads another project's faceted memories nor files a proposal under one. Provenance
+ *   neither reads another project's faceted memories nor files a proposal under one. A memory
+ *   proposal is filed with reach `project` (only the operator widens one, at accept), and one from a
+ *   run with no project and no repo is refused (crew#2099). Provenance
  *   (`run_id`, `run_unit`, `run_agent`) is stamped by the server from the unit, never from args.
  * - **What it may see** (DES-KNOWLEDGE-DATA-001 §4.3): a knowledge read ({@link ESTATE_VISIBLE_TOOLS})
  *   carries `visible`, the `source:<id>` / `repo:<id>` set crew computes for the unit's project from
@@ -149,7 +151,13 @@ export function isEstateTool(tool: string): boolean {
 }
 
 /** Refuse a call the relay never makes, or one the run's scope cannot answer; `null` = relay it. */
-export function estateRefusal(tool: string, scope: EstateUnitScope, memoryDb: string, exists: (p: string) => boolean = existsSync): EstateRefusal | null {
+export function estateRefusal(
+  tool: string,
+  scope: EstateUnitScope,
+  memoryDb: string,
+  exists: (p: string) => boolean = existsSync,
+  args: Record<string, unknown> = {},
+): EstateRefusal | null {
   if (!isEstateTool(tool)) {
     return {
       ruleId: 'estate:not-relayed',
@@ -162,6 +170,15 @@ export function estateRefusal(tool: string, scope: EstateUnitScope, memoryDb: st
       ruleId: 'estate:no-code-graph',
       reason: `this run has no code graph (its repo was never indexed, or it targets no repo), so mcp:estate/${tool} has nothing to read`,
       remedy: 'continue without graph lookups; the operator indexes the repo for later runs',
+    };
+  }
+  // crew#2099: a memory from a run with no project and no repo has nothing to scope it to, so once approved it would
+  // apply in every project (or in whichever project the worker named).
+  if (tool === ESTATE_PROPOSAL_TOOL && args['kind_type'] === 'memory' && scope.projectId === null && scope.repoId === null) {
+    return {
+      ruleId: 'estate:unscoped-memory',
+      reason: 'this run is filed into no project and targets no repo, so a learning from it has no project or repo to be kept in',
+      remedy: 'keep the learning in your output; the operator can file it from there',
     };
   }
   if (tool === ESTATE_PROPOSAL_TOOL && !exists(memoryDb)) {
@@ -207,9 +224,9 @@ function scopeFacets(facets: unknown, scope: EstateUnitScope): Record<string, un
  * such a run on a repo (a repository's capture, crew#2096): it is keyed on the run's repo alone, as
  * the daemon's own learnings filer keys one, because launch recall admits a project facet only when
  * it is the run's project id, so a worker's name for its project would leave the approved learning
- * recalled nowhere. A proposal from a run with neither is left as the worker filed it, as before
- * (the person approving it sees its facets; one filed with none applies in every project once
- * approved). A policy's project facet is resolved when it lands (policy-landing.ts, crew#1774).
+ * recalled nowhere. A memory from a run with neither never gets here: {@link estateRefusal} refuses
+ * it (crew#2099); any other proposal from such a run is left as the worker filed it. A policy's
+ * project facet is resolved when it lands (policy-landing.ts, crew#1774).
  */
 export function scopeEstateArgs(tool: string, args: Record<string, unknown>, scope: EstateUnitScope, visible: readonly string[] = []): Record<string, unknown> {
   const out = clampArgs(args);
@@ -219,6 +236,8 @@ export function scopeEstateArgs(tool: string, args: Record<string, unknown>, sco
     out['intent'] = scopeFacets(out['intent'], scope);
   } else if (tool === ESTATE_PROPOSAL_TOOL) {
     delete out['provenance'];
+    // crew#2099: what a memory is about is the run's scope; only the operator widens it, at accept (capture.ts).
+    if (out['kind_type'] === 'memory' && isRecord(out['payload'])) out['payload'] = { ...out['payload'], reach: 'project' };
     const own = isRecord(out['facets']) ? out['facets']['project'] : undefined;
     const facets = scopeFacets(out['facets'], scope);
     const repoMemory = out['kind_type'] === 'memory' && scope.repoId !== null;
@@ -452,7 +471,7 @@ export class EstateRelay {
     return narrowVisibleToPick(visible, pickedNames, sources);
   }
 
-  refusal(tool: string, scope: EstateUnitScope): EstateRefusal | null {
+  refusal(tool: string, scope: EstateUnitScope, args: Record<string, unknown>): EstateRefusal | null {
     if (tool === RULES_RECALL_TOOL && this.deps.rules === undefined) {
       return {
         ruleId: 'estate:no-rules-source',
@@ -460,7 +479,7 @@ export class EstateRelay {
         remedy: 'mark each rule you were asked to check UNASSESSED (its statement could not be read), and report it',
       };
     }
-    return estateRefusal(tool, scope, (this.deps.memoryDb ?? resolveMemoryDbPath)(), this.deps.exists);
+    return estateRefusal(tool, scope, (this.deps.memoryDb ?? resolveMemoryDbPath)(), this.deps.exists, args);
   }
 
   run(call: EstateRelayInvocation): Promise<EstateRelayAnswer> {
