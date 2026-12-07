@@ -10,7 +10,7 @@
 
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -857,4 +857,108 @@ describe('crew#720 codex r1 regressions', () => {
     expect(existsSync(leak)).toBe(true);
     expect(readFileSync(leak, 'utf8')).not.toContain(PAT);
   }, 60_000);
+});
+
+// ── crew#2105: the Azure DevOps connection's own credential ─────────────────────────────────────
+
+/**
+ * The OS secret store's own command on the script's PATH — `security` (macOS) and `secret-tool` (Linux), the programs crew
+ * writes a connection's secret with (src/mcp/secrets.ts MacKeychainStore / SecretToolStore) — answering `value` for
+ * `account` only (exit 44 otherwise, as an absent entry). Each call records its argv and how many raw Azure DevOps
+ * variables it inherited (a count, never a value).
+ */
+function stubSecretStore(fx: Fx, account: string, value: string | null): string {
+  const log = join(fx.root, 'store-calls.log');
+  for (const name of ['security', 'secret-tool']) {
+    writeFileSync(
+      join(fx.bin, name),
+      [
+        '#!/bin/sh',
+        `printf '%s|%s\\n' "$*" "$(env | grep -icE '^(azure_devops_ext_pat|crew_ado_[a-z_]+|wicked_ado_auth)=' || true)" >> '${log}'`,
+        value === null ? 'exit 44' : `case " $* " in *" ${account} "*) printf '%s\\n' '${value}'; exit 0;; esac`,
+        'exit 44',
+      ].join('\n'),
+    );
+    chmodSync(join(fx.bin, name), 0o755);
+  }
+  return log;
+}
+
+// The reference the product writes for a connection's secret (`PUT /mcp/servers/:name/secret`: secrets.ts keychainRef),
+// as the Azure DevOps source's saved auth names it (tests/mcp-auth-encode-2011.test.ts: `keychain:wicked-mcp/ado`).
+const CONNECTION = { name: 'ado', ref: 'keychain:wicked-mcp/ado' };
+const CONN_PAT = 'conn-pat-SECRET-fedcba9876543210';
+
+describe('crew#2105 deliver with the Azure DevOps connection, driven for real', () => {
+  it('a signed-in connection and NO environment credential: pushes and opens the PR with the connection PAT, leaking nothing', async () => {
+    const fx = fixture();
+    const auth = `Basic ${Buffer.from(`:${CONN_PAT}`).toString('base64')}`;
+    const ado = await mockAdo(fx, { auth });
+    const log = stubSecretStore(fx, 'ado', CONN_PAT);
+    const opts = { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions;
+    const r = await runDeliver(fx, opts, {});
+    expect(r.status, r.output).toBe(0);
+    expect(r.outcome).toBe('pr');
+    expect(bareBranches(fx).sort()).toEqual(['main', `wicked/${RUN_ID}`]);
+    expect(ado.prBodies).toHaveLength(1);
+    expect(ado.authSeen.length).toBeGreaterThan(0);
+    expect(ado.authSeen.every((a) => a === auth)).toBe(true);
+    // Never in the log, the script (argv of bash), or the store command's argv; the store saw no raw variable.
+    for (const text of [r.output, deliverPrScript('x', { runId: RUN_ID, nonce: NONCE, ...opts }), readFileSync(log, 'utf8')]) {
+      expect(text).not.toContain(CONN_PAT);
+      expect(text).not.toContain(Buffer.from(`:${CONN_PAT}`).toString('base64'));
+    }
+    const calls = readFileSync(log, 'utf8').trim().split('\n');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatch(process.platform === 'darwin' ? /^find-generic-password -s wicked-mcp -a ado -w\|0$/ : /^lookup service wicked-mcp account ado\|0$/);
+    // Nothing of it in the worktree or the clone's config.
+    for (const f of readdirSync(fx.workdir, { recursive: true }) as string[]) {
+      const path = join(fx.workdir, f);
+      if (statSync(path).isFile()) expect(readFileSync(path, 'utf8'), f).not.toContain(CONN_PAT);
+    }
+    expect(readFileSync(join(fx.clone, '.git', 'config'), 'utf8')).not.toContain(CONN_PAT);
+  }, 60_000);
+
+  it('the connection holds nothing on this machine: the environment PAT is the fallback', async () => {
+    const fx = fixture();
+    const auth = `Basic ${Buffer.from(`:${PAT}`).toString('base64')}`;
+    const ado = await mockAdo(fx, { auth });
+    stubSecretStore(fx, 'ado', null);
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, { AZURE_DEVOPS_EXT_PAT: PAT });
+    expect(r.status, r.output).toBe(0);
+    expect(r.outcome).toBe('pr');
+    expect(ado.authSeen.every((a) => a === auth)).toBe(true);
+    expectNoSecret(r.output);
+  }, 60_000);
+
+  it('neither the connection nor the environment holds one: CREDENTIALS-MISSING before anything is staged', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: `Basic ${Buffer.from(`:${CONN_PAT}`).toString('base64')}` });
+    stubSecretStore(fx, 'ado', null);
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(r.status).toBe(1);
+    expect(r.outcome).toBe('rejected');
+    expect(credentialsMissingIn(r.output)).toBe('azure_devops');
+    expect(r.output).toContain('no Azure DevOps connection for this organization holds a credential on this machine');
+    expect(ado.authSeen).toEqual([]);
+    expect(bareBranches(fx)).toEqual(['main']);
+    expect(git(fx.workdir, 'rev-list', '--count', 'main..HEAD').trim()).toBe('0');
+  }, 60_000);
+
+  it('an `env:<NAME>` connection reads that variable of the daemon environment', async () => {
+    const fx = fixture();
+    const auth = `Basic ${Buffer.from(`:${CONN_PAT}`).toString('base64')}`;
+    const ado = await mockAdo(fx, { auth });
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: { name: 'ado', ref: 'env:ADO_CONN_PAT' } } as DeliverScriptOptions, { ADO_CONN_PAT: CONN_PAT });
+    expect(r.status, r.output).toBe(0);
+    expect(r.outcome).toBe('pr');
+    expect(ado.authSeen.every((a) => a === auth)).toBe(true);
+    expect(r.output).not.toContain(CONN_PAT);
+  }, 60_000);
+
+  it('a reference the helper does not read is refused when the script is composed', () => {
+    for (const ref of ["keychain:wicked-mcp/ado'; echo x", 'gh-cli:alice', 'env:1BAD', 'keychain:other/ado']) {
+      expect(() => deliverPrScript('x', { originUrl: 'https://dev.azure.com/org/proj/_git/repo', adoConnection: { name: 'ado', ref } } as DeliverScriptOptions), ref).toThrow(/not a credential reference/);
+    }
+  });
 });
