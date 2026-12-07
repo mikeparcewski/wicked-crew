@@ -17213,7 +17213,9 @@ export interface SourceTrackersResponse {
  * the issues of each tracker in the tracker set that project and repo would give a run (under the sources' Agents
  * switches), read live through the same bindings and response projectors an agent's reads go through. `key` is the
  * reference a launch intent takes (`PROJA-12`, `owner/repo#212`). A tracker that cannot be read says why in `error`
- * (`query_off`, `unavailable`, `tool_unbound`) and has no issues.
+ * (`query_off`, `unavailable`, `tool_unbound`) and has no issues. (crew#2108, api-types next) One exception: a GitHub
+ * search with words is two reads (GitHub's search, then the open issues to match the words in); when only the second
+ * fails, `error` is `unavailable` and `issues` holds the first read's hits, in GitHub's order, without the word matches.
  */
 export interface TrackerIssuesResponse {
   trackers: Array<{

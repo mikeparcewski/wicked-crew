@@ -203,6 +203,21 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
     },
   );
 
+  /** (crew#2108) Whether every word of `text` is in the issue's title or body (any letter case: GitHub's own search reads
+   *  both) or names it: its key as the picker shows it (`owner/app#12`), or its number (`12`; `#12` names only the
+   *  number, so `#1` is not `#10`). A quoted phrase counts as its words. `text` is the person's words as typed: nothing
+   *  of it is sent, so it keeps the `/` and `:` the query sanitizer drops (`owner/app#12`, `node:test`). */
+  const wordsMatch = (key: string, words: string, text: string): boolean => {
+    const number = /#(\d+)$/.exec(key)?.[1] ?? null;
+    const lower = words.toLowerCase();
+    return text
+      .toLowerCase()
+      .replace(/"/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w !== '')
+      .every((w) => w === key.toLowerCase() || (/^#\d+$/.test(w) ? w.slice(1) === number : lower.includes(w) || w === number));
+  };
+
   // §6 step 1: the issues of a launch's tracker set, for "Start a job from an issue" (a person's live read, bound).
   app.get(
     `${V}/tracker-links/issues`,
@@ -245,24 +260,48 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
           row.error = 'tool_unbound';
           continue;
         }
-        const args = toolArgs(profile.tools.search, profile.issue.searchArgs(text, t));
-        const prepared = args.ok ? binding.bindArgs(args.args, [{ trackerId: t.trackerId, tenant: t.tenant, key: t.key, siteHost: t.siteHost }]) : args;
-        if (!prepared.ok) {
-          row.error = prepared.code;
+        // One read of the search tool, projected to the picker's issues with the words each can be matched on.
+        const read = async (words: string) => {
+          const args = toolArgs(profile.tools.search, profile.issue.searchArgs(words, t));
+          const prepared = args.ok ? binding.bindArgs(args.args, [{ trackerId: t.trackerId, tenant: t.tenant, key: t.key, siteHost: t.siteHost }]) : args;
+          if (!prepared.ok) return { error: prepared.code };
+          const r = await pm.vendorRead(e, tool, prepared.args, 'person');
+          const answered = r.ok ? binding.project(r.result, prepared, await projectOptsVia(pm, e, r.credential)) : null;
+          if (answered === null || !answered.ok) return { error: 'unavailable' };
+          const p = r.ok && r.scrub !== undefined ? { ...answered, items: r.scrub(answered.items) } : answered;
+          // A key two trackers of this set share is qualified, so the reference a launch takes is never ambiguous.
+          return {
+            listed: p.items.map((i) => {
+              const shown = profile.issue.view(i.value);
+              const issue = { key: i.ref, ref: takenRef(t, set, i.ref), title: String(shown.title ?? ''), state: shown.state };
+              return { issue, words: `${issue.title}\n${typeof shown.body === 'string' ? shown.body : ''}` };
+            }),
+          };
+        };
+        // (crew#2108) A profile whose search tool is no keyword search (GitHub's is semantic) still sends the words to it,
+        // as before, and also lists with no text and matches the words here: the search's own hits first, all of them in
+        // its order (main's answer), then the word matches not among them, up to 20.
+        const here = profile.issue.wordsMatchedHere === true;
+        const asked = here && text === '' ? null : await read(text);
+        if (asked !== null && 'error' in asked) {
+          row.error = asked.error;
           continue;
         }
-        const r = await pm.vendorRead(e, tool, prepared.args, 'person');
-        const answered = r.ok ? binding.project(r.result, prepared, await projectOptsVia(pm, e, r.credential)) : null;
-        if (answered === null || !answered.ok) {
-          row.error = 'unavailable';
+        if (!here) {
+          row.issues = asked!.listed.map((i) => i.issue);
           continue;
         }
-        const p = r.ok && r.scrub !== undefined ? { ...answered, items: r.scrub(answered.items) } : answered;
-        // A key two trackers of this set share is qualified, so the reference a launch takes is never ambiguous.
-        row.issues = p.items.map((i) => {
-          const shown = profile.issue.view(i.value);
-          return { key: i.ref, ref: takenRef(t, set, i.ref), title: String(shown.title ?? ''), state: shown.state };
-        });
+        const all = await read('');
+        const sem = (asked?.listed ?? []).map((i) => i.issue);
+        if ('error' in all) {
+          // The semantic read is main's answer: kept, and the row says the rest could not be listed.
+          row.error = all.error;
+          row.issues = sem;
+          continue;
+        }
+        const seen = new Set(sem.map((i) => i.key));
+        const matched = all.listed.filter((i) => !seen.has(i.issue.key) && wordsMatch(i.issue.key, i.words, q.data.q ?? '')).map((i) => i.issue);
+        row.issues = [...sem, ...matched.slice(0, Math.max(0, 20 - sem.length))];
       }
       const body: TrackerIssuesResponse = { trackers: out };
       return body;
