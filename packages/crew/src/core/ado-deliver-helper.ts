@@ -81,23 +81,27 @@ function canon(raw) {
   return (u.protocol + '//' + u.host + u.pathname.replace(/\/+$/, '').replace(/\.git$/i, '')).toLowerCase();
 }
 // (crew#2105) The connection's credential, by reference: the OS secret store's own command (the one crew writes it with:
-// security on macOS, secret-tool on Linux, found on PATH as gh and git are) or a variable of the environment. '' = none
-// here. The store's command gets the account name only, and an environment without the raw credentials.
+// security on macOS, secret-tool on Linux, found on PATH as gh and git are). '' = none here. The store's command gets the
+// account name only, and an environment without the raw credentials. A store that has the entry but will not hand it over
+// (a locked keychain, a timeout) is said on stderr by exit status alone, so the refusal that follows is not a mystery.
 async function connectionSecret(ref) {
-  const r = String(ref || '');
-  const kc = /^keychain:wicked-mcp\/([a-z0-9][a-z0-9_-]{0,62})$/.exec(r);
-  if (kc) {
-    const cmd = process.platform === 'darwin' ? ['security', ['find-generic-password', '-s', 'wicked-mcp', '-a', kc[1], '-w']]
-      : process.platform === 'linux' ? ['secret-tool', ['lookup', 'service', 'wicked-mcp', 'account', kc[1]]] : null;
-    if (!cmd) return '';
-    const { execFile } = await import('node:child_process');
-    const childEnv = { ...env };
-    for (const n of Object.keys(childEnv)) if (/^(azure_devops_ext_pat|crew_ado_(tenant_id|client_id|client_secret)|wicked_ado_auth)$/i.test(n)) delete childEnv[n];
-    const out = await new Promise((resolve) => execFile(cmd[0], cmd[1], { timeout: 15000, encoding: 'utf8', env: childEnv }, (err, stdout) => resolve(err ? '' : String(stdout || ''))));
-    return out.replace(/\r?\n$/, '').trim();
-  }
-  const ev = /^env:([A-Za-z_][A-Za-z0-9_]{0,127})$/.exec(r);
-  return ev ? v(ev[1]) : '';
+  const kc = /^keychain:wicked-mcp\/([a-z0-9][a-z0-9_-]{0,62})$/.exec(String(ref || ''));
+  if (!kc) return '';
+  const cmd = process.platform === 'darwin' ? ['security', ['find-generic-password', '-s', 'wicked-mcp', '-a', kc[1], '-w']]
+    : process.platform === 'linux' ? ['secret-tool', ['lookup', 'service', 'wicked-mcp', 'account', kc[1]]] : null;
+  if (!cmd) return '';
+  const { execFile } = await import('node:child_process');
+  const childEnv = { ...env };
+  for (const n of Object.keys(childEnv)) if (/^(azure_devops_ext_pat|crew_ado_(tenant_id|client_id|client_secret)|wicked_ado_auth)$/i.test(n)) delete childEnv[n];
+  const out = await new Promise((resolve) => execFile(cmd[0], cmd[1], { timeout: 15000, encoding: 'utf8', env: childEnv }, (err, stdout) => {
+    if (err) {
+      // security: 44 = no such item; secret-tool: 1 with nothing printed. Anything else is the store refusing.
+      const notFound = err.code === (cmd[0] === 'security' ? 44 : 1);
+      if (!notFound) process.stderr.write('ado: the secret store did not hand over the Azure DevOps connection\'s credential (' + cmd[0] + (err.killed ? ' timed out' : ' exit ' + String(err.code)) + '; a locked keychain does this)\n');
+      resolve('');
+    } else resolve(String(stdout || ''));
+  }));
+  return out.replace(/\r?\n$/, '').trim();
 }
 async function header(loginBase, ref) {
   const conn = await connectionSecret(ref);
@@ -112,7 +116,7 @@ async function header(loginBase, ref) {
   }
   const pat = v('AZURE_DEVOPS_EXT_PAT');
   if (pat) return 'Basic ' + keep(Buffer.from(':' + pat).toString('base64'));
-  fail('Azure DevOps credentials not configured', 4);
+  fail('Azure DevOps credentials not configured: no Azure DevOps connection for this organization holds a credential on this machine, and the daemon has no service principal or AZURE_DEVOPS_EXT_PAT', 4);
 }
 const API = 'api-version=7.1';
 async function findPr(apiBase, auth, source, target) {

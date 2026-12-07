@@ -650,12 +650,15 @@ export async function resolvePullRequest(
   const found = deliverAdapterFor(originUrl, forgeHosts ?? []);
   const adapter = found?.adapter ?? DELIVER_ADAPTERS.github;
   const who = adapter.who;
+  // (crew#2105) The connection's credential goes only to the organization it was chosen for: the origin read here is the
+  // one the request is sent to, and the caller chose the connection from its own read.
+  const connectionRef = adoConnection !== null && adoRepoOf(originUrl)?.org.toLowerCase() === adoConnection.org ? adoConnection.ref : null;
   let out: { stdout: string; stderr: string; code: number | null };
   try {
     out =
       found === null
         ? await exec(['pr', 'view', String(number), '--json', 'headRefName,state,isCrossRepository,url'], { cwd: repoRoot, timeoutMs: 5000 })
-        : await adapter.view(found.half, originUrl ?? '', repoRoot, number, { gh: exec, ado: adoExec, glab: glabExec, adoRef: adoConnection?.ref ?? null });
+        : await adapter.view(found.half, originUrl ?? '', repoRoot, number, { gh: exec, ado: adoExec, glab: glabExec, adoRef: connectionRef });
   } catch (err) {
     return { ok: false, error: `${who} could not read PR #${number}: ${err instanceof Error ? err.message : String(err)}` };
   }
@@ -1221,11 +1224,11 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
   // linked on the PR it opens. Digits only, so the literal is safe.
   const ado = deliverAdoTarget(opts);
   const adoWorkItems = ado === null ? '' : adoWorkItemIds(intent ?? '').join(',');
-  // (crew#2105) The connection's credential reference: a keychain account or a variable name, nothing a shell reads.
-  const adoRef = ado === null ? '' : (opts.adoConnection?.ref ?? '');
+  // (crew#2105) The connection's credential reference: a keychain account, nothing a shell reads. Only the connection for
+  // the organization this script pushes to (the `same` check below holds origin to it) is ever used.
+  const adoConn = opts.adoConnection ?? null;
+  const adoRef = ado === null || adoConn === null || adoConn.org !== ado.org.toLowerCase() ? '' : adoConn.ref;
   if (adoRef !== '' && !ADO_CONNECTION_REF.test(adoRef)) throw new Error(`adoConnection: ${JSON.stringify(adoRef)} is not a credential reference the deliver helper reads`);
-  // An `env:<NAME>` connection's variable leaves the environment with the others once the header is minted.
-  const adoRefEnv = adoRef.startsWith('env:') ? [adoRef.slice('env:'.length)] : [];
   // The revised PR must be THIS delivery's pull request: on Azure DevOps its URL names the target
   // repository and the number (an origin re-pointed between resolution and composition must not
   // push and comment on another organisation's PR); on GitHub it is never an Azure DevOps URL.
@@ -1352,7 +1355,7 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     `  if [ "$ADORC" != 0 ]; then VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: could not obtain the Azure DevOps credential (above) — nothing was staged, committed or pushed; fix the credential, then approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; fi`,
     // The raw credential leaves the environment now: nothing this script runs later (the crew#426
     // npm preflight, git's commit machinery) can read it.
-    `  unset ${[ADO_PAT_ENV, ...ADO_SP_ENV, ...adoRefEnv].join(' ')}`,
+    `  unset ${[ADO_PAT_ENV, ...ADO_SP_ENV].join(' ')}`,
     '  NETGIT="$ADOGIT"',
     'else',
     `CFG='${identity}'`,
@@ -2424,7 +2427,7 @@ export function newPrTargetSentence(originUrl: string | null | undefined, runId?
   if (ado !== null) {
     return (
       `Pushes ${branch} to ${ado.org}/${ado.project}/${ado.repo} on Azure DevOps and opens a pull request there ` +
-      "through its REST API, with the daemon's Azure DevOps credential; merge stays human."
+      "through its REST API, with the organization's Azure DevOps connection, else the daemon's credential; merge stays human."
     );
   }
   if (kind === 'other') {

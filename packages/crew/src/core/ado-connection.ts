@@ -1,8 +1,8 @@
 /**
  * (crew#2105) The Azure DevOps connection a delivery may push with: the Azure DevOps source (`@azure-devops/mcp`, crew#2011
- * A2) started for the organization the origin names, holding a credential. Only its REFERENCE leaves here
- * (`keychain:wicked-mcp/<account>` or `env:<NAME>`, never a value): the deliver script's helper resolves it at the moment it
- * mints the auth header, as the GitHub arm reads `gh auth token` (ado-deliver-helper.ts `connectionSecret`).
+ * A2) started with a personal access token for the organization the origin names, holding it in the OS secret store. Only
+ * its REFERENCE leaves here (`keychain:wicked-mcp/<account>`, never a value): the deliver script's helper resolves it at the
+ * moment it mints the auth header, as the GitHub arm reads `gh auth token` (ado-deliver-helper.ts `connectionSecret`).
  */
 
 import { McpRegistryStore, type McpServerRecord } from '../mcp/registry-store.js';
@@ -15,23 +15,32 @@ import type { ForgeHost } from './providers.js';
 export type { AdoConnection };
 
 /**
- * The connection for `org` among `servers`: an enabled entry that starts the Azure DevOps server for exactly that
- * organization (its own start arguments, `adoLaunchOrg`) and names its credential by a reference the helper resolves.
- * Several: the first by name, so the choice is stable.
+ * The server's own start options name personal-access-token auth (`-a pat`, `--authentication pat`, or the `=` forms): the
+ * only kind whose stored credential is a PAT the helper can send as `Basic`. Any other kind (`azcli`, `env`, `interactive`)
+ * holds something else, or nothing.
  */
-export function adoConnectionOf(servers: readonly McpServerRecord[], org: string): AdoConnection | null {
-  const want = org.toLowerCase();
-  const hits = servers
-    .filter((s) => s.enabled && adoLaunchOrg(s) === want && typeof s.auth?.ref === 'string' && ADO_CONNECTION_REF.test(s.auth.ref))
-    .sort((a, b) => a.name.localeCompare(b.name));
-  const s = hits[0];
-  return s === undefined ? null : { name: s.name, ref: s.auth!.ref };
+function startsWithPat(args: readonly string[] | null | undefined): boolean {
+  const a = Array.isArray(args) ? args : [];
+  return a.some((x, i) => ((x === '-a' || x === '--authentication') && a[i + 1] === 'pat') || x === '-a=pat' || x === '--authentication=pat');
 }
 
 /**
- * The connection a delivery to `originUrl` uses, when it is an Azure DevOps origin and the connection's credential is set
- * on this machine (presence only: the keychain entry's attributes, or the variable). `null` otherwise, and whenever the
- * sources cannot be read: the delivery then reads the daemon's environment, as before.
+ * The connections for `org` among `servers`, first by name so the choice is stable: enabled entries that start the Azure
+ * DevOps server for exactly that organization (its own start arguments, `adoLaunchOrg`) with PAT auth, and name their
+ * credential by a reference the helper resolves.
+ */
+export function adoConnectionsOf(servers: readonly McpServerRecord[], org: string): AdoConnection[] {
+  const want = org.toLowerCase();
+  return servers
+    .filter((s) => s.enabled && adoLaunchOrg(s) === want && startsWithPat(s.args) && typeof s.auth?.ref === 'string' && ADO_CONNECTION_REF.test(s.auth.ref))
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((s) => ({ name: s.name, ref: s.auth!.ref, org: want }));
+}
+
+/**
+ * The connection a delivery to `originUrl` uses, when it is an Azure DevOps origin: the first for its organization whose
+ * credential is set on this machine (presence only: the secret store entry's attributes). `null` otherwise, and whenever
+ * the sources cannot be read: the delivery then reads the daemon's environment, as before.
  */
 export async function adoDeliverConnection(
   originUrl: string | null | undefined,
@@ -43,8 +52,8 @@ export async function adoDeliverConnection(
   const ado = adoRepoOf(originUrl);
   if (ado === null) return null;
   try {
-    const conn = adoConnectionOf((await read()).servers, ado.org);
-    return conn !== null && (await isSet(conn.ref)) ? conn : null;
+    for (const conn of adoConnectionsOf((await read()).servers, ado.org)) if (await isSet(conn.ref)) return conn;
+    return null;
   } catch {
     return null;
   }

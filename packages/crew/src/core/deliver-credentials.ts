@@ -46,12 +46,19 @@ export const ADO_PAT_ENV = 'AZURE_DEVOPS_EXT_PAT';
 export interface AdoConnection {
   /** The source's name, for the card and the refusal. */
   name: string;
-  /** Where its credential lives: `keychain:wicked-mcp/<account>` or `env:<NAME>`. */
+  /** Where its credential lives: `keychain:wicked-mcp/<account>`. */
   ref: string;
+  /** The organization it was started for, lowercased: a credential is only ever sent to that organization. */
+  org: string;
 }
 
-/** The two reference shapes the deliver helper resolves (secrets.ts `parseSecretRef`'s keychain and env kinds). */
-export const ADO_CONNECTION_REF = /^(?:keychain:wicked-mcp\/[a-z0-9][a-z0-9_-]{0,62}|env:[A-Za-z_][A-Za-z0-9_]{0,127})$/;
+/**
+ * The one reference shape the deliver helper resolves: the OS secret store entry the connection was saved to (secrets.ts
+ * `parseSecretRef`'s keychain kind). An `env:<NAME>` connection is not used: its variable sits in the daemon's environment,
+ * where the script cannot keep it from the children that do not talk to Azure DevOps; the daemon's own
+ * `AZURE_DEVOPS_EXT_PAT` serves that case.
+ */
+export const ADO_CONNECTION_REF = /^keychain:wicked-mcp\/[a-z0-9][a-z0-9_-]{0,62}$/;
 
 /**
  * The line the deliver script prints when the provider credential is absent:
