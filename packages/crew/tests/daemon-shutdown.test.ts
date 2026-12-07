@@ -99,4 +99,58 @@ describe('crew#1835 daemon shutdown stops the install-time conformance harness',
     await done;
     expect(stops).toBe(1);
   });
+
+  // wicked-core#2101: the daemon ends with process.exit, where no engine handle is dropped, so the engine's actor never
+  // drained the output it held (a line inside the throttle's window, a redaction carry) into the durable log. The
+  // graceful path now asks the engine to stop and waits for its answer (bounded at 4 s by the binding) before the exit.
+  it('a signal stops the engine and waits for it before the exit, beside the reap (wicked-core#2101)', async () => {
+    const proc = new EventEmitter();
+    const order: string[] = [];
+    const warned: string[] = [];
+    let exited: () => void = () => undefined;
+    const done = new Promise<void>((r) => { exited = r; });
+    const deps = {
+      on: (event: 'SIGTERM' | 'SIGINT' | 'exit', fn: () => void) => { proc.on(event, fn); },
+      core: {},
+      reap: async () => { await new Promise((r) => setTimeout(r, 20)); order.push('reap'); },
+      stopEngine: async () => {
+        order.push('stop engine');
+        await new Promise((r) => setTimeout(r, 50));
+        order.push('engine stopped');
+        return false;
+      },
+      warn: (m: string) => { warned.push(m); },
+      sweepSync: () => undefined,
+      close: () => { order.push('close'); },
+      exit: (code: number) => { order.push(`exit ${code}`); exited(); },
+    };
+    installDaemonShutdown(deps);
+    proc.emit('SIGTERM');
+    await done;
+    expect(order).toEqual(['stop engine', 'reap', 'engine stopped', 'close', 'exit 0']);
+    expect(warned).toEqual([expect.stringContaining('may not be on disk (wicked-core#2101)')]);
+  });
+
+  it('an engine whose stop throws, or that has none, never blocks the exit (wicked-core#2101)', async () => {
+    for (const stopEngine of [async () => { throw new Error('boom'); }, async () => undefined]) {
+      const proc = new EventEmitter();
+      const order: string[] = [];
+      let exited: () => void = () => undefined;
+      const done = new Promise<void>((r) => { exited = r; });
+      const deps = {
+        on: (event: 'SIGTERM' | 'SIGINT' | 'exit', fn: () => void) => { proc.on(event, fn); },
+        core: {},
+        reap: async () => { order.push('reap'); },
+        stopEngine,
+        warn: (m: string) => { order.push(m); },
+        sweepSync: () => undefined,
+        close: () => { order.push('close'); },
+        exit: (code: number) => { order.push(`exit ${code}`); exited(); },
+      };
+      installDaemonShutdown(deps);
+      proc.emit('SIGINT');
+      await done;
+      expect(order).toEqual(['reap', 'close', 'exit 0']);
+    }
+  });
 });
