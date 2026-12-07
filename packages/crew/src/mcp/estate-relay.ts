@@ -220,7 +220,13 @@ function scopeFacets(facets: unknown, scope: EstateUnitScope): Record<string, un
  * `provenance` is dropped: the server stamps it from the unit.
  *
  * A proposal for a run with no project keeps the worker's own `facets.project` (garden requires
- * one), since there is no run project to set; only `repo` is then the run's.
+ * one), since there is no run project to set; only `repo` is then the run's. Except a memory from
+ * such a run on a repo (a repository's capture, crew#2096): it is keyed on the run's repo alone, as
+ * the daemon's own learnings filer keys one, because launch recall admits a project facet only when
+ * it is the run's project id, so a worker's name for its project would leave the approved learning
+ * recalled nowhere. A memory from a run with neither never gets here: {@link estateRefusal} refuses
+ * it (crew#2099); any other proposal from such a run is left as the worker filed it. A policy's
+ * project facet is resolved when it lands (policy-landing.ts, crew#1774).
  */
 export function scopeEstateArgs(tool: string, args: Record<string, unknown>, scope: EstateUnitScope, visible: readonly string[] = []): Record<string, unknown> {
   const out = clampArgs(args);
@@ -234,7 +240,8 @@ export function scopeEstateArgs(tool: string, args: Record<string, unknown>, sco
     if (out['kind_type'] === 'memory' && isRecord(out['payload'])) out['payload'] = { ...out['payload'], reach: 'project' };
     const own = isRecord(out['facets']) ? out['facets']['project'] : undefined;
     const facets = scopeFacets(out['facets'], scope);
-    if (scope.projectId === null && own !== undefined) facets['project'] = own;
+    const repoMemory = out['kind_type'] === 'memory' && scope.repoId !== null;
+    if (scope.projectId === null && own !== undefined && !repoMemory) facets['project'] = own;
     out['facets'] = facets;
   }
   return out;

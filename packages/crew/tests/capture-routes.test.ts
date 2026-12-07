@@ -351,6 +351,24 @@ describe('POST /proposals/:id/approve {content?, reach?} — accept with an edit
     expect(submit['facets']).toEqual({ project: 'proj-7' });
   });
 
+  it("crew#2096: keeping a repository capture's learning (no project, the run's repo) is a plain approve of the row as filed", async () => {
+    // The shape the estate relay files for a capture run with no project (estate-relay.ts scopeEstateArgs).
+    stubEstate(pending({ payload: { content: 'sum() skips index 0 on purpose', tier: 'semantic', capture: 'gotcha', reach: 'project' }, facets: { repo: 'tiny-math-sui' } }));
+    const res = await app.inject({ method: 'POST', url: '/api/v1/proposals/p1/approve', payload: { reach: 'project' } });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(estate.mock.calls).toEqual([
+      ['proposal.list', { state: 'pending' }],
+      ['proposal.approve', { id: 'p1' }],
+    ]);
+    // An edit keeps it on the repo too.
+    estate.mockReset();
+    stubEstate(pending({ payload: { content: 'sum() skips index 0 on purpose', tier: 'semantic', capture: 'gotcha', reach: 'project' }, facets: { repo: 'tiny-math-sui' } }));
+    const edited = await app.inject({ method: 'POST', url: '/api/v1/proposals/p1/approve', payload: { content: 'sum() skips index 0: it holds the count', reach: 'project' } });
+    expect(edited.statusCode, edited.body).toBe(200);
+    const submit = estate.mock.calls.find((c) => c[0] === 'proposal.submit')![1] as Record<string, unknown>;
+    expect(submit['facets']).toEqual({ repo: 'tiny-math-sui' });
+  });
+
   it('refuses to keep a row in a project nobody can name, writing nothing', async () => {
     stubEstate(pending({ facets: {}, provenance: {} }));
     const res = await app.inject({ method: 'POST', url: '/api/v1/proposals/p1/approve', payload: { reach: 'project' } });
