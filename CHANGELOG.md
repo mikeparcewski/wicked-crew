@@ -16,6 +16,7 @@ Requires wicked-core-ts 0.18.8 or a later compatible patch. Use Crew 0.27.1 or l
 
 ### Fixed
 
+- Stamp wicked-crew-api-types 0.242.0, documenting the partial GitHub issue-search response from #2110/#2108 without changing the wire shape.
 - Keep repository-only learning scope through approval so the learning can be recalled for the same repository. [#2097](https://github.com/mikeparcewski/wicked-crew/pull/2097); [#2096](https://github.com/mikeparcewski/wicked-crew/issues/2096), W9.
 - Recall matching approved learnings in chat answer steps after scope refresh, including follow-up steps. [#2104](https://github.com/mikeparcewski/wicked-crew/pull/2104); [#2100](https://github.com/mikeparcewski/wicked-crew/issues/2100), W9.
 - Preserve main's commits and protected paths during revision delivery, then refuse a fetched default tip that differs from the engine's verified base. [#2102](https://github.com/mikeparcewski/wicked-crew/pull/2102), [#2107](https://github.com/mikeparcewski/wicked-crew/pull/2107); [#2098](https://github.com/mikeparcewski/wicked-crew/issues/2098), W10 history-scrub case and W8 verified-base case.
