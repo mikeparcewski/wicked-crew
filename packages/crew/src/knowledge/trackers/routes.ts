@@ -260,28 +260,45 @@ export function registerTrackerRoutes(app: FastifyInstance, deps: TrackerRouteDe
           row.error = 'tool_unbound';
           continue;
         }
-        // (crew#2108) A profile whose search tool is no keyword search lists with no text; its words are matched below.
+        // One read of the search tool, projected to the picker's issues with the words each can be matched on.
+        const read = async (words: string) => {
+          const args = toolArgs(profile.tools.search, profile.issue.searchArgs(words, t));
+          const prepared = args.ok ? binding.bindArgs(args.args, [{ trackerId: t.trackerId, tenant: t.tenant, key: t.key, siteHost: t.siteHost }]) : args;
+          if (!prepared.ok) return { error: prepared.code };
+          const r = await pm.vendorRead(e, tool, prepared.args, 'person');
+          const answered = r.ok ? binding.project(r.result, prepared, await projectOptsVia(pm, e, r.credential)) : null;
+          if (answered === null || !answered.ok) return { error: 'unavailable' };
+          const p = r.ok && r.scrub !== undefined ? { ...answered, items: r.scrub(answered.items) } : answered;
+          // A key two trackers of this set share is qualified, so the reference a launch takes is never ambiguous.
+          return {
+            listed: p.items.map((i) => {
+              const shown = profile.issue.view(i.value);
+              const issue = { key: i.ref, ref: takenRef(t, set, i.ref), title: String(shown.title ?? ''), state: shown.state };
+              return { issue, words: `${issue.title}\n${typeof shown.body === 'string' ? shown.body : ''}` };
+            }),
+          };
+        };
+        // (crew#2108) A profile whose search tool is no keyword search (GitHub's is semantic) still sends the words to it,
+        // as before, and also lists with no text and matches the words here: the word matches first, then the search's
+        // own hits not already listed, at most 20.
         const here = profile.issue.wordsMatchedHere === true;
-        const args = toolArgs(profile.tools.search, profile.issue.searchArgs(here ? '' : text, t));
-        const prepared = args.ok ? binding.bindArgs(args.args, [{ trackerId: t.trackerId, tenant: t.tenant, key: t.key, siteHost: t.siteHost }]) : args;
-        if (!prepared.ok) {
-          row.error = prepared.code;
+        const asked = here && text === '' ? null : await read(text);
+        if (asked !== null && 'error' in asked) {
+          row.error = asked.error;
           continue;
         }
-        const r = await pm.vendorRead(e, tool, prepared.args, 'person');
-        const answered = r.ok ? binding.project(r.result, prepared, await projectOptsVia(pm, e, r.credential)) : null;
-        if (answered === null || !answered.ok) {
-          row.error = 'unavailable';
+        if (!here) {
+          row.issues = asked!.listed.map((i) => i.issue);
           continue;
         }
-        const p = r.ok && r.scrub !== undefined ? { ...answered, items: r.scrub(answered.items) } : answered;
-        // A key two trackers of this set share is qualified, so the reference a launch takes is never ambiguous.
-        const listed = p.items.map((i) => {
-          const shown = profile.issue.view(i.value);
-          const issue = { key: i.ref, ref: takenRef(t, set, i.ref), title: String(shown.title ?? ''), state: shown.state };
-          return { issue, words: `${issue.title}\n${typeof shown.body === 'string' ? shown.body : ''}` };
-        });
-        row.issues = (here ? listed.filter((i) => wordsMatch(i.issue.key, i.words, q.data.q ?? '')).slice(0, 20) : listed).map((i) => i.issue);
+        const all = await read('');
+        if ('error' in all) {
+          row.error = all.error;
+          continue;
+        }
+        const matched = all.listed.filter((i) => wordsMatch(i.issue.key, i.words, q.data.q ?? '')).map((i) => i.issue);
+        const seen = new Set(matched.map((i) => i.key));
+        row.issues = [...matched, ...(asked?.listed ?? []).map((i) => i.issue).filter((i) => !seen.has(i.key))].slice(0, 20);
       }
       const body: TrackerIssuesResponse = { trackers: out };
       return body;

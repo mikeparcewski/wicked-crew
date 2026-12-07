@@ -303,9 +303,10 @@ export interface PmProfile {
     /** The arguments `tools.search` takes for a person's search text (cleaned by the caller), at most 20 issues. */
     searchArgs(text: string, t: PmTrackerRef): Record<string, unknown>;
     /**
-     * (crew#2108) `true` when `tools.search` is no keyword search, so the person's words are matched here instead: the
-     * issue picker lists with no text (`searchArgs('', t)`, which may ask for more than 20) and keeps the issues whose
-     * title or body holds every word, or whose number one names (`#12`), at most 20.
+     * (crew#2108) `true` when `tools.search` is no keyword search, so the person's words are also matched here: the issue
+     * picker still searches with the words (`searchArgs(text, t)`), also lists with no text (`searchArgs('', t)`, which may
+     * ask for more than 20), and answers the listed issues whose title or body holds every word, or whose number one names
+     * (`#12`), then the search's hits not already among them, at most 20.
      */
     wordsMatchedHere?: true;
     view(value: Record<string, unknown>): PmIssueView;
