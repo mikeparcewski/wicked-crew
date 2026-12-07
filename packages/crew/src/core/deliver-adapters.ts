@@ -34,6 +34,8 @@ export interface ViewExecs {
   gh: GhExec;
   ado: AdoHelperExec;
   glab: GlabExec;
+  /** (crew#2105) The Azure DevOps connection's credential reference the helper reads first (core/ado-connection.ts). */
+  adoRef?: string | null;
 }
 
 export interface CodeAdapter {
@@ -327,14 +329,15 @@ const ADO: CodeAdapter = {
   async credentials(_half, env) {
     return adoCredentials(env);
   },
-  // Azure DevOps signs in with a service principal or a PAT in the daemon's environment: no browser sign-in, no check.
+  // (crew#2105) Azure DevOps delivers with its connection's credential, else a service principal or a PAT in the daemon's
+  // environment: no browser sign-in here, no check.
   access: () => Promise.resolve(null),
   signIn: () => null,
   // (crew#933) Asked through its REST API with the daemon's own credential (the deliver helper's `view`).
   view(_half, originUrl, _repoRoot, n, execs) {
     const ado = adoRepoOf(originUrl);
     if (ado === null) return Promise.resolve({ stdout: '', stderr: 'the origin is not an Azure DevOps repository URL', code: 1 });
-    return execs.ado(['view', ado.loginBase, ado.apiBase, ado.webUrl, String(n)], { timeoutMs: 30_000 });
+    return execs.ado(['view', ado.loginBase, ado.apiBase, ado.webUrl, String(n), ...(execs.adoRef ? [execs.adoRef] : [])], { timeoutMs: 30_000 });
   },
 };
 

@@ -18,6 +18,13 @@
 // `createexit` (store it, then the process dies before answering), `createjunk` (store it, answer text that is not
 // JSON), `createhost` / `createpull` (store it, answer a url on another host / a pull-request url), `createrefuse`
 // (answer isError and store nothing), `login` (get_me answers that account instead). A stored issue with `deleted: true` reads as GitHub's not-found tool error.
+// `semantic` (crew#2108): search_issues answers as the hosted server's semantic search does (see the case below);
+// with `semanticlimit` / `listlimit` a worded / wordless search answers the server's rate-limit error instead; with
+// `manylogin` (crew#2110 adjudication R1) the wordless listing is 25 open issues titled with `login` (#100-#124, the
+// recorded item shape) and `login` answers by meaning with the recorded #1117. `lexical` (crew#2110 row c): search_issues
+// is GitHub's keyword search over the same recorded open issues, as github-mcp-server's search_issues was before it
+// went semantic and still is on a GHES host (pkg/github/issues.go: `if cfg.hostType == utils.HostTypeGHES { mode =
+// searchModeLexical }`): every word in the title or body, any letter case.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -89,6 +96,38 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     case 'list_issues':
       return json({ issues: [issue(repo, 1), issue(repo, 2), issue('owner/other', 5)], totalCount: 3, pageInfo: { hasNextPage: true, endCursor: 'cur-2' } });
     case 'search_issues':
+      // (crew#2108) `semantic`: as the hosted server (github-mcp-server remote, its search_issues "natural-language semantic
+      // matching", REST `search/issues?…&search_type=semantic`) answered on 2026-12-07: the qualifiers alone list the
+      // repository's open issues (the recorded answer, repo renamed); words answer by meaning, as recorded for these words
+      // (github-search-issues-semantic-2026-12-07.json; a single keyword such as `clamp` matched nothing), else nothing.
+      if (on('lexical')) {
+        const words = String(args.query ?? '').split(/\s+/).filter((w) => w !== '' && !/^-?(?:is|repo|org|user|in|state|type|label|author|assignee|no|sort):/i.test(w));
+        const listing = JSON.parse(readFileSync(new URL('./github-search-issues-remote-2026-12-07.json', import.meta.url), 'utf8'));
+        const items = listing.items.filter((i) => words.every((w) => `${i.title}\n${i.body ?? ''}`.toLowerCase().includes(w.toLowerCase())));
+        return json({ total_count: items.length, incomplete_results: false, items });
+      }
+      if (on('semantic')) {
+        const words = String(args.query ?? '').split(/\s+/).filter((w) => w !== '' && !/^-?(?:is|repo|org|user|in|state|type|label|author|assignee|no|sort):/i.test(w));
+        // The error text the hosted server answered on 2026-12-07 when GitHub rate-limited a semantic search (ids removed).
+        if (on(words.length === 0 ? 'listlimit' : 'semanticlimit')) {
+          return { isError: true, content: [{ type: 'text', text: 'failed to search issues: GET https://api.github.com/search/issues?page=1&per_page=20&q=is%3Aissue&search_type=semantic: 403 API rate limit exceeded' }] };
+        }
+        const recorded = (name) => JSON.parse(readFileSync(new URL(`./${name}`, import.meta.url), 'utf8'));
+        if (on('manylogin')) {
+          const listing = recorded('github-search-issues-remote-2026-12-07.json');
+          const shape = listing.items[0];
+          if (words.length === 0) {
+            const items = Array.from({ length: 25 }, (_, k) => {
+              const n = 100 + k;
+              return { ...JSON.parse(JSON.stringify(shape).split(`/issues/${shape.number}`).join(`/issues/${n}`)), number: n, id: 1000 + n, node_id: `I_owner_app_${n}`, title: `Fix the login form (${n})`, body: 'Synthetic.' };
+            });
+            return json({ total_count: items.length, incomplete_results: false, items });
+          }
+          if (words.join(' ') === 'login') return json(recorded('github-search-issues-semantic-2026-12-07.json')['Edit demo narration per chapter as a take']);
+        }
+        if (words.length === 0) return json(recorded('github-search-issues-remote-2026-12-07.json'));
+        return json(recorded('github-search-issues-semantic-2026-12-07.json')[words.join(' ')] ?? { total_count: 0, incomplete_results: false, items: [] });
+      }
       return json({ total_count: 4, incomplete_results: false, items: [issue('owner/app', 1), issue('owner/other', 1), issue('owner/app', 2), issue('owner/other', 2)] });
     case 'add_issue_comment':
       return json({ id: 99, body: args.body, html_url: `https://github.com/${repo}/issues/${args.issue_number}#issuecomment-99` });

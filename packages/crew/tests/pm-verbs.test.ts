@@ -48,6 +48,8 @@ vi.mock('../src/knowledge/trackers/profiles/index.js', async (importOriginal) =>
       key: (n: number, t: { key: string }) => `${t.key}!${n}`,
       readArgs: (n: number, t: { key: string }) => ({ ...ownerRepo(t), issue_number: n }),
       searchArgs: (text: string, t: { key: string }) => ({ query: `${text} label:fake`.trim(), ...ownerRepo(t), perPage: 7 }),
+      // The fake vendor's search is a keyword search: the words go to it (crew#2108's matching here is GitHub's alone).
+      wordsMatchedHere: undefined,
       view: (v: Record<string, unknown>) => ({ title: `[fake] ${String(v['title'])}`, state: 'Triage', category: 'todo', body: 'fake body' }),
     },
     actions: {

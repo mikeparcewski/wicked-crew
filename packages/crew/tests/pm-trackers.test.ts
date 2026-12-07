@@ -137,7 +137,7 @@ function write(w: World): void {
   ];
   writeFileSync(join(mcpDir, 'registry.json'), JSON.stringify({ version: 1, servers }));
   members = w.members ?? { [P]: ['r'], [Q]: ['r'] };
-  for (const d of Object.values(logs)) for (const f of ['calls.ndjson', 'overbroad', 'body.txt', 'siteform', 'commenterror', 'nosites']) rmSync(join(d, f), { force: true });
+  for (const d of Object.values(logs)) for (const f of ['calls.ndjson', 'overbroad', 'body.txt', 'siteform', 'commenterror', 'nosites', 'semantic', 'semanticlimit', 'listlimit', 'manylogin', 'lexical']) rmSync(join(d, f), { force: true });
 }
 
 const calls = (which: keyof typeof logs): Array<{ tool: string; args: Record<string, unknown> }> =>
@@ -450,6 +450,108 @@ describe('(iv) removing the link removes access (controls: T(u) cached at launch
       ['owner/app', { kind: 'repo', id: 'r' }, ['owner/app#1', 'owner/app#2']],
       ['PROJA', { kind: 'project' }, ['PROJA-1', 'PROJA-2']],
     ]);
+  });
+
+  it('(crew#2108) words in GitHub issue titles find those issues, against the hosted server\'s semantic search (row-20 shape)', async () => {
+    write({ github: [tracker(GH_ID, 'github.com', 'owner/app', [{ kind: 'repo', id: 'r' }])] });
+    writeFileSync(join(logs.github, 'semantic'), '');
+    const found = async (q: string): Promise<string[]> => {
+      const r = (await app.inject({ method: 'GET', url: `/api/v1/tracker-links/issues?project=${P}&repo=r${q === '' ? '' : `&q=${encodeURIComponent(q)}`}` })).json() as { trackers: Array<{ error?: string; issues: Array<{ key: string }> }> };
+      expect(r.trackers).toHaveLength(1);
+      expect(r.trackers[0]!.error).toBeUndefined();
+      return r.trackers[0]!.issues.map((i) => i.key);
+    };
+    // The sweep's table (crew 0.27.0): GitHub's own search for each word, against the same seven open issues.
+    expect(await found('')).toHaveLength(7);
+    expect(await found('sum')).toEqual(['owner/app#11', 'owner/app#1']);
+    expect(await found('median')).toEqual(['owner/app#10']);
+    expect(await found('clamp')).toEqual(['owner/app#14', 'owner/app#11']);
+    expect(await found('first')).toEqual(['owner/app#1']);
+    expect(await found('README')).toEqual(['owner/app#11']);
+    expect(await found('SUM README')).toEqual(['owner/app#11']);
+    // A quoted phrase is its words; any space between them.
+    expect(await found('"sum"  README')).toEqual(['owner/app#11']);
+    // GitHub's own search reads bodies too: its count for this word was 6 (GraphQL search, 2026-12-07).
+    expect(await found('Fixture')).toEqual(['owner/app#18', 'owner/app#14', 'owner/app#13', 'owner/app#12', 'owner/app#11', 'owner/app#10']);
+    expect(await found('#10')).toEqual(['owner/app#10']);
+    expect(await found('#1')).toEqual(['owner/app#1']);
+    // The key as the picker shows it, pasted back.
+    expect(await found('owner/app#14')).toEqual(['owner/app#14']);
+    // A word with a colon in it is a word, not a qualifier.
+    expect(await found('node:test')).toEqual(['owner/app#18']);
+    expect(await found('nothing-like-this')).toEqual([]);
+    // (crew#2110 R-B) GitHub's own semantic search still runs on the words, exactly as before: a sentence finds an issue by
+    // meaning outside the listed page (#1117 lay beyond the first 50 open issues when recorded; here, beyond the seven).
+    expect(await found('Edit demo narration per chapter as a take')).toEqual(['owner/app#1117']);
+    expect(calls('github').slice(-2)).toEqual([
+      { tool: 'search_issues', args: { query: 'Edit demo narration per chapter as a take is:issue is:open repo:owner/app', perPage: 20 } },
+      { tool: 'search_issues', args: { query: 'is:issue is:open repo:owner/app', perPage: 50 } },
+    ]);
+    // The semantic hits first, in GitHub's order, then the word matches not among them, once each.
+    expect(await found('sum skips the first element')).toEqual(['owner/app#1']);
+    expect(await found('end-to-end check of a studio workflow')).toEqual(['owner/app#14', 'owner/app#13', 'owner/app#11', 'owner/app#10', 'owner/app#12']);
+  });
+
+  it('(crew#2110) either GitHub read failing shows the tracker unavailable, never a partial list as if complete', async () => {
+    write({ github: [tracker(GH_ID, 'github.com', 'owner/app', [{ kind: 'repo', id: 'r' }])] });
+    writeFileSync(join(logs.github, 'semantic'), '');
+    const row = async (q: string) =>
+      ((await app.inject({ method: 'GET', url: `/api/v1/tracker-links/issues?project=${P}&repo=r&q=${encodeURIComponent(q)}` })).json() as { trackers: Array<{ error?: string; issues: unknown[] }> }).trackers[0]!;
+    // The worded (semantic) read is rate-limited: the word matches it would have joined are not shown alone.
+    writeFileSync(join(logs.github, 'semanticlimit'), '');
+    expect(await row('sum')).toMatchObject({ error: 'unavailable', issues: [] });
+    rmSync(join(logs.github, 'semanticlimit'));
+    // The listing is rate-limited after the semantic read answered: main's answer (the semantic hits) is kept, flagged.
+    writeFileSync(join(logs.github, 'listlimit'), '');
+    expect(await row('sum skips the first element')).toMatchObject({ error: 'unavailable', issues: [{ key: 'owner/app#1' }] });
+    expect(await row('')).toMatchObject({ error: 'unavailable', issues: [] });
+  });
+
+  it('(crew#2110) 20 or more word matches never push out a semantic hit main showed', async () => {
+    write({ github: [tracker(GH_ID, 'github.com', 'owner/app', [{ kind: 'repo', id: 'r' }])] });
+    writeFileSync(join(logs.github, 'semantic'), '');
+    writeFileSync(join(logs.github, 'manylogin'), '');
+    const r = (await app.inject({ method: 'GET', url: `/api/v1/tracker-links/issues?project=${P}&repo=r&q=login` })).json() as { trackers: Array<{ error?: string; issues: Array<{ key: string }> }> };
+    expect(r.trackers[0]!.error).toBeUndefined();
+    const keys = r.trackers[0]!.issues.map((i) => i.key);
+    expect(keys[0]).toBe('owner/app#1117');
+    expect(keys).toHaveLength(20);
+  });
+
+  it('(crew#2110 row c) on a keyword search_issues (github-mcp-server before semantic search, or on a GHES host), each match shows once', async () => {
+    write({ github: [tracker(GH_ID, 'github.com', 'owner/app', [{ kind: 'repo', id: 'r' }])] });
+    writeFileSync(join(logs.github, 'lexical'), '');
+    const found = async (q: string): Promise<string[]> => {
+      const r = (await app.inject({ method: 'GET', url: `/api/v1/tracker-links/issues?project=${P}&repo=r${q === '' ? '' : `&q=${encodeURIComponent(q)}`}` })).json() as { trackers: Array<{ error?: string; issues: Array<{ key: string }> }> };
+      expect(r.trackers[0]!.error).toBeUndefined();
+      return r.trackers[0]!.issues.map((i) => i.key);
+    };
+    // The worded search already holds the word matches: the listing adds none of them a second time.
+    expect(await found('sum')).toEqual(['owner/app#11', 'owner/app#1']);
+    expect(await found('clamp')).toEqual(['owner/app#14', 'owner/app#11']);
+    expect(await found('Fixture')).toEqual(['owner/app#18', 'owner/app#14', 'owner/app#13', 'owner/app#12', 'owner/app#11', 'owner/app#10']);
+    expect(await found('')).toHaveLength(7);
+    expect(calls('github').slice(-3).map((c) => c.args)).toEqual([
+      { query: 'Fixture is:issue is:open repo:owner/app', perPage: 20 },
+      { query: 'is:issue is:open repo:owner/app', perPage: 50 },
+      { query: 'is:issue is:open repo:owner/app', perPage: 50 },
+    ]);
+  });
+
+  it('(crew#2110 row d) the same search again after one that answered gives the same answer, through the same two reads', async () => {
+    write({ github: [tracker(GH_ID, 'github.com', 'owner/app', [{ kind: 'repo', id: 'r' }])] });
+    writeFileSync(join(logs.github, 'semantic'), '');
+    const once = async (q: string) => {
+      const before = calls('github').length;
+      const r = (await app.inject({ method: 'GET', url: `/api/v1/tracker-links/issues?project=${P}&repo=r&q=${encodeURIComponent(q)}` })).json() as { trackers: Array<{ error?: string; issues: Array<{ key: string }> }> };
+      return { row: r.trackers[0], calls: calls('github').slice(before) };
+    };
+    for (const q of ['end-to-end check of a studio workflow', 'sum']) {
+      const first = await once(q);
+      expect(first.row!.error).toBeUndefined();
+      expect(first.calls).toHaveLength(2);
+      expect(await once(q)).toEqual(first);
+    }
   });
 
   it('the issues route admits Jira issues in the site address form through the site host confirmed at link', async () => {
