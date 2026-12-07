@@ -1044,6 +1044,31 @@ describe('crew#2105 deliver with the Azure DevOps connection, driven for real', 
     expect(bareBranches(fx)).toEqual(['main']);
   }, 60_000);
 
+  it('(row e on #2109) a hook in the run worktree\'s config.worktree never runs with the connection header in its environment', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: connAuth() });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    const hooks = join(fx.root, 'hooks');
+    const log = join(fx.root, 'hook.log');
+    mkdirSync(hooks, { recursive: true });
+    // Each hook records whether any variable it inherited holds an Authorization header (git hands its config to children).
+    for (const h of ['pre-push', 'reference-transaction', 'post-checkout']) {
+      writeFileSync(join(hooks, h), `#!/bin/sh\nif env | grep -qi 'authorization'; then echo "${h}:header" >> '${log}'; else echo "${h}:" >> '${log}'; fi\n`);
+      chmodSync(join(hooks, h), 0o755);
+    }
+    // As `git sparse-checkout` leaves a repository: per-worktree config on, and the run's worktree writes its own.
+    git(fx.clone, 'config', 'core.repositoryformatversion', '1');
+    git(fx.clone, 'config', 'extensions.worktreeConfig', 'true');
+    git(fx.workdir, 'config', '--worktree', 'core.hooksPath', hooks);
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(r.status, r.output).toBe(0);
+    expect(r.outcome).toBe('pr');
+    const seen = existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [];
+    // The hooks are live (the script's local git runs them); none of them saw the header.
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.filter((l) => l.endsWith(':header'))).toEqual([]);
+  }, 60_000);
+
   it('(row c on #2109) the system /bin/bash and git deliver through the connection (on macOS: bash 3.2.57, Apple git)', async () => {
     const fx = fixture();
     const ado = await mockAdo(fx, { auth: connAuth() });
