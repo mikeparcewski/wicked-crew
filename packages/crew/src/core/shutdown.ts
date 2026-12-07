@@ -100,15 +100,38 @@ export function installDaemonShutdown(deps: DaemonShutdownDeps): void {
     conformanceStopped = true;
     stopConformance(deps.core);
   };
+  // A warning never blocks the exit: stderr may be gone (EPIPE) by the time a signal arrives.
+  const warn = (message: string): void => {
+    try {
+      (deps.warn ?? ((m: string) => console.warn(m)))(message);
+    } catch {
+      /* best-effort */
+    }
+  };
   const shutdown = (): void => {
     if (shuttingDown) return;
     shuttingDown = true;
     // Before the deadline is armed (review r1): the stop is synchronous native work no JS timer can bound, so it must not
     // eat the reap's budget (its ~2 s grace before SIGKILL) or the subscription close.
     stopOnce();
-    const warn = deps.warn ?? ((m: string) => console.warn(m));
     shutdownWithDeadline(async () => {
-      const [, kept] = await Promise.all([
+      await Promise.all([
+        // (wicked-core#2101) First, and beside the reap, so both fit the deadline: `process.exit` drops no engine handle,
+        // so without this the engine never drains the output it held into the durable log. The binding sends the stop on
+        // this thread at once and waits off it, so the reap's synchronous process discovery does not delay the drain.
+        // Each outcome is warned as soon as it is known, before a reap that runs past the deadline. Best-effort.
+        (async () => {
+          try {
+            if ((await deps.stopEngine?.()) === false) {
+              warn('[daemon] the engine did not confirm its last output was written: it may not be on disk (wicked-core#2101)');
+            }
+          } catch (err) {
+            warn(
+              `[daemon] the engine's stop failed: ${err instanceof Error ? err.message : String(err)}: its last output ` +
+                'may not be on disk (wicked-core#2101)',
+            );
+          }
+        })(),
         // Reap bridge children BEFORE this process goes away — the last actor that can still find them. Best-effort.
         (async () => {
           try {
@@ -117,19 +140,7 @@ export function installDaemonShutdown(deps: DaemonShutdownDeps): void {
             /* reaping is best-effort */
           }
         })(),
-        // (wicked-core#2101) Beside the reap, so both fit the deadline: `process.exit` drops no engine handle, so
-        // without this the engine never drains the output it held into the durable log. Best-effort.
-        (async () => {
-          try {
-            return await deps.stopEngine?.();
-          } catch {
-            return undefined;
-          }
-        })(),
       ]);
-      if (kept === false) {
-        warn('[daemon] the engine did not confirm its last output was written: it may not be on disk (wicked-core#2101)');
-      }
       // Close the single subscription so the pump thread + tsfn release and the process can exit on its own.
       try {
         deps.close();
