@@ -484,8 +484,9 @@ describe('the trusted terminal sentinel (crew#739)', () => {
     expect(script).toContain('VERDICT=pushed; echo "deliver: PUSHED-NO-PR');
     // Both push refusals, plus (crew#720) the credentials-missing refusal, the Azure DevOps
     // credential-mint and fetch refusals, (crew#940) the pinned GitHub fetch refusal and
-    // (crew#1885) the unread run record — every one a recoverable park, never a strand.
-    expect(script.match(/VERDICT=rejected; /g)).toHaveLength(7);
+    // (crew#1885) the unread run record, (crew#2115) the Git LFS refusal — every one a recoverable park, never a strand.
+    expect(script.match(/VERDICT=rejected; /g)).toHaveLength(8);
+    expect(script).toContain('then VERDICT=rejected; echo "deliver: this repository uses Git LFS');
     expect(script).toContain('_norecord() { VERDICT=rejected; ');
     expect(script).toContain('VERDICT=stranded; echo "deliver: LIFT-CONFLICT');
   });
