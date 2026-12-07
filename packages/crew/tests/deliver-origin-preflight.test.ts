@@ -100,7 +100,7 @@ describe('the deliver gate names the real origin (F2)', () => {
     ]) {
       expect(classifyDeliverOrigin(url)).toBe('other');
       expect(newPrTargetSentence(url)).toBe(
-        "Pushes the run branch to org/proj/repo on Azure DevOps and opens a pull request there through its REST API, with the daemon's Azure DevOps credential; merge stays human.",
+        "Pushes the run branch to org/proj/repo on Azure DevOps and opens a pull request there through its REST API, with the organization's Azure DevOps connection, else the daemon's credential; merge stays human.",
       );
     }
   });

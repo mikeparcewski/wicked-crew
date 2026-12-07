@@ -8,7 +8,7 @@
  * Rules it keeps:
  *  - (crew#2105) the credential is the Azure DevOps connection's own, named by REFERENCE only (the last
  *    argument of `header` and `view`: `keychain:wicked-mcp/<account>`, read with the OS store's own
- *    command, or `env:<NAME>`), else the environment's (`CREW_ADO_*` / `AZURE_DEVOPS_EXT_PAT`); the
+ *    command), else the environment's (`CREW_ADO_*` / `AZURE_DEVOPS_EXT_PAT`); the
  *    minted header is written to stdout for the script to capture into an UNEXPORTED shell
  *    variable — never to a file, argv or the log;
  *  - the `pr` call reads the header from `WICKED_ADO_AUTH`, set one-shot on that one child;

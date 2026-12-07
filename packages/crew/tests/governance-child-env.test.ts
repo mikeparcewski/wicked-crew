@@ -69,6 +69,7 @@ describe('STATIC — every non-execCapped child-process call in src/ routes its 
     const WINDOW = 900;
     const sites: string[] = [];
     const uncovered: string[] = [];
+    const programText: string[] = [];
     for (const file of tsFiles(SRC)) {
       const rel = relative(SRC, file);
       if (rel === join('core', 'exec.ts')) continue; // the wrapper: its ONE call is the covered path
@@ -88,6 +89,14 @@ describe('STATIC — every non-execCapped child-process call in src/ routes its 
           // with its hardened env (the store variable stripped, FINDING-067), and whatever it spawns
           // inherits that env: it is not a crew child and never sees the daemon's export.
           if (/^\s*'[^']*spawn/.test(lineText)) continue;
+          // The same for a call inside a String.raw program (crew#2105: `ADO_HELPER_JS`, the deliver script's node helper,
+          // runs the OS secret store's command). The deliver bash that runs it is the engine's Tool child or the post-hoc
+          // `deliverShellEnv` child, so the helper and its children inherit that env, never the daemon's export.
+          const raw = src.lastIndexOf('String.raw`', idx);
+          if (raw !== -1 && !/(^|[^\\])`/.test(src.slice(raw + 'String.raw`'.length, idx))) {
+            programText.push(`${rel}:${line}`);
+            continue;
+          }
           const site = `${rel}:${line}`;
           sites.push(site);
           // The env must be built in the same statement — look a bounded window around the call.
@@ -102,6 +111,8 @@ describe('STATIC — every non-execCapped child-process call in src/ routes its 
     for (const expected of ['core/estate-mcp-client.ts', 'api/post-hoc-deliver.ts', 'api/open-path.ts']) {
       expect(sites.some((s) => s.startsWith(expected)), `expected a spawn site in ${expected}; scan saw ${JSON.stringify(sites)}`).toBe(true);
     }
+    // Exactly the helper's one store read is program text; a String.raw elsewhere does not hide a daemon child.
+    expect(programText.map((s) => s.replace(/:\d+$/, ''))).toEqual(['core/ado-deliver-helper.ts']);
     expect(
       uncovered,
       'these child-process calls do not route their env through childEnvWithBootEstateDb — a daemon-exported ' +
