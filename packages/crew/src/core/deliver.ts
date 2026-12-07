@@ -1557,7 +1557,10 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // the line (review F-527-001): the engine keeps head-150 + tail-250 chars of the WHOLE output, and
     // this line follows the fetch's chatter, so a marker at its head would be elided while a trailing
     // one always lands in the tail — as the LIFT-CONFLICT push-failure line below already does.
-    'if [ -n "${WICKED_DELIVER_VERIFIED_BASE:-}" ] && [ -z "$TARGET" ]; then',
+    // (wicked-crew#2098) Revision mode too: the engine checks a revision against the default tip it
+    // fetched (wicked-core#2098) and pins that tip. Main that moved since could conflict with the
+    // PR, and revision mode fast-forwards with no rebase, so a moved tip is refused the same way.
+    'if [ -n "${WICKED_DELIVER_VERIFIED_BASE:-}" ]; then',
     '  T=$(git rev-parse --verify -q "$D^{commit}" || true)',
     `  [ "$T" = "$WICKED_DELIVER_VERIFIED_BASE" ] || { echo "deliver: the engine verified this work against $WICKED_DELIVER_VERIFIED_BASE but $D is now \${T:-unresolvable} — refusing to rebase past the verified base; approve to retry the deliver phase (the engine lifts onto the new tip and re-runs the repository checks before pushing). Nothing was staged, committed or pushed; ${DELIVER_BASE_MOVED_MARKER} ($D now \${T:-unresolvable}, verified $WICKED_DELIVER_VERIFIED_BASE)"; exit 1; }`,
     'fi',
