@@ -1539,6 +1539,8 @@ interface RuntimeServices {
   runLearnings?: Pick<RunLearningsService, 'view'>;
   /** Run learnings: append the approved learnings that apply to a workflow launch's problem; absent = none. */
   recallLearnings?: (problem: string, repo: string | null, project: string | null) => Promise<{ problem: string; recalled: number }>;
+  /** crew#2100: the approved learnings block for a chat answer step on `repos` in `project`; absent or `null` = none. */
+  chatLearnings?: (text: string, repos: readonly string[], project: string | null) => Promise<string | null>;
   /** DC-S4a decision capture: the ledger (`<state home>/decisions`), absent = capture off. */
   decisionLedger?: DecisionLedger;
   /** `WICKED_DECISIONS` (off | ledger | on); defaults to `resolveDecisionsMode()`. */
