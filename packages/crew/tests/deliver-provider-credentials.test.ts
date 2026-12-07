@@ -240,10 +240,15 @@ interface Ado {
   threads: Array<{ id: string; body: Record<string, unknown> }>;
   tokenForms: URLSearchParams[];
   authSeen: string[];
+  /** (R-B on #2109) The Authorization header of every request to another organization (`/org-b/…`), as received. */
+  otherOrgAuth: string[];
 }
 
-async function mockAdo(fx: Fx, o: { auth: string; existingPr?: number; refusePush?: boolean; mint?: string; prHead?: string; prStatus?: string }): Promise<Ado> {
-  const state: Omit<Ado, 'url' | 'target'> = { prBodies: [], patches: [], threads: [], tokenForms: [], authSeen: [] };
+async function mockAdo(
+  fx: Fx,
+  o: { auth: string; existingPr?: number; refusePush?: boolean; mint?: string; prHead?: string; prStatus?: string; redirectGit?: true },
+): Promise<Ado> {
+  const state: Omit<Ado, 'url' | 'target'> = { prBodies: [], patches: [], threads: [], tokenForms: [], authSeen: [], otherOrgAuth: [] };
   const childrenClosed: Promise<void>[] = [];
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const u = new URL(req.url ?? '/', 'http://x');
@@ -258,6 +263,18 @@ async function mockAdo(fx: Fx, o: { auth: string; existingPr?: number; refusePus
         const ok = form.get('client_secret') === SP_SECRET && form.get('scope') === '499b84ac-1321-427f-aa17-267ca6975798/.default';
         res.writeHead(ok ? 200 : 401, { 'content-type': 'application/json' });
         res.end(JSON.stringify(ok ? { access_token: o.mint ?? JWT, expires_in: 3600 } : { error: 'invalid_client' }));
+        return;
+      }
+      // (R-B on #2109) `redirectGit`: the repository answers every git request with a 302 to another organization's path.
+      if (u.pathname.startsWith('/org-b/')) {
+        state.otherOrgAuth.push(auth);
+        res.writeHead(404);
+        res.end('not found');
+        return;
+      }
+      if (o.redirectGit === true && u.pathname.startsWith('/org/proj/_git/repo/')) {
+        res.writeHead(302, { location: `${u.pathname.replace('/org/', '/org-b/')}${u.search}` });
+        res.end();
         return;
       }
       state.authSeen.push(auth);
@@ -911,12 +928,29 @@ describe('crew#2105 deliver with the Azure DevOps connection, driven for real', 
     const calls = readFileSync(log, 'utf8').trim().split('\n');
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatch(process.platform === 'darwin' ? /^find-generic-password -s wicked-mcp -a ado -w\|0$/ : /^lookup service wicked-mcp account ado\|0$/);
-    // Nothing of it in the worktree or the clone's config.
+    // Nothing of it, raw or in the Basic form git sends, in the worktree or the clone's config.
+    const forms = [CONN_PAT, Buffer.from(`:${CONN_PAT}`).toString('base64')];
     for (const f of readdirSync(fx.workdir, { recursive: true }) as string[]) {
       const path = join(fx.workdir, f);
-      if (statSync(path).isFile()) expect(readFileSync(path, 'utf8'), f).not.toContain(CONN_PAT);
+      if (statSync(path).isFile()) for (const form of forms) expect(readFileSync(path, 'utf8'), f).not.toContain(form);
     }
-    expect(readFileSync(join(fx.clone, '.git', 'config'), 'utf8')).not.toContain(CONN_PAT);
+    for (const form of forms) expect(readFileSync(join(fx.clone, '.git', 'config'), 'utf8')).not.toContain(form);
+  }, 60_000);
+
+  it('(R-B on #2109) a URL-specific followRedirects in the clone does not carry the connection header to another organization', async () => {
+    const fx = fixture();
+    const auth = `Basic ${Buffer.from(`:${CONN_PAT}`).toString('base64')}`;
+    const ado = await mockAdo(fx, { auth, redirectGit: true });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    // A setting for this very URL beats a global one in git; the repository answers each git request with a 302 to
+    // /org-b/, whose endpoint records any Authorization header it receives.
+    git(fx.clone, 'config', `http.${ado.target.gitUrl}.followRedirects`, 'true');
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(ado.otherOrgAuth).toEqual([]);
+    expect(r.status).toBe(1);
+    expect(r.outcome).toBe('rejected');
+    expect(bareBranches(fx)).toEqual(['main']);
+    expect(r.output).not.toContain(CONN_PAT);
   }, 60_000);
 
   it('the connection holds nothing on this machine: the environment PAT is the fallback', async () => {
