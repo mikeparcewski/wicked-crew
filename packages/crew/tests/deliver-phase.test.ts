@@ -380,7 +380,11 @@ describe('deliverPrScript (the hardened field script)', () => {
     expect(script).toContain('gh auth token --hostname github.com --user "$GH_ACCOUNT"');
     // …and git's pinned arm resets any ambient extra header (an Authorization header authenticates
     // before a credential helper is ever asked — actions/checkout writes one per host).
-    expect(script).toContain('elif [ -n "$GHGIT" ]; then GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$GHGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2=http.followRedirects GIT_CONFIG_VALUE_2=false GIT_CONFIG_KEY_3="http.$GHGIT.followRedirects" GIT_CONFIG_VALUE_3=false GIT_ALLOW_PROTOCOL=https GH_TOKEN="$GHT"');
+    // (crew#2115) The arm is `_netrun`'s: GHGIT's URL, https only, the pinned token for that git alone, and the same
+    // header and redirect resets for every arm, from a bare repository the script owns.
+    expect(script).toContain('if [ -n "$GHGIT" ]; then U="$GHGIT"; A=https;');
+    expect(script).toContain('export GH_TOKEN="$GHT";');
+    expect(script).toContain('GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$U.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2="http.$U.extraHeader" GIT_CONFIG_VALUE_2="$H" GIT_CONFIG_KEY_3=http.followRedirects GIT_CONFIG_VALUE_3=false GIT_CONFIG_KEY_4="http.$U.followRedirects" GIT_CONFIG_VALUE_4=false');
     expect(script).toMatch(/elif \[ -n "\$\{GH_ACCOUNT:-\}" \]; then/);
   });
 
