@@ -118,6 +118,7 @@ function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void } {
 /** The daemon's handlers over a fake process, with the engine stop and the reap as given. */
 function engineRig(opts: {
   stopEngine?: (() => Promise<boolean | undefined>) | undefined;
+  canStopEngine?: () => boolean;
   reap?: () => Promise<void>;
   warn?: (m: string) => void;
   deadlineMs?: number;
@@ -132,6 +133,7 @@ function engineRig(opts: {
     core: {},
     reap: opts.reap ?? (async () => { order.push('reap'); }),
     ...(opts.stopEngine ? { stopEngine: opts.stopEngine } : {}),
+    ...(opts.canStopEngine ? { canStopEngine: opts.canStopEngine } : {}),
     warn: opts.warn ?? ((m: string) => { warned.push(m); }),
     sweepSync: () => undefined,
     close: () => { order.push('close'); },
@@ -216,6 +218,7 @@ describe('wicked-core#2101 the daemon stops the engine before the exit', () => {
     try {
       const r = engineRig({
         stopEngine: () => new Promise<boolean>((res) => { setTimeout(() => res(false), SHUTDOWN_DEADLINE_MS + 1_000); }),
+        canStopEngine: () => true,
       });
       r.proc.emit('SIGTERM');
       await vi.advanceTimersByTimeAsync(SHUTDOWN_DEADLINE_MS + 1_000);
@@ -230,7 +233,7 @@ describe('wicked-core#2101 the daemon stops the engine before the exit', () => {
   it('an engine stop that never settles still ends in an exit, after the 5 s deadline', async () => {
     vi.useFakeTimers();
     try {
-      const r = engineRig({ stopEngine: () => new Promise<boolean>(() => undefined) });
+      const r = engineRig({ stopEngine: () => new Promise<boolean>(() => undefined), canStopEngine: () => true });
       r.proc.emit('SIGTERM');
       await vi.advanceTimersByTimeAsync(SHUTDOWN_DEADLINE_MS + 1);
       expect(r.order).toEqual(['reap']);
@@ -242,6 +245,29 @@ describe('wicked-core#2101 the daemon stops the engine before the exit', () => {
       vi.useRealTimers();
     }
   });
+
+  // R-B round 2 (coord, W12): `serve` passes the stop on every addon, so its presence alone picked the 10 s bound, and an
+  // addon without Core.shutdown (core-ts 0.18.7) waited 10 s on a stalled reap where main exits at 5 s. Only an engine that
+  // has the binding gets the longer bound; any other exits at main's 5 s exactly.
+  for (const [name, canStopEngine] of [
+    ['reports no binding (the older-addon replay: serve still passes the stop)', () => false],
+    ['cannot be asked whether it has one (the check throws)', () => { throw new Error('gone'); }],
+  ] as const) {
+    it(`an engine that ${name} keeps the 5 s deadline on a stalled reap`, async () => {
+      vi.useFakeTimers();
+      try {
+        const r = engineRig({ stopEngine: async () => undefined, canStopEngine, reap: () => new Promise<void>(() => undefined) });
+        r.proc.emit('SIGTERM');
+        await vi.advanceTimersByTimeAsync(SHUTDOWN_DEADLINE_MS - 1);
+        expect(r.order).toEqual([]);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(r.order).toEqual(['exit 0']);
+        expect(r.warned).toEqual([expect.stringContaining('exiting anyway')]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  }
 
   it('CoreAdapter.stopEngine reaches the engine binding through the adapter\'s handle', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'crew-stop-engine-'));
