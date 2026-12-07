@@ -91,11 +91,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return json({ issues: [issue(repo, 1), issue(repo, 2), issue('owner/other', 5)], totalCount: 3, pageInfo: { hasNextPage: true, endCursor: 'cur-2' } });
     case 'search_issues':
       // (crew#2108) `semantic`: as the hosted server (github-mcp-server remote, its search_issues "natural-language semantic
-      // matching", REST `search/issues?…&search_type=semantic`) answered on 2026-12-07: a keyword next to the qualifiers
-      // matches nothing; the qualifiers alone list the repository's open issues (the recorded answer, repo renamed).
+      // matching", REST `search/issues?…&search_type=semantic`) answered on 2026-12-07: the qualifiers alone list the
+      // repository's open issues (the recorded answer, repo renamed); words answer by meaning, as recorded for these words
+      // (github-search-issues-semantic-2026-12-07.json; a single keyword such as `clamp` matched nothing), else nothing.
       if (on('semantic')) {
         const words = String(args.query ?? '').split(/\s+/).filter((w) => w !== '' && !/^-?(?:is|repo|org|user|in|state|type|label|author|assignee|no|sort):/i.test(w));
-        return json(words.length > 0 ? { total_count: 0, incomplete_results: false, items: [] } : JSON.parse(readFileSync(new URL('./github-search-issues-remote-2026-12-07.json', import.meta.url), 'utf8')));
+        const recorded = (name) => JSON.parse(readFileSync(new URL(`./${name}`, import.meta.url), 'utf8'));
+        if (words.length === 0) return json(recorded('github-search-issues-remote-2026-12-07.json'));
+        return json(recorded('github-search-issues-semantic-2026-12-07.json')[words.join(' ')] ?? { total_count: 0, incomplete_results: false, items: [] });
       }
       return json({ total_count: 4, incomplete_results: false, items: [issue('owner/app', 1), issue('owner/other', 1), issue('owner/app', 2), issue('owner/other', 2)] });
     case 'add_issue_comment':

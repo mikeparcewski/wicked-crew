@@ -480,6 +480,16 @@ describe('(iv) removing the link removes access (controls: T(u) cached at launch
     // A word with a colon in it is a word, not a qualifier.
     expect(await found('node:test')).toEqual(['owner/app#18']);
     expect(await found('nothing-like-this')).toEqual([]);
+    // (crew#2110 R-B) GitHub's own semantic search still runs on the words, exactly as before: a sentence finds an issue by
+    // meaning outside the listed page (#1117 lay beyond the first 50 open issues when recorded; here, beyond the seven).
+    expect(await found('Edit demo narration per chapter as a take')).toEqual(['owner/app#1117']);
+    expect(calls('github').slice(-2)).toEqual([
+      { tool: 'search_issues', args: { query: 'Edit demo narration per chapter as a take is:issue is:open repo:owner/app', perPage: 20 } },
+      { tool: 'search_issues', args: { query: 'is:issue is:open repo:owner/app', perPage: 50 } },
+    ]);
+    // Word matches first, then the semantic hits not already listed, once each.
+    expect(await found('sum skips the first element')).toEqual(['owner/app#1']);
+    expect(await found('end-to-end check of a studio workflow')).toEqual(['owner/app#14', 'owner/app#13', 'owner/app#12', 'owner/app#11', 'owner/app#10']);
   });
 
   it('the issues route admits Jira issues in the site address form through the site host confirmed at link', async () => {
