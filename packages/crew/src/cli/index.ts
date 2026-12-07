@@ -530,6 +530,7 @@ function installShutdownHandlers(): void {
     reap: async () => { await bridgeReaper.shutdown(); },
     // wicked-core#2101: the engine drains each run's held output into its durable log before the exit.
     stopEngine: async () => adapterRef?.stopEngine(),
+    canStopEngine: () => adapterRef?.canStopEngine() ?? false,
     sweepSync: () => bridgeReaper.sweepSync(),
     close: () => adapterRef?.close(),
     exit: (code) => process.exit(code),

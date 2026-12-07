@@ -275,6 +275,8 @@ describe('wicked-core#2101 the daemon stops the engine before the exit', () => {
     try {
       // `true` once the engine has the call (core-ts with Core.shutdown); `undefined` on an addon without it.
       expect(await adapter.stopEngine()).toBe('shutdown' in Core.prototype ? true : undefined);
+      // Only an engine with the call gets the longer exit bound.
+      expect(adapter.canStopEngine()).toBe('shutdown' in Core.prototype);
     } finally {
       adapter.close();
       removeScratch(dir);

@@ -11,10 +11,11 @@
 export const SHUTDOWN_DEADLINE_MS = 5_000;
 
 /**
- * (wicked-core#2101) The same, when the engine has a stop to wait for. The binding bounds its own wait at 4 s, but its
- * answer comes back through the libuv pool, which a busy daemon can hold past {@link SHUTDOWN_DEADLINE_MS}; exiting then
- * cuts off a drain still finishing, unreported. 10 s leaves that answer room and stays well inside launchd's 20 s exit
- * timeout.
+ * (wicked-core#2101) The same, when the engine really has a stop to wait for ({@link DaemonShutdownDeps.canStopEngine}).
+ * The binding bounds its own wait at 4 s, but its answer comes back through the libuv pool, which a busy daemon can hold
+ * past {@link SHUTDOWN_DEADLINE_MS}; exiting then cuts off a drain still finishing, unreported. 10 s leaves that answer
+ * room and stays well inside launchd's 20 s exit timeout. It bounds the exit TIMER only: the synchronous conformance
+ * stop runs before the timer is armed, and a JS thread busy when it fires delays the exit further.
  */
 export const ENGINE_STOP_BOUND_MS = 10_000;
 
@@ -65,9 +66,15 @@ export interface DaemonShutdownDeps {
   /**
    * (wicked-core#2101) Stop the engine and wait until the output it held is in its durable log (`Core.shutdown`, at most
    * 4 s, though a busy pool can delay its answer): `true` when it is, `false` when it may not be, `undefined` on an addon
-   * without the call. With it, the exit waits up to {@link ENGINE_STOP_BOUND_MS} instead of {@link SHUTDOWN_DEADLINE_MS}.
+   * without the call.
    */
   stopEngine?: () => Promise<boolean | undefined>;
+  /**
+   * Whether the engine really has that stop (`CoreAdapter.canStopEngine`). Only then does the exit timer wait up to
+   * {@link ENGINE_STOP_BOUND_MS}; otherwise (no binding, no answer, or a check that throws) it keeps
+   * {@link SHUTDOWN_DEADLINE_MS}. `serve` passes `stopEngine` on every addon, so its presence alone says nothing.
+   */
+  canStopEngine?: () => boolean;
   /** Where the shutdown's warnings go (`console.warn`). */
   warn?: (message: string) => void;
   /** The synchronous reap an `exit` handler can still do (`bridgeReaper.sweepSync`). */
@@ -117,6 +124,15 @@ export function installDaemonShutdown(deps: DaemonShutdownDeps): void {
       /* best-effort */
     }
   };
+  // (wicked-core#2101 R-B round 2) The longer bound only for an engine that has the stop to wait for; a check that throws
+  // reads as no.
+  const engineCanStop = (): boolean => {
+    try {
+      return deps.stopEngine !== undefined && deps.canStopEngine?.() === true;
+    } catch {
+      return false;
+    }
+  };
   const shutdown = (): void => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -156,7 +172,7 @@ export function installDaemonShutdown(deps: DaemonShutdownDeps): void {
       } catch {
         /* already closed */
       }
-    }, deps.exit, deps.deadlineMs ?? (deps.stopEngine ? ENGINE_STOP_BOUND_MS : SHUTDOWN_DEADLINE_MS), warn);
+    }, deps.exit, deps.deadlineMs ?? (engineCanStop() ? ENGINE_STOP_BOUND_MS : SHUTDOWN_DEADLINE_MS), warn);
   };
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     deps.on(signal, () => {

@@ -4863,6 +4863,11 @@ export class CoreAdapter {
     return this.core.shutdown?.();
   }
 
+  /** (wicked-core#2101) Whether the engine binding has {@link stopEngine}'s call (core-ts with `Core.shutdown`). */
+  canStopEngine(): boolean {
+    return typeof this.core.shutdown === 'function';
+  }
+
   /**
    * Tear down the single subscription (stop delivery, release the pump thread +
    * callback) so the process can exit cleanly. Idempotent.
