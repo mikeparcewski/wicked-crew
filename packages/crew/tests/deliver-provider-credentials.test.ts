@@ -479,7 +479,7 @@ describe('crew#720 provider + credentials (pure)', () => {
     expect(gh).toContain('gh auth login');
     const ado = deliverGateInstructions({ originUrl: 'https://dev.azure.com/org/proj/_git/repo', runId: RUN_ID, credentials: adoCredentials({}) });
     expect(ado).toContain('on Azure DevOps and opens a pull request there');
-    expect(ado).toContain('Azure DevOps credentials not configured: set CREW_ADO_TENANT_ID, CREW_ADO_CLIENT_ID, CREW_ADO_CLIENT_SECRET (a service principal) or AZURE_DEVOPS_EXT_PAT');
+    expect(ado).toContain('Azure DevOps credentials not configured: no Azure DevOps connection for this organization holds a credential on this machine, and neither CREW_ADO_TENANT_ID, CREW_ADO_CLIENT_ID, CREW_ADO_CLIENT_SECRET (a service principal) nor AZURE_DEVOPS_EXT_PAT');
     expect(ado).not.toMatch(/\bgh\b/);
     expect(deliverGateInstructions({ originUrl: 'https://dev.azure.com/org/proj/_git/repo', credentials: adoCredentials({ AZURE_DEVOPS_EXT_PAT: 'p' }) })).toContain('personal access token');
   });

@@ -99,7 +99,7 @@ import type { PhaseDef, WorkflowDef } from './types.js';
 import { ADO_HELPER_JS } from './ado-deliver-helper.js';
 import { prChecksJs } from './pr-checks-helper.js';
 import { GLAB_ENV_TOKENS, glabChildEnv } from './glab-env.js';
-import { ADO_PAT_ENV, ADO_SP_ENV, DELIVER_CREDENTIALS_MISSING_MARKER, adoRepoOf, type AdoRepo, type DeliverCredentials } from './deliver-credentials.js';
+import { ADO_CONNECTION_REF, ADO_CREDENTIALS_MISSING_WHY, ADO_PAT_ENV, ADO_SP_ENV, DELIVER_CREDENTIALS_MISSING_MARKER, adoRepoOf, type AdoConnection, type AdoRepo, type DeliverCredentials } from './deliver-credentials.js';
 import { DELIVER_ADAPTERS, deliverAdapterFor, type GlabExec } from './deliver-adapters.js';
 import { codeHalfOf, unknownForgeHostOf, type ForgeHost } from './providers.js';
 import { DELIVER_NOT_SHIPPED_HEADING, DELIVER_STRANDED_SENTINEL, ENV_TEMPLATE_SAFE_LINE_ERE, HOME_SLUG_SEGMENT_ERE, SCRATCH_DIRS, SEAT_TEMP_DIR_ERE, TOOL_ARTIFACT_DIRS } from './deliver-exclusions.js';
@@ -293,6 +293,10 @@ export interface DeliverScriptOptions {
   adoTarget?: AdoRepo | null;
   /** (crew#720) The provider credential preflight read at compose time, for the gate card. */
   credentials?: DeliverCredentials | null;
+  /** (crew#2105) The Azure DevOps connection for the origin's organization (core/ado-connection.ts): its credential's
+   *  REFERENCE is baked into the script and resolved by the helper when it mints the header; the environment's credential
+   *  is the fallback. Absent/`null` = none. Refused at compose time unless the reference is one the helper reads. */
+  adoConnection?: AdoConnection | null;
   /** (crew#1667) The author and committer git resolves in the registered repository, read once
    *  at compose (the run worktree shares its config and does not exist yet). The c1 commit is made
    *  with exactly them and the card names the author. `null` = none could be resolved (the card
@@ -631,6 +635,8 @@ export async function resolvePullRequest(
   forgeHosts: readonly ForgeHost[] | null = [],
   /** (crew#2011 C2) The glab a GitLab origin's merge request is read with. */
   glabExec: GlabExec = defaultGlabExec,
+  /** (crew#2105) The Azure DevOps connection for the origin's organization: its credential is read first. */
+  adoConnection: AdoConnection | null = null,
 ): Promise<PullRequestResolution> {
   if (!Number.isInteger(number) || number <= 0) return { ok: false, error: `revisesPr must be a positive pull request number (got ${number})` };
   // (crew#2011) The origin's deliver adapter answers (`view`), in gh's shape, so one parse serves every adapter: gh, or
@@ -649,7 +655,7 @@ export async function resolvePullRequest(
     out =
       found === null
         ? await exec(['pr', 'view', String(number), '--json', 'headRefName,state,isCrossRepository,url'], { cwd: repoRoot, timeoutMs: 5000 })
-        : await adapter.view(found.half, originUrl ?? '', repoRoot, number, { gh: exec, ado: adoExec, glab: glabExec });
+        : await adapter.view(found.half, originUrl ?? '', repoRoot, number, { gh: exec, ado: adoExec, glab: glabExec, adoRef: adoConnection?.ref ?? null });
   } catch (err) {
     return { ok: false, error: `${who} could not read PR #${number}: ${err instanceof Error ? err.message : String(err)}` };
   }
@@ -1215,6 +1221,11 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
   // linked on the PR it opens. Digits only, so the literal is safe.
   const ado = deliverAdoTarget(opts);
   const adoWorkItems = ado === null ? '' : adoWorkItemIds(intent ?? '').join(',');
+  // (crew#2105) The connection's credential reference: a keychain account or a variable name, nothing a shell reads.
+  const adoRef = ado === null ? '' : (opts.adoConnection?.ref ?? '');
+  if (adoRef !== '' && !ADO_CONNECTION_REF.test(adoRef)) throw new Error(`adoConnection: ${JSON.stringify(adoRef)} is not a credential reference the deliver helper reads`);
+  // An `env:<NAME>` connection's variable leaves the environment with the others once the header is minted.
+  const adoRefEnv = adoRef.startsWith('env:') ? [adoRef.slice('env:'.length)] : [];
   // The revised PR must be THIS delivery's pull request: on Azure DevOps its URL names the target
   // repository and the number (an origin re-pointed between resolution and composition must not
   // push and comment on another organisation's PR); on GitHub it is never an Azure DevOps URL.
@@ -1280,6 +1291,7 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // can never hand the header to another program (codex r1 + r2).
     `ADOPROTO=${shellSingleQuote(ado === null ? '' : new URL(ado.gitUrl).protocol.replace(':', ''))}`,
     "ADOHDR=''",
+    `ADOREF=${shellSingleQuote(adoRef)}`,
     `ADOWI='${adoWorkItems}'`,
     // (crew#2011) Only a delivery to a declared host carries these lines; every other script is byte-for-byte as before.
     ...(fHost === '' ? [] : [`FHOST='${fHost}'`, `FREPO='${fRepo}'`]),
@@ -1318,8 +1330,10 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // argv, no log, and no other child of this script inherits it.
     `_gnet() { if [ -n "$ADOHDR" ]; then GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_2="Authorization: $ADOHDR" GIT_CONFIG_KEY_3=http.followRedirects GIT_CONFIG_VALUE_3=false GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL="$ADOPROTO" git -c core.hooksPath=/dev/null -c credential.helper= "$@"; elif [ -n "$GHGIT" ]; then GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$GHGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2=http.followRedirects GIT_CONFIG_VALUE_2=false GIT_CONFIG_KEY_3="http.$GHGIT.followRedirects" GIT_CONFIG_VALUE_3=false GIT_ALLOW_PROTOCOL=https GH_TOKEN="$GHT" GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.https://github.com.helper=!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f' "$@";${glGnetArm} else git "$@"; fi; }`,
     'if [ -n "$ADOGIT" ]; then',
-    '  echo "deliver: Azure DevOps origin — $ADOWEB (the push and the pull request use the daemon\'s Azure DevOps credential; gh is not used)"',
-    `  if ! { [ -n "\${${ADO_PAT_ENV}:-}" ] || { ${ADO_SP_ENV.map((n) => `[ -n "\${${n}:-}" ]`).join(' && ')}; }; }; then _credmissing azure_devops "Azure DevOps credentials not configured: set ${ADO_SP_ENV.join(', ')} (a service principal) or ${ADO_PAT_ENV} in the daemon's environment and restart it."; fi`,
+    '  echo "deliver: Azure DevOps origin — $ADOWEB (the push and the pull request use the Azure DevOps connection\'s credential, else the daemon\'s; gh is not used)"',
+    // (crew#2105) With a connection, the helper reads its credential (then the environment's) when it mints the header,
+    // and says "not configured" (exit 4) when neither is there; without one, the environment alone is checked here.
+    `  if [ -z "$ADOREF" ] && ! { [ -n "\${${ADO_PAT_ENV}:-}" ] || { ${ADO_SP_ENV.map((n) => `[ -n "\${${n}:-}" ]`).join(' && ')}; }; }; then _credmissing azure_devops ${shellSingleQuote(ADO_CREDENTIALS_MISSING_WHY)}; fi`,
     // The node that runs crew writes and runs the helper (plain JS, so a run that waited at its
     // gate across a crew upgrade still finds it).
     `  ADONODE=$(command -v node || true); [ -n "$ADONODE" ] || ADONODE=${shellSingleQuote(process.execPath)}`,
@@ -1333,10 +1347,12 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // DRIFT: every push URL of origin must still name the consented repository (the GitHub rule,
     // crew#736). The URLs are passed as data, never printed (one may carry a token).
     '  "$ADONODE" "$TD/ado.mjs" same "$ADOGIT" "$(git remote get-url --push --all origin 2>/dev/null | sed -E "s#^(https?://)[^@/]*@#\\1#" || true)" || { echo "deliver: origin no longer points at $ADOWEB alone, the repository this delivery was approved for — nothing was staged, committed or pushed. Point origin back at it, or reject and relaunch against the new remote"; exit 1; }',
-    `  if ! ADOHDR=$(export ${ADO_RAW_ENV.join(' ')}; "$ADONODE" "$TD/ado.mjs" header "$ADOLOGIN"); then VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: could not obtain the Azure DevOps credential (above) — nothing was staged, committed or pushed; fix the credential, then approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; fi`,
+    `  ADORC=0; ADOHDR=$(export ${ADO_RAW_ENV.join(' ')}; "$ADONODE" "$TD/ado.mjs" header "$ADOLOGIN" "$ADOREF") || ADORC=$?`,
+    `  if [ "$ADORC" = 4 ]; then _credmissing azure_devops ${shellSingleQuote(ADO_CREDENTIALS_MISSING_WHY)}; fi`,
+    `  if [ "$ADORC" != 0 ]; then VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: could not obtain the Azure DevOps credential (above) — nothing was staged, committed or pushed; fix the credential, then approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; fi`,
     // The raw credential leaves the environment now: nothing this script runs later (the crew#426
     // npm preflight, git's commit machinery) can read it.
-    `  unset ${[ADO_PAT_ENV, ...ADO_SP_ENV].join(' ')}`,
+    `  unset ${[ADO_PAT_ENV, ...ADO_SP_ENV, ...adoRefEnv].join(' ')}`,
     '  NETGIT="$ADOGIT"',
     'else',
     `CFG='${identity}'`,
@@ -2538,7 +2554,7 @@ export function deliverGateInstructions(opts: DeliverScriptOptions): string {
       cred !== null && cred.status === 'configured'
         ? `${cred.message} `
         : cred === null
-          ? `Credential: the service principal (${ADO_SP_ENV.join(' / ')}) or ${ADO_PAT_ENV} from the daemon environment; the phase refuses before staging anything without one. `
+          ? `Credential: the Azure DevOps connection for the organization, else the service principal (${ADO_SP_ENV.join(' / ')}) or ${ADO_PAT_ENV} from the daemon environment; the phase refuses before staging anything without one. `
           : '';
     return `${target} ${credSentence}${how}It refuses if origin no longer points at that repository.${commits}${noreply}`.replace(/\s+$/, '');
   }
@@ -2601,6 +2617,8 @@ export interface DeliverLaunchContext {
   deliverIdentitySource?: 'repo' | 'setting';
   /** (crew#720) The provider credential preflight for the gate card (`null`/absent = none read). */
   credentials?: DeliverCredentials | null;
+  /** (crew#2105) The Azure DevOps connection the launch found for the origin's organization ({@link DeliverScriptOptions}). */
+  adoConnection?: AdoConnection | null;
   /** (crew#1667) The author and committer git resolves in the registered repository, read once
    *  at compose (the run worktree shares its config and does not exist yet). The c1 commit is made
    *  with exactly them and the card names the author. `null` = none could be resolved (the card
@@ -2654,6 +2672,7 @@ export function deliverPresetStep(
     deliverAuthorNoreply: launch.deliverAuthorNoreply === true,
     ...(launch.deliverIdentitySource !== undefined ? { deliverIdentitySource: launch.deliverIdentitySource } : {}),
     credentials: launch.credentials ?? null,
+    ...(launch.adoConnection != null ? { adoConnection: launch.adoConnection } : {}),
     ...(launch.commitIdents !== undefined ? { commitIdents: launch.commitIdents } : {}),
     ...(launch.forgeHosts !== undefined ? { forgeHosts: launch.forgeHosts } : {}),
   });
@@ -2711,6 +2730,7 @@ export function composeDeliverWorkflow(
     deliverAuthorNoreply: launch.deliverAuthorNoreply === true,
     ...(launch.deliverIdentitySource !== undefined ? { deliverIdentitySource: launch.deliverIdentitySource } : {}),
     credentials: launch.credentials ?? null,
+    ...(launch.adoConnection != null ? { adoConnection: launch.adoConnection } : {}),
     ...(launch.commitIdents !== undefined ? { commitIdents: launch.commitIdents } : {}),
     ...(launch.forgeHosts !== undefined ? { forgeHosts: launch.forgeHosts } : {}),
   });

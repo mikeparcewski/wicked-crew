@@ -62,7 +62,8 @@ import { gitCommitIdents, usableGitIdent, type GitIdent } from '../setup/known.j
 import { composeDeliverWorkflow, DELIVER_PHASE_ID, deliverPresetStep, deliverIdentityFor, deliverRepoFor, isGitHubLogin, pushIdentityOf, readDeliverOriginUrl } from './deliver.js';
 import { engineCampaignDef, engineRosterJson } from './engine-roster.js';
 import { composeDeliverableFloor } from './deliverable-floor.js';
-import { deliverCredentialsProbe, type DeliverCredentials } from './deliver-credentials.js';
+import { deliverCredentialsProbe, type AdoConnection, type DeliverCredentials } from './deliver-credentials.js';
+import { adoDeliverConnection } from './ado-connection.js';
 import { forgeHostsFrom, type ForgeHost } from './providers.js';
 import {
   isSyntheticWorkflowId,
@@ -2165,6 +2166,8 @@ export class CoreAdapter {
     /** (crew#720) The provider credential preflight this launch read. */
     credentials: DeliverCredentials | null,
     commitIdents: { author: GitIdent; committer: GitIdent } | null | undefined,
+    /** (crew#2105) The Azure DevOps connection this launch found for the origin. */
+    adoConnection: AdoConnection | null = null,
   ): ReturnType<typeof deliverPresetStep> {
     return deliverPresetStep(name, phases, input.sessionId, input.problem, {
       repoRef: input.repoRef ?? null,
@@ -2178,6 +2181,7 @@ export class CoreAdapter {
       deliverAuthorNoreply: identity.authorNoreply,
       deliverIdentitySource: identity.source,
       credentials,
+      adoConnection,
       ...(commitIdents !== undefined ? { commitIdents } : {}),
       forgeHosts: identity.forgeHosts,
     });
@@ -2193,7 +2197,9 @@ export class CoreAdapter {
     const deliverOriginUrl = input.deliver === 'pr' ? await this.resolveDeliverOrigin(input.repoRef) : null;
     const deliverCommitIdents = input.deliver === 'pr' ? await this.resolveDeliverCommitIdents(input.repoRef) : undefined;
     // (crew#720) And whether the provider credential is there — presence only, read once.
-    const deliverCredentials = input.deliver === 'pr' ? await deliverCredentialsProbe(deliverOriginUrl, process.env, undefined, pushIdentityOf(deliverIdentity.login), deliverIdentity.forgeHosts) : null;
+    // (crew#2105) And the Azure DevOps connection for the origin's organization, whose credential the push uses first.
+    const deliverAdoConnection = input.deliver === 'pr' ? await adoDeliverConnection(deliverOriginUrl, deliverIdentity.forgeHosts) : null;
+    const deliverCredentials = input.deliver === 'pr' ? await deliverCredentialsProbe(deliverOriginUrl, process.env, undefined, pushIdentityOf(deliverIdentity.login), deliverIdentity.forgeHosts, undefined, deliverAdoConnection) : null;
     const opts: LaunchOptions = {
       problem: input.problem,
       sessionId: input.sessionId,
@@ -2408,7 +2414,7 @@ export class CoreAdapter {
       // T8: a delivering plan hands the engine its deliver step, exactly as a preset launch does.
       if (input.deliver === 'pr') {
         (opts as LaunchOptions & { deliverStepJson?: string }).deliverStepJson = JSON.stringify(
-          this.deliverStep(null, [], input, deliverOriginUrl, deliverIdentity, deliverCredentials, deliverCommitIdents),
+          this.deliverStep(null, [], input, deliverOriginUrl, deliverIdentity, deliverCredentials, deliverCommitIdents, deliverAdoConnection),
         );
       }
     }
@@ -2430,7 +2436,7 @@ export class CoreAdapter {
       // Only a DELIVERING preset gets the deliver step: a preset launched for its deliverables alone
       // pushes nothing (codex r1 on #930).
       if (input.deliver === 'pr') {
-        const step = this.deliverStep(input.workflow, this.getWorkflow(input.workflow)?.phases ?? [], input, deliverOriginUrl, deliverIdentity, deliverCredentials, deliverCommitIdents);
+        const step = this.deliverStep(input.workflow, this.getWorkflow(input.workflow)?.phases ?? [], input, deliverOriginUrl, deliverIdentity, deliverCredentials, deliverCommitIdents, deliverAdoConnection);
         (opts as LaunchOptions & { deliverStepJson?: string }).deliverStepJson = JSON.stringify(step);
       }
       opts.workflow = input.workflow;
@@ -2516,6 +2522,8 @@ export class CoreAdapter {
             deliverIdentitySource: deliverIdentity.source,
             // crew#720 — the provider credential preflight, said on the card before approval.
             credentials: deliverCredentials,
+            // crew#2105 — the Azure DevOps connection whose credential the push uses first.
+            adoConnection: deliverAdoConnection,
             // crew#2011 — the declared forge hosts: the origin's adapter is resolved from them.
             forgeHosts: deliverIdentity.forgeHosts,
           });
@@ -3380,7 +3388,8 @@ export class CoreAdapter {
     const previewOriginUrl = opts.deliver === true ? await this.resolveDeliverOrigin(opts.repoRef) : null;
     const previewCommitIdents = opts.deliver === true ? await this.resolveDeliverCommitIdents(opts.repoRef) : undefined;
     const previewIdentity = await this.resolveDeliverIdentity(opts.repoRef);
-    const previewCredentials = opts.deliver === true ? await deliverCredentialsProbe(previewOriginUrl, process.env, undefined, pushIdentityOf(previewIdentity.login), previewIdentity.forgeHosts) : null;
+    const previewAdoConnection = opts.deliver === true ? await adoDeliverConnection(previewOriginUrl, previewIdentity.forgeHosts) : null;
+    const previewCredentials = opts.deliver === true ? await deliverCredentialsProbe(previewOriginUrl, process.env, undefined, pushIdentityOf(previewIdentity.login), previewIdentity.forgeHosts, undefined, previewAdoConnection) : null;
     const deliverStep =
       opts.deliver === true
         ? JSON.stringify(
@@ -3399,6 +3408,7 @@ export class CoreAdapter {
               previewIdentity,
               previewCredentials,
               previewCommitIdents,
+              previewAdoConnection,
             ),
           )
         : null;

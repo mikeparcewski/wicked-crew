@@ -42,6 +42,17 @@ export interface DeliverCredentials {
 export const ADO_SP_ENV = ['CREW_ADO_TENANT_ID', 'CREW_ADO_CLIENT_ID', 'CREW_ADO_CLIENT_SECRET'] as const;
 export const ADO_PAT_ENV = 'AZURE_DEVOPS_EXT_PAT';
 
+/** (crew#2105) The Azure DevOps connection a delivery pushes with (core/ado-connection.ts): a reference, never a value. */
+export interface AdoConnection {
+  /** The source's name, for the card and the refusal. */
+  name: string;
+  /** Where its credential lives: `keychain:wicked-mcp/<account>` or `env:<NAME>`. */
+  ref: string;
+}
+
+/** The two reference shapes the deliver helper resolves (secrets.ts `parseSecretRef`'s keychain and env kinds). */
+export const ADO_CONNECTION_REF = /^(?:keychain:wicked-mcp\/[a-z0-9][a-z0-9_-]{0,62}|env:[A-Za-z_][A-Za-z0-9_]{0,127})$/;
+
 /**
  * The line the deliver script prints when the provider credential is absent:
  * `deliver: CREDENTIALS-MISSING <provider>` — before anything is staged, followed by the
@@ -54,8 +65,19 @@ function present(env: NodeJS.ProcessEnv, name: string): boolean {
   return typeof v === 'string' && v.trim() !== '';
 }
 
-/** The Azure DevOps credential the daemon environment holds (presence only). */
-export function adoCredentials(env: NodeJS.ProcessEnv = process.env): DeliverCredentials {
+/** (crew#2105) What to do when no Azure DevOps credential is there: the connection first, the environment as the fallback. */
+export const ADO_CREDENTIALS_MISSING_WHY =
+  `Azure DevOps credentials not configured: no Azure DevOps connection for this organization holds a credential on this machine, and neither ${ADO_SP_ENV.join(', ')} (a service principal) nor ${ADO_PAT_ENV} is set in the daemon's environment. ` +
+  'Connect Azure DevOps for the organization under Data sources, or set one of them and restart the daemon.';
+
+/**
+ * The Azure DevOps credential a delivery uses (presence only): (crew#2105) the Azure DevOps connection for the origin's
+ * organization when it holds one (`connection`, core/ado-connection.ts), else the daemon environment's.
+ */
+export function adoCredentials(env: NodeJS.ProcessEnv = process.env, connection: AdoConnection | null = null): DeliverCredentials {
+  if (connection !== null) {
+    return { provider: 'azure_devops', status: 'configured', source: 'pat', missing: [], message: `Azure DevOps credentials: the Azure DevOps connection ${connection.name} (its personal access token, read when the deliver phase runs).` };
+  }
   if (ADO_SP_ENV.every((n) => present(env, n))) {
     return { provider: 'azure_devops', status: 'configured', source: 'service_principal', missing: [], message: 'Azure DevOps credentials: the service principal (CREW_ADO_TENANT_ID / CREW_ADO_CLIENT_ID / CREW_ADO_CLIENT_SECRET).' };
   }
@@ -68,9 +90,7 @@ export function adoCredentials(env: NodeJS.ProcessEnv = process.env): DeliverCre
     status: 'missing',
     source: null,
     missing: [...spMissing, ADO_PAT_ENV],
-    message:
-      `Azure DevOps credentials not configured: set ${ADO_SP_ENV.join(', ')} (a service principal) or ${ADO_PAT_ENV} ` +
-      "in the daemon's environment and restart it. The deliver phase refuses before anything is staged and the run waits at the deliver gate with its work kept.",
+    message: `${ADO_CREDENTIALS_MISSING_WHY} The deliver phase refuses before anything is staged and the run waits at the deliver gate with its work kept.`,
   };
 }
 
@@ -274,9 +294,12 @@ export async function deliverCredentialsProbe(
   forgeHosts: readonly ForgeHost[] | null = [],
   /** (crew#2011 C2) glab's sign-in for a GitLab host. */
   glabProbe: GlabSignInProbe = glabSignedIn,
+  /** (crew#2105) The Azure DevOps connection for the origin's organization (core/ado-connection.ts), `null` = none. */
+  adoConnection: AdoConnection | null = null,
 ): Promise<DeliverCredentials | null> {
   const found = deliverAdapterFor(originUrl, forgeHosts ?? []);
   if (found === null) return null;
+  if (found.adapter.provider === 'azure_devops') return adoCredentials(env, adoConnection);
   return found.adapter.credentials(found.half, env, (host) => probe(host), account, glabProbe);
 }
 
