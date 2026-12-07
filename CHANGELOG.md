@@ -10,6 +10,26 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+## [0.27.1] — 2026-12-07
+
+Requires wicked-core-ts 0.18.8 or a later compatible patch.
+
+### Fixed
+
+- Approved learnings captured without a project keep their repository facet and are eligible for recall in later runs on that same repository, including runs in another project using it or a projectless run on it. Project-faceted learnings still require that exact project. Runs on another repository and repo-less runs do not receive the repository learning (#2096).
+- Plain and edited approval of a repository-only learning preserve its repository scope instead of rejecting it because its capture run had no project (#2096).
+- Memory proposals submitted through the relay keep the run's project and repository scope; only a person can widen their reach during approval. A memory proposal from a run with neither a project nor a repository is refused, with a remedy to keep the learning in the run's output (#2099).
+- When a revision includes a merge from the default branch, delivery preserves that branch's existing commits and protected files while removing only temporary files introduced by the run (mikeparcewski/wicked-core#2098).
+- Each chat message adds a bounded block of matching approved learnings to the initial and follow-up answer steps, after refreshing the chat's project and repository scope (#2100).
+
+### Known limits
+
+- Existing memories with incorrect project facets are not migrated. A new capture files the corrected repository-only shape. Recall is bounded, so eligibility does not guarantee inclusion of every learning in every brief.
+- With learning recall turned off, or when its store cannot be read, chat messages continue without the learnings block (#2100).
+- Host seats configured with a local estate store and executable can bypass the relay and still submit memory proposals with wider reach (#2099). Human approval remains required. This remaining path does not affect the default container seats, which use the relay.
+- If the default branch advances into a conflict after the engine checks it but before the revision is pushed, delivery can still succeed with a conflicting PR (mikeparcewski/wicked-crew#2098).
+- Renaming a protected file to another path that looks like a seat temporary file can still let the scrub remove the renamed destination; protection matches exact paths.
+
 ## [0.27.0] — 2026-12-06
 
 Ships with wicked-crew-api-types 0.241.0 and wicked-studio 0.23.0. The changes add an optional token prefix for self-managed GitLab sources and keep projects whose paths resemble those tokens available to select, link and read.
