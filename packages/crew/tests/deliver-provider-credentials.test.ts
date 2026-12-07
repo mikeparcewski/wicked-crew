@@ -174,11 +174,11 @@ interface Run {
   ghCalls: string[];
 }
 
-async function runDeliver(fx: Fx, script: DeliverScriptOptions, env: Record<string, string>, intent = 'feat: crew#720 delivery'): Promise<Run> {
+async function runDeliver(fx: Fx, script: DeliverScriptOptions, env: Record<string, string>, intent = 'feat: crew#720 delivery', bash = 'bash'): Promise<Run> {
   const record = join(fx.root, `gh-calls-${Math.random().toString(16).slice(2)}`);
   const res = await new Promise<{ status: number; out: string }>((resolve) => {
     execFile(
-      'bash',
+      bash,
       ['-lc', deliverPrScript(intent, { runId: RUN_ID, nonce: NONCE, ...script })],
       {
         cwd: fx.workdir,
@@ -249,6 +249,8 @@ async function mockAdo(
   o: { auth: string; existingPr?: number; refusePush?: boolean; mint?: string; prHead?: string; prStatus?: string; redirectGit?: true },
 ): Promise<Ado> {
   const state: Omit<Ado, 'url' | 'target'> = { prBodies: [], patches: [], threads: [], tokenForms: [], authSeen: [], otherOrgAuth: [] };
+  // As Azure DevOps does: a PR this server opened is the open PR for its branch pair from then on.
+  let open = o.existingPr;
   const childrenClosed: Promise<void>[] = [];
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const u = new URL(req.url ?? '/', 'http://x');
@@ -305,11 +307,12 @@ async function mockAdo(
       if (u.pathname === '/org/proj/_apis/git/repositories/repo/pullrequests') {
         if (req.method === 'POST') {
           state.prBodies.push({ auth, body: JSON.parse(body.toString('utf8')) as Record<string, unknown> });
-          if (o.existingPr !== undefined) {
+          if (open !== undefined) {
             res.writeHead(409, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ message: 'TF401179: An active pull request for the source and target branch already exists.' }));
             return;
           }
+          open = 77;
           res.writeHead(201, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ pullRequestId: 77 }));
           return;
@@ -318,9 +321,9 @@ async function mockAdo(
         res.end(
           JSON.stringify({
             value:
-              o.existingPr === undefined
+              open === undefined
                 ? []
-                : [{ pullRequestId: o.existingPr, status: 'active', sourceRefName: u.searchParams.get('searchCriteria.sourceRefName'), targetRefName: 'refs/heads/main' }],
+                : [{ pullRequestId: open, status: 'active', sourceRefName: u.searchParams.get('searchCriteria.sourceRefName'), targetRefName: 'refs/heads/main' }],
           }),
         );
         return;
@@ -1040,6 +1043,39 @@ describe('crew#2105 deliver with the Azure DevOps connection, driven for real', 
     expect(r.outcome).toBe('rejected');
     expect(bareBranches(fx)).toEqual(['main']);
   }, 60_000);
+
+  it('(row c on #2109) the system /bin/bash and git deliver through the connection (on macOS: bash 3.2.57, Apple git)', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: connAuth() });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    // The oldest shell a login runs this under: macOS's /bin/bash 3.2.57 (the other rows run the PATH bash). Its login
+    // profile puts /usr/bin first, so git is the system one (Apple git on macOS).
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, { PATH: `/usr/bin:/bin:${process.env['PATH'] ?? ''}` }, undefined, '/bin/bash');
+    expect(r.status, r.output).toBe(0);
+    expect(r.outcome).toBe('pr');
+    expect(ado.authSeen.length).toBeGreaterThan(0);
+    expect(ado.authSeen.every((a) => a === connAuth())).toBe(true);
+    expect(bareBranches(fx)).toHaveLength(2);
+    expectNoSecret(r.output);
+  }, 60_000);
+
+  it('(row d on #2109) a second delivery after the first opened the PR adopts that PR through the connection', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: connAuth() });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    const first = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(first.status, first.output).toBe(0);
+    expect(prUrlFrom(first.output)).toBe('https://dev.azure.com/org/proj/_git/repo/pullrequest/77');
+    const branches = bareBranches(fx);
+    const again = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(again.status, again.output).toBe(0);
+    expect(again.outcome).toBe('pr');
+    expect(prUrlFrom(again.output)).toBe('https://dev.azure.com/org/proj/_git/repo/pullrequest/77');
+    expect(ado.patches.map((p) => p.id)).toEqual(['77']);
+    expect(bareBranches(fx)).toEqual(branches);
+    expect(ado.authSeen.every((a) => a === connAuth())).toBe(true);
+    expectNoSecret(again.output);
+  }, 120_000);
 
   it('the connection holds nothing on this machine: the environment PAT is the fallback', async () => {
     const fx = fixture();
