@@ -1528,6 +1528,11 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     'R=$(basename "$PWD")',
     'B="wicked/$R"',
     'git rev-parse --verify "$B" >/dev/null 2>&1 || B=$(git branch --show-current)',
+    // (crew#2115 R-B r1) A delivery with a credential runs its network git with hooks off (`_netrun`), so git-lfs's
+    // pre-push hook would never upload the LFS objects and the push would carry pointers without them. A repository
+    // that uses LFS (a `filter=lfs` in a .gitattributes, tracked or not, or a .git/lfs directory) is refused before
+    // anything is fetched or staged. A plain `origin` delivery runs git's hooks as before.
+    `if [ -n "$NETGIT" ] && { [ -d "$(git rev-parse --git-common-dir)/lfs" ] || git grep -q --untracked -e 'filter=lfs' -- ':(glob)**/.gitattributes' 2>/dev/null; }; then VERDICT=rejected; echo "deliver: this repository uses Git LFS (filter=lfs in a .gitattributes, or a .git/lfs directory). A delivery with a credential runs git with hooks off, so git-lfs would not upload the LFS objects and the push would carry pointers without them; nothing was staged, committed or pushed. Push the branch and its LFS objects yourself (git push runs git-lfs), or deliver without LFS; a retry refuses the same way while the repository uses LFS"; exit 1; fi`,
     // Derive origin's default branch FIRST — the refusal below must cover a repo whose
     // default is trunk/develop/anything, not just main/master (Copilot on #303).
     // (crew#720) Azure DevOps: fetched from the validated canonical URL with the scoped header, into
