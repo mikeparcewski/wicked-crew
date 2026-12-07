@@ -137,7 +137,7 @@ function write(w: World): void {
   ];
   writeFileSync(join(mcpDir, 'registry.json'), JSON.stringify({ version: 1, servers }));
   members = w.members ?? { [P]: ['r'], [Q]: ['r'] };
-  for (const d of Object.values(logs)) for (const f of ['calls.ndjson', 'overbroad', 'body.txt', 'siteform', 'commenterror', 'nosites']) rmSync(join(d, f), { force: true });
+  for (const d of Object.values(logs)) for (const f of ['calls.ndjson', 'overbroad', 'body.txt', 'siteform', 'commenterror', 'nosites', 'semantic']) rmSync(join(d, f), { force: true });
 }
 
 const calls = (which: keyof typeof logs): Array<{ tool: string; args: Record<string, unknown> }> =>
@@ -450,6 +450,29 @@ describe('(iv) removing the link removes access (controls: T(u) cached at launch
       ['owner/app', { kind: 'repo', id: 'r' }, ['owner/app#1', 'owner/app#2']],
       ['PROJA', { kind: 'project' }, ['PROJA-1', 'PROJA-2']],
     ]);
+  });
+
+  it('(crew#2108) words in GitHub issue titles find those issues, against the hosted server\'s semantic search (row-20 shape)', async () => {
+    write({ github: [tracker(GH_ID, 'github.com', 'owner/app', [{ kind: 'repo', id: 'r' }])] });
+    writeFileSync(join(logs.github, 'semantic'), '');
+    const found = async (q: string): Promise<string[]> => {
+      const r = (await app.inject({ method: 'GET', url: `/api/v1/tracker-links/issues?project=${P}&repo=r${q === '' ? '' : `&q=${encodeURIComponent(q)}`}` })).json() as { trackers: Array<{ error?: string; issues: Array<{ key: string }> }> };
+      expect(r.trackers).toHaveLength(1);
+      expect(r.trackers[0]!.error).toBeUndefined();
+      return r.trackers[0]!.issues.map((i) => i.key);
+    };
+    // The sweep's table (crew 0.27.0): GitHub's own search for each word, against the same seven open issues.
+    expect(await found('')).toHaveLength(7);
+    expect(await found('sum')).toEqual(['owner/app#11', 'owner/app#1']);
+    expect(await found('median')).toEqual(['owner/app#10']);
+    expect(await found('clamp')).toEqual(['owner/app#14', 'owner/app#11']);
+    expect(await found('first')).toEqual(['owner/app#1']);
+    expect(await found('README')).toEqual(['owner/app#11']);
+    expect(await found('SUM README')).toEqual(['owner/app#11']);
+    // GitHub's own search reads bodies too: its count for this word was 6 (GraphQL search, 2026-12-07).
+    expect(await found('Fixture')).toEqual(['owner/app#18', 'owner/app#14', 'owner/app#13', 'owner/app#12', 'owner/app#11', 'owner/app#10']);
+    expect(await found('#10')).toEqual(['owner/app#10']);
+    expect(await found('nothing-like-this')).toEqual([]);
   });
 
   it('the issues route admits Jira issues in the site address form through the site host confirmed at link', async () => {

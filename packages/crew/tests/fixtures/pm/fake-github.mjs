@@ -18,6 +18,7 @@
 // `createexit` (store it, then the process dies before answering), `createjunk` (store it, answer text that is not
 // JSON), `createhost` / `createpull` (store it, answer a url on another host / a pull-request url), `createrefuse`
 // (answer isError and store nothing), `login` (get_me answers that account instead). A stored issue with `deleted: true` reads as GitHub's not-found tool error.
+// `semantic` (crew#2108): search_issues answers as the hosted server's semantic search does (see the case below).
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -89,6 +90,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     case 'list_issues':
       return json({ issues: [issue(repo, 1), issue(repo, 2), issue('owner/other', 5)], totalCount: 3, pageInfo: { hasNextPage: true, endCursor: 'cur-2' } });
     case 'search_issues':
+      // (crew#2108) `semantic`: as the hosted server (github-mcp-server remote, its search_issues "natural-language semantic
+      // matching", REST `search/issues?…&search_type=semantic`) answered on 2026-12-07: a keyword next to the qualifiers
+      // matches nothing; the qualifiers alone list the repository's open issues (the recorded answer, repo renamed).
+      if (on('semantic')) {
+        const words = String(args.query ?? '').split(/\s+/).filter((w) => w !== '' && !/^-?[a-z_]+:/i.test(w));
+        return json(words.length > 0 ? { total_count: 0, incomplete_results: false, items: [] } : JSON.parse(readFileSync(new URL('./github-search-issues-remote-2026-12-07.json', import.meta.url), 'utf8')));
+      }
       return json({ total_count: 4, incomplete_results: false, items: [issue('owner/app', 1), issue('owner/other', 1), issue('owner/app', 2), issue('owner/other', 2)] });
     case 'add_issue_comment':
       return json({ id: 99, body: args.body, html_url: `https://github.com/${repo}/issues/${args.issue_number}#issuecomment-99` });
