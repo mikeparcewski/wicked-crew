@@ -269,6 +269,23 @@ describe('wicked-core#2101 the daemon stops the engine before the exit', () => {
     });
   }
 
+  // Standing R-A rule (d), retry after success: a signal after the shutdown has already stopped the engine and exited (a
+  // second SIGTERM from launchd, then the 'exit' event) starts nothing new: one stop, one close, one exit, no warning.
+  it('a signal after a finished shutdown stops the engine once and exits once', async () => {
+    let stops = 0;
+    const r = engineRig({ stopEngine: async () => { stops += 1; return true; }, canStopEngine: () => true });
+    r.proc.emit('SIGTERM');
+    await r.done;
+    expect(r.order).toEqual(['reap', 'close', 'exit 0']);
+    r.proc.emit('SIGTERM');
+    r.proc.emit('SIGINT');
+    r.proc.emit('exit');
+    await new Promise((res) => setImmediate(res));
+    expect(stops).toBe(1);
+    expect(r.order).toEqual(['reap', 'close', 'exit 0']);
+    expect(r.warned).toEqual([]);
+  });
+
   it('CoreAdapter.stopEngine reaches the engine binding through the adapter\'s handle', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'crew-stop-engine-'));
     const adapter = new CoreAdapter({ dbPath: join(dir, 'core.db'), stub: true });
