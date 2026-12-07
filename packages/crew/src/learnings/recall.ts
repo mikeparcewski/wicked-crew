@@ -69,7 +69,8 @@ export function selectLearnings(rows: readonly MemoryRow[], problem: string, rep
  * another project or to a repo outside the scope never crosses over).
  */
 export function selectChatLearnings(rows: readonly MemoryRow[], text: string, repos: readonly string[], project: string | null, max = MAX_RECALLED): MemoryRow[] {
-  return rankLearnings(rows, text, (f) => [...repos, null].some((r) => appliesTo(f, r, project)), max);
+  const targets: readonly (string | null)[] = [...repos, null];
+  return rankLearnings(rows, text, (f) => targets.some((r) => appliesTo(f, r, project)), max);
 }
 
 function rankLearnings(rows: readonly MemoryRow[], problem: string, applies: (facets: Record<string, unknown>) => boolean, max: number): MemoryRow[] {

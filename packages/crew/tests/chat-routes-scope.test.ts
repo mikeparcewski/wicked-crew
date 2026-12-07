@@ -1422,6 +1422,25 @@ describe('POST /chats/:id/messages: approved learnings ride every answer step (c
     expect(instructions).not.toContain('due dates are UTC midnight');
   });
 
+  it('a repos chat filed into no project gets its repo\'s learnings and no project\'s', async () => {
+    expect((await open({ chatId: 'repo-only', clis: ['claude'], repoRefs: ['alpha'] })).statusCode).toBe(201);
+    expect((await send('repo-only')).statusCode).toBe(202);
+    const instructions = launched[0]!.plan!.steps[0]!['instructions'] as string;
+    expect(instructions).toContain('loans/schedule.ts owns every due date');
+    expect(instructions).not.toContain('due dates are UTC midnight');
+    expect(instructions).not.toContain('alpha billing is frozen');
+  });
+
+  it('a repo attached to the project after the chat opened counts from the next message (read after the scope refresh)', async () => {
+    expect((await open({ chatId: 'attached-later', clis: ['claude'], projectId: 'p-live' })).statusCode).toBe(201);
+    const attached = await app.inject({ method: 'POST', url: '/api/v1/projects/p-live/members', payload: { kind: 'crew.repo', ref: 'r1' } });
+    expect(attached.statusCode).toBe(201);
+    expect((await send('attached-later')).statusCode).toBe(202);
+    const instructions = launched[0]!.plan!.steps[0]!['instructions'] as string;
+    expect(instructions).toContain('loans/schedule.ts owns every due date');
+    expect(instructions).toContain('due dates are UTC midnight');
+  });
+
   it('an unreadable memory store sends the message without them', async () => {
     storeDown = true;
     projectRepoRefs.push('r1');
