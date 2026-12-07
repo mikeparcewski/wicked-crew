@@ -125,6 +125,8 @@ describe('POST /projects/:id/capture — capture into the proposal queue', () =>
     // "decision" names the decision LEDGER's policy rows; the brief files a choice as a memory.
     // Operator memories and rules carry an explicit reach.
     expect(brief).toContain('"capture":"memory","reach":"operator"');
+    // crew#2099: a relayed memory is filed with reach "project"; only the person widens it, at approval.
+    expect(brief).toContain('It stays in this project until the user, approving it, makes it apply to every project.');
     expect(brief).toContain('"capture":"rule","reach":"operator"');
     expect(brief).not.toContain('"capture":"decision"');
     expect(brief).toContain('{"project":"proj-1"}');

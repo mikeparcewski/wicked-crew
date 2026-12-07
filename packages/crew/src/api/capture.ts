@@ -134,7 +134,7 @@ export function captureBrief(projectId: string, paths: readonly string[]): strin
     `- a MEMORY about this project — a durable fact about its work: payload {"content":"…","tier":"semantic" or "procedural","capture":"memory"}, facets ${project}.`,
     '  If it is a general pattern that would help on ANY project, write it with no client names, people,',
     '  systems or data and add "reach":"pattern" to the payload — the user decides whether it crosses projects.',
-    `- a MEMORY about how the user works — their style, preferences, the extra steps they always take: payload {"content":"…","tier":"semantic" or "procedural","capture":"memory","reach":"operator"}, facets ${project}. It is recalled in every project.`,
+    `- a MEMORY about how the user works — their style, preferences, the extra steps they always take: payload {"content":"…","tier":"semantic" or "procedural","capture":"memory","reach":"operator"}, facets ${project}. It stays in this project until the user, approving it, makes it apply to every project.`,
     `- a RULE the team must follow from now on (something a change can be checked against): kind_type "policy:<architecture|development|security|testing|operations|compliance|design-ux>", payload {"rule":"…","severity":"info|warn|error|critical","capture":"rule","reach":"operator"}, facets ${project}.`,
     '  A rule the user states applies to every project ("reach":"operator") unless the materials tie it to this',
     '  project or one of its repos: then "reach":"project" (add "repo":"<name>" to the facets for a repo).',

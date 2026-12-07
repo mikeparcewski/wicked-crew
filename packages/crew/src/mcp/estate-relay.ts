@@ -172,13 +172,6 @@ export function estateRefusal(
       remedy: 'continue without graph lookups; the operator indexes the repo for later runs',
     };
   }
-  if (tool === ESTATE_PROPOSAL_TOOL && !exists(memoryDb)) {
-    return {
-      ruleId: 'estate:no-memory-store',
-      reason: 'this daemon has no memory store yet, so a proposal has no queue to land in',
-      remedy: 'keep the proposal in your output; the operator opens Steering → Proposals once to create the store',
-    };
-  }
   // crew#2099: a memory from a run with no project and no repo has nothing to scope it to, so once approved it would
   // apply in every project (or in whichever project the worker named).
   if (tool === ESTATE_PROPOSAL_TOOL && args['kind_type'] === 'memory' && scope.projectId === null && scope.repoId === null) {
@@ -186,6 +179,13 @@ export function estateRefusal(
       ruleId: 'estate:unscoped-memory',
       reason: 'this run is filed into no project and targets no repo, so a learning from it has no project or repo to be kept in',
       remedy: 'keep the learning in your output; the operator can file it from there',
+    };
+  }
+  if (tool === ESTATE_PROPOSAL_TOOL && !exists(memoryDb)) {
+    return {
+      ruleId: 'estate:no-memory-store',
+      reason: 'this daemon has no memory store yet, so a proposal has no queue to land in',
+      remedy: 'keep the proposal in your output; the operator opens Steering → Proposals once to create the store',
     };
   }
   return null;
@@ -471,7 +471,7 @@ export class EstateRelay {
     return narrowVisibleToPick(visible, pickedNames, sources);
   }
 
-  refusal(tool: string, scope: EstateUnitScope, args: Record<string, unknown> = {}): EstateRefusal | null {
+  refusal(tool: string, scope: EstateUnitScope, args: Record<string, unknown>): EstateRefusal | null {
     if (tool === RULES_RECALL_TOOL && this.deps.rules === undefined) {
       return {
         ruleId: 'estate:no-rules-source',
