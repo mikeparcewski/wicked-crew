@@ -18,7 +18,8 @@
 // `createexit` (store it, then the process dies before answering), `createjunk` (store it, answer text that is not
 // JSON), `createhost` / `createpull` (store it, answer a url on another host / a pull-request url), `createrefuse`
 // (answer isError and store nothing), `login` (get_me answers that account instead). A stored issue with `deleted: true` reads as GitHub's not-found tool error.
-// `semantic` (crew#2108): search_issues answers as the hosted server's semantic search does (see the case below).
+// `semantic` (crew#2108): search_issues answers as the hosted server's semantic search does (see the case below);
+// with `semanticlimit` / `listlimit` a worded / wordless search answers the server's rate-limit error instead.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -96,6 +97,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       // (github-search-issues-semantic-2026-12-07.json; a single keyword such as `clamp` matched nothing), else nothing.
       if (on('semantic')) {
         const words = String(args.query ?? '').split(/\s+/).filter((w) => w !== '' && !/^-?(?:is|repo|org|user|in|state|type|label|author|assignee|no|sort):/i.test(w));
+        // The error text the hosted server answered on 2026-12-07 when GitHub rate-limited a semantic search (ids removed).
+        if (on(words.length === 0 ? 'listlimit' : 'semanticlimit')) {
+          return { isError: true, content: [{ type: 'text', text: 'failed to search issues: GET https://api.github.com/search/issues?page=1&per_page=20&q=is%3Aissue&search_type=semantic: 403 API rate limit exceeded' }] };
+        }
         const recorded = (name) => JSON.parse(readFileSync(new URL(`./${name}`, import.meta.url), 'utf8'));
         if (words.length === 0) return json(recorded('github-search-issues-remote-2026-12-07.json'));
         return json(recorded('github-search-issues-semantic-2026-12-07.json')[words.join(' ')] ?? { total_count: 0, incomplete_results: false, items: [] });

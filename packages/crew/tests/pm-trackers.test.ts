@@ -137,7 +137,7 @@ function write(w: World): void {
   ];
   writeFileSync(join(mcpDir, 'registry.json'), JSON.stringify({ version: 1, servers }));
   members = w.members ?? { [P]: ['r'], [Q]: ['r'] };
-  for (const d of Object.values(logs)) for (const f of ['calls.ndjson', 'overbroad', 'body.txt', 'siteform', 'commenterror', 'nosites', 'semantic']) rmSync(join(d, f), { force: true });
+  for (const d of Object.values(logs)) for (const f of ['calls.ndjson', 'overbroad', 'body.txt', 'siteform', 'commenterror', 'nosites', 'semantic', 'semanticlimit', 'listlimit']) rmSync(join(d, f), { force: true });
 }
 
 const calls = (which: keyof typeof logs): Array<{ tool: string; args: Record<string, unknown> }> =>
@@ -490,6 +490,21 @@ describe('(iv) removing the link removes access (controls: T(u) cached at launch
     // Word matches first, then the semantic hits not already listed, once each.
     expect(await found('sum skips the first element')).toEqual(['owner/app#1']);
     expect(await found('end-to-end check of a studio workflow')).toEqual(['owner/app#14', 'owner/app#13', 'owner/app#12', 'owner/app#11', 'owner/app#10']);
+  });
+
+  it('(crew#2110) either GitHub read failing shows the tracker unavailable, never a partial list as if complete', async () => {
+    write({ github: [tracker(GH_ID, 'github.com', 'owner/app', [{ kind: 'repo', id: 'r' }])] });
+    writeFileSync(join(logs.github, 'semantic'), '');
+    const row = async (q: string) =>
+      ((await app.inject({ method: 'GET', url: `/api/v1/tracker-links/issues?project=${P}&repo=r&q=${encodeURIComponent(q)}` })).json() as { trackers: Array<{ error?: string; issues: unknown[] }> }).trackers[0]!;
+    // The worded (semantic) read is rate-limited: the word matches it would have joined are not shown alone.
+    writeFileSync(join(logs.github, 'semanticlimit'), '');
+    expect(await row('sum')).toMatchObject({ error: 'unavailable', issues: [] });
+    rmSync(join(logs.github, 'semanticlimit'));
+    // The listing is rate-limited: the semantic hits are not shown alone either.
+    writeFileSync(join(logs.github, 'listlimit'), '');
+    expect(await row('sum skips the first element')).toMatchObject({ error: 'unavailable', issues: [] });
+    expect(await row('')).toMatchObject({ error: 'unavailable', issues: [] });
   });
 
   it('the issues route admits Jira issues in the site address form through the site host confirmed at link', async () => {
