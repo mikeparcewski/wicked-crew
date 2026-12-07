@@ -301,8 +301,7 @@ describe('deliverPrScript (the hardened field script)', () => {
   // a default branch that moved past it. Pinned as script properties; driven for real (delivers on a
   // matching pin, refuses on a moved one with the worktree untouched) in deliver-script-exec.test.ts.
   it('pins the engine-verified base: refuses when origin/<default> moved past WICKED_DELIVER_VERIFIED_BASE, before staging (wicked-core#431)', () => {
-    // DES-L9: new-PR mode only — a revision keeps the PR's history (the engine's lift is Skipped for
-    // a branch with its own commits, so no verified base is pinned there).
+    // Both modes (wicked-crew#2098): a revision is checked against the tip the engine pinned too.
     expect(script).toContain('if [ -n "${WICKED_DELIVER_VERIFIED_BASE:-}" ]; then');
     expect(script).toContain('T=$(git rev-parse --verify -q "$D^{commit}" || true)');
     expect(script).toMatch(
