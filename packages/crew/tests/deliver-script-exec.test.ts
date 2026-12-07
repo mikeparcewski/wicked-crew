@@ -1045,6 +1045,69 @@ describe('deliver script, driven for real (crew#317)', () => {
     }
   }, 60_000);
 
+  it('(crew#2115 R-B r1) a repository that uses Git LFS is refused before anything is fetched or staged when the delivery pins a token', async () => {
+    const fx = fixture();
+    writeFileSync(join(fx.workdir, 'work.ts'), 'export const z = 3;\n');
+    // The run tracks a binary type with LFS: git-lfs's pre-push hook would upload its objects, but the credentialed git
+    // runs with hooks off, so the push would carry pointers without them.
+    writeFileSync(join(fx.workdir, '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n');
+    const r = await runDeliver(fx, {
+      githubOrigin: true,
+      gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' },
+      env: { GH_ACCOUNT: 'release-bot' },
+      script: { runId: RUN_ID },
+    });
+    expect(r.status).not.toBe(0);
+    expect(r.outcome).toBe('rejected');
+    expect(r.output).toContain('deliver: this repository uses Git LFS (filter=lfs in a .gitattributes, or a .git/lfs directory)');
+    expect(r.output).toContain('nothing was staged, committed or pushed');
+    expect(r.gitCreds).toEqual([]);
+    expect(originBranches(fx)).toEqual(['main']);
+    expect(git(fx.workdir, 'diff', '--cached', '--name-only')).toBe('');
+    // A plain origin delivery (no credential of the script's) runs git's hooks, so LFS is not refused there.
+    const plain = fixture();
+    writeFileSync(join(plain.workdir, 'work.ts'), 'export const z = 3;\n');
+    writeFileSync(join(plain.workdir, '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n');
+    const p = await runDeliver(plain, { script: { runId: RUN_ID } });
+    expect(p.status, p.output).toBe(0);
+    expect(p.output).not.toContain('uses Git LFS');
+  }, 120_000);
+
+  it('(crew#2115 R-B r1) a proxy in the environment or in the global git config still carries the pinned-token git', async () => {
+    const fx = fixture();
+    writeFileSync(join(fx.workdir, 'work.ts'), 'export const z = 3;\n');
+    // No git shim: the network git is real, and its only way out is the recorder (which answers 502), so nothing leaves
+    // this machine. The recorder must see the CONNECT to github.com from the environment's HTTPS_PROXY, then from the
+    // global http.proxy.
+    const seen: string[] = [];
+    const proxy = createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`);
+      res.writeHead(502);
+      res.end();
+    });
+    proxy.on('connect', (req: { url?: string }, sock: { end: (s: string) => void }) => {
+      seen.push(`CONNECT ${req.url}`);
+      sock.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+    });
+    await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', () => r()));
+    const url = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
+    try {
+      git(fx.workdir, 'remote', 'set-url', 'origin', GITHUB_URL);
+      const pinned = { gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' }, script: { runId: RUN_ID, originUrl: GITHUB_URL } };
+      const viaEnv = await runDeliver(fx, { ...pinned, env: { GH_ACCOUNT: 'release-bot', HTTPS_PROXY: url, https_proxy: url, NO_PROXY: '', no_proxy: '' } });
+      expect(viaEnv.output).toContain('pinned for this phase');
+      expect(seen).toContain('CONNECT github.com:443');
+      seen.length = 0;
+      mkdirSync(join(fx.root, 'home'), { recursive: true });
+      writeFileSync(join(fx.root, 'home', '.gitconfig'), `[http]\n\tproxy = ${url}\n`);
+      const viaGlobal = await runDeliver(fx, { ...pinned, env: { GH_ACCOUNT: 'release-bot', HTTPS_PROXY: '', https_proxy: '', NO_PROXY: '', no_proxy: '' } });
+      expect(viaGlobal.output).toContain('pinned for this phase');
+      expect(seen).toContain('CONNECT github.com:443');
+    } finally {
+      await new Promise<void>((r) => proxy.close(() => r()));
+    }
+  }, 120_000);
+
   it('(crew#2115 row c) the system /bin/bash (3.2.57 on macOS) delivers with the pinned GitHub token', async () => {
     const fx = fixture();
     writeFileSync(join(fx.workdir, 'work.ts'), 'export const z = 3;\n');

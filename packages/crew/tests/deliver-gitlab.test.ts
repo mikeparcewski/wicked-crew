@@ -301,6 +301,28 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
     expect(r.gh).toEqual([]);
   });
 
+  it('(crew#2115 R-B r1) a repository that uses Git LFS is refused before anything is fetched or staged', async () => {
+    // A .git/lfs directory (git-lfs keeps its objects there): git-lfs's pre-push hook would upload them, but the
+    // credentialed git runs with hooks off, so the push would carry pointers without them.
+    const fx = fixture();
+    mkdirSync(join(fx.root, 'clone', '.git', 'lfs', 'objects'), { recursive: true });
+    const r = await runDeliver(fx, {});
+    expect(r.status).not.toBe(0);
+    expect(r.outcome).toBe('rejected');
+    expect(r.output).toContain('deliver: this repository uses Git LFS (filter=lfs in a .gitattributes, or a .git/lfs directory)');
+    expect(r.gitCreds).toEqual([]);
+    expect(creates(r)).toEqual([]);
+    expectNothingStaged(fx);
+    // …and a filter=lfs in a .gitattributes the run wrote, the same.
+    const fx2 = fixture();
+    writeFileSync(join(fx2.workdir, '.gitattributes'), '*.psd filter=lfs diff=lfs merge=lfs -text\n');
+    const r2 = await runDeliver(fx2, {});
+    expect(r2.outcome).toBe('rejected');
+    expect(r2.output).toContain('uses Git LFS');
+    expect(r2.gitCreds).toEqual([]);
+    expect(remoteHas(fx2, `wicked/${RUN_ID}`)).toBe(false);
+  });
+
   it('(crew#2115 row c) the system /bin/bash (3.2.57 on macOS) delivers with glab\'s sign-in', async () => {
     const fx = fixture();
     const r = await runDeliver(fx, {}, {}, undefined, '/bin/bash');
