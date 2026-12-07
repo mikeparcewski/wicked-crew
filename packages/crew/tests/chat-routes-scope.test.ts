@@ -1356,13 +1356,16 @@ describe('POST /chats/:id/messages: approved learnings ride every answer step (c
     ],
   };
   const send = (id: string) => app.inject({ method: 'POST', url: `/api/v1/chats/${id}/messages`, payload: { text: 'Which module owns loan due dates?' } });
+  let storeDown = false;
 
   beforeEach(async () => {
+    storeDown = false;
     await app.close();
     app = Fastify({ logger: false });
     const { recallChatLearnings } = await import('../src/learnings/recall.js');
     const estateTool = async (tool: string) => {
       expect(tool).toBe('memory.list');
+      if (storeDown) throw new Error('estate down');
       return memories;
     };
     registerRoutes(app, withRunViews(adapter), new GateCache(), new ElicitationCache(), { bus: null, index: membership, log: () => undefined }, undefined, {
@@ -1417,5 +1420,15 @@ describe('POST /chats/:id/messages: approved learnings ride every answer step (c
     expect(instructions).toContain('loans/schedule.ts owns every due date');
     expect(instructions).toContain('alpha billing is frozen');
     expect(instructions).not.toContain('due dates are UTC midnight');
+  });
+
+  it('an unreadable memory store sends the message without them', async () => {
+    storeDown = true;
+    projectRepoRefs.push('r1');
+    expect((await open({ chatId: 'store-down', clis: ['claude'], projectId: 'p-live' })).statusCode).toBe(201);
+    expect((await send('store-down')).statusCode).toBe(202);
+    const instructions = launched[0]!.plan!.steps[0]!['instructions'] as string;
+    expect(instructions).not.toContain('Learnings from earlier runs');
+    expect(instructions.endsWith('Which module owns loan due dates?')).toBe(true);
   });
 });
