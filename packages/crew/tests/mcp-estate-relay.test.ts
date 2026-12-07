@@ -30,6 +30,7 @@ import { registerMcpRoutes } from '../src/api/mcp.js';
 import type { ConformanceRule, McpCallRecord, McpCallResponse } from '../src/core/types.js';
 import { McpBroker } from '../src/mcp/broker.js';
 import { McpCallRecordFile } from '../src/mcp/call-records.js';
+import { recallLearnings } from '../src/learnings/recall.js';
 import {
   ARG_CAPS,
   defaultEstateInvoker,
@@ -81,6 +82,14 @@ describe('scopeEstateArgs: the run decides project and repo, never the worker', 
   it("keeps the worker's own project on a proposal only when the run is filed into none", () => {
     const out = scopeEstateArgs('proposal.submit', { kind_type: 'memory', payload: {}, facets: { project: 'wicked', repo: 'x' } }, BARE);
     expect(out['facets']).toEqual({ project: 'wicked' });
+  });
+
+  it("crew#2096: a memory from a run filed into no project but on a repo is keyed on the run's repo alone, never the worker's project", () => {
+    const capture: EstateUnitScope = { ...BARE, repoId: 'tiny-math-sui' };
+    const facets = { project: 'tiny-math-sui.wicked', repo: 'tiny-math-sui' };
+    expect(scopeEstateArgs('proposal.submit', { kind_type: 'memory', payload: {}, facets }, capture)['facets']).toEqual({ repo: 'tiny-math-sui' });
+    // A policy's project facet is resolved against the known projects when it lands (crew#1774), so it is left as filed.
+    expect(scopeEstateArgs('proposal.submit', { kind_type: 'policy:architecture', payload: {}, facets }, capture)['facets']).toEqual(facets);
   });
 
   it('lowers every capped size argument to its cap and leaves smaller ones alone', () => {
@@ -261,6 +270,74 @@ describe('the broker relays mcp:estate/<tool>', () => {
     expect(invocations[0]?.args['facets']).toEqual({ project: 'proj_abc', repo: 'repo-core' });
     expect(landed).toEqual([{ ...UNIT, proposalId: 'prop-123', kindType: 'memory', callId: r.body.callId }]);
     expect(recorded()[0]?.attrs['mcp.class']).toBe('write');
+  });
+
+  it("crew#2096 + wicked-program#3: a repo capture's approved learning comes back on that repo in a project, and no project's learning crosses into another", async () => {
+    // Estate stores what the relay sends: approving a memory proposal writes the memory `proposal:<id>` with the
+    // proposal's facets as filed (wicked-estate crates/wicked-estate-memory/src/proposal.rs approve_proposal, reach
+    // "project"); memory.list then reads it back (the :7742 sweep row: proposal:01a24cf0, its facets as filed).
+    const filed: Array<{ id: string; content: string; facets: unknown }> = [];
+    answer = async (c) => {
+      const id = `p${filed.length + 1}`;
+      filed.push({ id, content: String((c.args['payload'] as Record<string, unknown>)['content']), facets: c.args['facets'] });
+      return { result: envelope({ id }) };
+    };
+    await boot();
+    const sum = 'In tiny-math-sui, sum() skips index 0 on purpose: index 0 holds the count.';
+    const billing = 'Project B only: the billing schema is frozen until the audit closes.';
+    // "Add a repository" with capture on: a capture run with no project on the registered repo, whose seat names a
+    // project of its own (the sweep's capture filed project "tiny-math-sui.wicked").
+    scope = { unit: { ...UNIT, runId: 'run-capture' }, projectId: null, repoId: 'tiny-math-sui', codeGraphDb: null };
+    const a = await call('mcp:estate/proposal.submit', {
+      kind_type: 'memory',
+      payload: { content: sum, tier: 'semantic', reach: 'project' },
+      facets: { project: 'tiny-math-sui.wicked', repo: 'tiny-math-sui' },
+    });
+    // A run filed in project B learns something private to B; its seat names project A's id and repo.
+    scope = { unit: { ...UNIT, runId: 'run-b' }, projectId: 'proj_b', repoId: 'billing-svc', codeGraphDb: null };
+    const b = await call('mcp:estate/proposal.submit', {
+      kind_type: 'memory',
+      payload: { content: billing, tier: 'semantic', reach: 'project' },
+      facets: { project: 'proj_a', repo: 'tiny-math-sui' },
+    });
+    // And project B's run on the SAME repo learns something private to B.
+    const sameRepo = 'Project B only: its sum() callers pass a pre-counted list.';
+    scope = { unit: { ...UNIT, runId: 'run-b2' }, projectId: 'proj_b', repoId: 'tiny-math-sui', codeGraphDb: null };
+    const b2 = await call('mcp:estate/proposal.submit', {
+      kind_type: 'memory',
+      payload: { content: sameRepo, tier: 'semantic', reach: 'project' },
+      facets: { project: 'tiny-math-sui.wicked', repo: 'tiny-math-sui' },
+    });
+    expect([a.body.outcome, b.body.outcome, b2.body.outcome]).toEqual(['ok', 'ok', 'ok']);
+    expect(filed.map((f) => f.facets)).toEqual([{ repo: 'tiny-math-sui' }, { project: 'proj_b', repo: 'billing-svc' }, { project: 'proj_b', repo: 'tiny-math-sui' }]);
+    // Both approved, then every later launch reads the store through the launch hook.
+    const memoryList = async (tool: string) => {
+      expect(tool).toBe('memory.list');
+      return { items: filed.map((f, i) => ({ memory_id: `proposal:${f.id}`, content: f.content, facets: f.facets, created_at: i + 1 })) };
+    };
+    const brief = async (repo: string | null, project: string | null) => (await recallLearnings(memoryList, 'Is the sum() loop right?', repo, project)).problem;
+    // Project A on the repo: the capture's learning is in its brief; neither of B's is, the one on the same repo included.
+    const inA = await brief('tiny-math-sui', 'proj_a');
+    expect(inA).toContain(sum);
+    expect(inA).not.toContain(billing);
+    expect(inA).not.toContain(sameRepo);
+    // Project B on the same repo gets the capture's learning and its own; on its other repo, only that repo's.
+    const inBSame = await brief('tiny-math-sui', 'proj_b');
+    expect(inBSame).toContain(sum);
+    expect(inBSame).toContain(sameRepo);
+    expect(inBSame).not.toContain(billing);
+    const inB = await brief('billing-svc', 'proj_b');
+    expect(inB).toContain(billing);
+    expect(inB).not.toContain(sum);
+    expect(inB).not.toContain(sameRepo);
+    // A run on the repo filed into no project gets the repo's learning, never a project's.
+    const unfiled = await brief('tiny-math-sui', null);
+    expect(unfiled).toContain(sum);
+    expect(unfiled).not.toContain(sameRepo);
+    // None reaches a run on another repo, a repo-less run in any project, or a repo-less run filed in no project.
+    for (const [repo, project] of [['other-repo', 'proj_c'], ['other-repo', 'proj_a'], [null, 'proj_a'], [null, 'proj_b'], [null, null], ['other-repo', null]] as const) {
+      expect(await brief(repo, project), `${repo} in ${project}`).toBe('Is the sum() loop right?');
+    }
   });
 
   it("hands estate's JSON-RPC error back as a tool error that keeps its code (-32602 = fix the args)", async () => {
