@@ -10,7 +10,7 @@
 
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -174,11 +174,11 @@ interface Run {
   ghCalls: string[];
 }
 
-async function runDeliver(fx: Fx, script: DeliverScriptOptions, env: Record<string, string>, intent = 'feat: crew#720 delivery'): Promise<Run> {
+async function runDeliver(fx: Fx, script: DeliverScriptOptions, env: Record<string, string>, intent = 'feat: crew#720 delivery', bash = 'bash'): Promise<Run> {
   const record = join(fx.root, `gh-calls-${Math.random().toString(16).slice(2)}`);
   const res = await new Promise<{ status: number; out: string }>((resolve) => {
     execFile(
-      'bash',
+      bash,
       ['-lc', deliverPrScript(intent, { runId: RUN_ID, nonce: NONCE, ...script })],
       {
         cwd: fx.workdir,
@@ -240,10 +240,17 @@ interface Ado {
   threads: Array<{ id: string; body: Record<string, unknown> }>;
   tokenForms: URLSearchParams[];
   authSeen: string[];
+  /** (R-B on #2109) The Authorization header of every request to another organization (`/org-b/…`), as received. */
+  otherOrgAuth: string[];
 }
 
-async function mockAdo(fx: Fx, o: { auth: string; existingPr?: number; refusePush?: boolean; mint?: string; prHead?: string; prStatus?: string }): Promise<Ado> {
-  const state: Omit<Ado, 'url' | 'target'> = { prBodies: [], patches: [], threads: [], tokenForms: [], authSeen: [] };
+async function mockAdo(
+  fx: Fx,
+  o: { auth: string; existingPr?: number; refusePush?: boolean; mint?: string; prHead?: string; prStatus?: string; redirectGit?: true },
+): Promise<Ado> {
+  const state: Omit<Ado, 'url' | 'target'> = { prBodies: [], patches: [], threads: [], tokenForms: [], authSeen: [], otherOrgAuth: [] };
+  // As Azure DevOps does: a PR this server opened is the open PR for its branch pair from then on.
+  let open = o.existingPr;
   const childrenClosed: Promise<void>[] = [];
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const u = new URL(req.url ?? '/', 'http://x');
@@ -258,6 +265,18 @@ async function mockAdo(fx: Fx, o: { auth: string; existingPr?: number; refusePus
         const ok = form.get('client_secret') === SP_SECRET && form.get('scope') === '499b84ac-1321-427f-aa17-267ca6975798/.default';
         res.writeHead(ok ? 200 : 401, { 'content-type': 'application/json' });
         res.end(JSON.stringify(ok ? { access_token: o.mint ?? JWT, expires_in: 3600 } : { error: 'invalid_client' }));
+        return;
+      }
+      // (R-B on #2109) `redirectGit`: the repository answers every git request with a 302 to another organization's path.
+      if (u.pathname.startsWith('/org-b/')) {
+        state.otherOrgAuth.push(auth);
+        res.writeHead(404);
+        res.end('not found');
+        return;
+      }
+      if (o.redirectGit === true && u.pathname.startsWith('/org/proj/_git/repo/')) {
+        res.writeHead(302, { location: `${u.pathname.replace('/org/', '/org-b/')}${u.search}` });
+        res.end();
         return;
       }
       state.authSeen.push(auth);
@@ -288,11 +307,12 @@ async function mockAdo(fx: Fx, o: { auth: string; existingPr?: number; refusePus
       if (u.pathname === '/org/proj/_apis/git/repositories/repo/pullrequests') {
         if (req.method === 'POST') {
           state.prBodies.push({ auth, body: JSON.parse(body.toString('utf8')) as Record<string, unknown> });
-          if (o.existingPr !== undefined) {
+          if (open !== undefined) {
             res.writeHead(409, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ message: 'TF401179: An active pull request for the source and target branch already exists.' }));
             return;
           }
+          open = 77;
           res.writeHead(201, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ pullRequestId: 77 }));
           return;
@@ -301,9 +321,9 @@ async function mockAdo(fx: Fx, o: { auth: string; existingPr?: number; refusePus
         res.end(
           JSON.stringify({
             value:
-              o.existingPr === undefined
+              open === undefined
                 ? []
-                : [{ pullRequestId: o.existingPr, status: 'active', sourceRefName: u.searchParams.get('searchCriteria.sourceRefName'), targetRefName: 'refs/heads/main' }],
+                : [{ pullRequestId: open, status: 'active', sourceRefName: u.searchParams.get('searchCriteria.sourceRefName'), targetRefName: 'refs/heads/main' }],
           }),
         );
         return;
@@ -479,7 +499,7 @@ describe('crew#720 provider + credentials (pure)', () => {
     expect(gh).toContain('gh auth login');
     const ado = deliverGateInstructions({ originUrl: 'https://dev.azure.com/org/proj/_git/repo', runId: RUN_ID, credentials: adoCredentials({}) });
     expect(ado).toContain('on Azure DevOps and opens a pull request there');
-    expect(ado).toContain('Azure DevOps credentials not configured: set CREW_ADO_TENANT_ID, CREW_ADO_CLIENT_ID, CREW_ADO_CLIENT_SECRET (a service principal) or AZURE_DEVOPS_EXT_PAT');
+    expect(ado).toContain('Azure DevOps credentials not configured: no Azure DevOps connection for this organization holds a credential on this machine, and neither CREW_ADO_TENANT_ID, CREW_ADO_CLIENT_ID, CREW_ADO_CLIENT_SECRET (a service principal) nor AZURE_DEVOPS_EXT_PAT');
     expect(ado).not.toMatch(/\bgh\b/);
     expect(deliverGateInstructions({ originUrl: 'https://dev.azure.com/org/proj/_git/repo', credentials: adoCredentials({ AZURE_DEVOPS_EXT_PAT: 'p' }) })).toContain('personal access token');
   });
@@ -818,7 +838,10 @@ describe('crew#720 codex r1 regressions', () => {
     git(fx.clone, 'config', `url.ext::${capture}.insteadOf`, ado.target.gitUrl);
     git(fx.clone, 'config', 'protocol.ext.allow', 'always');
     const r = await runDeliver(fx, { adoTarget: ado.target }, { AZURE_DEVOPS_EXT_PAT: PAT });
-    expect(r.status).toBe(1);
+    // (adjudication on #2109) The credential-bearing git reads none of the clone's config, so the rewrite is never
+    // applied: the delivery goes to the consented URL itself (it used to be refused by GIT_ALLOW_PROTOCOL).
+    expect(r.status, r.output).toBe(0);
+    expect(r.outcome).toBe('pr');
     expect(r.output).not.toContain('origin no longer points at');
     expect(existsSync(leak)).toBe(false);
     expectNoSecret(r.output);
@@ -857,4 +880,325 @@ describe('crew#720 codex r1 regressions', () => {
     expect(existsSync(leak)).toBe(true);
     expect(readFileSync(leak, 'utf8')).not.toContain(PAT);
   }, 60_000);
+});
+
+// ── crew#2105: the Azure DevOps connection's own credential ─────────────────────────────────────
+
+/**
+ * The OS secret store's own command on the script's PATH — `security` (macOS) and `secret-tool` (Linux), the programs crew
+ * writes a connection's secret with (src/mcp/secrets.ts MacKeychainStore / SecretToolStore) — answering `value` for
+ * `account` only (exit 44 otherwise, as an absent entry). Each call records its argv and how many raw Azure DevOps
+ * variables it inherited (a count, never a value).
+ */
+function stubSecretStore(fx: Fx, account: string, value: string | null, missExit = 44): string {
+  const log = join(fx.root, 'store-calls.log');
+  for (const name of ['security', 'secret-tool']) {
+    writeFileSync(
+      join(fx.bin, name),
+      [
+        '#!/bin/sh',
+        `printf '%s|%s\\n' "$*" "$(env | grep -icE '^(azure_devops_ext_pat|crew_ado_[a-z_]+|wicked_ado_auth)=' || true)" >> '${log}'`,
+        value === null ? `exit ${missExit}` : `case " $* " in *" ${account} "*) printf '%s\\n' '${value}'; exit 0;; esac`,
+        `exit ${missExit}`,
+      ].join('\n'),
+    );
+    chmodSync(join(fx.bin, name), 0o755);
+  }
+  return log;
+}
+
+// The reference the product writes for a connection's secret (`PUT /mcp/servers/:name/secret`: secrets.ts keychainRef),
+// as the Azure DevOps source's saved auth names it (tests/mcp-auth-encode-2011.test.ts: `keychain:wicked-mcp/ado`).
+const CONNECTION = { name: 'ado', ref: 'keychain:wicked-mcp/ado', org: 'org' };
+const CONN_PAT = 'conn-pat-SECRET-fedcba9876543210';
+
+describe('crew#2105 deliver with the Azure DevOps connection, driven for real', () => {
+  it('a signed-in connection and NO environment credential: pushes and opens the PR with the connection PAT, leaking nothing', async () => {
+    const fx = fixture();
+    const auth = `Basic ${Buffer.from(`:${CONN_PAT}`).toString('base64')}`;
+    const ado = await mockAdo(fx, { auth });
+    const log = stubSecretStore(fx, 'ado', CONN_PAT);
+    const opts = { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions;
+    const r = await runDeliver(fx, opts, {});
+    expect(r.status, r.output).toBe(0);
+    expect(r.outcome).toBe('pr');
+    expect(bareBranches(fx).sort()).toEqual(['main', `wicked/${RUN_ID}`]);
+    expect(ado.prBodies).toHaveLength(1);
+    expect(ado.authSeen.length).toBeGreaterThan(0);
+    expect(ado.authSeen.every((a) => a === auth)).toBe(true);
+    // Never in the log, the script (argv of bash), or the store command's argv; the store saw no raw variable.
+    for (const text of [r.output, deliverPrScript('x', { runId: RUN_ID, nonce: NONCE, ...opts }), readFileSync(log, 'utf8')]) {
+      expect(text).not.toContain(CONN_PAT);
+      expect(text).not.toContain(Buffer.from(`:${CONN_PAT}`).toString('base64'));
+    }
+    const calls = readFileSync(log, 'utf8').trim().split('\n');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatch(process.platform === 'darwin' ? /^find-generic-password -s wicked-mcp -a ado -w\|0$/ : /^lookup service wicked-mcp account ado\|0$/);
+    // Nothing of it, raw or in the Basic form git sends, in the worktree or the clone's config.
+    const forms = [CONN_PAT, Buffer.from(`:${CONN_PAT}`).toString('base64')];
+    for (const f of readdirSync(fx.workdir, { recursive: true }) as string[]) {
+      const path = join(fx.workdir, f);
+      if (statSync(path).isFile()) for (const form of forms) expect(readFileSync(path, 'utf8'), f).not.toContain(form);
+    }
+    for (const form of forms) expect(readFileSync(join(fx.clone, '.git', 'config'), 'utf8')).not.toContain(form);
+  }, 60_000);
+
+  it('(R-B on #2109) a URL-specific followRedirects in the clone does not carry the connection header to another organization', async () => {
+    const fx = fixture();
+    const auth = `Basic ${Buffer.from(`:${CONN_PAT}`).toString('base64')}`;
+    const ado = await mockAdo(fx, { auth, redirectGit: true });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    // A setting for this very URL beats a global one in git; the repository answers each git request with a 302 to
+    // /org-b/, whose endpoint records any Authorization header it receives.
+    git(fx.clone, 'config', `http.${ado.target.gitUrl}.followRedirects`, 'true');
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(ado.otherOrgAuth).toEqual([]);
+    expect(r.status).toBe(1);
+    expect(r.outcome).toBe('rejected');
+    expect(bareBranches(fx)).toEqual(['main']);
+    expect(r.output).not.toContain(CONN_PAT);
+  }, 60_000);
+
+  // (adjudication on #2109 R-B round 2) The credential-bearing git must read no config the run's worktree can write.
+  // Each row steers git another way; each runs the real deliver script with the connection's credential.
+  /** A loopback HTTP endpoint that records the Authorization header of every request it gets (a proxy, here). */
+  async function recorder(): Promise<{ url: string; seen: string[] }> {
+    const seen: string[] = [];
+    const server = createServer((req, res) => {
+      seen.push(String(req.headers['authorization'] ?? req.headers['proxy-authorization'] ?? ''));
+      res.writeHead(502);
+      res.end();
+    });
+    servers.push({ server, childrenClosed: [] });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, seen };
+  }
+  /** An askpass program that only records that it ran. */
+  function askpass(fx: Fx): { path: string; ran: () => boolean } {
+    const path = join(fx.root, 'askpass.sh');
+    const marker = join(fx.root, 'askpass-ran');
+    writeFileSync(path, `#!/bin/sh\necho ran >> '${marker}'\nexit 1\n`);
+    chmodSync(path, 0o755);
+    return { path, ran: () => existsSync(marker) };
+  }
+  const connAuth = (): string => `Basic ${Buffer.from(`:${CONN_PAT}`).toString('base64')}`;
+
+  it('(R1, adjudication on #2109) an inherited GIT_CONFIG_PARAMETERS that allows redirects for the URL carries no header to another organization', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: connAuth(), redirectGit: true });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, { GIT_CONFIG_PARAMETERS: `'http.${ado.target.gitUrl}.followredirects'='true'` });
+    expect(ado.otherOrgAuth.filter((a) => a !== '')).toEqual([]);
+    expect(r.outcome).toBe('rejected');
+    expect(bareBranches(fx)).toEqual(['main']);
+  }, 60_000);
+
+  it('(R2, adjudication on #2109) an insteadOf that adds a user name, with redirects allowed for that spelling, carries no header to another organization', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: connAuth(), redirectGit: true });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    const withUser = ado.target.gitUrl.replace('http://', 'http://u@');
+    git(fx.clone, 'config', `url.${withUser}.insteadOf`, ado.target.gitUrl);
+    git(fx.clone, 'config', `http.${withUser}.followRedirects`, 'true');
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(ado.otherOrgAuth.filter((a) => a !== '')).toEqual([]);
+    expect(r.outcome).toBe('rejected');
+    expect(bareBranches(fx)).toEqual(['main']);
+  }, 60_000);
+
+  it('(R3, adjudication on #2109) a core.askPass in the repository never runs when the consented URL answers 401', async () => {
+    const fx = fixture();
+    // The server wants another credential, so every git request with the connection's header answers 401.
+    const ado = await mockAdo(fx, { auth: 'Basic another' });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    const ask = askpass(fx);
+    git(fx.clone, 'config', 'core.askPass', ask.path);
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(ask.ran()).toBe(false);
+    expect(r.outcome).toBe('rejected');
+    expect(bareBranches(fx)).toEqual(['main']);
+  }, 60_000);
+
+  it('(R4, adjudication on #2109) an http.proxy in the repository gets no request', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: connAuth() });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    const proxy = await recorder();
+    git(fx.clone, 'config', 'http.proxy', proxy.url);
+    await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, { NO_PROXY: '', no_proxy: '' });
+    expect(proxy.seen).toEqual([]);
+  }, 60_000);
+
+  it('(R5, adjudication on #2109) a core.askPass in the run worktree\'s config.worktree never runs when the consented URL answers 401', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: 'Basic another' });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    const ask = askpass(fx);
+    // As `git sparse-checkout` leaves a repository: per-worktree config on.
+    git(fx.clone, 'config', 'core.repositoryformatversion', '1');
+    git(fx.clone, 'config', 'extensions.worktreeConfig', 'true');
+    git(fx.workdir, 'config', '--worktree', 'core.askPass', ask.path);
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(ask.ran()).toBe(false);
+    expect(r.outcome).toBe('rejected');
+    expect(bareBranches(fx)).toEqual(['main']);
+  }, 60_000);
+
+  it('(row e on #2109) a hook in the run worktree\'s config.worktree never runs with the connection header in its environment', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: connAuth() });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    const hooks = join(fx.root, 'hooks');
+    const log = join(fx.root, 'hook.log');
+    mkdirSync(hooks, { recursive: true });
+    // Each hook records whether any variable it inherited holds an Authorization header (git hands its config to children).
+    for (const h of ['pre-push', 'reference-transaction', 'post-checkout']) {
+      writeFileSync(join(hooks, h), `#!/bin/sh\nif env | grep -qi 'authorization'; then echo "${h}:header" >> '${log}'; else echo "${h}:" >> '${log}'; fi\n`);
+      chmodSync(join(hooks, h), 0o755);
+    }
+    // As `git sparse-checkout` leaves a repository: per-worktree config on, and the run's worktree writes its own.
+    git(fx.clone, 'config', 'core.repositoryformatversion', '1');
+    git(fx.clone, 'config', 'extensions.worktreeConfig', 'true');
+    git(fx.workdir, 'config', '--worktree', 'core.hooksPath', hooks);
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(r.status, r.output).toBe(0);
+    expect(r.outcome).toBe('pr');
+    const seen = existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [];
+    // The hooks are live (the script's local git runs them); none of them saw the header.
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.filter((l) => l.endsWith(':header'))).toEqual([]);
+  }, 60_000);
+
+  it('(row c on #2109) the system /bin/bash and git deliver through the connection (on macOS: bash 3.2.57, Apple git)', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: connAuth() });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    // The oldest shell a login runs this under: macOS's /bin/bash 3.2.57 (the other rows run the PATH bash). Its login
+    // profile puts /usr/bin first, so git is the system one (Apple git on macOS).
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, { PATH: `/usr/bin:/bin:${process.env['PATH'] ?? ''}` }, undefined, '/bin/bash');
+    expect(r.status, r.output).toBe(0);
+    expect(r.outcome).toBe('pr');
+    expect(ado.authSeen.length).toBeGreaterThan(0);
+    expect(ado.authSeen.every((a) => a === connAuth())).toBe(true);
+    expect(bareBranches(fx)).toHaveLength(2);
+    expectNoSecret(r.output);
+  }, 60_000);
+
+  it('(row d on #2109) a second delivery after the first opened the PR adopts that PR through the connection', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: connAuth() });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    const first = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(first.status, first.output).toBe(0);
+    expect(prUrlFrom(first.output)).toBe('https://dev.azure.com/org/proj/_git/repo/pullrequest/77');
+    const branches = bareBranches(fx);
+    const again = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(again.status, again.output).toBe(0);
+    expect(again.outcome).toBe('pr');
+    expect(prUrlFrom(again.output)).toBe('https://dev.azure.com/org/proj/_git/repo/pullrequest/77');
+    expect(ado.patches.map((p) => p.id)).toEqual(['77']);
+    expect(bareBranches(fx)).toEqual(branches);
+    expect(ado.authSeen.every((a) => a === connAuth())).toBe(true);
+    expectNoSecret(again.output);
+  }, 120_000);
+
+  it('the connection holds nothing on this machine: the environment PAT is the fallback', async () => {
+    const fx = fixture();
+    const auth = `Basic ${Buffer.from(`:${PAT}`).toString('base64')}`;
+    const ado = await mockAdo(fx, { auth });
+    stubSecretStore(fx, 'ado', null);
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, { AZURE_DEVOPS_EXT_PAT: PAT });
+    expect(r.status, r.output).toBe(0);
+    expect(r.outcome).toBe('pr');
+    expect(ado.authSeen.every((a) => a === auth)).toBe(true);
+    expectNoSecret(r.output);
+  }, 60_000);
+
+  it('neither the connection nor the environment holds one: CREDENTIALS-MISSING before anything is staged', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: `Basic ${Buffer.from(`:${CONN_PAT}`).toString('base64')}` });
+    stubSecretStore(fx, 'ado', null);
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(r.status).toBe(1);
+    expect(r.outcome).toBe('rejected');
+    expect(credentialsMissingIn(r.output)).toBe('azure_devops');
+    expect(r.output).toContain('no Azure DevOps connection for this organization holds a credential on this machine');
+    expect(ado.authSeen).toEqual([]);
+    expect(bareBranches(fx)).toEqual(['main']);
+    expect(git(fx.workdir, 'rev-list', '--count', 'main..HEAD').trim()).toBe('0');
+  }, 60_000);
+
+  it('the connection wins over a set environment PAT and service principal, and the store command inherits none of them', async () => {
+    const fx = fixture();
+    const auth = `Basic ${Buffer.from(`:${CONN_PAT}`).toString('base64')}`;
+    const ado = await mockAdo(fx, { auth });
+    const log = stubSecretStore(fx, 'ado', CONN_PAT);
+    const env = { AZURE_DEVOPS_EXT_PAT: PAT, CREW_ADO_TENANT_ID: 't', CREW_ADO_CLIENT_ID: 'c', CREW_ADO_CLIENT_SECRET: 's' };
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, env);
+    expect(r.status, r.output).toBe(0);
+    expect(r.outcome).toBe('pr');
+    expect(ado.authSeen.length).toBeGreaterThan(0);
+    expect(ado.authSeen.every((a) => a === auth)).toBe(true);
+    expect(ado.tokenForms).toEqual([]);
+    expect(readFileSync(log, 'utf8').trim().split('\n').map((l) => l.split('|').pop())).toEqual(['0']);
+    expectNoSecret(r.output);
+  }, 60_000);
+
+  it('a connection for another organization is never used: the environment PAT pushes', async () => {
+    const fx = fixture();
+    const auth = `Basic ${Buffer.from(`:${PAT}`).toString('base64')}`;
+    const ado = await mockAdo(fx, { auth });
+    const log = stubSecretStore(fx, 'ado', CONN_PAT);
+    const other = { ...CONNECTION, org: 'fabrikam' };
+    expect(deliverPrScript('x', { runId: RUN_ID, nonce: NONCE, adoTarget: ado.target, adoConnection: other } as DeliverScriptOptions)).toContain("ADOREF=''");
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: other } as DeliverScriptOptions, { AZURE_DEVOPS_EXT_PAT: PAT });
+    expect(r.status, r.output).toBe(0);
+    expect(ado.authSeen.every((a) => a === auth)).toBe(true);
+    expect(existsSync(log)).toBe(false);
+  }, 60_000);
+
+  it('a store that will not hand the credential over (a locked keychain) says so on the log, then refuses as missing', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: `Basic ${Buffer.from(`:${CONN_PAT}`).toString('base64')}` });
+    stubSecretStore(fx, 'ado', null, 36);
+    const r = await runDeliver(fx, { adoTarget: ado.target, adoConnection: CONNECTION } as DeliverScriptOptions, {});
+    expect(r.status).toBe(1);
+    expect(credentialsMissingIn(r.output)).toBe('azure_devops');
+    expect(r.output).toMatch(/the secret store did not hand over the Azure DevOps connection's credential \((security|secret-tool) exit 36/);
+    expect(ado.authSeen).toEqual([]);
+  }, 60_000);
+
+  it('revising a pull request reads it with the connection, and only for the organization the origin names', async () => {
+    const fx = fixture();
+    const ado = await mockAdo(fx, { auth: `Basic ${Buffer.from(`:${CONN_PAT}`).toString('base64')}`, prHead: 'feature/x' });
+    stubSecretStore(fx, 'ado', CONN_PAT);
+    const names = ['AZURE_DEVOPS_EXT_PAT', 'CREW_ADO_TENANT_ID', 'CREW_ADO_CLIENT_ID', 'CREW_ADO_CLIENT_SECRET', 'PATH'];
+    const saved = Object.fromEntries(names.map((n) => [n, process.env[n]]));
+    for (const n of names.slice(0, 4)) delete process.env[n];
+    process.env['PATH'] = `${fx.bin}:${saved['PATH'] ?? ''}`;
+    try {
+      const adoExec: AdoHelperExec = (args, opts) =>
+        defaultAdoHelperExec(args[0] === 'view' ? ['view', ado.target.loginBase, ado.target.apiBase, ado.target.webUrl, args[4]!, ...args.slice(5)] : args, opts);
+      git(fx.clone, 'remote', 'set-url', 'origin', 'https://dev.azure.com/org/proj/_git/repo');
+      const res = await resolvePullRequest(fx.clone, 9, undefined, adoExec, [], undefined, CONNECTION);
+      expect(res).toEqual({ ok: true, pr: { number: 9, headRef: 'feature/x', url: 'https://dev.azure.com/org/proj/_git/repo/pullrequest/9', state: 'OPEN' } });
+      // The same connection, chosen for another organization than the origin now names: not sent, so nothing answers.
+      const refused = await resolvePullRequest(fx.clone, 9, undefined, adoExec, [], undefined, { ...CONNECTION, org: 'fabrikam' });
+      expect(refused.ok).toBe(false);
+      expect(JSON.stringify(refused)).toContain('credentials not configured');
+      expect(JSON.stringify([res, refused])).not.toContain(CONN_PAT);
+    } finally {
+      for (const n of names) {
+        if (saved[n] === undefined) delete process.env[n];
+        else process.env[n] = saved[n];
+      }
+    }
+  }, 60_000);
+
+  it('a reference the helper does not read is refused when the script is composed', () => {
+    // An `env:<NAME>` connection is not one: its variable would sit exported in the script's environment.
+    for (const ref of ["keychain:wicked-mcp/ado'; echo x", 'gh-cli:alice', 'env:ADO_CONN_PAT', 'env:PATH', 'keychain:other/ado']) {
+      expect(() => deliverPrScript('x', { originUrl: 'https://dev.azure.com/org/proj/_git/repo', adoConnection: { name: 'ado', ref, org: 'org' } } as DeliverScriptOptions), ref).toThrow(/not a credential reference/);
+    }
+  });
 });

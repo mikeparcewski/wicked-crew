@@ -6,8 +6,10 @@
  * adopt) the pull request through the REST API with a JSON body.
  *
  * Rules it keeps:
- *  - credentials are read from the environment only (`CREW_ADO_*` / `AZURE_DEVOPS_EXT_PAT`), and
- *    the minted header is written to stdout for the script to capture into an UNEXPORTED shell
+ *  - (crew#2105) the credential is the Azure DevOps connection's own, named by REFERENCE only (the last
+ *    argument of `header` and `view`: `keychain:wicked-mcp/<account>`, read with the OS store's own
+ *    command), else the environment's (`CREW_ADO_*` / `AZURE_DEVOPS_EXT_PAT`); the
+ *    minted header is written to stdout for the script to capture into an UNEXPORTED shell
  *    variable — never to a file, argv or the log;
  *  - the `pr` call reads the header from `WICKED_ADO_AUTH`, set one-shot on that one child;
  *  - every request uses `redirect: 'manual'`, so the header never follows a redirect to another
@@ -78,7 +80,32 @@ function canon(raw) {
   }
   return (u.protocol + '//' + u.host + u.pathname.replace(/\/+$/, '').replace(/\.git$/i, '')).toLowerCase();
 }
-async function header(loginBase) {
+// (crew#2105) The connection's credential, by reference: the OS secret store's own command (the one crew writes it with:
+// security on macOS, secret-tool on Linux, found on PATH as gh and git are). '' = none here. The store's command gets the
+// account name only, and an environment without the raw credentials. A store that has the entry but will not hand it over
+// (a locked keychain, a timeout) is said on stderr by exit status alone, so the refusal that follows is not a mystery.
+async function connectionSecret(ref) {
+  const kc = /^keychain:wicked-mcp\/([a-z0-9][a-z0-9_-]{0,62})$/.exec(String(ref || ''));
+  if (!kc) return '';
+  const cmd = process.platform === 'darwin' ? ['security', ['find-generic-password', '-s', 'wicked-mcp', '-a', kc[1], '-w']]
+    : process.platform === 'linux' ? ['secret-tool', ['lookup', 'service', 'wicked-mcp', 'account', kc[1]]] : null;
+  if (!cmd) return '';
+  const { execFile } = await import('node:child_process');
+  const childEnv = { ...env };
+  for (const n of Object.keys(childEnv)) if (/^(azure_devops_ext_pat|crew_ado_(tenant_id|client_id|client_secret)|wicked_ado_auth)$/i.test(n)) delete childEnv[n];
+  const out = await new Promise((resolve) => execFile(cmd[0], cmd[1], { timeout: 15000, encoding: 'utf8', env: childEnv }, (err, stdout) => {
+    if (err) {
+      // security: 44 = no such item; secret-tool: 1 with nothing printed. Anything else is the store refusing.
+      const notFound = err.code === (cmd[0] === 'security' ? 44 : 1);
+      if (!notFound) process.stderr.write('ado: the secret store did not hand over the Azure DevOps connection\'s credential (' + cmd[0] + (err.killed ? ' timed out' : ' exit ' + String(err.code)) + '; a locked keychain does this)\n');
+      resolve('');
+    } else resolve(String(stdout || ''));
+  }));
+  return out.replace(/\r?\n$/, '').trim();
+}
+async function header(loginBase, ref) {
+  const conn = await connectionSecret(ref);
+  if (conn) return 'Basic ' + keep(Buffer.from(':' + keep(conn)).toString('base64'));
   const tenant = v('CREW_ADO_TENANT_ID'), client = v('CREW_ADO_CLIENT_ID'), secret = v('CREW_ADO_CLIENT_SECRET');
   if (tenant && client && secret) {
     const body = new URLSearchParams({ grant_type: 'client_credentials', client_id: client, client_secret: secret, scope: '499b84ac-1321-427f-aa17-267ca6975798/.default' }).toString();
@@ -89,7 +116,7 @@ async function header(loginBase) {
   }
   const pat = v('AZURE_DEVOPS_EXT_PAT');
   if (pat) return 'Basic ' + keep(Buffer.from(':' + pat).toString('base64'));
-  fail('Azure DevOps credentials not configured', 4);
+  fail('Azure DevOps credentials not configured: no Azure DevOps connection for this organization holds a credential on this machine, and the daemon has no service principal or AZURE_DEVOPS_EXT_PAT', 4);
 }
 const API = 'api-version=7.1';
 async function findPr(apiBase, auth, source, target) {
@@ -151,8 +178,8 @@ async function readPr(apiBase, auth, id) {
 }
 // Launch time (the daemon, no deliver phase yet): mint the header, read the PR, print what the
 // revision needs as the JSON gh pr view would have answered.
-async function view(loginBase, apiBase, webUrl, id) {
-  const p = await readPr(apiBase, await header(loginBase), id);
+async function view(loginBase, apiBase, webUrl, id, ref) {
+  const p = await readPr(apiBase, await header(loginBase, ref), id);
   const head = typeof p.sourceRefName === 'string' && p.sourceRefName.startsWith('refs/heads/') ? p.sourceRefName.slice('refs/heads/'.length) : null;
   process.stdout.write(JSON.stringify({ headRefName: head, state: prState(p), isCrossRepository: Boolean(p.forkSource), url: webUrl + '/pullrequest/' + p.pullRequestId }) + '\n');
 }
@@ -174,7 +201,7 @@ async function comment(apiBase, id, bodyFile) {
   if (!r.ok) fail('Azure DevOps refused the comment on pull request ' + id + ' (HTTP ' + r.status + ')');
 }
 (async () => {
-  if (cmd === 'header') process.stdout.write((await header(args[0])) + '\n');
+  if (cmd === 'header') process.stdout.write((await header(args[0], args[1])) + '\n');
   else if (cmd === 'view') await view(...args);
   else if (cmd === 'state') await state(...args);
   else if (cmd === 'comment') await comment(...args);

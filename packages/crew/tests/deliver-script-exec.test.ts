@@ -1038,6 +1038,54 @@ describe('deliver script, driven for real (crew#317)', () => {
     expect(prHead).not.toBe(movedHead);
   }, 60_000);
 
+  // wicked-crew#2098 (verified-base half): the engine checks a revision against the default tip it
+  // fetched and hands that tip as WICKED_DELIVER_VERIFIED_BASE. Main moving between that check and
+  // this script's fetch could bring a conflict the engine never saw, and revision mode pushes as a
+  // fast-forward with no rebase, so the pin must hold here too.
+  it('REVISION (wicked-crew#2098): main that moved since the engine checked the revision is refused before staging — nothing pushed', async () => {
+    const fx = fixture({ worktree: false });
+    const prHead = prBranchOnOrigin(fx.root, fx.origin);
+    git(fx.clone, 'fetch', '-q', 'origin');
+    const verified = git(fx.clone, 'rev-parse', 'origin/main').trim();
+    const revised = { ...fx, workdir: join(fx.root, RUN_ID) };
+    git(fx.clone, 'worktree', 'add', '-q', '-b', `wicked/${RUN_ID}`, revised.workdir, `origin/${PR_BRANCH}`);
+    writeFileSync(join(revised.workdir, 'pr.txt'), 'the prior run\nrevised\n');
+    // …meanwhile main moves on origin.
+    const other = join(fx.root, 'other');
+    git(other, 'checkout', '-q', 'main');
+    writeFileSync(join(other, 'README.md'), 'base\nlanded meanwhile\n');
+    git(other, 'add', '-A');
+    git(other, 'commit', '-qm', 'main moved after the engine checked the revision');
+    git(other, 'push', '-q', 'origin', 'main');
+
+    const r = await runDeliver(revised, { script: { runId: RUN_ID, revisesPr: PR }, env: { WICKED_DELIVER_VERIFIED_BASE: verified } });
+
+    expect(r.status, r.output).not.toBe(0);
+    expect(r.output).toContain('deliver: BASE MOVED since verification');
+    expect(r.output).toContain(verified);
+    expect(r.output).toContain('Nothing was staged, committed or pushed');
+    expect(r.output).not.toContain('LIFT-CONFLICT');
+    expect(git(fx.origin, 'rev-parse', PR_BRANCH).trim()).toBe(prHead);
+    expect(git(revised.workdir, 'status', '--porcelain')).toContain(' M pr.txt'); // refused before staging
+  }, 60_000);
+
+  it('REVISION (wicked-crew#2098): a pin that names the current main delivers', async () => {
+    const fx = fixture({ worktree: false });
+    const prHead = prBranchOnOrigin(fx.root, fx.origin);
+    git(fx.clone, 'fetch', '-q', 'origin');
+    const tip = git(fx.clone, 'rev-parse', 'origin/main').trim();
+    const revised = { ...fx, workdir: join(fx.root, RUN_ID) };
+    git(fx.clone, 'worktree', 'add', '-q', '-b', `wicked/${RUN_ID}`, revised.workdir, `origin/${PR_BRANCH}`);
+    writeFileSync(join(revised.workdir, 'pr.txt'), 'the prior run\nrevised\n');
+
+    const r = await runDeliver(revised, { script: { runId: RUN_ID, revisesPr: PR }, env: { WICKED_DELIVER_VERIFIED_BASE: tip } });
+
+    expect(r.status, r.output).toBe(0);
+    expect(r.output).not.toContain('BASE MOVED');
+    expect(r.lastLine).toBe(PR.url);
+    expect(git(fx.origin, 'rev-list', '--count', `${prHead}..${PR_BRANCH}`).trim()).toBe('1');
+  }, 60_000);
+
   it('REVISION: a PR head that VANISHED is refused; a run that added nothing on top of the PR is refused', async () => {
     const fx = fixture({ worktree: false });
     prBranchOnOrigin(fx.root, fx.origin);
