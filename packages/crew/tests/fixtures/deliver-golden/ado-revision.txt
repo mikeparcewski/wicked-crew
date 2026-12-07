@@ -317,7 +317,7 @@ if [ -n "$TARGET" ]; then
   _gnet ls-remote --exit-code --heads "${NETGIT:-origin}" "$TARGET" >/dev/null 2>&1 && git rev-parse --verify -q "origin/$TARGET^{commit}" >/dev/null || { echo "deliver: pull request #$PRNUM's branch origin/$TARGET no longer exists on the remote; nothing was staged, committed or pushed"; exit 1; }
   git merge-base --is-ancestor "origin/$TARGET" "$B" || { echo "deliver: pull request #$PRNUM's branch moved since this run based on it (origin/$TARGET is no longer an ancestor of $B); nothing was staged, committed or pushed — launch a new revision on the current head, or rebase $B onto origin/$TARGET by hand and approve to retry"; echo "deliver: pull request #$PRNUM's branch moved — refused; nothing was pushed"; exit 1; }
 fi
-if [ -n "${WICKED_DELIVER_VERIFIED_BASE:-}" ] && [ -z "$TARGET" ]; then
+if [ -n "${WICKED_DELIVER_VERIFIED_BASE:-}" ]; then
   T=$(git rev-parse --verify -q "$D^{commit}" || true)
   [ "$T" = "$WICKED_DELIVER_VERIFIED_BASE" ] || { echo "deliver: the engine verified this work against $WICKED_DELIVER_VERIFIED_BASE but $D is now ${T:-unresolvable} — refusing to rebase past the verified base; approve to retry the deliver phase (the engine lifts onto the new tip and re-runs the repository checks before pushing). Nothing was staged, committed or pushed; deliver: BASE MOVED since verification ($D now ${T:-unresolvable}, verified $WICKED_DELIVER_VERIFIED_BASE)"; exit 1; }
 fi
