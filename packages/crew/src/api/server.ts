@@ -44,7 +44,7 @@ import { DETECT_WORKFLOW, loadDetectWorkflow } from '../workflow-catalog/detect-
 import { registerInspectRoutes } from '../inspect/routes.js';
 import { DISTILL_WORKFLOW, RunLearningsService, defaultLearningsDir, loadDistillWorkflow, runLearningsMode } from '../learnings/service.js';
 import { memoryContents, proposalRows, submitLearning } from '../learnings/estate.js';
-import { recallLearnings } from '../learnings/recall.js';
+import { recallChatLearnings, recallLearnings } from '../learnings/recall.js';
 import { registerLearnRoutes } from '../learn/routes.js';
 import { registerPersonaRoutes } from '../persona/routes.js';
 import { PersonaStore } from '../persona/store.js';
@@ -3090,6 +3090,8 @@ export async function createServer(
       // The mode is read per launch (crew#2013): off leaves the brief as written, as no recall at all did.
       recallLearnings: (problem: string, repo: string | null, project: string | null) =>
         runLearningsMode() === 'off' ? Promise.resolve({ problem, recalled: 0 }) : recallLearnings(callEstateTool, problem, repo, project),
+      chatLearnings: (text: string, repos: readonly string[], project: string | null) =>
+        runLearningsMode() === 'off' ? Promise.resolve(null) : recallChatLearnings(callEstateTool, text, repos, project),
       // Routes that say something to the thread (a refused chat seat, F-2R2-007) emit through the
       // SAME /ws fan-out the engine's frames take.
       broadcast: (frame) => broadcast(frame),

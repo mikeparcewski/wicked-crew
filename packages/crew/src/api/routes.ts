@@ -1539,6 +1539,8 @@ interface RuntimeServices {
   runLearnings?: Pick<RunLearningsService, 'view'>;
   /** Run learnings: append the approved learnings that apply to a workflow launch's problem; absent = none. */
   recallLearnings?: (problem: string, repo: string | null, project: string | null) => Promise<{ problem: string; recalled: number }>;
+  /** crew#2100: the approved learnings block for a chat answer step on `repos` in `project`; absent or `null` = none. */
+  chatLearnings?: (text: string, repos: readonly string[], project: string | null) => Promise<string | null>;
   /** DC-S4a decision capture: the ledger (`<state home>/decisions`), absent = capture off. */
   decisionLedger?: DecisionLedger;
   /** `WICKED_DECISIONS` (off | ledger | on); defaults to `resolveDecisionsMode()`. */
@@ -6632,8 +6634,10 @@ export function registerRoutes(
     let mcpTools: string | null = null;
     // DES-KNOWLEDGE-DATA-001 §8.1: the live sources the chat's project may use (structure, switches, commands).
     let knowledgeBlock: string | null = null;
+    // crew#2100: the approved learnings for the chat's scope, as a run's brief carries them (src/learnings/recall.ts).
+    let learningsBlock: string | null = null;
     const withPreface = (preface: string | null): string => {
-      const body = [mcpTools, knowledgeBlock, seatText].filter((x): x is string => x !== null).join('\n\n');
+      const body = [mcpTools, knowledgeBlock, learningsBlock, seatText].filter((x): x is string => x !== null).join('\n\n');
       return preface !== null ? `${preface}\n\n${body}` : body;
     };
     try {
@@ -6657,6 +6661,15 @@ export function registerRoutes(
           scope = { ...resolution.scope, cwd: scope.cwd };
         } catch (err) {
           req.log.warn({ chatId: id }, `chat scope refresh failed; keeping stored scope: ${message(err)}`);
+        }
+      }
+      // Read after the refresh, so a repo attached since open counts. Best-effort, as at launch: an unreadable store
+      // sends the message without them.
+      if (runtime.chatLearnings !== undefined) {
+        try {
+          learningsBlock = await runtime.chatLearnings(text, (scope?.repos ?? []).map((r) => r.id), scope?.projectId ?? null);
+        } catch (err) {
+          req.log.warn({ chatId: id }, `[learnings] the memory store could not be read; sending without approved learnings: ${message(err)}`);
         }
       }
       if (askPaths.get(id)?.generation !== lease) {

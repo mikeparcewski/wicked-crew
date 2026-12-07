@@ -1340,3 +1340,114 @@ describe('POST /chats {workflow: "analyze"} — a read-only, cited analysis chat
     expect(launched[0]!.plan!.steps[0]!['instructions'] as string).toContain('start the work as a job');
   });
 });
+
+// crew#2100 (+ the wicked-program#3 boundary): a chat's answer run gets the approved learnings that apply to its scope,
+// and never another project's, through the real message route and the real launch-recall selection.
+describe('POST /chats/:id/messages: approved learnings ride every answer step (crew#2100)', () => {
+  // memory.list items as estate returns them: an approved one carries the id `proposal:<proposal id>` and the
+  // proposal's facets as filed (wicked-estate proposal.rs approve_proposal; the relay files a repo capture as {repo}).
+  const memories = {
+    items: [
+      { memory_id: 'proposal:a1', content: 'In alpha, loans/schedule.ts owns every due date.', facets: { repo: 'r1' }, created_at: 1 },
+      { memory_id: 'proposal:a2', content: 'Project live: due dates are UTC midnight.', facets: { project: 'p-live' }, created_at: 2 },
+      { memory_id: 'proposal:b1', content: 'Project other only: alpha billing is frozen.', facets: { project: 'p-other', repo: 'r1' }, created_at: 3 },
+      { memory_id: 'proposal:c1', content: 'In gamma, nothing is cached.', facets: { repo: 'r9' }, created_at: 4 },
+      { memory_id: 'b2c3', content: 'mem store: alpha seat_login is flaky, a capture nobody approved.', facets: { repo: 'r1' }, created_at: 5 },
+    ],
+  };
+  const send = (id: string) => app.inject({ method: 'POST', url: `/api/v1/chats/${id}/messages`, payload: { text: 'Which module owns loan due dates?' } });
+  let storeDown = false;
+
+  beforeEach(async () => {
+    storeDown = false;
+    await app.close();
+    app = Fastify({ logger: false });
+    const { recallChatLearnings } = await import('../src/learnings/recall.js');
+    const estateTool = async (tool: string) => {
+      expect(tool).toBe('memory.list');
+      if (storeDown) throw new Error('estate down');
+      return memories;
+    };
+    registerRoutes(app, withRunViews(adapter), new GateCache(), new ElicitationCache(), { bus: null, index: membership, log: () => undefined }, undefined, {
+      chatScopes,
+      chatTurns,
+      askPaths,
+      chatTranscripts: transcripts,
+      linkChatRun,
+      signedIn: (seatKey) => signedIn(seatKey),
+      broadcast: (frame) => broadcast.push(frame),
+      entityCount: (dbPath) => entityCount(dbPath),
+      chatLearnings: (text, repos, project) => recallChatLearnings(estateTool, text, repos, project),
+    });
+    await app.ready();
+  });
+
+  function park(id: string) {
+    chatTurns.observe({ type: 'chatReply', chat: id, cliKey: askPaths.get(id)?.pa ?? 'claude', text: 'A', ok: true });
+    adapter.sessionsDetail = async () => [{ session: { id: askPaths.get(id)?.runId, status: 'awaiting_human' } }] as Awaited<ReturnType<CoreAdapter['sessionsDetail']>>;
+    const propose = vi.fn<CoreAdapter['proposePlan']>(async () => ({} as Awaited<ReturnType<CoreAdapter['proposePlan']>>));
+    adapter.proposePlan = propose;
+    adapter.confirmGate = vi.fn(async () => 'approved');
+    return propose;
+  }
+
+  it("a project chat's first and follow-up answer steps carry its repos' and its project's approved learnings, and no other project's", async () => {
+    projectRepoRefs.push('r1');
+    expect((await open({ chatId: 'learned', clis: ['claude'], projectId: 'p-live' })).statusCode).toBe(201);
+    expect((await send('learned')).statusCode).toBe(202);
+    const first = launched[0]!.plan!.steps[0]!['instructions'] as string;
+    const propose = park('learned');
+    expect((await send('learned')).statusCode).toBe(202);
+    const next = propose.mock.calls[0]?.[1].steps[0]?.instructions as string;
+    for (const instructions of [first, next]) {
+      expect(instructions).toContain('loans/schedule.ts owns every due date');
+      expect(instructions).toContain('due dates are UTC midnight');
+      expect(instructions).not.toContain('alpha billing is frozen');
+      expect(instructions).not.toContain('nothing is cached');
+      expect(instructions).not.toContain('a capture nobody approved');
+      expect(instructions.endsWith('Which module owns loan due dates?')).toBe(true);
+    }
+    // The run's title is still the person's words alone.
+    expect(launched[0]!['problem']).toBe('Which module owns loan due dates?');
+  });
+
+  it('a chat in another project on the same repo gets the repo learning but never the first project\'s', async () => {
+    projectRepoRefs.push('r1');
+    vi.mocked(adapter.projectGet).mockImplementation(async (id: string) => ({ id, status: 'active' }) as Awaited<ReturnType<CoreAdapter['projectGet']>>);
+    expect((await open({ chatId: 'other', clis: ['claude'], repoRefs: ['alpha'], projectId: 'p-other' })).statusCode).toBe(201);
+    expect((await send('other')).statusCode).toBe(202);
+    const instructions = launched[0]!.plan!.steps[0]!['instructions'] as string;
+    expect(instructions).toContain('loans/schedule.ts owns every due date');
+    expect(instructions).toContain('alpha billing is frozen');
+    expect(instructions).not.toContain('due dates are UTC midnight');
+  });
+
+  it('a repos chat filed into no project gets its repo\'s learnings and no project\'s', async () => {
+    expect((await open({ chatId: 'repo-only', clis: ['claude'], repoRefs: ['alpha'] })).statusCode).toBe(201);
+    expect((await send('repo-only')).statusCode).toBe(202);
+    const instructions = launched[0]!.plan!.steps[0]!['instructions'] as string;
+    expect(instructions).toContain('loans/schedule.ts owns every due date');
+    expect(instructions).not.toContain('due dates are UTC midnight');
+    expect(instructions).not.toContain('alpha billing is frozen');
+  });
+
+  it('a repo attached to the project after the chat opened counts from the next message (read after the scope refresh)', async () => {
+    expect((await open({ chatId: 'attached-later', clis: ['claude'], projectId: 'p-live' })).statusCode).toBe(201);
+    const attached = await app.inject({ method: 'POST', url: '/api/v1/projects/p-live/members', payload: { kind: 'crew.repo', ref: 'r1' } });
+    expect(attached.statusCode).toBe(201);
+    expect((await send('attached-later')).statusCode).toBe(202);
+    const instructions = launched[0]!.plan!.steps[0]!['instructions'] as string;
+    expect(instructions).toContain('loans/schedule.ts owns every due date');
+    expect(instructions).toContain('due dates are UTC midnight');
+  });
+
+  it('an unreadable memory store sends the message without them', async () => {
+    storeDown = true;
+    projectRepoRefs.push('r1');
+    expect((await open({ chatId: 'store-down', clis: ['claude'], projectId: 'p-live' })).statusCode).toBe(201);
+    expect((await send('store-down')).statusCode).toBe(202);
+    const instructions = launched[0]!.plan!.steps[0]!['instructions'] as string;
+    expect(instructions).not.toContain('Learnings from earlier runs');
+    expect(instructions.endsWith('Which module owns loan due dates?')).toBe(true);
+  });
+});

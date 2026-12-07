@@ -60,9 +60,23 @@ export function appliesTo(facets: Record<string, unknown>, repo: string | null, 
 
 /** The approved learnings that apply, best first: scoped to this repo/project before general ones, then by overlap with the problem, then newest. */
 export function selectLearnings(rows: readonly MemoryRow[], problem: string, repo: string | null, project: string | null, max = MAX_RECALLED): MemoryRow[] {
+  return rankLearnings(rows, problem, (f) => appliesTo(f, repo, project), max);
+}
+
+/**
+ * crew#2100: the approved learnings for a chat in `project` whose scope holds `repos`: one applies when it applies to a
+ * run on any of those repos in that project, or to a repo-less run in it ({@link appliesTo}, so a learning faceted to
+ * another project or to a repo outside the scope never crosses over).
+ */
+export function selectChatLearnings(rows: readonly MemoryRow[], text: string, repos: readonly string[], project: string | null, max = MAX_RECALLED): MemoryRow[] {
+  const targets: readonly (string | null)[] = [...repos, null];
+  return rankLearnings(rows, text, (f) => targets.some((r) => appliesTo(f, r, project)), max);
+}
+
+function rankLearnings(rows: readonly MemoryRow[], problem: string, applies: (facets: Record<string, unknown>) => boolean, max: number): MemoryRow[] {
   const asked = words(problem);
   const scored = rows
-    .filter((m) => isApproved(m) && typeof m.content === 'string' && m.content.trim() !== '' && appliesTo(m.facets ?? {}, repo, project))
+    .filter((m) => isApproved(m) && typeof m.content === 'string' && m.content.trim() !== '' && applies(m.facets ?? {}))
     .map((m) => {
       const scoped = (typeof m.facets['repo'] === 'string' ? 2 : 0) + (typeof m.facets['project'] === 'string' ? 1 : 0);
       let overlap = 0;
@@ -134,4 +148,14 @@ export async function recallLearnings(
   project: string | null,
 ): Promise<{ problem: string; recalled: number }> {
   return withRunLearnings(problem, memoryRows(await estateTool('memory.list', {})), repo, project);
+}
+
+/** crew#2100, the chat hook: the learnings block for a chat answer step (null when nothing applies). */
+export async function recallChatLearnings(
+  estateTool: (tool: string, args: Record<string, unknown>) => Promise<unknown>,
+  text: string,
+  repos: readonly string[],
+  project: string | null,
+): Promise<string | null> {
+  return learningsBlock(selectChatLearnings(memoryRows(await estateTool('memory.list', {})), text, repos, project));
 }
