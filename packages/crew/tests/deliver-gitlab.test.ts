@@ -333,17 +333,24 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
   });
 
   it('(crew#2115 fold 2) a check-attr that fails refuses the delivery before the push (fail-closed)', async () => {
-    const fx = fixture();
-    const shim = join(fx.bin, 'git');
-    const text = readFileSync(shim, 'utf8').split('\n');
-    text.splice(1, 0, 'case "$1" in check-attr) echo "fatal: check-attr failed (injected)" >&2; exit 128;; esac');
-    writeFileSync(shim, text.join('\n'));
-    const r = await runDeliver(fx, {});
-    expect(r.status).not.toBe(0);
-    expect(r.outcome).toBe('rejected');
-    expect(r.output).toContain('fatal: check-attr failed (injected)');
-    expect(r.output).toContain('deliver: could not read which paths of this delivery Git LFS tracks');
-    expectCommittedNotPushed(fx, r);
+    // Every check-attr; then (crew#2120) only the per-commit read, or the scratch index it reads a commit's rules from.
+    for (const inject of [
+      'case "$1" in check-attr) echo "fatal: check-attr failed (injected)" >&2; exit 128;; esac',
+      'case "$1 $2" in "check-attr --cached") echo "fatal: check-attr failed (injected)" >&2; exit 128;; esac',
+      'case "$1" in read-tree) [ -z "${GIT_INDEX_FILE:-}" ] || { echo "fatal: check-attr failed (injected)" >&2; exit 128; };; esac',
+    ]) {
+      const fx = fixture();
+      const shim = join(fx.bin, 'git');
+      const text = readFileSync(shim, 'utf8').split('\n');
+      text.splice(1, 0, inject);
+      writeFileSync(shim, text.join('\n'));
+      const r = await runDeliver(fx, {});
+      expect(r.status, inject).not.toBe(0);
+      expect(r.outcome).toBe('rejected');
+      expect(r.output).toContain('fatal: check-attr failed (injected)');
+      expect(r.output).toContain('deliver: could not read which paths of this delivery Git LFS tracks');
+      expectCommittedNotPushed(fx, r);
+    }
   });
 
   it('(crew#2115) a shallow clone delivers: the transfer repository carries its shallow boundary', async () => {
