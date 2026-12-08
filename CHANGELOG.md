@@ -16,7 +16,7 @@ mentioned only where a daemon release depends on them.
 
 ### Known limits
 
-- A project that explicitly pins `ws 8.21.0` or `cross-spawn 7.0.6` can still make the runtime consumers use those copies. Raise the project's root pins and use its root `overrides` where needed; Crew's manifest cannot override that policy. Verify the consumers' actual resolutions, including nested copies. Published clean and upgrade installations remain the acceptance check for #2117 and #2118.
+- Older root pins or incompatible transitive constraints in a project can keep the runtime consumers on copies below `ws 8.23.0` or `cross-spawn 7.1.1`. Raise incompatible root pins and use the project's root `overrides` when another dependency retains an older copy at root. Verify the consumers' actual resolutions, including nested copies; Crew's manifest cannot override the project's policy.
 
 ## [0.27.1] — 2026-12-08
 
