@@ -10,6 +10,14 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Fixed
+
+- Declare `ws ^8.23.0` and `cross-spawn ^7.1.1` as runtime dependencies so their patched minimums reach the published package. Crew does not import them directly: the WebSocket plugin and MCP SDK consume them. A regression guard checks these minimums against the consumers' ranges. Part of #2117 and #2118.
+
+### Known limits
+
+- A project that explicitly pins `ws 8.21.0` or `cross-spawn 7.0.6` can still make the runtime consumers use those copies. Raise the project's root pins and use its root `overrides` where needed; Crew's manifest cannot override that policy. Verify the consumers' actual resolutions, including nested copies. Published clean and upgrade installations remain the acceptance check for #2117 and #2118.
+
 ## [0.27.1] — 2026-12-08
 
 Requires wicked-core-ts 0.18.8 or a later compatible patch. Use Crew 0.27.1 or later with Core 0.18.8: Crew 0.27.0 can remove main's files when delivering a revision of a PR that conflicts with main. Upgrade the running product after both packages are available.

@@ -74,6 +74,13 @@ wicked-crew serve           # start the daemon
 That also installs crew's requirements (wicked-estate, wicked-garden, wicked-vault, and uv when missing).
 The [install guide](https://github.com/mikeparcewski/wicked-installer/blob/main/docs/INSTALL.md) has the full path.
 
+Crew declares `ws ^8.23.0` and `cross-spawn ^7.1.1` directly to keep patched minimums in
+the published package, although its WebSocket plugin and MCP SDK are the consumers. The source
+lockfile alone does not set a minimum for installed packages. After an upgrade, check the copies
+resolved by `@fastify/websocket` and `@modelcontextprotocol/sdk`, including nested copies.
+For a project-local install with older root pins, update those pins and, if needed, use that
+project's root `overrides`; a dependency's own overrides cannot change the project's policy.
+
 The installer puts estate's prebuilt binaries (and uv, when astral's installer places it) in `~/.local/bin`,
 which is **not** on macOS's default PATH — put the directory on PATH so the daemon and your shell find
 them: macOS (zsh) `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile` then open a new
