@@ -2002,15 +2002,20 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // the destination is asked of the remote itself (no stale tracking ref; empty if it cannot be read, which only
     // widens what is checked).
     //
-    // GIT LFS. The credential never reaches git-lfs (which uploads LFS objects from git's pre-push hook), so a push of
-    // an LFS path could carry its pointer without the object. Checked after every step that changes the commits
-    // (staging, the commit and its hooks, the rebase), over exactly the commits the push sends (those not on the base
-    // nor on the remote's tip): every path each one adds or changes, and for a merge what it adds beyond all its
-    // parents (`-c`). `git check-attr` reads every attribute source git honours (any .gitattributes, tracked, untracked
-    // or ignored; info/attributes; core.attributesFile; the system file; macros). Paths are C-quoted one per line both
-    // ways (a newline in a name cannot split a record), and a value is one word, so `: filter: lfs` ends exactly the LFS
-    // lines. A git failure refuses (fail closed). The work stays committed on $B, as when the remote refuses; a plain
-    // `git push` from the worktree runs git-lfs. A plain `origin` delivery pushes through git, and git-lfs, as before.
+    // GIT LFS. The credential never reaches git-lfs (which uploads LFS objects from git's pre-push hook), so a push of an
+    // LFS path could carry its pointer without the object. Checked after every step that changes the commits (staging, the
+    // commit and its hooks, the rebase), over exactly the commits the push sends (those not on the base nor on the
+    // remote's tip): every path each one adds or changes, all of a root commit's (`--root`: an unrelated history merged
+    // in), and for a merge what it adds beyond all its parents (`-c`). `git check-attr` reads every attribute source git
+    // honours (any .gitattributes, tracked, untracked or ignored; info/attributes; core.attributesFile; the system file;
+    // macros). (crew#2120) Each pushed commit's paths are also read against that commit's own .gitattributes (its tree in
+    // a scratch index, `check-attr --cached`; works on the git floor, unlike `--source`, 2.40), so a rule one commit added
+    // and a later one removed still counts for the paths it covered. Paths are C-quoted one per line both ways (a newline
+    // in a name cannot split a record), and a value is one word, so `: filter: lfs` ends exactly the LFS lines. A git
+    // failure refuses (fail closed). The work stays committed on $B, as when the remote refuses; a plain `git push` from
+    // the worktree runs git-lfs. A plain `origin` delivery pushes through git, and git-lfs, as before. The check is for
+    // pointers git-lfs made by accident; a seat can always commit pointer-shaped text with no rule, so it is not a
+    // boundary against the seat (an `info/attributes` override, `attr.tree` or a replace ref can blind it the same way).
     //
     // THE REPOSITORY'S PRE-PUSH HOOK. The credentialed git runs with hooks off (`_netrun`), so the worktree's own
     // pre-push hook (a secret scanner, a test gate) runs here instead, as git would run it: the hook git resolves
@@ -2032,7 +2037,7 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
         '  PPR=$(_gnet ls-remote "$NETGIT" "refs/heads/${TARGET:-$B}" | awk -v r="refs/heads/${TARGET:-$B}" \'$2 == r { print $1 }\') || PPR=\'\'',
         '  if [ -n "$TARGET" ]; then LB="origin/$TARGET"; else LB="$D"; fi',
         '  PX=\'\'; if [ -n "$PPR" ] && git cat-file -e "$PPR^{commit}" 2>/dev/null; then PX="$PPR"; fi',
-        `  LFSP=$(git rev-list "$PSHA" --not "$LB" $PX | git diff-tree --stdin --no-commit-id -r -c --name-only --no-renames --diff-filter=d | git check-attr --stdin filter | awk '/: filter: lfs$/ && q == "" { q = substr($0, 1, length($0) - 13) } END { print q }') || _unpushed "could not read which paths of this delivery Git LFS tracks (git check-attr, above)" "Approve to retry the deliver phase"`,
+        `  LFSP=$( { git rev-list "$PSHA" --not "$LB" $PX > "$TD/lfsc" && git diff-tree --stdin --root --no-commit-id -r -c --name-only --no-renames --diff-filter=d < "$TD/lfsc" | git check-attr --stdin filter && while read -r LC <&3; do GIT_INDEX_FILE="$TD/lfsi" git read-tree "$LC" && git diff-tree --root --no-commit-id -r -c --name-only --no-renames --diff-filter=d "$LC" | GIT_INDEX_FILE="$TD/lfsi" git check-attr --cached --stdin filter || exit 1; done 3< "$TD/lfsc"; } | awk '/: filter: lfs$/ && q == "" { q = substr($0, 1, length($0) - 13) } END { print q }') || _unpushed "could not read which paths of this delivery Git LFS tracks (git check-attr, above)" "Approve to retry the deliver phase"`,
         '  [ -z "$LFSP" ] || _unpushed "this delivery changes $LFSP, which Git LFS tracks (filter=lfs). A delivery with a credential does not hand it to git-lfs, so the push could carry LFS pointers without their objects" "Push $B and its LFS objects yourself (git push runs git-lfs), or take the LFS change out of $B and approve to retry the deliver phase"',
         '  PPH=$(git rev-parse --path-format=absolute --git-path hooks/pre-push) || _unpushed "could not resolve the repository\'s pre-push hook (above)" "Fix core.hooksPath, then approve to retry the deliver phase"',
         '  if [ -f "$PPH" ] && [ -x "$PPH" ]; then',
