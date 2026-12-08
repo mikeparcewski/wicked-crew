@@ -1198,7 +1198,7 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
   const glFetchArm =
     glHost === ''
       ? ''
-      : ` elif [ -n "$GLGIT" ]; then _gnet fetch -q "$GLGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: GitLab refused the fetch of https://$GLHOST/$GLPROJ with glab's sign-in (above) — check that the sign-in can read the project; nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; };`;
+      : ` elif [ -n "$GLGIT" ]; then _gnet fetch -q "$GLGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: GitLab refused the fetch of https://$GLHOST/$GLPROJ with glab's sign-in (above) — check that the sign-in can read the project, or a proxy or CA set only in this repository's git config (move it to the environment or the global git config); nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; };`;
   // The revised merge request must be THIS project's, on THIS host; a merge request URL never revises anything else.
   if (revises !== null && (glHost !== '' || /\/-\/merge_requests\//.test(revises.url))) {
     if (glHost === '' || revises.url.toLowerCase() !== `https://${glHost}/${glProj}/-/merge_requests/${revises.number}`.toLowerCase()) {
@@ -1528,16 +1528,11 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     'R=$(basename "$PWD")',
     'B="wicked/$R"',
     'git rev-parse --verify "$B" >/dev/null 2>&1 || B=$(git branch --show-current)',
-    // (crew#2115 R-B r1) A delivery with a credential runs its network git with hooks off (`_netrun`), so git-lfs's
-    // pre-push hook would never upload the LFS objects and the push would carry pointers without them. A repository
-    // that uses LFS (a `filter=lfs` in a .gitattributes, tracked or not, or a .git/lfs directory) is refused before
-    // anything is fetched or staged. A plain `origin` delivery runs git's hooks as before.
-    `if [ -n "$NETGIT" ] && { [ -d "$(git rev-parse --git-common-dir)/lfs" ] || git grep -q --untracked -e 'filter=lfs' -- ':(glob)**/.gitattributes' 2>/dev/null; }; then VERDICT=rejected; echo "deliver: this repository uses Git LFS (filter=lfs in a .gitattributes, or a .git/lfs directory). A delivery with a credential runs git with hooks off, so git-lfs would not upload the LFS objects and the push would carry pointers without them; nothing was staged, committed or pushed. Push the branch and its LFS objects yourself (git push runs git-lfs), or deliver without LFS; a retry refuses the same way while the repository uses LFS"; exit 1; fi`,
     // Derive origin's default branch FIRST — the refusal below must cover a repo whose
     // default is trunk/develop/anything, not just main/master (Copilot on #303).
     // (crew#720) Azure DevOps: fetched from the validated canonical URL with the scoped header, into
     // origin's own tracking refs — never through origin's configured URLs (an ssh origin included).
-    `if [ -n "$ADOGIT" ]; then _gnet fetch -q "$ADOGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: Azure DevOps refused the fetch of $ADOWEB (above) — check that the credential can read the repository; nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; }; elif [ -n "$GHGIT" ]; then _gnet fetch -q "$GHGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: GitHub refused the fetch of https://github.com/$GHREPO as $L (above) — check that the credential can read the repository; nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; };${glFetchArm} else git fetch origin; fi`,
+    `if [ -n "$ADOGIT" ]; then _gnet fetch -q "$ADOGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: Azure DevOps refused the fetch of $ADOWEB (above) — check that the credential can read the repository; nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; }; elif [ -n "$GHGIT" ]; then _gnet fetch -q "$GHGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: GitHub refused the fetch of https://github.com/$GHREPO as $L (above) — check that the credential can read the repository, or a proxy or CA set only in this repository's git config (move it to the environment or the global git config); nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; };${glFetchArm} else git fetch origin; fi`,
     // …the way the ENGINE derives it (wicked-core `deliver_lift.rs`, review F-527-003): origin/HEAD
     // when it resolves to a commit — a DANGLING origin/HEAD (the remote's default branch renamed or
     // deleted since the clone) is tolerated — else origin/main, else origin/master, else origin/main
@@ -1590,6 +1585,18 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     'if [ -n "${WICKED_DELIVER_VERIFIED_BASE:-}" ]; then',
     '  T=$(git rev-parse --verify -q "$D^{commit}" || true)',
     `  [ "$T" = "$WICKED_DELIVER_VERIFIED_BASE" ] || { echo "deliver: the engine verified this work against $WICKED_DELIVER_VERIFIED_BASE but $D is now \${T:-unresolvable} — refusing to rebase past the verified base; approve to retry the deliver phase (the engine lifts onto the new tip and re-runs the repository checks before pushing). Nothing was staged, committed or pushed; ${DELIVER_BASE_MOVED_MARKER} ($D now \${T:-unresolvable}, verified $WICKED_DELIVER_VERIFIED_BASE)"; exit 1; }`,
+    'fi',
+    // (crew#2115) GIT LFS. A delivery with a credential runs its network git from a bare repository the script owns
+    // (`_netgit`), and the credential never reaches git-lfs (which uploads LFS objects from a pre-push hook), so a push
+    // of an LFS path could carry its pointer without the object. Such a delivery is refused here, before anything is
+    // staged. `git check-attr` reads every attribute source git honours (any .gitattributes, tracked, untracked or
+    // ignored; info/attributes; core.attributesFile; the system file; macros) over the paths this delivery changes:
+    // the run's committed and uncommitted changes since its merge base with the base it lands on, and its untracked
+    // files. A git failure refuses too (fail closed). A plain `origin` delivery pushes through git, and git-lfs, as before.
+    'if [ -n "$NETGIT" ]; then',
+    '  if [ -n "$TARGET" ]; then LB="origin/$TARGET"; else LB="$D"; fi',
+    `  LFSP=$(MB=$(git merge-base "$LB" HEAD) && { git diff --name-only -z --no-renames --diff-filter=d "$MB" -- && git ls-files -z --others --exclude-standard; } | git check-attr -z --stdin filter | tr '\\0' '\\n' | awk 'q == "" && p == "filter" && $0 == "lfs" { q = pp } { pp = p; p = $0 } END { print q }') || { VERDICT=rejected; echo "deliver: could not read which paths of this delivery Git LFS tracks (git check-attr, above); nothing was staged, committed or pushed; approve to retry the deliver phase"; exit 1; }`,
+    '  [ -z "$LFSP" ] || { VERDICT=rejected; echo "deliver: this delivery changes $LFSP, which Git LFS tracks (filter=lfs). A delivery with a credential does not hand it to git-lfs, so the push could carry LFS pointers without their objects; nothing was staged, committed or pushed. Push the branch and its LFS objects yourself (git push runs git-lfs), or deliver without the LFS change; a retry refuses the same way"; exit 1; }',
     'fi',
     // A failed PUSH happens after the product was committed. Keep its worktree from being reaped
     // by leaving this reserved, untracked recovery sentinel; it is removed HERE (before staging)
@@ -2002,6 +2009,20 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // (crew#940) A pinned github.com delivery pushes to its canonical URL the same way, and both
     // re-fetch the pushed ref into origin's tracking ref (a push to a URL updates none) so the
     // done checks below read the remote.
+    // (crew#2115) THE REPOSITORY'S PRE-PUSH HOOK. A delivery with a credential pushes from a bare repository the script
+    // owns with hooks off (`_netrun`), so the worktree's own pre-push hook (a secret scanner, a test gate) runs here
+    // instead, just before the push, as git would run it: the hook git resolves (core.hooksPath included), the remote
+    // and the URL as its arguments, the ref being pushed on stdin, from the worktree's top. It runs from this shell, so
+    // no credential reaches it: GHT and ADOHDR are unexported, GH_TOKEN and the forge tokens were unset above, and none
+    // of the network git's `-c` options or GIT_CONFIG_* reach it (GIT_CONFIG_PARAMETERS is only the fsmonitor pin).
+    // A hook that fails refuses the push: the work stays committed on $B, as when the remote refuses.
+    'if [ -n "$NETGIT" ]; then',
+    '  PPH=$(git rev-parse --path-format=absolute --git-path hooks/pre-push)',
+    '  if [ -f "$PPH" ] && [ -x "$PPH" ]; then',
+    '    PPL=$(git rev-parse --verify "$B^{commit}"); PPR=$(git rev-parse --verify -q "refs/remotes/origin/${TARGET:-$B}^{commit}" || true)',
+    `    ( cd "$(git rev-parse --show-toplevel)" && env -u GH_TOKEN -u GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS="${FSMONITOR_OFF_PARAMETER}" "$PPH" origin "$NETGIT" <<< "refs/heads/$B $PPL refs/heads/\${TARGET:-$B} \${PPR:-\${PPL//?/0}}" ) || { : > "$S"; VERDICT=rejected; echo "deliver: the repository's pre-push hook refused the push of $B (its output is above); the work is committed on $B and nothing was pushed. Fix what the hook reports, then approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; }`,
+    '  fi',
+    'fi',
     '_push() { if [ -n "$NETGIT" ]; then _gnet push "$NETGIT" "$B:refs/heads/${TARGET:-$B}" && _gnet fetch -q "$NETGIT" "+refs/heads/${TARGET:-$B}:refs/remotes/origin/${TARGET:-$B}"; elif [ -n "$TARGET" ]; then git push origin "$B:refs/heads/$TARGET"; else git push -u origin "$B"; fi; }',
     // (crew#739) The branch-pushed fact is said in the script's own words, so a later failure (a gh
     // error on `gh pr create`) still records that the branch reached the remote.

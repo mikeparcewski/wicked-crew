@@ -1220,6 +1220,10 @@ describe('deliver script, driven for real (crew#317)', () => {
   it('(crew#2115 row c) the system /bin/bash (3.2.57 on macOS) delivers with the pinned GitHub token', async () => {
     const fx = fixture();
     writeFileSync(join(fx.workdir, 'work.ts'), 'export const z = 3;\n');
+    // (crew#2115 fold 1) The pre-push hook runs under that shell too, with the pushed ref on stdin.
+    const stdin = join(fx.root, 'pre-push.stdin');
+    writeFileSync(join(fx.clone, '.git', 'hooks', 'pre-push'), `#!/bin/sh\ncat > '${stdin}'\n`);
+    chmodSync(join(fx.clone, '.git', 'hooks', 'pre-push'), 0o755);
     const r = await runDeliver(fx, {
       githubOrigin: true,
       gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' },
@@ -1232,6 +1236,8 @@ describe('deliver script, driven for real (crew#317)', () => {
     expect(r.gitCreds.some((c) => c.startsWith('push '))).toBe(true);
     expect(r.gitCreds.every((c) => c.endsWith(' tok-release-bot allow=https')), r.gitCreds.join('\n')).toBe(true);
     expect(originBranches(fx)).toContain(`wicked/${RUN_ID}`);
+    const head = git(fx.origin, 'rev-parse', `wicked/${RUN_ID}`).trim();
+    expect(readFileSync(stdin, 'utf8')).toBe(`refs/heads/wicked/${RUN_ID} ${head} refs/heads/wicked/${RUN_ID} ${'0'.repeat(head.length)}\n`);
   }, 60_000);
 
   it('(crew#2115 row d) a second delivery after the first opened the PR adopts it, with the pinned token on every network git', async () => {

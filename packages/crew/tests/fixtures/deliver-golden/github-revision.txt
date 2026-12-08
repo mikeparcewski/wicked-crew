@@ -119,8 +119,7 @@ fi
 R=$(basename "$PWD")
 B="wicked/$R"
 git rev-parse --verify "$B" >/dev/null 2>&1 || B=$(git branch --show-current)
-if [ -n "$NETGIT" ] && { [ -d "$(git rev-parse --git-common-dir)/lfs" ] || git grep -q --untracked -e 'filter=lfs' -- ':(glob)**/.gitattributes' 2>/dev/null; }; then VERDICT=rejected; echo "deliver: this repository uses Git LFS (filter=lfs in a .gitattributes, or a .git/lfs directory). A delivery with a credential runs git with hooks off, so git-lfs would not upload the LFS objects and the push would carry pointers without them; nothing was staged, committed or pushed. Push the branch and its LFS objects yourself (git push runs git-lfs), or deliver without LFS; a retry refuses the same way while the repository uses LFS"; exit 1; fi
-if [ -n "$ADOGIT" ]; then _gnet fetch -q "$ADOGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > .wicked-crew-delivery-stranded || true; echo "deliver: Azure DevOps refused the fetch of $ADOWEB (above) — check that the credential can read the repository; nothing was staged, committed or pushed; approve to retry the deliver phase; deliver: PUSH-REJECTED"; exit 1; }; elif [ -n "$GHGIT" ]; then _gnet fetch -q "$GHGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > .wicked-crew-delivery-stranded || true; echo "deliver: GitHub refused the fetch of https://github.com/$GHREPO as $L (above) — check that the credential can read the repository; nothing was staged, committed or pushed; approve to retry the deliver phase; deliver: PUSH-REJECTED"; exit 1; }; else git fetch origin; fi
+if [ -n "$ADOGIT" ]; then _gnet fetch -q "$ADOGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > .wicked-crew-delivery-stranded || true; echo "deliver: Azure DevOps refused the fetch of $ADOWEB (above) — check that the credential can read the repository; nothing was staged, committed or pushed; approve to retry the deliver phase; deliver: PUSH-REJECTED"; exit 1; }; elif [ -n "$GHGIT" ]; then _gnet fetch -q "$GHGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > .wicked-crew-delivery-stranded || true; echo "deliver: GitHub refused the fetch of https://github.com/$GHREPO as $L (above) — check that the credential can read the repository, or a proxy or CA set only in this repository's git config (move it to the environment or the global git config); nothing was staged, committed or pushed; approve to retry the deliver phase; deliver: PUSH-REJECTED"; exit 1; }; else git fetch origin; fi
 D=$(git symbolic-ref -q --short refs/remotes/origin/HEAD || true)
 if [ -z "$D" ] || ! git rev-parse --verify -q "$D^{commit}" >/dev/null; then if git rev-parse --verify -q origin/main^{commit} >/dev/null; then D=origin/main; elif git rev-parse --verify -q origin/master^{commit} >/dev/null; then D=origin/master; else D=origin/main; fi; fi
 DEF="${D#origin/}"
@@ -135,6 +134,11 @@ fi
 if [ -n "${WICKED_DELIVER_VERIFIED_BASE:-}" ]; then
   T=$(git rev-parse --verify -q "$D^{commit}" || true)
   [ "$T" = "$WICKED_DELIVER_VERIFIED_BASE" ] || { echo "deliver: the engine verified this work against $WICKED_DELIVER_VERIFIED_BASE but $D is now ${T:-unresolvable} — refusing to rebase past the verified base; approve to retry the deliver phase (the engine lifts onto the new tip and re-runs the repository checks before pushing). Nothing was staged, committed or pushed; deliver: BASE MOVED since verification ($D now ${T:-unresolvable}, verified $WICKED_DELIVER_VERIFIED_BASE)"; exit 1; }
+fi
+if [ -n "$NETGIT" ]; then
+  if [ -n "$TARGET" ]; then LB="origin/$TARGET"; else LB="$D"; fi
+  LFSP=$(MB=$(git merge-base "$LB" HEAD) && { git diff --name-only -z --no-renames --diff-filter=d "$MB" -- && git ls-files -z --others --exclude-standard; } | git check-attr -z --stdin filter | tr '\0' '\n' | awk 'q == "" && p == "filter" && $0 == "lfs" { q = pp } { pp = p; p = $0 } END { print q }') || { VERDICT=rejected; echo "deliver: could not read which paths of this delivery Git LFS tracks (git check-attr, above); nothing was staged, committed or pushed; approve to retry the deliver phase"; exit 1; }
+  [ -z "$LFSP" ] || { VERDICT=rejected; echo "deliver: this delivery changes $LFSP, which Git LFS tracks (filter=lfs). A delivery with a credential does not hand it to git-lfs, so the push could carry LFS pointers without their objects; nothing was staged, committed or pushed. Push the branch and its LFS objects yourself (git push runs git-lfs), or deliver without the LFS change; a retry refuses the same way"; exit 1; }
 fi
 S=.wicked-crew-delivery-stranded
 rm -f -- "$S"
@@ -424,6 +428,13 @@ if [ -n "${WICKED_DELIVER_POSTHOC:-}" ]; then
   if [ "$NSU" -gt 0 ]; then if [ "$TA" != "$TL" ]; then MOVED="$MOVED; the history scrub removed $NSU seat temp path(s) from it"; else MOVED="$MOVED; the history scrub removed $NSU seat temp path(s) from earlier commits only"; fi; fi
   { echo; echo "---"; echo; echo "**Unverified delivery.** This pull request was delivered post-hoc (\`POST /runs/$RUNID/deliver\`), so no engine lift re-verified the tree it pushes. Run tree before the lift: \`${TB:-unknown}\`; delivered tree: \`${TA:-unknown}\` ($MOVED). Review it as unverified work."; } >> "$TD/body"
   echo "deliver: UNVERIFIED post-hoc tree-before=${TB:-unknown} tree-after=${TA:-unknown}"
+fi
+if [ -n "$NETGIT" ]; then
+  PPH=$(git rev-parse --path-format=absolute --git-path hooks/pre-push)
+  if [ -f "$PPH" ] && [ -x "$PPH" ]; then
+    PPL=$(git rev-parse --verify "$B^{commit}"); PPR=$(git rev-parse --verify -q "refs/remotes/origin/${TARGET:-$B}^{commit}" || true)
+    ( cd "$(git rev-parse --show-toplevel)" && env -u GH_TOKEN -u GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS="'core.fsmonitor=false'" "$PPH" origin "$NETGIT" <<< "refs/heads/$B $PPL refs/heads/${TARGET:-$B} ${PPR:-${PPL//?/0}}" ) || { : > "$S"; VERDICT=rejected; echo "deliver: the repository's pre-push hook refused the push of $B (its output is above); the work is committed on $B and nothing was pushed. Fix what the hook reports, then approve to retry the deliver phase; deliver: PUSH-REJECTED"; exit 1; }
+  fi
 fi
 _push() { if [ -n "$NETGIT" ]; then _gnet push "$NETGIT" "$B:refs/heads/${TARGET:-$B}" && _gnet fetch -q "$NETGIT" "+refs/heads/${TARGET:-$B}:refs/remotes/origin/${TARGET:-$B}"; elif [ -n "$TARGET" ]; then git push origin "$B:refs/heads/$TARGET"; else git push -u origin "$B"; fi; }
 if PUSHOUT=$(_push 2>&1); then echo "$PUSHOUT"; echo "deliver: pushed $B to origin"; else
