@@ -13,7 +13,7 @@
 // prepends the fake bin, which is sourced AFTER path_helper and does win.
 
 import { execFile, execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -991,7 +991,7 @@ describe('deliver script, driven for real (crew#317)', () => {
     const log = join(fx.root, 'hook.log');
     mkdirSync(hooks, { recursive: true });
     for (const h of ['pre-push', 'reference-transaction', 'post-checkout']) {
-      writeFileSync(join(hooks, h), `#!/bin/sh\nif env | grep -q -e tok-release-bot -e 'credential\\.'; then echo "${h}:GH_TOKEN" >> '${log}'; else echo "${h}:" >> '${log}'; fi\n[ "${h}" = pre-push ] && { printf '%s\\n' "$1 $2" >> '${log}.args'; cat >> '${log}.stdin'; }\nexit 0\n`);
+      writeFileSync(join(hooks, h), `#!/bin/sh\nif env | grep -q -e tok-release-bot -e 'credential\\.'; then echo "${h}:GH_TOKEN" >> '${log}'; else echo "${h}:" >> '${log}'; fi\n[ "${h}" = pre-push ] && { printf '%s\\n' "$1 $2" >> '${log}.args'; cat >> '${log}.stdin'; printf '%s' "$GIT_DIR" > '${log}.gitdir'; }\nexit 0\n`);
       chmodSync(join(hooks, h), 0o755);
     }
     // As `git sparse-checkout` leaves a repository: per-worktree config on, and the run's worktree writes its own (crew#2115).
@@ -1014,6 +1014,8 @@ describe('deliver script, driven for real (crew#317)', () => {
     expect(readFileSync(`${log}.args`, 'utf8')).toBe(`origin ${GITHUB_URL}\n`);
     const head = git(fx.origin, 'rev-parse', `wicked/${RUN_ID}`).trim();
     expect(readFileSync(`${log}.stdin`, 'utf8')).toBe(`refs/heads/wicked/${RUN_ID} ${head} refs/heads/wicked/${RUN_ID} ${'0'.repeat(head.length)}\n`);
+    // GIT_DIR is exported to it, as git exports it to its hooks.
+    expect(realpathSync(readFileSync(`${log}.gitdir`, 'utf8'))).toBe(realpathSync(git(fx.workdir, 'rev-parse', '--absolute-git-dir').trim()));
   }, 60_000);
 
   it('(crew#2115 fold 1) a pre-push hook that refuses stops a pinned-token GitHub delivery before anything is pushed', async () => {
@@ -1039,6 +1041,9 @@ describe('deliver script, driven for real (crew#317)', () => {
     expect(r.lastLine).toContain(DELIVER_PUSH_REJECTED_MARKER);
     expect(r.gitCreds.some((c) => c.startsWith('push '))).toBe(false);
     expect(originBranches(fx)).toEqual(['main']);
+    // The work stays committed on the run branch, and the worktree is kept for the retry.
+    expect(git(fx.workdir, 'rev-list', '--count', `main..wicked/${RUN_ID}`).trim()).toBe('1');
+    expect(existsSync(join(fx.workdir, '.wicked-crew-delivery-stranded'))).toBe(true);
   }, 60_000);
 
   it('(crew#2115) an http.proxy in the run worktree\'s config gets no request from a GitHub delivery with the pinned token', async () => {
@@ -1094,16 +1099,18 @@ describe('deliver script, driven for real (crew#317)', () => {
     });
     return { fx, r };
   }
-  /** The refusal: nothing staged, committed or pushed; the fetch (credential-bearing) ran, no push did. */
+  /** The refusal, just before the push: the work is committed on the run branch and kept; nothing was pushed. */
   function expectLfsRefused({ fx, r }: { fx: Fixture; r: Awaited<ReturnType<typeof runDeliver>> }, path: string): void {
     expect(r.status, r.output).not.toBe(0);
     expect(r.outcome).toBe('rejected');
     expect(r.output).toContain(`deliver: this delivery changes ${path}, which Git LFS tracks (filter=lfs)`);
-    expect(r.output).toContain('nothing was staged, committed or pushed');
+    expect(r.output).toContain(`the work is committed on wicked/${RUN_ID} and nothing was pushed`);
+    expect(r.lastLine).toContain(DELIVER_PUSH_REJECTED_MARKER);
+    expect(r.gitCreds.some((c) => c.startsWith('fetch '))).toBe(true);
     expect(r.gitCreds.some((c) => c.startsWith('push '))).toBe(false);
     expect(originBranches(fx)).toEqual(['main']);
-    expect(git(fx.workdir, 'diff', '--cached', '--name-only')).toBe('');
-    expect(untrackedOf(fx.workdir)).toContain('work.ts');
+    expect(git(fx.workdir, 'ls-files', 'work.ts').trim()).toBe('work.ts');
+    expect(existsSync(join(fx.workdir, '.wicked-crew-delivery-stranded'))).toBe(true);
   }
   function expectDelivered({ fx, r }: { fx: Fixture; r: Awaited<ReturnType<typeof runDeliver>> }): void {
     expect(r.status, r.output).toBe(0);
@@ -1113,7 +1120,7 @@ describe('deliver script, driven for real (crew#317)', () => {
   }
   const LFS_RULE = '*.bin filter=lfs diff=lfs merge=lfs -text\n';
 
-  it('(crew#2115 fold 2) an LFS rule from any source git reads refuses a pinned-token delivery that changes an LFS path, before staging', async () => {
+  it('(crew#2115 fold 2) an LFS rule from any source git reads refuses a pinned-token delivery that pushes an LFS path', async () => {
     // .git/info/attributes (the common dir's, which every worktree reads).
     expectLfsRefused(
       await lfsDelivery((fx) => {
@@ -1154,6 +1161,28 @@ describe('deliver script, driven for real (crew#317)', () => {
     );
     // A .gitattributes in the worktree (the rule the old guard read too).
     expectLfsRefused(await lfsDelivery((fx) => writeFileSync(join(fx.workdir, '.gitattributes'), LFS_RULE)), 'data.bin');
+    // An LFS path one of the run's commits added and a later one deleted: the pointer is still in the pushed history.
+    expectLfsRefused(
+      await lfsDelivery((fx) => {
+        writeFileSync(join(fx.workdir, '.gitattributes'), LFS_RULE);
+        writeFileSync(join(fx.workdir, 'old.bin'), 'not a pointer\n');
+        git(fx.workdir, 'add', '.gitattributes', 'old.bin');
+        git(fx.workdir, 'commit', '-qm', 'add old.bin');
+        git(fx.workdir, 'rm', '-q', 'old.bin');
+        git(fx.workdir, 'commit', '-qm', 'drop old.bin');
+        rmSync(join(fx.workdir, 'data.bin'));
+      }),
+      'old.bin',
+    );
+    // A name with a newline in it (git C-quotes it both ways).
+    expectLfsRefused(
+      await lfsDelivery((fx) => {
+        rmSync(join(fx.workdir, 'data.bin'));
+        writeFileSync(join(fx.workdir, '.gitattributes'), LFS_RULE);
+        writeFileSync(join(fx.workdir, 'a\nb.bin'), 'not a pointer\n');
+      }),
+      '"a\\nb.bin"',
+    );
   }, 300_000);
 
   it('(crew#2115 fold 2) no false refusal: a comment, a stale .git/lfs, another filter, or an LFS repository whose delivery changes no LFS path', async () => {
@@ -1162,6 +1191,15 @@ describe('deliver script, driven for real (crew#317)', () => {
       await lfsDelivery((fx) => mkdirSync(join(git(fx.workdir, 'rev-parse', '--path-format=absolute', '--git-common-dir').trim(), 'lfs', 'objects'), { recursive: true })),
     );
     expectDelivered(await lfsDelivery((fx) => writeFileSync(join(fx.workdir, '.gitattributes'), '*.bin filter=lfs-other\n')));
+    // A recording the delivery leaves out (the crew#434 classifier excludes .webm) matches an LFS rule; a name that spells
+    // an LFS record matches none.
+    expectDelivered(
+      await lfsDelivery((fx) => {
+        writeFileSync(join(fx.workdir, '.gitattributes'), '*.webm filter=lfs diff=lfs merge=lfs -text\n');
+        writeFileSync(join(fx.workdir, 'run.webm'), 'not a pointer\n');
+        writeFileSync(join(fx.workdir, 'x\n: filter: lfs'), 'a note\n');
+      }),
+    );
     // The repository tracks *.psd with LFS on main; this delivery changes no .psd.
     expectDelivered(
       await lfsDelivery((fx) => {
@@ -1243,6 +1281,10 @@ describe('deliver script, driven for real (crew#317)', () => {
   it('(crew#2115 row d) a second delivery after the first opened the PR adopts it, with the pinned token on every network git', async () => {
     const fx = fixture();
     writeFileSync(join(fx.workdir, 'work.ts'), 'export const z = 3;\n');
+    // (crew#2115 fold 1) A pre-push hook records its stdin each time it runs.
+    const stdin = join(fx.root, 'pre-push.stdin');
+    writeFileSync(join(fx.clone, '.git', 'hooks', 'pre-push'), `#!/bin/sh\n{ cat; echo "--"; } >> '${stdin}'\n`);
+    chmodSync(join(fx.clone, '.git', 'hooks', 'pre-push'), 0o755);
     const pinned = { githubOrigin: true, env: { GH_ACCOUNT: 'release-bot' }, script: { runId: RUN_ID } };
     const first = await runDeliver(fx, { ...pinned, gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' } });
     expect(first.status, first.output).toBe(0);
@@ -1257,7 +1299,41 @@ describe('deliver script, driven for real (crew#317)', () => {
     expect(again.gitCreds.some((c) => c.startsWith('push '))).toBe(true);
     expect(again.gitCreds.every((c) => c.endsWith(' tok-release-bot allow=https')), again.gitCreds.join('\n')).toBe(true);
     expect(git(fx.origin, 'rev-parse', `wicked/${RUN_ID}`).trim()).toBe(head);
+    // The first push named the new branch; the second had nothing to update, so the hook got no ref, as git gives it.
+    expect(readFileSync(stdin, 'utf8')).toBe(`refs/heads/wicked/${RUN_ID} ${head} refs/heads/wicked/${RUN_ID} ${'0'.repeat(head.length)}\n--\n--\n`);
   }, 120_000);
+
+  it('(crew#2115 folds 1, 2) REVISION with the pinned token: the hook gets the PR head as the remote side; an LFS file already on the PR is not refused', async () => {
+    const fx = fixture({ worktree: false });
+    prBranchOnOrigin(fx.root, fx.origin);
+    // The PR's branch already carries an LFS rule and an LFS file (pushed with git, which ran git-lfs).
+    const other = join(fx.root, 'other');
+    writeFileSync(join(other, '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n');
+    writeFileSync(join(other, 'big.bin'), 'a pointer\n');
+    git(other, 'add', '-A');
+    git(other, 'commit', '-qm', 'lfs on the PR');
+    git(other, 'push', '-q', 'origin', PR_BRANCH);
+    const prHead = git(other, 'rev-parse', 'HEAD').trim();
+    git(fx.clone, 'fetch', '-q', 'origin');
+    const revised = { ...fx, workdir: join(fx.root, RUN_ID) };
+    git(fx.clone, 'worktree', 'add', '-q', '-b', `wicked/${RUN_ID}`, revised.workdir, `origin/${PR_BRANCH}`);
+    writeFileSync(join(revised.workdir, 'pr.txt'), 'the prior run\nrevised after review\n');
+    const stdin = join(fx.root, 'pre-push.stdin');
+    writeFileSync(join(fx.clone, '.git', 'hooks', 'pre-push'), `#!/bin/sh\ncat > '${stdin}'\n`);
+    chmodSync(join(fx.clone, '.git', 'hooks', 'pre-push'), 0o755);
+    const r = await runDeliver(revised, {
+      githubOrigin: true,
+      gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' },
+      env: { GH_ACCOUNT: 'release-bot' },
+      script: { runId: RUN_ID, revisesPr: PR },
+    });
+    expect(r.status, r.output).toBe(0);
+    expect(r.lastLine).toBe(PR.url);
+    expect(r.output).not.toContain('Git LFS');
+    const head = git(fx.origin, 'rev-parse', PR_BRANCH).trim();
+    expect(git(fx.origin, 'rev-list', '--count', `${prHead}..${PR_BRANCH}`).trim()).toBe('1');
+    expect(readFileSync(stdin, 'utf8')).toBe(`refs/heads/wicked/${RUN_ID} ${head} refs/heads/${PR_BRANCH} ${prHead}\n`);
+  }, 60_000);
 
   it('REVISION: pushes exactly the run’s commits onto the PR’s branch, opens no PR, comments the record, prints the PR URL last', async () => {
     const fx = fixture({ worktree: false });

@@ -487,8 +487,8 @@ describe('the trusted terminal sentinel (crew#739)', () => {
     // (crew#1885) the unread run record, (crew#2115) the Git LFS refusal, its fail-closed twin and the pre-push hook's
     // refusal — every one a recoverable park, never a strand.
     expect(script.match(/VERDICT=rejected; /g)).toHaveLength(10);
-    expect(script).toContain('[ -z "$LFSP" ] || { VERDICT=rejected; echo "deliver: this delivery changes $LFSP, which Git LFS tracks');
-    expect(script).toContain('|| { VERDICT=rejected; echo "deliver: could not read which paths of this delivery Git LFS tracks');
+    expect(script).toContain('[ -z "$LFSP" ] || { : > "$S"; VERDICT=rejected; echo "deliver: this delivery changes $LFSP, which Git LFS tracks');
+    expect(script).toContain('|| { : > "$S"; VERDICT=rejected; echo "deliver: could not read which paths of this delivery Git LFS tracks');
     expect(script).toContain('|| { : > "$S"; VERDICT=rejected; echo "deliver: the repository\'s pre-push hook refused the push of $B');
     expect(script).toContain('_norecord() { VERDICT=rejected; ');
     expect(script).toContain('VERDICT=stranded; echo "deliver: LIFT-CONFLICT');

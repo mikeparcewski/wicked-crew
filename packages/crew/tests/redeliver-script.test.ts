@@ -10,7 +10,7 @@ vi.mock('wicked-core-ts', () => engine);
 
 it('T7 pins deliverPrScript byte for byte across resolver extraction', () => {
   const text = deliverPrScript('redeliver extraction pin', { originUrl: 'https://github.com/o/r.git', nonce: '0123456789abcdef' }).split(process.execPath).join('<node>');
-  expect(createHash('sha256').update(text).digest('hex')).toBe('7de38707ed8a783d9500548304ec693bca9efdada7ba58946b3c72422666e0ad');
+  expect(createHash('sha256').update(text).digest('hex')).toBe('11d599ff7dc930a1dededc43575eebb6c9d1329436d1ba095654db1e7e38c0e2');
 });
 it('exports the single shared CHANGELOG rebase mechanism', async () => {
   const deliver = await import('../src/core/deliver.js');

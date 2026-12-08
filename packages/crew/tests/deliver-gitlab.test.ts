@@ -200,6 +200,17 @@ const remoteHas = (fx: Fx, branch: string): boolean => git(fx.bare, 'for-each-re
 const lastLine = (r: Run): string | undefined => r.output.trimEnd().split('\n').filter((l) => !l.startsWith('deliver: OUTCOME')).pop();
 const creates = (r: Run): string[] => r.glab.filter((c) => / -X POST /.test(` ${c} `) && /merge_requests( |$)/.test(c) && !/notes/.test(c));
 
+/** (crew#2115) A refusal just before the push: the run's work is committed on its branch and kept; nothing was pushed. */
+function expectCommittedNotPushed(fx: Fx, r: Run): void {
+  expect(r.status).not.toBe(0);
+  expect(r.output).toContain(`the work is committed on wicked/${RUN_ID} and nothing was pushed`);
+  expect(r.gitCreds.some((c) => c.startsWith('push '))).toBe(false);
+  expect(creates(r)).toEqual([]);
+  expect(remoteHas(fx, `wicked/${RUN_ID}`)).toBe(false);
+  expect(git(fx.workdir, 'rev-list', '--count', `main..wicked/${RUN_ID}`).trim()).toBe('1');
+  expect(existsSync(join(fx.workdir, '.wicked-crew-delivery-stranded'))).toBe(true);
+}
+
 function expectNothingStaged(fx: Fx): void {
   expect(git(fx.workdir, 'diff', '--cached', '--name-only')).toBe('');
   expect(git(fx.workdir, 'rev-parse', 'HEAD')).toBe(git(fx.bare, 'rev-parse', 'main'));
@@ -301,7 +312,7 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
     expect(r.gh).toEqual([]);
   });
 
-  it('(crew#2115 fold 2) a delivery that changes a path Git LFS tracks is refused before staging; a stale .git/lfs alone is not', async () => {
+  it('(crew#2115 fold 2) a delivery that pushes a path Git LFS tracks is refused before the push; a stale .git/lfs alone is not', async () => {
     // A .gitattributes the run wrote tracks *.psd with LFS, and the run added one: git-lfs gets no credential of the
     // script's, so the push could carry the pointer without its object.
     const fx = fixture();
@@ -311,10 +322,7 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
     expect(r.status).not.toBe(0);
     expect(r.outcome).toBe('rejected');
     expect(r.output).toContain('deliver: this delivery changes cover.psd, which Git LFS tracks (filter=lfs)');
-    expect(r.output).toContain('nothing was staged, committed or pushed');
-    expect(r.gitCreds.some((c) => c.startsWith('push '))).toBe(false);
-    expect(creates(r)).toEqual([]);
-    expectNothingStaged(fx);
+    expectCommittedNotPushed(fx, r);
     // A .git/lfs directory left from an earlier LFS use, and no LFS rule: delivered.
     const fx2 = fixture();
     mkdirSync(join(fx2.root, 'clone', '.git', 'lfs', 'objects'), { recursive: true });
@@ -335,9 +343,43 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
     expect(r.outcome).toBe('rejected');
     expect(r.output).toContain('fatal: check-attr failed (injected)');
     expect(r.output).toContain('deliver: could not read which paths of this delivery Git LFS tracks');
-    expect(r.gitCreds.some((c) => c.startsWith('push '))).toBe(false);
-    expect(creates(r)).toEqual([]);
-    expectNothingStaged(fx);
+    expectCommittedNotPushed(fx, r);
+  });
+
+  it('(crew#2115) a shallow clone delivers: the transfer repository carries its shallow boundary', async () => {
+    const fx = fixture();
+    // Two more commits on the project, then the run's clone made shallow (depth 1) from it.
+    const more = join(fx.root, 'more');
+    execFileSync('git', ['clone', '-q', fx.bare, more]);
+    for (const n of [1, 2]) {
+      writeFileSync(join(more, 'README.md'), `base ${n}\n`);
+      git(more, '-c', 'user.email=m@test', '-c', 'user.name=m', 'commit', '-qam', `more ${n}`);
+    }
+    git(more, 'push', '-q', 'origin', 'main');
+    const shallow = join(fx.root, 'shallow');
+    execFileSync('git', ['clone', '-q', '--depth', '1', `file://${fx.bare}`, shallow]);
+    git(shallow, 'remote', 'set-url', 'origin', ORIGIN);
+    git(shallow, 'config', 'user.email', 'runner@test');
+    git(shallow, 'config', 'user.name', 'runner');
+    git(shallow, 'config', 'commit.gpgsign', 'false');
+    const workdir = join(fx.root, 'shallow-runs', RUN_ID);
+    git(shallow, 'worktree', 'add', '-q', '-b', `wicked/${RUN_ID}`, workdir, 'main');
+    writeFileSync(join(workdir, 'feature.ts'), 'export const feature = 2115;\n');
+    // The project moves on after the clone, so the fetch has to negotiate from the shallow tip.
+    writeFileSync(join(more, 'NEWS.md'), 'later\n');
+    git(more, 'add', 'NEWS.md');
+    git(more, '-c', 'user.email=m@test', '-c', 'user.name=m', 'commit', '-qm', 'later');
+    git(more, 'push', '-q', 'origin', 'main');
+    const r = await runDeliver({ ...fx, workdir }, {});
+    expect(r.outcome, r.output).toBe('pr');
+    expect(remoteHas(fx, `wicked/${RUN_ID}`)).toBe(true);
+  });
+
+  it('(crew#2115) the transfer repository takes the run repository\'s object format, whatever GIT_DEFAULT_HASH says', async () => {
+    const fx = fixture();
+    const r = await runDeliver(fx, {}, { GIT_DEFAULT_HASH: 'sha256' });
+    expect(r.outcome, r.output).toBe('pr');
+    expect(remoteHas(fx, `wicked/${RUN_ID}`)).toBe(true);
   });
 
   it('(crew#2115 row c) the system /bin/bash (3.2.57 on macOS) delivers with glab\'s sign-in', async () => {
@@ -399,9 +441,16 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
     expect(r.outcome).toBe('rejected');
     expect(r.output).toContain('pre-push: tests failed');
     expect(r.output).toContain(`deliver: the repository's pre-push hook refused the push of wicked/${RUN_ID}`);
-    expect(r.gitCreds.some((c) => c.startsWith('push '))).toBe(false);
-    expect(creates(r)).toEqual([]);
-    expect(remoteHas(fx, `wicked/${RUN_ID}`)).toBe(false);
+    expectCommittedNotPushed(fx, r);
+    // A hook that passes but commits onto the run branch: what it added was never checked, so the push is refused too.
+    const fx2 = fixture();
+    writeFileSync(join(fx2.root, 'clone', '.git', 'hooks', 'pre-push'), '#!/bin/sh\ngit -c user.email=h@test -c user.name=h commit -q --allow-empty -m "added by the hook"\n');
+    chmodSync(join(fx2.root, 'clone', '.git', 'hooks', 'pre-push'), 0o755);
+    const r2 = await runDeliver(fx2, {});
+    expect(r2.outcome, r2.output).toBe('rejected');
+    expect(r2.output).toContain(`deliver: the repository's pre-push hook refused the push of wicked/${RUN_ID}, or moved it`);
+    expect(r2.gitCreds.some((c) => c.startsWith('push '))).toBe(false);
+    expect(remoteHas(fx2, `wicked/${RUN_ID}`)).toBe(false);
   });
 
   it('(crew#2115) an http.proxy in the run worktree\'s config gets no request from a GitLab delivery', async () => {
