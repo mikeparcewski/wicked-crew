@@ -34,7 +34,7 @@ describe('published runtime dependency minimums', () => {
     { dependency: 'ws', consumer: '@fastify/websocket', floor: '8.23.0' },
     { dependency: 'cross-spawn', consumer: '@modelcontextprotocol/sdk', floor: '7.1.1' },
   ])('$dependency keeps its patched minimum compatible with $consumer', ({ dependency, consumer, floor }) => {
-    const range = manifest.dependencies[dependency];
+    const range = manifest.dependencies[dependency]!;
     expect(range, `${dependency} must remain a published runtime dependency`).toBeTypeOf('string');
     expect(validRange(range), `${dependency} must declare a semver range`).not.toBeNull();
     const minimum = minVersion(range);
@@ -47,7 +47,7 @@ describe('published runtime dependency minimums', () => {
     expect(consumerRange).toBeTypeOf('string');
     expect(minimum!.major).toBe(minVersion(floor)!.major);
     expect(subset(range, consumerRange!), 'the consumer must be able to use the patched direct dependency').toBe(true);
-    expect(lock.packages['packages/crew'].dependencies?.[dependency]).toBe(range);
+    expect(lock.packages['packages/crew']?.dependencies?.[dependency]).toBe(range);
 
     const resolved = lockedDependency(lockedConsumer.key, dependency);
     expect(resolved.entry.version).toBeTypeOf('string');
