@@ -831,13 +831,6 @@ export const GITHUB_CREDENTIAL_LINES: readonly string[] = [
  * filter or fsmonitor daemon of one, reads `core.fsmonitor=false` last. Every spelling of the names is unexported, in
  * any letter case: a Windows child reads `Azure_Devops_Ext_Pat` as the same variable (`withoutAdoCredential`).
  */
-/**
- * The Azure DevOps arm of `_gnet` as a script composed for another origin carries it: unreachable there (ADOHDR is set
- * only under a composed Azure DevOps origin), kept byte for byte so those scripts do not move. An Azure DevOps script
- * calls `_adonet` instead (adjudication on #2109).
- */
-const ADO_GNET_ARM_UNREACHABLE = 'GIT_CONFIG_COUNT=5 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_2="Authorization: $ADOHDR" GIT_CONFIG_KEY_3=http.followRedirects GIT_CONFIG_VALUE_3=false GIT_CONFIG_KEY_4="http.$ADOGIT.followRedirects" GIT_CONFIG_VALUE_4=false GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL="$ADOPROTO" git -c core.hooksPath=/dev/null -c credential.helper= "$@"';
-
 export const SCRIPT_GIT_ENV_LINES: readonly string[] = [
   `export -n ${ADO_RAW_ENV.join(' ')}`,
   `for _v in $(compgen -e); do case "$_v" in ${ADO_RAW_ENV.map((n) => n.replace(/[A-Za-z]/g, (c) => `[${c.toLowerCase()}${c.toUpperCase()}]`)).join('|')}) export -n "$_v";; esac; done`,
@@ -1202,18 +1195,10 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
   const glHost = half !== null && half.adapter === 'gitlab' ? half.host : '';
   if (glHost !== '' && !/^[a-z0-9.-]+$/.test(glHost)) throw new Error(`gitlab: not a host name: ${JSON.stringify(glHost)}`);
   const glProj = glHost === '' ? '' : (gitlabProjectOn(opts.originUrl, glHost) ?? '');
-  // (crew#2011 C2, coord ruling) A GitLab delivery fetches from and pushes to the consented project's canonical https URL
-  // (GLGIT) with glab's sign-in as git's ONLY credential, the github.com arm's shape: every inherited helper reset first
-  // (an inherited GIT_CONFIG_PARAMETERS too), the helper scoped to that host, the extra headers reset, https only, no
-  // redirects, no prompt. Only a GitLab script carries these arms; every other script is byte-for-byte as before.
-  const glGnetArm =
-    glHost === ''
-      ? ''
-      : ' elif [ -n "$GLGIT" ]; then GIT_CONFIG_PARAMETERS= GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$GLGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2=http.followRedirects GIT_CONFIG_VALUE_2=false GIT_CONFIG_KEY_3="http.$GLGIT.followRedirects" GIT_CONFIG_VALUE_3=false GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c "credential.https://$GLHOST.helper=!glab auth git-credential" "$@";';
   const glFetchArm =
     glHost === ''
       ? ''
-      : ` elif [ -n "$GLGIT" ]; then _gnet fetch -q "$GLGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: GitLab refused the fetch of https://$GLHOST/$GLPROJ with glab's sign-in (above) — check that the sign-in can read the project; nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; };`;
+      : ` elif [ -n "$GLGIT" ]; then _gnet fetch -q "$GLGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: GitLab refused the fetch of https://$GLHOST/$GLPROJ with glab's sign-in (above) — check that the sign-in can read the project, or a proxy or CA set only in this repository's git config (move it to the environment or the global git config); nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; };`;
   // The revised merge request must be THIS project's, on THIS host; a merge request URL never revises anything else.
   if (revises !== null && (glHost !== '' || /\/-\/merge_requests\//.test(revises.url))) {
     if (glHost === '' || revises.url.toLowerCase() !== `https://${glHost}/${glProj}/-/merge_requests/${revises.number}`.toLowerCase()) {
@@ -1333,26 +1318,23 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     "NETGIT=''",
     // Pinned, gh talks to github.com whatever GH_HOST / GH_REPO the daemon inherited (codex r2).
     GH_CALL_LINE,
-    // Plain `git` outside Azure DevOps mode; in it, every network call is `_adonet` (below): the auth header rides
-    // ONE-SHOT in the child's environment, scoped to the exact repository URL (`http.<url>.extraHeader`), from a bare
-    // repository the script owns, so no config the run's worktree can write steers it. The header lives in an
-    // UNEXPORTED shell variable: no file, no argv, no log, and no other child of this script inherits it. A script
-    // composed for another origin never sets ADOHDR (it is set only under its composed, non-empty ADOGIT), so its
-    // `_gnet` keeps that arm's old text, unreachable, byte for byte.
-    `_gnet() { if [ -n "$ADOHDR" ]; then ${ado === null ? ADO_GNET_ARM_UNREACHABLE : '_adonet "$@"'}; elif [ -n "$GHGIT" ]; then GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$GHGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2=http.followRedirects GIT_CONFIG_VALUE_2=false GIT_CONFIG_KEY_3="http.$GHGIT.followRedirects" GIT_CONFIG_VALUE_3=false GIT_ALLOW_PROTOCOL=https GH_TOKEN="$GHT" GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.https://github.com.helper=!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f' "$@";${glGnetArm} else git "$@"; fi; }`,
-    // (adjudication on #2109 R-B round 2) `_adonet` runs each credential-bearing Azure DevOps fetch, push and ls-remote
-    // with GIT_DIR set to a bare repository under $TD (the worktree's objects through alternates, its remote-tracking
-    // refs copied in so a fetch sends only the delta), and GIT_CONFIG_PARAMETERS reset to the fsmonitor pin. git then
-    // reads no local or per-worktree config of the run, whatever its precedence: no askPass, proxy, insteadOf or
-    // redirect setting there reaches the header. The operator's global and system config still apply. Tracing,
-    // askpass and repository-location variables are dropped for that git. A push names the commit the worktree
-    // resolved; a fetch lands in the bare repository, then the worktree fetches it from there without the header.
-    ...(ado === null
-      ? []
-      : [
-          `_adonet() { local N="$TD/net.git" op="$1" spec sha; shift; if [ ! -d "$N" ]; then git init -q --bare "$N" >/dev/null && printf '%s\\n' "$(git rev-parse --path-format=absolute --git-common-dir)/objects" > "$N/objects/info/alternates" && git for-each-ref --format='update %(refname) %(objectname)' refs/remotes/origin | GIT_DIR="$N" git update-ref --stdin || { echo "deliver: could not set up the transfer repository for Azure DevOps"; return 1; }; fi; case "$op" in push) spec="$2"; sha=$(git rev-parse --verify -q "\${spec%%:*}^{commit}") || return 1; _adogit "$N" push "$1" "$sha:\${spec#*:}";; fetch) spec="\${!#}"; _adogit "$N" fetch "$@" && git fetch -q "$N" "+\${spec#*:}:\${spec#*:}";; *) _adogit "$N" "$op" "$@";; esac; }`,
-          `_adogit() ( N="$1"; shift; for _v in $(compgen -e); do case "$_v" in GIT_TRACE*|GIT_CURL_VERBOSE|GIT_SSL_NO_VERIFY|GIT_ASKPASS|SSH_ASKPASS|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_NAMESPACE) unset "$_v";; esac; done; GIT_DIR="$N" GIT_CONFIG_PARAMETERS="${FSMONITOR_OFF_PARAMETER}" GIT_TRACE_REDACT=1 GIT_CONFIG_COUNT=10 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2="http.$ADOGIT.extraHeader" GIT_CONFIG_VALUE_2="Authorization: $ADOHDR" GIT_CONFIG_KEY_3=http.followRedirects GIT_CONFIG_VALUE_3=false GIT_CONFIG_KEY_4="http.$ADOGIT.followRedirects" GIT_CONFIG_VALUE_4=false GIT_CONFIG_KEY_5=core.askPass GIT_CONFIG_VALUE_5= GIT_CONFIG_KEY_6=credential.interactive GIT_CONFIG_VALUE_6=false GIT_CONFIG_KEY_7=core.alternateRefsCommand GIT_CONFIG_VALUE_7=true GIT_CONFIG_KEY_8=fetch.recurseSubmodules GIT_CONFIG_VALUE_8=false GIT_CONFIG_KEY_9=maintenance.auto GIT_CONFIG_VALUE_9=false GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL="$ADOPROTO" git -c core.hooksPath=/dev/null -c credential.helper= "$@" )`,
-        ]),
+    // Plain `git` for a plain `origin` delivery. A delivery with a credential (the Azure DevOps header, the pinned
+    // GitHub token, glab's sign-in for GitLab) runs every network call through `_netgit` (adjudication on #2109 R-B
+    // round 2, generalised by crew#2115): GIT_DIR is a bare repository under $TD that the script owns (the worktree's
+    // objects through alternates, its remote-tracking refs copied in so a fetch sends only the delta), and
+    // GIT_CONFIG_PARAMETERS is reset to the fsmonitor pin. git then reads no local or per-worktree config of the run,
+    // whatever its precedence: no hooks, askPass, proxy, CA, insteadOf or redirect setting there reaches the credential.
+    // The operator's global and system config still apply. Hooks, askpass, interactive credentials, alternate refs,
+    // submodule fetches and auto-maintenance are off; tracing, askpass and repository-location variables are dropped.
+    // The credential lives only in that git's environment: the Azure DevOps header in an UNEXPORTED shell variable
+    // (no file, no argv, no log), the GitHub token as that git's GH_TOKEN for its one-command helper, GitLab's from
+    // glab on the helper's stdout. A push names the commit the worktree resolved; a fetch lands in the bare
+    // repository, then the worktree fetches it from there with no credential.
+    // Only the arms this script can take are composed: Azure DevOps under an Azure DevOps origin, GitLab under a
+    // GitLab one, GitHub (GHGIT is set by a pinned token) always.
+    `_gnet() { if ${ado === null ? '' : '[ -n "$ADOHDR" ] || '}[ -n "$GHGIT" ]${glHost === '' ? '' : ' || [ -n "$GLGIT" ]'}; then _netgit "$@"; else git "$@"; fi; }`,
+    `_netgit() { local N CD op="$1" spec sha; shift; [ -n "$TD" ] || TD=$(mktemp -d "\${TMPDIR:-/tmp}/wicked-deliver.XXXXXX") || return 1; N="$TD/net.git"; if [ ! -d "$N" ]; then CD=$(git rev-parse --path-format=absolute --git-common-dir) && git init -q --bare --object-format="$(git rev-parse --show-object-format)" "$N" >/dev/null && printf '%s\\n' "$CD/objects" > "$N/objects/info/alternates" && { [ ! -f "$CD/shallow" ] || cp "$CD/shallow" "$N/shallow"; } && git for-each-ref --format='update %(refname) %(objectname)' refs/remotes/origin | GIT_DIR="$N" git update-ref --stdin || { echo "deliver: could not set up the transfer repository"; return 1; }; fi; case "$op" in push) spec="$2"; sha=$(git rev-parse --verify -q "\${spec%%:*}^{commit}") || return 1; _netrun "$N" push "$1" "$sha:\${spec#*:}";; fetch) spec="\${!#}"; _netrun "$N" fetch "$@" && git fetch -q "$N" "+\${spec#*:}:\${spec#*:}";; *) _netrun "$N" "$op" "$@";; esac; }`,
+    `_netrun() ( N="$1"; shift; for _v in $(compgen -e); do case "$_v" in GIT_TRACE*|GIT_CURL_VERBOSE|GIT_SSL_NO_VERIFY|GIT_ASKPASS|SSH_ASKPASS|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_NAMESPACE) unset "$_v";; esac; done; H=''; C=''; ${ado === null ? '' : 'if [ -n "$ADOHDR" ]; then U="$ADOGIT"; A="$ADOPROTO"; H="Authorization: $ADOHDR"; el'}if [ -n "$GHGIT" ]; then U="$GHGIT"; A=https; C=${shellSingleQuote(`credential.https://github.com.helper=${GITHUB_TOKEN_HELPER}`)}; export GH_TOKEN="$GHT"; ${glHost === '' ? '' : 'else U="$GLGIT"; A=https; C="credential.https://$GLHOST.helper=!glab auth git-credential"; '}fi; GIT_DIR="$N" GIT_CONFIG_PARAMETERS="${FSMONITOR_OFF_PARAMETER}" GIT_TRACE_REDACT=1 GIT_CONFIG_COUNT=11 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$U.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2="http.$U.extraHeader" GIT_CONFIG_VALUE_2="$H" GIT_CONFIG_KEY_3=http.followRedirects GIT_CONFIG_VALUE_3=false GIT_CONFIG_KEY_4="http.$U.followRedirects" GIT_CONFIG_VALUE_4=false GIT_CONFIG_KEY_5=core.askPass GIT_CONFIG_VALUE_5= GIT_CONFIG_KEY_6=credential.interactive GIT_CONFIG_VALUE_6=false GIT_CONFIG_KEY_7=core.alternateRefsCommand GIT_CONFIG_VALUE_7=true GIT_CONFIG_KEY_8=fetch.recurseSubmodules GIT_CONFIG_VALUE_8=false GIT_CONFIG_KEY_9=maintenance.auto GIT_CONFIG_VALUE_9=false GIT_CONFIG_KEY_10=core.hooksPath GIT_CONFIG_VALUE_10=/dev/null GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL="$A" git -c credential.helper= \${C:+-c "$C"} "$@" )`,
     'if [ -n "$ADOGIT" ]; then',
     '  echo "deliver: Azure DevOps origin — $ADOWEB (the push and the pull request use the Azure DevOps connection\'s credential, else the daemon\'s; gh is not used)"',
     // (crew#2105) With a connection, the helper reads its credential (then the environment's) when it mints the header,
@@ -1550,7 +1532,7 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // default is trunk/develop/anything, not just main/master (Copilot on #303).
     // (crew#720) Azure DevOps: fetched from the validated canonical URL with the scoped header, into
     // origin's own tracking refs — never through origin's configured URLs (an ssh origin included).
-    `if [ -n "$ADOGIT" ]; then _gnet fetch -q "$ADOGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: Azure DevOps refused the fetch of $ADOWEB (above) — check that the credential can read the repository; nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; }; elif [ -n "$GHGIT" ]; then _gnet fetch -q "$GHGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: GitHub refused the fetch of https://github.com/$GHREPO as $L (above) — check that the credential can read the repository; nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; };${glFetchArm} else git fetch origin; fi`,
+    `if [ -n "$ADOGIT" ]; then _gnet fetch -q "$ADOGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: Azure DevOps refused the fetch of $ADOWEB (above) — check that the credential can read the repository, or a proxy or CA set only in this repository's git config (move it to the environment or the global git config); nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; }; elif [ -n "$GHGIT" ]; then _gnet fetch -q "$GHGIT" '+refs/heads/*:refs/remotes/origin/*' || { VERDICT=rejected; : > ${DELIVER_STRANDED_SENTINEL} || true; echo "deliver: GitHub refused the fetch of https://github.com/$GHREPO as $L (above) — check that the credential can read the repository, or a proxy or CA set only in this repository's git config (move it to the environment or the global git config); nothing was staged, committed or pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; };${glFetchArm} else git fetch origin; fi`,
     // …the way the ENGINE derives it (wicked-core `deliver_lift.rs`, review F-527-003): origin/HEAD
     // when it resolves to a commit — a DANGLING origin/HEAD (the remote's default branch renamed or
     // deleted since the clone) is tolerated — else origin/main, else origin/master, else origin/main
@@ -2015,7 +1997,51 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // (crew#940) A pinned github.com delivery pushes to its canonical URL the same way, and both
     // re-fetch the pushed ref into origin's tracking ref (a push to a URL updates none) so the
     // done checks below read the remote.
-    '_push() { if [ -n "$NETGIT" ]; then _gnet push "$NETGIT" "$B:refs/heads/${TARGET:-$B}" && _gnet fetch -q "$NETGIT" "+refs/heads/${TARGET:-$B}:refs/remotes/origin/${TARGET:-$B}"; elif [ -n "$TARGET" ]; then git push origin "$B:refs/heads/$TARGET"; else git push -u origin "$B"; fi; }',
+    // (crew#2115) BEFORE A CREDENTIALED PUSH. The commit to push is fixed here, once, by its full ref name (a tag of
+    // the same name must not stand in for the run branch), and the push below sends exactly it. The remote's tip for
+    // the destination is asked of the remote itself (no stale tracking ref; empty if it cannot be read, which only
+    // widens what is checked).
+    //
+    // GIT LFS. The credential never reaches git-lfs (which uploads LFS objects from git's pre-push hook), so a push of
+    // an LFS path could carry its pointer without the object. Checked after every step that changes the commits
+    // (staging, the commit and its hooks, the rebase), over exactly the commits the push sends (those not on the base
+    // nor on the remote's tip): every path each one adds or changes, and for a merge what it adds beyond all its
+    // parents (`-c`). `git check-attr` reads every attribute source git honours (any .gitattributes, tracked, untracked
+    // or ignored; info/attributes; core.attributesFile; the system file; macros). Paths are C-quoted one per line both
+    // ways (a newline in a name cannot split a record), and a value is one word, so `: filter: lfs` ends exactly the LFS
+    // lines. A git failure refuses (fail closed). The work stays committed on $B, as when the remote refuses; a plain
+    // `git push` from the worktree runs git-lfs. A plain `origin` delivery pushes through git, and git-lfs, as before.
+    //
+    // THE REPOSITORY'S PRE-PUSH HOOK. The credentialed git runs with hooks off (`_netrun`), so the worktree's own
+    // pre-push hook (a secret scanner, a test gate) runs here instead, as git would run it: the hook git resolves
+    // (core.hooksPath included), `origin <url>` as its arguments, the update on stdin (none when the remote already has
+    // the commit), from the worktree's top with GIT_DIR set. It runs from this shell, so no credential reaches it: GHT
+    // and ADOHDR are unexported, GH_TOKEN and the forge tokens were unset above, and none of the network git's `-c`
+    // options or GIT_CONFIG_* reach it (GIT_CONFIG_PARAMETERS is only the fsmonitor pin). No prompt; git-lfs's part is
+    // skipped (GIT_LFS_SKIP_PUSH), as the check above found no LFS path. A hook that fails, or moves $B, refuses the
+    // push: the work stays committed on $B, as when the remote refuses.
+    // Composed only where a credentialed arm can be taken (an Azure DevOps or GitLab origin, or a github.com origin that
+    // a pinned token can make one); every other script is as before.
+    ...(ado === null && glHost === '' && ghRepo === ''
+      ? []
+      : [
+        'if [ -n "$NETGIT" ]; then',
+        // Every refusal here comes after the commit: the work stays on $B, the sentinel keeps the worktree, the marker parks it.
+        `  _unpushed() { : > "$S"; VERDICT=rejected; echo "deliver: $1; the work is committed on $B and nothing was pushed. $2; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; }`,
+        '  PSHA=$(git rev-parse --verify "refs/heads/$B^{commit}")',
+        '  PPR=$(_gnet ls-remote "$NETGIT" "refs/heads/${TARGET:-$B}" | awk -v r="refs/heads/${TARGET:-$B}" \'$2 == r { print $1 }\') || PPR=\'\'',
+        '  if [ -n "$TARGET" ]; then LB="origin/$TARGET"; else LB="$D"; fi',
+        '  PX=\'\'; if [ -n "$PPR" ] && git cat-file -e "$PPR^{commit}" 2>/dev/null; then PX="$PPR"; fi',
+        `  LFSP=$(git rev-list "$PSHA" --not "$LB" $PX | git diff-tree --stdin --no-commit-id -r -c --name-only --no-renames --diff-filter=d | git check-attr --stdin filter | awk '/: filter: lfs$/ && q == "" { q = substr($0, 1, length($0) - 13) } END { print q }') || _unpushed "could not read which paths of this delivery Git LFS tracks (git check-attr, above)" "Approve to retry the deliver phase"`,
+        '  [ -z "$LFSP" ] || _unpushed "this delivery changes $LFSP, which Git LFS tracks (filter=lfs). A delivery with a credential does not hand it to git-lfs, so the push could carry LFS pointers without their objects" "Push $B and its LFS objects yourself (git push runs git-lfs), or take the LFS change out of $B and approve to retry the deliver phase"',
+        '  PPH=$(git rev-parse --path-format=absolute --git-path hooks/pre-push) || _unpushed "could not resolve the repository\'s pre-push hook (above)" "Fix core.hooksPath, then approve to retry the deliver phase"',
+        '  if [ -f "$PPH" ] && [ -x "$PPH" ]; then',
+        `    PPIN=/dev/null; if [ "$PSHA" != "$PPR" ]; then printf '%s\\n' "refs/heads/$B $PSHA refs/heads/\${TARGET:-$B} \${PPR:-\${PSHA//?/0}}" > "$TD/prepush"; PPIN="$TD/prepush"; fi`,
+        `    ( cd "$(git rev-parse --show-toplevel)" && GIT_DIR=$(git rev-parse --absolute-git-dir) && unset GH_TOKEN GIT_CONFIG_COUNT GIT_ASKPASS SSH_ASKPASS && export GIT_DIR GIT_CONFIG_PARAMETERS="${FSMONITOR_OFF_PARAMETER}" GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_PUSH=1 && "$PPH" origin "$NETGIT" < "$PPIN" ) && [ "$(git rev-parse --verify -q "refs/heads/$B^{commit}" || true)" = "$PSHA" ] || _unpushed "the repository's pre-push hook refused the push of $B, or moved it (its output is above)" "Fix what the hook reports, then approve to retry the deliver phase"`,
+        '  fi',
+        'fi',
+        ]),
+    '_push() { if [ -n "$NETGIT" ]; then _gnet push "$NETGIT" "$PSHA:refs/heads/${TARGET:-$B}" && _gnet fetch -q "$NETGIT" "+refs/heads/${TARGET:-$B}:refs/remotes/origin/${TARGET:-$B}"; elif [ -n "$TARGET" ]; then git push origin "$B:refs/heads/$TARGET"; else git push -u origin "$B"; fi; }',
     // (crew#739) The branch-pushed fact is said in the script's own words, so a later failure (a gh
     // error on `gh pr create`) still records that the branch reached the remote.
     'if PUSHOUT=$(_push 2>&1); then echo "$PUSHOUT"; echo "deliver: pushed $B to origin"; else',

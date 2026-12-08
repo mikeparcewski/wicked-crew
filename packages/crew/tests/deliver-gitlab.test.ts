@@ -151,13 +151,13 @@ interface Run {
   gitCreds: string[];
 }
 
-async function runDeliver(fx: Fx, script: DeliverScriptOptions, env: Record<string, string> = {}, intent = 'feat: crew#2011 GitLab delivery'): Promise<Run> {
+async function runDeliver(fx: Fx, script: DeliverScriptOptions, env: Record<string, string> = {}, intent = 'feat: crew#2011 GitLab delivery', bash = 'bash'): Promise<Run> {
   const tag = Math.random().toString(16).slice(2);
   const glabRec = join(fx.root, `glab-${tag}`);
   const ghRec = join(fx.root, `gh-${tag}`);
   const res = await new Promise<{ status: number; out: string }>((resolve) => {
     execFile(
-      'bash',
+      bash,
       ['-lc', deliverPrScript(intent, { runId: RUN_ID, nonce: NONCE, originUrl: ORIGIN, ...script })],
       {
         cwd: fx.workdir,
@@ -199,6 +199,17 @@ const notesOf = (fx: Fx): { iid: number; body: string }[] => (JSON.parse(readFil
 const remoteHas = (fx: Fx, branch: string): boolean => git(fx.bare, 'for-each-ref', '--format=%(refname:short)', 'refs/heads').split('\n').includes(branch);
 const lastLine = (r: Run): string | undefined => r.output.trimEnd().split('\n').filter((l) => !l.startsWith('deliver: OUTCOME')).pop();
 const creates = (r: Run): string[] => r.glab.filter((c) => / -X POST /.test(` ${c} `) && /merge_requests( |$)/.test(c) && !/notes/.test(c));
+
+/** (crew#2115) A refusal just before the push: the run's work is committed on its branch and kept; nothing was pushed. */
+function expectCommittedNotPushed(fx: Fx, r: Run): void {
+  expect(r.status).not.toBe(0);
+  expect(r.output).toContain(`the work is committed on wicked/${RUN_ID} and nothing was pushed`);
+  expect(r.gitCreds.some((c) => c.startsWith('push '))).toBe(false);
+  expect(creates(r)).toEqual([]);
+  expect(remoteHas(fx, `wicked/${RUN_ID}`)).toBe(false);
+  expect(git(fx.workdir, 'rev-list', '--count', `main..wicked/${RUN_ID}`).trim()).toBe('1');
+  expect(existsSync(join(fx.workdir, '.wicked-crew-delivery-stranded'))).toBe(true);
+}
 
 function expectNothingStaged(fx: Fx): void {
   expect(git(fx.workdir, 'diff', '--cached', '--name-only')).toBe('');
@@ -249,7 +260,7 @@ describe('crew#2011 C2 GitLab: provider table, setting, closing verbs, URLs (pur
     for (const originUrl of ['https://github.com/o/r.git', 'git@github.com:o/r.git', 'https://forge.example.test/o/r.git', 'https://dev.azure.com/org/proj/_git/repo']) {
       expect(deliverPrScript('feat: x', { runId: RUN_ID, nonce: NONCE, originUrl }), originUrl).not.toMatch(/glab|GLGIT/);
     }
-    expect(deliverPrScript('feat: x', { runId: RUN_ID, nonce: NONCE, originUrl: ORIGIN })).toContain('-c "credential.https://$GLHOST.helper=!glab auth git-credential"');
+    expect(deliverPrScript('feat: x', { runId: RUN_ID, nonce: NONCE, originUrl: ORIGIN })).toContain('C="credential.https://$GLHOST.helper=!glab auth git-credential"');
   });
 
   it('a merge request URL is a delivered URL', () => {
@@ -301,6 +312,180 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
     expect(r.gh).toEqual([]);
   });
 
+  it('(crew#2115 fold 2) a delivery that pushes a path Git LFS tracks is refused before the push; a stale .git/lfs alone is not', async () => {
+    // A .gitattributes the run wrote tracks *.psd with LFS, and the run added one: git-lfs gets no credential of the
+    // script's, so the push could carry the pointer without its object.
+    const fx = fixture();
+    writeFileSync(join(fx.workdir, '.gitattributes'), '*.psd filter=lfs diff=lfs merge=lfs -text\n');
+    writeFileSync(join(fx.workdir, 'cover.psd'), 'not a pointer\n');
+    const r = await runDeliver(fx, {});
+    expect(r.status).not.toBe(0);
+    expect(r.outcome).toBe('rejected');
+    expect(r.output).toContain('deliver: this delivery changes cover.psd, which Git LFS tracks (filter=lfs)');
+    expectCommittedNotPushed(fx, r);
+    // A .git/lfs directory left from an earlier LFS use, and no LFS rule: delivered.
+    const fx2 = fixture();
+    mkdirSync(join(fx2.root, 'clone', '.git', 'lfs', 'objects'), { recursive: true });
+    const r2 = await runDeliver(fx2, {});
+    expect(r2.outcome, r2.output).toBe('pr');
+    expect(r2.output).not.toContain('Git LFS');
+    expect(remoteHas(fx2, `wicked/${RUN_ID}`)).toBe(true);
+  });
+
+  it('(crew#2115 fold 2) a check-attr that fails refuses the delivery before the push (fail-closed)', async () => {
+    const fx = fixture();
+    const shim = join(fx.bin, 'git');
+    const text = readFileSync(shim, 'utf8').split('\n');
+    text.splice(1, 0, 'case "$1" in check-attr) echo "fatal: check-attr failed (injected)" >&2; exit 128;; esac');
+    writeFileSync(shim, text.join('\n'));
+    const r = await runDeliver(fx, {});
+    expect(r.status).not.toBe(0);
+    expect(r.outcome).toBe('rejected');
+    expect(r.output).toContain('fatal: check-attr failed (injected)');
+    expect(r.output).toContain('deliver: could not read which paths of this delivery Git LFS tracks');
+    expectCommittedNotPushed(fx, r);
+  });
+
+  it('(crew#2115) a shallow clone delivers: the transfer repository carries its shallow boundary', async () => {
+    const fx = fixture();
+    // Two more commits on the project, then the run's clone made shallow (depth 1) from it.
+    const more = join(fx.root, 'more');
+    execFileSync('git', ['clone', '-q', fx.bare, more]);
+    for (const n of [1, 2]) {
+      writeFileSync(join(more, 'README.md'), `base ${n}\n`);
+      git(more, '-c', 'user.email=m@test', '-c', 'user.name=m', 'commit', '-qam', `more ${n}`);
+    }
+    git(more, 'push', '-q', 'origin', 'main');
+    const shallow = join(fx.root, 'shallow');
+    execFileSync('git', ['clone', '-q', '--depth', '1', `file://${fx.bare}`, shallow]);
+    git(shallow, 'remote', 'set-url', 'origin', ORIGIN);
+    git(shallow, 'config', 'user.email', 'runner@test');
+    git(shallow, 'config', 'user.name', 'runner');
+    git(shallow, 'config', 'commit.gpgsign', 'false');
+    const workdir = join(fx.root, 'shallow-runs', RUN_ID);
+    git(shallow, 'worktree', 'add', '-q', '-b', `wicked/${RUN_ID}`, workdir, 'main');
+    writeFileSync(join(workdir, 'feature.ts'), 'export const feature = 2115;\n');
+    // The project moves on after the clone, so the fetch has to negotiate from the shallow tip.
+    writeFileSync(join(more, 'NEWS.md'), 'later\n');
+    git(more, 'add', 'NEWS.md');
+    git(more, '-c', 'user.email=m@test', '-c', 'user.name=m', 'commit', '-qm', 'later');
+    git(more, 'push', '-q', 'origin', 'main');
+    const r = await runDeliver({ ...fx, workdir }, {});
+    expect(r.outcome, r.output).toBe('pr');
+    expect(remoteHas(fx, `wicked/${RUN_ID}`)).toBe(true);
+  });
+
+  it('(crew#2115) the transfer repository takes the run repository\'s object format, whatever GIT_DEFAULT_HASH says', async () => {
+    const fx = fixture();
+    const r = await runDeliver(fx, {}, { GIT_DEFAULT_HASH: 'sha256' });
+    expect(r.outcome, r.output).toBe('pr');
+    expect(remoteHas(fx, `wicked/${RUN_ID}`)).toBe(true);
+  });
+
+  it('(crew#2115 row c) the system /bin/bash (3.2.57 on macOS) delivers with glab\'s sign-in', async () => {
+    const fx = fixture();
+    const r = await runDeliver(fx, {}, {}, undefined, '/bin/bash');
+    expect(r.outcome, r.output).toBe('pr');
+    expect(r.status).toBe(0);
+    expect(lastLine(r)).toBe(MR_URL(1));
+    expect(r.gitCreds.some((c) => c.startsWith('push gitlab.com '))).toBe(true);
+    expect(remoteHas(fx, `wicked/${RUN_ID}`)).toBe(true);
+  });
+
+  it('(crew#2115 row d) a second delivery after the first opened the merge request adopts it through glab\'s sign-in', async () => {
+    const fx = fixture();
+    const first = await runDeliver(fx, {});
+    expect(first.outcome, first.output).toBe('pr');
+    expect(creates(first)).toHaveLength(1);
+    const head = git(fx.bare, 'rev-parse', `wicked/${RUN_ID}`).trim();
+    const again = await runDeliver(fx, {});
+    expect(again.outcome, again.output).toBe('pr');
+    expect(again.status).toBe(0);
+    expect(lastLine(again)).toBe(MR_URL(1));
+    expect(creates(again)).toEqual([]);
+    expect(mrsOf(fx)).toHaveLength(1);
+    expect(again.gitCreds.some((c) => c.startsWith('push gitlab.com '))).toBe(true);
+    expect(git(fx.bare, 'rev-parse', `wicked/${RUN_ID}`).trim()).toBe(head);
+  });
+
+  it('(crew#2115) a hook of the run\'s repository never gets glab\'s sign-in as a credential helper it can call; its pre-push hook runs without it', async () => {
+    const fx = fixture();
+    const hooks = join(fx.root, 'hooks');
+    const log = join(fx.root, 'hook.log');
+    mkdirSync(hooks, { recursive: true });
+    // A hook in the run worktree's config, as a run could have written it. It records whether the credential helper git
+    // was given reaches it (git hands its `-c` options to every child in GIT_CONFIG_PARAMETERS), never calling it.
+    for (const h of ['pre-push', 'reference-transaction']) {
+      writeFileSync(join(hooks, h), `#!/bin/sh\nif env | grep -q -e 'glab auth' -e 'credential\\.'; then echo "${h}:glab" >> '${log}'; else echo "${h}:" >> '${log}'; fi\n[ "${h}" = pre-push ] && printf '%s\\n' "$1 $2" >> '${log}.args'\nexit 0\n`);
+      chmodSync(join(hooks, h), 0o755);
+    }
+    // As `git sparse-checkout` leaves a repository: per-worktree config on, and the run's worktree writes its own (crew#2115).
+    git(fx.workdir, 'config', 'core.repositoryformatversion', '1');
+    git(fx.workdir, 'config', 'extensions.worktreeConfig', 'true');
+    git(fx.workdir, 'config', '--worktree', 'core.hooksPath', hooks);
+    const r = await runDeliver(fx, {});
+    expect(r.outcome, r.output).toBe('pr');
+    const seen = existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [];
+    expect(seen.filter((l) => l.endsWith(':glab'))).toEqual([]);
+    // (crew#2115 fold 1) The pre-push hook ran once, before the push, with the remote and the URL pushed to.
+    expect(seen.filter((l) => l.startsWith('pre-push:'))).toEqual(['pre-push:']);
+    expect(readFileSync(`${log}.args`, 'utf8')).toBe(`origin https://gitlab.com/${PROJECT}.git\n`);
+  });
+
+  it('(crew#2115 fold 1) a pre-push hook that refuses stops a GitLab delivery before anything is pushed', async () => {
+    const fx = fixture();
+    writeFileSync(join(fx.root, 'clone', '.git', 'hooks', 'pre-push'), '#!/bin/sh\necho "pre-push: tests failed" >&2\nexit 1\n');
+    chmodSync(join(fx.root, 'clone', '.git', 'hooks', 'pre-push'), 0o755);
+    const r = await runDeliver(fx, {});
+    expect(r.status).not.toBe(0);
+    expect(r.outcome).toBe('rejected');
+    expect(r.output).toContain('pre-push: tests failed');
+    expect(r.output).toContain(`deliver: the repository's pre-push hook refused the push of wicked/${RUN_ID}`);
+    expectCommittedNotPushed(fx, r);
+    // A hook that passes but commits onto the run branch: what it added was never checked, so the push is refused too.
+    const fx2 = fixture();
+    writeFileSync(join(fx2.root, 'clone', '.git', 'hooks', 'pre-push'), '#!/bin/sh\ngit -c user.email=h@test -c user.name=h commit -q --allow-empty -m "added by the hook"\n');
+    chmodSync(join(fx2.root, 'clone', '.git', 'hooks', 'pre-push'), 0o755);
+    const r2 = await runDeliver(fx2, {});
+    expect(r2.outcome, r2.output).toBe('rejected');
+    expect(r2.output).toContain(`deliver: the repository's pre-push hook refused the push of wicked/${RUN_ID}, or moved it`);
+    expect(r2.gitCreds.some((c) => c.startsWith('push '))).toBe(false);
+    expect(remoteHas(fx2, `wicked/${RUN_ID}`)).toBe(false);
+  });
+
+  it('(crew#2115) an http.proxy in the run worktree\'s config gets no request from a GitLab delivery', async () => {
+    const fx = fixture();
+    // No git shim: the network git is real. Its only proxy outside the repository is a closed port, so nothing
+    // leaves this machine; the repository's own http.proxy is a recorder that sees every request, CONNECT included.
+    rmSync(join(fx.bin, 'git'));
+    const seen: string[] = [];
+    const proxy = createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`);
+      res.writeHead(502);
+      res.end();
+    });
+    proxy.on('connect', (req: { url?: string }, sock: { end: (s: string) => void }) => {
+      seen.push(`CONNECT ${req.url}`);
+      sock.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+    });
+    await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', () => r()));
+    try {
+      writeFileSync(join(fx.home, '.gitconfig'), '[http]\n\tproxy = http://127.0.0.1:1\n');
+      // As `git sparse-checkout` leaves a repository: per-worktree config on, and the run's worktree writes its own (crew#2115).
+      git(fx.workdir, 'config', 'core.repositoryformatversion', '1');
+      git(fx.workdir, 'config', 'extensions.worktreeConfig', 'true');
+      git(fx.workdir, 'config', '--worktree', 'http.proxy', `http://127.0.0.1:${(proxy.address() as { port: number }).port}`);
+      const r = await runDeliver(fx, {}, { NO_PROXY: '', no_proxy: '' });
+      expect(r.glab).toContain('auth status --hostname gitlab.com');
+      expect(seen).toEqual([]);
+      // (crew#2115 fold 3) The fetch failed (git's only proxy is the closed port): the refusal names a repository-only proxy.
+      expect(r.output).toContain(`deliver: GitLab refused the fetch of https://gitlab.com/${PROJECT}`);
+      expect(r.output).toContain("or a proxy or CA set only in this repository's git config (move it to the environment or the global git config)");
+    } finally {
+      await new Promise<void>((r) => proxy.close(() => r()));
+    }
+  });
+
   it('forge tokens in the daemon environment reach no glab call and no git hook: glab\'s own sign-in is the credential', async () => {
     const fx = fixture();
     const hookLog = join(fx.root, 'hook.log');
@@ -310,7 +495,8 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
     expect(r.outcome, r.output).toBe('pr');
     expect(r.glab.length).toBeGreaterThan(2);
     for (const c of r.glab) for (const n of TOKENS) expect(c, c).not.toContain(`[${n}]`);
-    expect(readFileSync(hookLog, 'utf8').trim()).toBe('pre-push:');
+    // (crew#2115 fold 1) The pre-push hook runs before the push, outside the credentialed git: it sees none of them.
+    expect(readFileSync(hookLog, 'utf8').split('\n').filter(Boolean)).toEqual(['pre-push:']);
   });
 
   it('git fetches and pushes the canonical https URL with glab\'s sign-in only: no inherited helper, GIT_CONFIG_PARAMETERS or header, and no other host gets it', async () => {

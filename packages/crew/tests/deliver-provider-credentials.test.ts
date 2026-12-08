@@ -1066,6 +1066,8 @@ describe('crew#2105 deliver with the Azure DevOps connection, driven for real', 
     const seen = existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [];
     // The hooks are live (the script's local git runs them); none of them saw the header.
     expect(seen.length).toBeGreaterThan(0);
+    // (crew#2115 fold 1) The pre-push hook too: the script runs it before the push, outside the header-bearing git.
+    expect(seen).toContain('pre-push:');
     expect(seen.filter((l) => l.endsWith(':header'))).toEqual([]);
   }, 60_000);
 

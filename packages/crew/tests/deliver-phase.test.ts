@@ -95,7 +95,7 @@ describe('deliverPrScript (the hardened field script)', () => {
     // DES-L9: one push seam — the new-PR push (`-u origin "$B"`) or, for a revision, the refspec
     // onto the PR's head branch — captured the same way, so every failure takes the arms below.
     // crew#720: an Azure DevOps origin pushes to its validated canonical URL through `_gnet` first.
-    expect(script).toContain('_push() { if [ -n "$NETGIT" ]; then _gnet push "$NETGIT" "$B:refs/heads/${TARGET:-$B}" && _gnet fetch -q "$NETGIT" "+refs/heads/${TARGET:-$B}:refs/remotes/origin/${TARGET:-$B}"; elif [ -n "$TARGET" ]; then git push origin "$B:refs/heads/$TARGET"; else git push -u origin "$B"; fi; }');
+    expect(script).toContain('_push() { if [ -n "$NETGIT" ]; then _gnet push "$NETGIT" "$PSHA:refs/heads/${TARGET:-$B}" && _gnet fetch -q "$NETGIT" "+refs/heads/${TARGET:-$B}:refs/remotes/origin/${TARGET:-$B}"; elif [ -n "$TARGET" ]; then git push origin "$B:refs/heads/$TARGET"; else git push -u origin "$B"; fi; }');
     expect(script).toContain('if PUSHOUT=$(_push 2>&1); then');
     const nffArm = script.split('\n').find((l) => l.includes('*non-fast-forward*'))!;
     expect(nffArm).toMatch(/non-fast-forward[^\n]*nothing was pushed[^\n]*deliver: PUSH-REJECTED"; exit 1;;/);
@@ -380,7 +380,11 @@ describe('deliverPrScript (the hardened field script)', () => {
     expect(script).toContain('gh auth token --hostname github.com --user "$GH_ACCOUNT"');
     // …and git's pinned arm resets any ambient extra header (an Authorization header authenticates
     // before a credential helper is ever asked — actions/checkout writes one per host).
-    expect(script).toContain('elif [ -n "$GHGIT" ]; then GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$GHGIT.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2=http.followRedirects GIT_CONFIG_VALUE_2=false GIT_CONFIG_KEY_3="http.$GHGIT.followRedirects" GIT_CONFIG_VALUE_3=false GIT_ALLOW_PROTOCOL=https GH_TOKEN="$GHT"');
+    // (crew#2115) The arm is `_netrun`'s: GHGIT's URL, https only, the pinned token for that git alone, and the same
+    // header and redirect resets for every arm, from a bare repository the script owns.
+    expect(script).toContain('if [ -n "$GHGIT" ]; then U="$GHGIT"; A=https;');
+    expect(script).toContain('export GH_TOKEN="$GHT";');
+    expect(script).toContain('GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1="http.$U.extraHeader" GIT_CONFIG_VALUE_1= GIT_CONFIG_KEY_2="http.$U.extraHeader" GIT_CONFIG_VALUE_2="$H" GIT_CONFIG_KEY_3=http.followRedirects GIT_CONFIG_VALUE_3=false GIT_CONFIG_KEY_4="http.$U.followRedirects" GIT_CONFIG_VALUE_4=false');
     expect(script).toMatch(/elif \[ -n "\$\{GH_ACCOUNT:-\}" \]; then/);
   });
 
@@ -482,6 +486,15 @@ describe('the trusted terminal sentinel (crew#739)', () => {
     // credential-mint and fetch refusals, (crew#940) the pinned GitHub fetch refusal and
     // (crew#1885) the unread run record — every one a recoverable park, never a strand.
     expect(script.match(/VERDICT=rejected; /g)).toHaveLength(7);
+    // (crew#2115) Where a credentialed arm can be taken (here a github.com origin a pinned token makes one), the
+    // refusals just before that push (the LFS check and the pre-push hook) add one site, `_unpushed`.
+    const pinned = deliverPrScript(undefined, { nonce: 'a'.repeat(32), originUrl: 'https://github.com/o/r.git' });
+    expect(pinned.match(/VERDICT=rejected; /g)).toHaveLength(8);
+    expect(pinned).toContain('_unpushed() { : > "$S"; VERDICT=rejected; echo "deliver: $1; the work is committed on $B and nothing was pushed. $2; ');
+    expect(pinned).toContain('[ -z "$LFSP" ] || _unpushed "this delivery changes $LFSP, which Git LFS tracks');
+    expect(pinned).toContain('|| _unpushed "could not read which paths of this delivery Git LFS tracks');
+    expect(pinned).toContain('|| _unpushed "the repository\'s pre-push hook refused the push of $B');
+    expect(script).not.toContain('_unpushed');
     expect(script).toContain('_norecord() { VERDICT=rejected; ');
     expect(script).toContain('VERDICT=stranded; echo "deliver: LIFT-CONFLICT');
   });
