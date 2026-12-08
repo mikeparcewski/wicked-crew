@@ -82,9 +82,11 @@ uv installer adds it to the user PATH; otherwise add it via Environment Variable
 can't find `wicked-crew` itself, npm's global bin directory is not on PATH: add `$(npm prefix -g)/bin`
 (macOS, Linux) or the directory `npm prefix -g` prints (Windows).
 
-Crew declares `ws ^8.23.0` and `cross-spawn ^7.1.1` directly to keep patched minimums in
-the published package, although its WebSocket plugin and MCP SDK are the consumers. The source
-lockfile alone does not set a minimum for installed packages. After an upgrade, check the copies
+Crew imports `ws` in its WebSocket handlers, and its WebSocket plugin also uses it. The MCP SDK's
+stdio transport imports `cross-spawn`; Crew does not import that package directly. Crew declares
+`ws ^8.23.0` and `cross-spawn ^7.1.1` as direct runtime dependencies to keep patched minimums in
+the published package. The source lockfile alone does not set a minimum for installed packages.
+After an upgrade, check the copies
 resolved by `@fastify/websocket` and `@modelcontextprotocol/sdk`, including nested copies.
 In project-local installs, older root pins or incompatible transitive constraints can retain copies
 below `ws 8.23.0` or `cross-spawn 7.1.1`. Raise incompatible root pins; if another dependency keeps an

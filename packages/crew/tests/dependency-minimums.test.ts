@@ -27,8 +27,9 @@ function lockedDependency(from: string, name: string): { key: string; entry: Loc
   throw new Error(`No locked ${name} reachable from ${from}`);
 }
 
-// The workspace lock is not published. These otherwise unused direct dependencies keep
-// the patched minimum in the package customers install (crew#2117 and crew#2118).
+// The workspace lock is not published. Keep patched runtime minimums in the installable
+// manifest: Crew and its WebSocket plugin use ws; the SDK's stdio transport uses
+// cross-spawn (not imported by Crew itself). See crew#2117 and crew#2118.
 describe('published runtime dependency minimums', () => {
   it.each([
     { dependency: 'ws', consumer: '@fastify/websocket', floor: '8.23.0' },

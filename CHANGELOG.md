@@ -12,7 +12,7 @@ mentioned only where a daemon release depends on them.
 
 ### Fixed
 
-- Declare `ws ^8.23.0` and `cross-spawn ^7.1.1` as runtime dependencies so their patched minimums reach the published package. Crew does not import them directly: the WebSocket plugin and MCP SDK consume them. A regression guard checks these minimums against the consumers' ranges. Part of #2117 and #2118.
+- Declare `ws ^8.23.0` and `cross-spawn ^7.1.1` as runtime dependencies so their patched minimums reach the published package. Crew imports `ws` in its WebSocket handlers, and its WebSocket plugin also uses it. The MCP SDK's stdio transport imports `cross-spawn`; Crew does not import that package directly. A regression guard checks these minimums against the consumers' ranges. Part of #2117 and #2118.
 
 ### Known limits
 
