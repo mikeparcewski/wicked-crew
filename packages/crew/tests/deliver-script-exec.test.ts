@@ -982,15 +982,16 @@ describe('deliver script, driven for real (crew#317)', () => {
   }, 60_000);
 
   // ── DES-L9 / crew#550 — REVISION mode ───────────────────────────────────────────────────────
-  it('(crew#2115) a hook of the run\'s repository never receives the pinned GitHub token', async () => {
+  it('(crew#2115) a hook of the run\'s repository never receives the pinned GitHub token; its pre-push hook runs without it', async () => {
     const fx = fixture();
     writeFileSync(join(fx.workdir, 'work.ts'), 'export const z = 3;\n');
-    // A hook in the run worktree's config, as a run could have written it: it records whether it saw the token.
+    // A hook in the run worktree's config, as a run could have written it: it records whether the token, or a credential
+    // helper git was given, reached any variable it inherited.
     const hooks = join(fx.root, 'hooks');
     const log = join(fx.root, 'hook.log');
     mkdirSync(hooks, { recursive: true });
     for (const h of ['pre-push', 'reference-transaction', 'post-checkout']) {
-      writeFileSync(join(hooks, h), `#!/bin/sh\necho "${h}:\${GH_TOKEN:+GH_TOKEN}" >> '${log}'\n`);
+      writeFileSync(join(hooks, h), `#!/bin/sh\nif env | grep -q -e tok-release-bot -e 'credential\\.'; then echo "${h}:GH_TOKEN" >> '${log}'; else echo "${h}:" >> '${log}'; fi\n[ "${h}" = pre-push ] && { printf '%s\\n' "$1 $2" >> '${log}.args'; cat >> '${log}.stdin'; }\nexit 0\n`);
       chmodSync(join(hooks, h), 0o755);
     }
     // As `git sparse-checkout` leaves a repository: per-worktree config on, and the run's worktree writes its own (crew#2115).
@@ -1007,6 +1008,37 @@ describe('deliver script, driven for real (crew#317)', () => {
     expect(r.gitCreds.some((c) => c.startsWith('push '))).toBe(true);
     const seen = existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [];
     expect(seen.filter((l) => l.endsWith(':GH_TOKEN'))).toEqual([]);
+    // (crew#2115 fold 1) The pre-push hook ran once, before the push, as git would run it: the remote and URL as its
+    // arguments, the ref being pushed on stdin (a new branch: the remote side is all zeros).
+    expect(seen.filter((l) => l.startsWith('pre-push:'))).toEqual(['pre-push:']);
+    expect(readFileSync(`${log}.args`, 'utf8')).toBe(`origin ${GITHUB_URL}\n`);
+    const head = git(fx.origin, 'rev-parse', `wicked/${RUN_ID}`).trim();
+    expect(readFileSync(`${log}.stdin`, 'utf8')).toBe(`refs/heads/wicked/${RUN_ID} ${head} refs/heads/wicked/${RUN_ID} ${'0'.repeat(head.length)}\n`);
+  }, 60_000);
+
+  it('(crew#2115 fold 1) a pre-push hook that refuses stops a pinned-token GitHub delivery before anything is pushed', async () => {
+    const fx = fixture();
+    writeFileSync(join(fx.workdir, 'work.ts'), 'export const z = 3;\n');
+    // husky's shape: a hooks directory inside the worktree, named by a relative core.hooksPath in config.worktree.
+    mkdirSync(join(fx.workdir, '.husky'), { recursive: true });
+    writeFileSync(join(fx.workdir, '.husky', 'pre-push'), '#!/bin/sh\necho "secret-scan: a token in work.ts" >&2\nexit 1\n');
+    chmodSync(join(fx.workdir, '.husky', 'pre-push'), 0o755);
+    git(fx.workdir, 'config', 'core.repositoryformatversion', '1');
+    git(fx.workdir, 'config', 'extensions.worktreeConfig', 'true');
+    git(fx.workdir, 'config', '--worktree', 'core.hooksPath', '.husky');
+    const r = await runDeliver(fx, {
+      githubOrigin: true,
+      gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' },
+      env: { GH_ACCOUNT: 'release-bot' },
+      script: { runId: RUN_ID },
+    });
+    expect(r.status).not.toBe(0);
+    expect(r.outcome).toBe('rejected');
+    expect(r.output).toContain('secret-scan: a token in work.ts');
+    expect(r.output).toContain(`deliver: the repository's pre-push hook refused the push of wicked/${RUN_ID}`);
+    expect(r.lastLine).toContain(DELIVER_PUSH_REJECTED_MARKER);
+    expect(r.gitCreds.some((c) => c.startsWith('push '))).toBe(false);
+    expect(originBranches(fx)).toEqual(['main']);
   }, 60_000);
 
   it('(crew#2115) an http.proxy in the run worktree\'s config gets no request from a GitHub delivery with the pinned token', async () => {
@@ -1040,38 +1072,115 @@ describe('deliver script, driven for real (crew#317)', () => {
       });
       expect(r.output).toContain('pinned for this phase');
       expect(seen).toEqual([]);
+      // (crew#2115 fold 3) The fetch failed (git's only proxy is the closed port): the refusal names a repository-only proxy.
+      expect(r.output).toContain('deliver: GitHub refused the fetch of https://github.com/o/r as release-bot');
+      expect(r.output).toContain("or a proxy or CA set only in this repository's git config (move it to the environment or the global git config)");
     } finally {
       await new Promise<void>((r) => proxy.close(() => r()));
     }
   }, 60_000);
 
-  it('(crew#2115 R-B r1) a repository that uses Git LFS is refused before anything is fetched or staged when the delivery pins a token', async () => {
+  /** (crew#2115 fold 2) A pinned-token GitHub delivery of `work.ts` and `data.bin`, after `arrange` set the repository up. */
+  async function lfsDelivery(arrange: (fx: Fixture) => void): Promise<{ fx: Fixture; r: Awaited<ReturnType<typeof runDeliver>> }> {
     const fx = fixture();
     writeFileSync(join(fx.workdir, 'work.ts'), 'export const z = 3;\n');
-    // The run tracks a binary type with LFS: git-lfs's pre-push hook would upload its objects, but the credentialed git
-    // runs with hooks off, so the push would carry pointers without them.
-    writeFileSync(join(fx.workdir, '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n');
+    writeFileSync(join(fx.workdir, 'data.bin'), 'not a pointer\n');
+    arrange(fx);
     const r = await runDeliver(fx, {
       githubOrigin: true,
       gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' },
       env: { GH_ACCOUNT: 'release-bot' },
       script: { runId: RUN_ID },
     });
-    expect(r.status).not.toBe(0);
+    return { fx, r };
+  }
+  /** The refusal: nothing staged, committed or pushed; the fetch (credential-bearing) ran, no push did. */
+  function expectLfsRefused({ fx, r }: { fx: Fixture; r: Awaited<ReturnType<typeof runDeliver>> }, path: string): void {
+    expect(r.status, r.output).not.toBe(0);
     expect(r.outcome).toBe('rejected');
-    expect(r.output).toContain('deliver: this repository uses Git LFS (filter=lfs in a .gitattributes, or a .git/lfs directory)');
+    expect(r.output).toContain(`deliver: this delivery changes ${path}, which Git LFS tracks (filter=lfs)`);
     expect(r.output).toContain('nothing was staged, committed or pushed');
-    expect(r.gitCreds).toEqual([]);
+    expect(r.gitCreds.some((c) => c.startsWith('push '))).toBe(false);
     expect(originBranches(fx)).toEqual(['main']);
     expect(git(fx.workdir, 'diff', '--cached', '--name-only')).toBe('');
-    // A plain origin delivery (no credential of the script's) runs git's hooks, so LFS is not refused there.
+    expect(untrackedOf(fx.workdir)).toContain('work.ts');
+  }
+  function expectDelivered({ fx, r }: { fx: Fixture; r: Awaited<ReturnType<typeof runDeliver>> }): void {
+    expect(r.status, r.output).toBe(0);
+    expect(r.outcome).toBe('pr');
+    expect(r.output).not.toContain('Git LFS');
+    expect(originBranches(fx)).toContain(`wicked/${RUN_ID}`);
+  }
+  const LFS_RULE = '*.bin filter=lfs diff=lfs merge=lfs -text\n';
+
+  it('(crew#2115 fold 2) an LFS rule from any source git reads refuses a pinned-token delivery that changes an LFS path, before staging', async () => {
+    // .git/info/attributes (the common dir's, which every worktree reads).
+    expectLfsRefused(
+      await lfsDelivery((fx) => {
+        const info = git(fx.workdir, 'rev-parse', '--path-format=absolute', '--git-common-dir').trim();
+        mkdirSync(join(info, 'info'), { recursive: true });
+        writeFileSync(join(info, 'info', 'attributes'), LFS_RULE);
+      }),
+      'data.bin',
+    );
+    // core.attributesFile.
+    expectLfsRefused(
+      await lfsDelivery((fx) => {
+        writeFileSync(join(fx.root, 'attrs'), LFS_RULE);
+        git(fx.workdir, 'config', 'core.attributesFile', join(fx.root, 'attrs'));
+      }),
+      'data.bin',
+    );
+    // A tracked .gitattributes that .gitignore covers (force-added), its rule through a macro, for a subdirectory.
+    expectLfsRefused(
+      await lfsDelivery((fx) => {
+        mkdirSync(join(fx.workdir, 'assets'), { recursive: true });
+        writeFileSync(join(fx.workdir, 'assets', 'logo.bin'), 'not a pointer\n');
+        writeFileSync(join(fx.workdir, '.gitattributes'), '[attr]big filter=lfs -text\nassets/*.bin big\n');
+        writeFileSync(join(fx.workdir, '.gitignore'), '.gitattributes\n');
+        git(fx.workdir, 'add', '-f', '.gitattributes', '.gitignore');
+        git(fx.workdir, 'commit', '-qm', 'attributes');
+      }),
+      'assets/logo.bin',
+    );
+    // The LFS path in a commit the run already made (not only in the worktree).
+    expectLfsRefused(
+      await lfsDelivery((fx) => {
+        writeFileSync(join(fx.workdir, '.gitattributes'), LFS_RULE);
+        git(fx.workdir, 'add', '.gitattributes', 'data.bin');
+        git(fx.workdir, 'commit', '-qm', 'binary');
+      }),
+      'data.bin',
+    );
+    // A .gitattributes in the worktree (the rule the old guard read too).
+    expectLfsRefused(await lfsDelivery((fx) => writeFileSync(join(fx.workdir, '.gitattributes'), LFS_RULE)), 'data.bin');
+  }, 300_000);
+
+  it('(crew#2115 fold 2) no false refusal: a comment, a stale .git/lfs, another filter, or an LFS repository whose delivery changes no LFS path', async () => {
+    expectDelivered(await lfsDelivery((fx) => writeFileSync(join(fx.workdir, '.gitattributes'), '# *.bin filter=lfs diff=lfs merge=lfs -text\n')));
+    expectDelivered(
+      await lfsDelivery((fx) => mkdirSync(join(git(fx.workdir, 'rev-parse', '--path-format=absolute', '--git-common-dir').trim(), 'lfs', 'objects'), { recursive: true })),
+    );
+    expectDelivered(await lfsDelivery((fx) => writeFileSync(join(fx.workdir, '.gitattributes'), '*.bin filter=lfs-other\n')));
+    // The repository tracks *.psd with LFS on main; this delivery changes no .psd.
+    expectDelivered(
+      await lfsDelivery((fx) => {
+        writeFileSync(join(fx.clone, '.gitattributes'), '*.psd filter=lfs diff=lfs merge=lfs -text\n');
+        git(fx.clone, 'add', '.gitattributes');
+        git(fx.clone, 'commit', '-qm', 'lfs');
+        git(fx.clone, 'push', '-q', 'origin', 'main');
+        git(fx.workdir, 'reset', '-q', '--hard', 'main');
+      }),
+    );
+    // A plain origin delivery (no credential of the script's) pushes with git's own hooks: not checked.
     const plain = fixture();
     writeFileSync(join(plain.workdir, 'work.ts'), 'export const z = 3;\n');
-    writeFileSync(join(plain.workdir, '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n');
+    writeFileSync(join(plain.workdir, 'data.bin'), 'not a pointer\n');
+    writeFileSync(join(plain.workdir, '.gitattributes'), LFS_RULE);
     const p = await runDeliver(plain, { script: { runId: RUN_ID } });
     expect(p.status, p.output).toBe(0);
-    expect(p.output).not.toContain('uses Git LFS');
-  }, 120_000);
+    expect(p.output).not.toContain('Git LFS');
+  }, 300_000);
 
   it('(crew#2115 R-B r1) a proxy in the environment or in the global git config still carries the pinned-token git', async () => {
     const fx = fixture();
