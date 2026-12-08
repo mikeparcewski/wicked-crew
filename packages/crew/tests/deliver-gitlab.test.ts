@@ -332,7 +332,7 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
     expect(remoteHas(fx2, `wicked/${RUN_ID}`)).toBe(true);
   });
 
-  it('(crew#2115 fold 2) a check-attr that fails refuses the delivery before staging (fail-closed)', async () => {
+  it('(crew#2115 fold 2) a check-attr that fails refuses the delivery before the push (fail-closed)', async () => {
     const fx = fixture();
     const shim = join(fx.bin, 'git');
     const text = readFileSync(shim, 'utf8').split('\n');

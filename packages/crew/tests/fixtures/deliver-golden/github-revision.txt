@@ -425,19 +425,20 @@ if [ -n "${WICKED_DELIVER_POSTHOC:-}" ]; then
   echo "deliver: UNVERIFIED post-hoc tree-before=${TB:-unknown} tree-after=${TA:-unknown}"
 fi
 if [ -n "$NETGIT" ]; then
+  _unpushed() { : > "$S"; VERDICT=rejected; echo "deliver: $1; the work is committed on $B and nothing was pushed. $2; deliver: PUSH-REJECTED"; exit 1; }
+  PSHA=$(git rev-parse --verify "refs/heads/$B^{commit}")
+  PPR=$(_gnet ls-remote "$NETGIT" "refs/heads/${TARGET:-$B}" | awk -v r="refs/heads/${TARGET:-$B}" '$2 == r { print $1 }') || PPR=''
   if [ -n "$TARGET" ]; then LB="origin/$TARGET"; else LB="$D"; fi
-  LFSP=$( { git diff --name-only --no-renames --diff-filter=d "$LB...$B" && git rev-list "$LB..$B" | git diff-tree --stdin --no-commit-id -r --name-only --no-renames --diff-filter=d; } | git check-attr --stdin filter | awk '/: filter: lfs$/ && q == "" { q = substr($0, 1, length($0) - 13) } END { print q }') || { : > "$S"; VERDICT=rejected; echo "deliver: could not read which paths of this delivery Git LFS tracks (git check-attr, above); the work is committed on $B and nothing was pushed; approve to retry the deliver phase; deliver: PUSH-REJECTED"; exit 1; }
-  [ -z "$LFSP" ] || { : > "$S"; VERDICT=rejected; echo "deliver: this delivery changes $LFSP, which Git LFS tracks (filter=lfs). A delivery with a credential does not hand it to git-lfs, so the push could carry LFS pointers without their objects; the work is committed on $B and nothing was pushed. Push $B and its LFS objects yourself (git push runs git-lfs), or take the LFS change out of $B and approve to retry the deliver phase; deliver: PUSH-REJECTED"; exit 1; }
-fi
-if [ -n "$NETGIT" ]; then
-  PPH=$(git rev-parse --path-format=absolute --git-path hooks/pre-push)
+  PX=''; if [ -n "$PPR" ] && git cat-file -e "$PPR^{commit}" 2>/dev/null; then PX="$PPR"; fi
+  LFSP=$(git rev-list "$PSHA" --not "$LB" $PX | git diff-tree --stdin --no-commit-id -r -c --name-only --no-renames --diff-filter=d | git check-attr --stdin filter | awk '/: filter: lfs$/ && q == "" { q = substr($0, 1, length($0) - 13) } END { print q }') || _unpushed "could not read which paths of this delivery Git LFS tracks (git check-attr, above)" "Approve to retry the deliver phase"
+  [ -z "$LFSP" ] || _unpushed "this delivery changes $LFSP, which Git LFS tracks (filter=lfs). A delivery with a credential does not hand it to git-lfs, so the push could carry LFS pointers without their objects" "Push $B and its LFS objects yourself (git push runs git-lfs), or take the LFS change out of $B and approve to retry the deliver phase"
+  PPH=$(git rev-parse --path-format=absolute --git-path hooks/pre-push) || _unpushed "could not resolve the repository's pre-push hook (above)" "Fix core.hooksPath, then approve to retry the deliver phase"
   if [ -f "$PPH" ] && [ -x "$PPH" ]; then
-    PPL=$(git rev-parse --verify "$B^{commit}"); PPR=$(git rev-parse --verify -q "refs/remotes/origin/${TARGET:-$B}^{commit}" || true)
-    PPIN=/dev/null; if [ "$PPL" != "$PPR" ]; then printf '%s\n' "refs/heads/$B $PPL refs/heads/${TARGET:-$B} ${PPR:-${PPL//?/0}}" > "$TD/prepush"; PPIN="$TD/prepush"; fi
-    ( cd "$(git rev-parse --show-toplevel)" && GIT_DIR=$(git rev-parse --absolute-git-dir) && unset GH_TOKEN GIT_CONFIG_COUNT GIT_ASKPASS SSH_ASKPASS && export GIT_DIR GIT_CONFIG_PARAMETERS="'core.fsmonitor=false'" GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_PUSH=1 && "$PPH" origin "$NETGIT" < "$PPIN" ) && [ "$(git rev-parse --verify -q "$B^{commit}" || true)" = "$PPL" ] || { : > "$S"; VERDICT=rejected; echo "deliver: the repository's pre-push hook refused the push of $B, or moved it (its output is above); the work is committed on $B and nothing was pushed. Fix what the hook reports, then approve to retry the deliver phase; deliver: PUSH-REJECTED"; exit 1; }
+    PPIN=/dev/null; if [ "$PSHA" != "$PPR" ]; then printf '%s\n' "refs/heads/$B $PSHA refs/heads/${TARGET:-$B} ${PPR:-${PSHA//?/0}}" > "$TD/prepush"; PPIN="$TD/prepush"; fi
+    ( cd "$(git rev-parse --show-toplevel)" && GIT_DIR=$(git rev-parse --absolute-git-dir) && unset GH_TOKEN GIT_CONFIG_COUNT GIT_ASKPASS SSH_ASKPASS && export GIT_DIR GIT_CONFIG_PARAMETERS="'core.fsmonitor=false'" GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_PUSH=1 && "$PPH" origin "$NETGIT" < "$PPIN" ) && [ "$(git rev-parse --verify -q "refs/heads/$B^{commit}" || true)" = "$PSHA" ] || _unpushed "the repository's pre-push hook refused the push of $B, or moved it (its output is above)" "Fix what the hook reports, then approve to retry the deliver phase"
   fi
 fi
-_push() { if [ -n "$NETGIT" ]; then _gnet push "$NETGIT" "$B:refs/heads/${TARGET:-$B}" && _gnet fetch -q "$NETGIT" "+refs/heads/${TARGET:-$B}:refs/remotes/origin/${TARGET:-$B}"; elif [ -n "$TARGET" ]; then git push origin "$B:refs/heads/$TARGET"; else git push -u origin "$B"; fi; }
+_push() { if [ -n "$NETGIT" ]; then _gnet push "$NETGIT" "$PSHA:refs/heads/${TARGET:-$B}" && _gnet fetch -q "$NETGIT" "+refs/heads/${TARGET:-$B}:refs/remotes/origin/${TARGET:-$B}"; elif [ -n "$TARGET" ]; then git push origin "$B:refs/heads/$TARGET"; else git push -u origin "$B"; fi; }
 if PUSHOUT=$(_push 2>&1); then echo "$PUSHOUT"; echo "deliver: pushed $B to origin"; else
   echo "$PUSHOUT"
   case "$PUSHOUT" in

@@ -1185,6 +1185,59 @@ describe('deliver script, driven for real (crew#317)', () => {
     );
   }, 300_000);
 
+  it('(crew#2115 fold 2) after an LFS refusal, the branch pushed by hand (git runs git-lfs) lets the retry open the PR', async () => {
+    const { fx, r } = await lfsDelivery((fx) => writeFileSync(join(fx.workdir, '.gitattributes'), LFS_RULE));
+    expectLfsRefused({ fx, r }, 'data.bin');
+    // The recovery the refusal names: push the branch with git (here to the bare origin; git-lfs would upload too).
+    git(fx.workdir, 'push', '-q', fx.origin, `wicked/${RUN_ID}`);
+    const again = await runDeliver(fx, {
+      githubOrigin: true,
+      gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' },
+      env: { GH_ACCOUNT: 'release-bot' },
+      script: { runId: RUN_ID },
+    });
+    expect(again.status, again.output).toBe(0);
+    expect(again.outcome).toBe('pr');
+    expect(again.output).not.toContain('Git LFS');
+  }, 120_000);
+
+  it('(crew#2115) a tag named like the run branch never stands in for it: the credentialed push sends the branch', async () => {
+    const fx = fixture();
+    writeFileSync(join(fx.workdir, 'work.ts'), 'export const z = 3;\n');
+    // A tag of the run branch's name on another commit (git resolves a short name to the tag first).
+    const other = git(fx.workdir, 'commit-tree', '-p', 'HEAD', '-m', 'not the run', `HEAD^{tree}`).trim();
+    git(fx.workdir, 'update-ref', `refs/tags/wicked/${RUN_ID}`, other);
+    const r = await runDeliver(fx, {
+      githubOrigin: true,
+      gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' },
+      env: { GH_ACCOUNT: 'release-bot' },
+      script: { runId: RUN_ID },
+    });
+    expect(r.gitCreds.some((c) => c.startsWith('push ')), r.output).toBe(true);
+    const pushed = git(fx.origin, 'rev-parse', `refs/heads/wicked/${RUN_ID}`).trim();
+    expect(pushed).not.toBe(other);
+    expect(pushed).toBe(git(fx.workdir, 'rev-parse', `refs/heads/wicked/${RUN_ID}`).trim());
+  }, 60_000);
+
+  it('(crew#2115 fold 1) the hook\'s remote side is the remote\'s own: a run branch deleted on the remote since the last delivery reads as new', async () => {
+    const fx = fixture();
+    writeFileSync(join(fx.workdir, 'work.ts'), 'export const z = 3;\n');
+    const stdin = join(fx.root, 'pre-push.stdin');
+    writeFileSync(join(fx.clone, '.git', 'hooks', 'pre-push'), `#!/bin/sh\ncat > '${stdin}'\n`);
+    chmodSync(join(fx.clone, '.git', 'hooks', 'pre-push'), 0o755);
+    const pinned = { githubOrigin: true, env: { GH_ACCOUNT: 'release-bot' }, script: { runId: RUN_ID } };
+    const gh = { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' };
+    const first = await runDeliver(fx, { ...pinned, gh });
+    expect(first.status, first.output).toBe(0);
+    const head = git(fx.origin, 'rev-parse', `wicked/${RUN_ID}`).trim();
+    // Deleted on the remote; the worktree's origin/wicked/<run> still names it (a fetch does not prune).
+    git(fx.origin, 'branch', '-q', '-D', `wicked/${RUN_ID}`);
+    const again = await runDeliver(fx, { ...pinned, gh });
+    expect(again.status, again.output).toBe(0);
+    expect(readFileSync(stdin, 'utf8')).toBe(`refs/heads/wicked/${RUN_ID} ${head} refs/heads/wicked/${RUN_ID} ${'0'.repeat(head.length)}\n`);
+    expect(originBranches(fx)).toContain(`wicked/${RUN_ID}`);
+  }, 120_000);
+
   it('(crew#2115 fold 2) no false refusal: a comment, a stale .git/lfs, another filter, or an LFS repository whose delivery changes no LFS path', async () => {
     expectDelivered(await lfsDelivery((fx) => writeFileSync(join(fx.workdir, '.gitattributes'), '# *.bin filter=lfs diff=lfs merge=lfs -text\n')));
     expectDelivered(
@@ -1333,6 +1386,43 @@ describe('deliver script, driven for real (crew#317)', () => {
     const head = git(fx.origin, 'rev-parse', PR_BRANCH).trim();
     expect(git(fx.origin, 'rev-list', '--count', `${prHead}..${PR_BRANCH}`).trim()).toBe('1');
     expect(readFileSync(stdin, 'utf8')).toBe(`refs/heads/wicked/${RUN_ID} ${head} refs/heads/${PR_BRANCH} ${prHead}\n`);
+  }, 60_000);
+
+  it('(crew#2115 fold 2) REVISION: an LFS path a merge commit itself adds, then a later commit deletes, is still refused', async () => {
+    const fx = fixture({ worktree: false });
+    prBranchOnOrigin(fx.root, fx.origin);
+    const other = join(fx.root, 'other');
+    writeFileSync(join(other, '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n');
+    git(other, 'add', '-A');
+    git(other, 'commit', '-qm', 'lfs rule on the PR');
+    git(other, 'push', '-q', 'origin', PR_BRANCH);
+    git(fx.clone, 'fetch', '-q', 'origin');
+    const revised = { ...fx, workdir: join(fx.root, RUN_ID) };
+    git(fx.clone, 'worktree', 'add', '-q', '-b', `wicked/${RUN_ID}`, revised.workdir, `origin/${PR_BRANCH}`);
+    const w = revised.workdir;
+    git(w, 'checkout', '-q', '-b', 'side');
+    writeFileSync(join(w, 'side.txt'), 'side\n');
+    git(w, 'add', 'side.txt');
+    git(w, 'commit', '-qm', 'side');
+    git(w, 'checkout', '-q', `wicked/${RUN_ID}`);
+    writeFileSync(join(w, 'pr.txt'), 'the prior run\nrevised after review\n');
+    git(w, 'commit', '-qam', 'revise');
+    // The merge commit itself adds old.bin (beyond both parents); a later commit deletes it.
+    git(w, 'merge', '-q', '--no-ff', '--no-commit', 'side');
+    writeFileSync(join(w, 'old.bin'), 'not a pointer\n');
+    git(w, 'add', 'old.bin');
+    git(w, 'commit', '-qm', 'merge side');
+    git(w, 'rm', '-q', 'old.bin');
+    git(w, 'commit', '-qm', 'drop old.bin');
+    const r = await runDeliver(revised, {
+      githubOrigin: true,
+      gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' },
+      env: { GH_ACCOUNT: 'release-bot' },
+      script: { runId: RUN_ID, revisesPr: PR },
+    });
+    expect(r.outcome, r.output).toBe('rejected');
+    expect(r.output).toContain('deliver: this delivery changes old.bin, which Git LFS tracks (filter=lfs)');
+    expect(r.gitCreds.some((c) => c.startsWith('push '))).toBe(false);
   }, 60_000);
 
   it('REVISION: pushes exactly the run’s commits onto the PR’s branch, opens no PR, comments the record, prints the PR URL last', async () => {

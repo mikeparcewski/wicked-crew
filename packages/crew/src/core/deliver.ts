@@ -1997,38 +1997,45 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // (crew#940) A pinned github.com delivery pushes to its canonical URL the same way, and both
     // re-fetch the pushed ref into origin's tracking ref (a push to a URL updates none) so the
     // done checks below read the remote.
-    // (crew#2115) GIT LFS. A delivery with a credential pushes from a bare repository the script owns (`_netgit`), and
-    // the credential never reaches git-lfs (which uploads LFS objects from git's pre-push hook), so a push of an LFS path
-    // could carry its pointer without the object. Checked here, after every step that changes the commits (staging, the
-    // commit and its hooks, the rebase) and before the push, over exactly the commits the push sends: every path each of
-    // them adds or changes (`diff-tree` per commit) and the net change from the base. `git check-attr` reads every
-    // attribute source git honours (any .gitattributes, tracked, untracked or ignored; info/attributes;
-    // core.attributesFile; the system file; macros). Paths are C-quoted one per line both ways (a newline in a name
-    // cannot split a record), and a value is one word, so `: filter: lfs` ends exactly the LFS lines. A git failure
-    // refuses (fail closed). The work stays committed on $B, as when the remote refuses; a plain `git push` from the
-    // worktree runs git-lfs. A plain `origin` delivery pushes through git, and git-lfs, as before.
+    // (crew#2115) BEFORE A CREDENTIALED PUSH. The commit to push is fixed here, once, by its full ref name (a tag of
+    // the same name must not stand in for the run branch), and the push below sends exactly it. The remote's tip for
+    // the destination is asked of the remote itself (no stale tracking ref; empty if it cannot be read, which only
+    // widens what is checked).
+    //
+    // GIT LFS. The credential never reaches git-lfs (which uploads LFS objects from git's pre-push hook), so a push of
+    // an LFS path could carry its pointer without the object. Checked after every step that changes the commits
+    // (staging, the commit and its hooks, the rebase), over exactly the commits the push sends (those not on the base
+    // nor on the remote's tip): every path each one adds or changes, and for a merge what it adds beyond all its
+    // parents (`-c`). `git check-attr` reads every attribute source git honours (any .gitattributes, tracked, untracked
+    // or ignored; info/attributes; core.attributesFile; the system file; macros). Paths are C-quoted one per line both
+    // ways (a newline in a name cannot split a record), and a value is one word, so `: filter: lfs` ends exactly the LFS
+    // lines. A git failure refuses (fail closed). The work stays committed on $B, as when the remote refuses; a plain
+    // `git push` from the worktree runs git-lfs. A plain `origin` delivery pushes through git, and git-lfs, as before.
+    //
+    // THE REPOSITORY'S PRE-PUSH HOOK. The credentialed git runs with hooks off (`_netrun`), so the worktree's own
+    // pre-push hook (a secret scanner, a test gate) runs here instead, as git would run it: the hook git resolves
+    // (core.hooksPath included), `origin <url>` as its arguments, the update on stdin (none when the remote already has
+    // the commit), from the worktree's top with GIT_DIR set. It runs from this shell, so no credential reaches it: GHT
+    // and ADOHDR are unexported, GH_TOKEN and the forge tokens were unset above, and none of the network git's `-c`
+    // options or GIT_CONFIG_* reach it (GIT_CONFIG_PARAMETERS is only the fsmonitor pin). No prompt; git-lfs's part is
+    // skipped (GIT_LFS_SKIP_PUSH), as the check above found no LFS path. A hook that fails, or moves $B, refuses the
+    // push: the work stays committed on $B, as when the remote refuses.
     'if [ -n "$NETGIT" ]; then',
+    // Every refusal here comes after the commit: the work stays on $B, the sentinel keeps the worktree, the marker parks it.
+    `  _unpushed() { : > "$S"; VERDICT=rejected; echo "deliver: $1; the work is committed on $B and nothing was pushed. $2; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; }`,
+    '  PSHA=$(git rev-parse --verify "refs/heads/$B^{commit}")',
+    '  PPR=$(_gnet ls-remote "$NETGIT" "refs/heads/${TARGET:-$B}" | awk -v r="refs/heads/${TARGET:-$B}" \'$2 == r { print $1 }\') || PPR=\'\'',
     '  if [ -n "$TARGET" ]; then LB="origin/$TARGET"; else LB="$D"; fi',
-    `  LFSP=$( { git diff --name-only --no-renames --diff-filter=d "$LB...$B" && git rev-list "$LB..$B" | git diff-tree --stdin --no-commit-id -r --name-only --no-renames --diff-filter=d; } | git check-attr --stdin filter | awk '/: filter: lfs$/ && q == "" { q = substr($0, 1, length($0) - 13) } END { print q }') || { : > "$S"; VERDICT=rejected; echo "deliver: could not read which paths of this delivery Git LFS tracks (git check-attr, above); the work is committed on $B and nothing was pushed; approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; }`,
-    `  [ -z "$LFSP" ] || { : > "$S"; VERDICT=rejected; echo "deliver: this delivery changes $LFSP, which Git LFS tracks (filter=lfs). A delivery with a credential does not hand it to git-lfs, so the push could carry LFS pointers without their objects; the work is committed on $B and nothing was pushed. Push $B and its LFS objects yourself (git push runs git-lfs), or take the LFS change out of $B and approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; }`,
-    'fi',
-    // (crew#2115) THE REPOSITORY'S PRE-PUSH HOOK. The credentialed git runs with hooks off (`_netrun`), so the worktree's
-    // own pre-push hook (a secret scanner, a test gate) runs here instead, just before the push, as git would run it:
-    // the hook git resolves (core.hooksPath included), `origin <url>` as its arguments, the ref being pushed on stdin
-    // (none when the remote already has it), from the worktree's top with GIT_DIR set. It runs from this shell, so no
-    // credential reaches it: GHT and ADOHDR are unexported, GH_TOKEN and the forge tokens were unset above, and none of
-    // the network git's `-c` options or GIT_CONFIG_* reach it (GIT_CONFIG_PARAMETERS is only the fsmonitor pin). No
-    // prompt; git-lfs's part is skipped (GIT_LFS_SKIP_PUSH), as the check above found no LFS path. A hook that fails, or
-    // moves $B, refuses the push: the work stays committed on $B, as when the remote refuses.
-    'if [ -n "$NETGIT" ]; then',
-    '  PPH=$(git rev-parse --path-format=absolute --git-path hooks/pre-push)',
+    '  PX=\'\'; if [ -n "$PPR" ] && git cat-file -e "$PPR^{commit}" 2>/dev/null; then PX="$PPR"; fi',
+    `  LFSP=$(git rev-list "$PSHA" --not "$LB" $PX | git diff-tree --stdin --no-commit-id -r -c --name-only --no-renames --diff-filter=d | git check-attr --stdin filter | awk '/: filter: lfs$/ && q == "" { q = substr($0, 1, length($0) - 13) } END { print q }') || _unpushed "could not read which paths of this delivery Git LFS tracks (git check-attr, above)" "Approve to retry the deliver phase"`,
+    '  [ -z "$LFSP" ] || _unpushed "this delivery changes $LFSP, which Git LFS tracks (filter=lfs). A delivery with a credential does not hand it to git-lfs, so the push could carry LFS pointers without their objects" "Push $B and its LFS objects yourself (git push runs git-lfs), or take the LFS change out of $B and approve to retry the deliver phase"',
+    '  PPH=$(git rev-parse --path-format=absolute --git-path hooks/pre-push) || _unpushed "could not resolve the repository\'s pre-push hook (above)" "Fix core.hooksPath, then approve to retry the deliver phase"',
     '  if [ -f "$PPH" ] && [ -x "$PPH" ]; then',
-    '    PPL=$(git rev-parse --verify "$B^{commit}"); PPR=$(git rev-parse --verify -q "refs/remotes/origin/${TARGET:-$B}^{commit}" || true)',
-    `    PPIN=/dev/null; if [ "$PPL" != "$PPR" ]; then printf '%s\\n' "refs/heads/$B $PPL refs/heads/\${TARGET:-$B} \${PPR:-\${PPL//?/0}}" > "$TD/prepush"; PPIN="$TD/prepush"; fi`,
-    `    ( cd "$(git rev-parse --show-toplevel)" && GIT_DIR=$(git rev-parse --absolute-git-dir) && unset GH_TOKEN GIT_CONFIG_COUNT GIT_ASKPASS SSH_ASKPASS && export GIT_DIR GIT_CONFIG_PARAMETERS="${FSMONITOR_OFF_PARAMETER}" GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_PUSH=1 && "$PPH" origin "$NETGIT" < "$PPIN" ) && [ "$(git rev-parse --verify -q "$B^{commit}" || true)" = "$PPL" ] || { : > "$S"; VERDICT=rejected; echo "deliver: the repository's pre-push hook refused the push of $B, or moved it (its output is above); the work is committed on $B and nothing was pushed. Fix what the hook reports, then approve to retry the deliver phase; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; }`,
+    `    PPIN=/dev/null; if [ "$PSHA" != "$PPR" ]; then printf '%s\\n' "refs/heads/$B $PSHA refs/heads/\${TARGET:-$B} \${PPR:-\${PSHA//?/0}}" > "$TD/prepush"; PPIN="$TD/prepush"; fi`,
+    `    ( cd "$(git rev-parse --show-toplevel)" && GIT_DIR=$(git rev-parse --absolute-git-dir) && unset GH_TOKEN GIT_CONFIG_COUNT GIT_ASKPASS SSH_ASKPASS && export GIT_DIR GIT_CONFIG_PARAMETERS="${FSMONITOR_OFF_PARAMETER}" GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_PUSH=1 && "$PPH" origin "$NETGIT" < "$PPIN" ) && [ "$(git rev-parse --verify -q "refs/heads/$B^{commit}" || true)" = "$PSHA" ] || _unpushed "the repository's pre-push hook refused the push of $B, or moved it (its output is above)" "Fix what the hook reports, then approve to retry the deliver phase"`,
     '  fi',
     'fi',
-    '_push() { if [ -n "$NETGIT" ]; then _gnet push "$NETGIT" "$B:refs/heads/${TARGET:-$B}" && _gnet fetch -q "$NETGIT" "+refs/heads/${TARGET:-$B}:refs/remotes/origin/${TARGET:-$B}"; elif [ -n "$TARGET" ]; then git push origin "$B:refs/heads/$TARGET"; else git push -u origin "$B"; fi; }',
+    '_push() { if [ -n "$NETGIT" ]; then _gnet push "$NETGIT" "$PSHA:refs/heads/${TARGET:-$B}" && _gnet fetch -q "$NETGIT" "+refs/heads/${TARGET:-$B}:refs/remotes/origin/${TARGET:-$B}"; elif [ -n "$TARGET" ]; then git push origin "$B:refs/heads/$TARGET"; else git push -u origin "$B"; fi; }',
     // (crew#739) The branch-pushed fact is said in the script's own words, so a later failure (a gh
     // error on `gh pr create`) still records that the branch reached the remote.
     'if PUSHOUT=$(_push 2>&1); then echo "$PUSHOUT"; echo "deliver: pushed $B to origin"; else',

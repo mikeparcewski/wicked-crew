@@ -486,10 +486,12 @@ describe('the trusted terminal sentinel (crew#739)', () => {
     // credential-mint and fetch refusals, (crew#940) the pinned GitHub fetch refusal and
     // (crew#1885) the unread run record, (crew#2115) the Git LFS refusal, its fail-closed twin and the pre-push hook's
     // refusal — every one a recoverable park, never a strand.
-    expect(script.match(/VERDICT=rejected; /g)).toHaveLength(10);
-    expect(script).toContain('[ -z "$LFSP" ] || { : > "$S"; VERDICT=rejected; echo "deliver: this delivery changes $LFSP, which Git LFS tracks');
-    expect(script).toContain('|| { : > "$S"; VERDICT=rejected; echo "deliver: could not read which paths of this delivery Git LFS tracks');
-    expect(script).toContain('|| { : > "$S"; VERDICT=rejected; echo "deliver: the repository\'s pre-push hook refused the push of $B');
+    // The refusals just before a credentialed push (the LFS check and the pre-push hook) share one site, `_unpushed`.
+    expect(script.match(/VERDICT=rejected; /g)).toHaveLength(8);
+    expect(script).toContain('_unpushed() { : > "$S"; VERDICT=rejected; echo "deliver: $1; the work is committed on $B and nothing was pushed. $2; ');
+    expect(script).toContain('[ -z "$LFSP" ] || _unpushed "this delivery changes $LFSP, which Git LFS tracks');
+    expect(script).toContain('|| _unpushed "could not read which paths of this delivery Git LFS tracks');
+    expect(script).toContain('|| _unpushed "the repository\'s pre-push hook refused the push of $B');
     expect(script).toContain('_norecord() { VERDICT=rejected; ');
     expect(script).toContain('VERDICT=stranded; echo "deliver: LIFT-CONFLICT');
   });
