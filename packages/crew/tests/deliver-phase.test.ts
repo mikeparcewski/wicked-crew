@@ -95,7 +95,7 @@ describe('deliverPrScript (the hardened field script)', () => {
     // DES-L9: one push seam — the new-PR push (`-u origin "$B"`) or, for a revision, the refspec
     // onto the PR's head branch — captured the same way, so every failure takes the arms below.
     // crew#720: an Azure DevOps origin pushes to its validated canonical URL through `_gnet` first.
-    expect(script).toContain('_push() { if [ -n "$NETGIT" ]; then _gnet push "$NETGIT" "$B:refs/heads/${TARGET:-$B}" && _gnet fetch -q "$NETGIT" "+refs/heads/${TARGET:-$B}:refs/remotes/origin/${TARGET:-$B}"; elif [ -n "$TARGET" ]; then git push origin "$B:refs/heads/$TARGET"; else git push -u origin "$B"; fi; }');
+    expect(script).toContain('_push() { if [ -n "$NETGIT" ]; then _gnet push "$NETGIT" "$PSHA:refs/heads/${TARGET:-$B}" && _gnet fetch -q "$NETGIT" "+refs/heads/${TARGET:-$B}:refs/remotes/origin/${TARGET:-$B}"; elif [ -n "$TARGET" ]; then git push origin "$B:refs/heads/$TARGET"; else git push -u origin "$B"; fi; }');
     expect(script).toContain('if PUSHOUT=$(_push 2>&1); then');
     const nffArm = script.split('\n').find((l) => l.includes('*non-fast-forward*'))!;
     expect(nffArm).toMatch(/non-fast-forward[^\n]*nothing was pushed[^\n]*deliver: PUSH-REJECTED"; exit 1;;/);
@@ -484,14 +484,17 @@ describe('the trusted terminal sentinel (crew#739)', () => {
     expect(script).toContain('VERDICT=pushed; echo "deliver: PUSHED-NO-PR');
     // Both push refusals, plus (crew#720) the credentials-missing refusal, the Azure DevOps
     // credential-mint and fetch refusals, (crew#940) the pinned GitHub fetch refusal and
-    // (crew#1885) the unread run record, (crew#2115) the Git LFS refusal, its fail-closed twin and the pre-push hook's
-    // refusal — every one a recoverable park, never a strand.
-    // The refusals just before a credentialed push (the LFS check and the pre-push hook) share one site, `_unpushed`.
-    expect(script.match(/VERDICT=rejected; /g)).toHaveLength(8);
-    expect(script).toContain('_unpushed() { : > "$S"; VERDICT=rejected; echo "deliver: $1; the work is committed on $B and nothing was pushed. $2; ');
-    expect(script).toContain('[ -z "$LFSP" ] || _unpushed "this delivery changes $LFSP, which Git LFS tracks');
-    expect(script).toContain('|| _unpushed "could not read which paths of this delivery Git LFS tracks');
-    expect(script).toContain('|| _unpushed "the repository\'s pre-push hook refused the push of $B');
+    // (crew#1885) the unread run record — every one a recoverable park, never a strand.
+    expect(script.match(/VERDICT=rejected; /g)).toHaveLength(7);
+    // (crew#2115) Where a credentialed arm can be taken (here a github.com origin a pinned token makes one), the
+    // refusals just before that push (the LFS check and the pre-push hook) add one site, `_unpushed`.
+    const pinned = deliverPrScript(undefined, { nonce: 'a'.repeat(32), originUrl: 'https://github.com/o/r.git' });
+    expect(pinned.match(/VERDICT=rejected; /g)).toHaveLength(8);
+    expect(pinned).toContain('_unpushed() { : > "$S"; VERDICT=rejected; echo "deliver: $1; the work is committed on $B and nothing was pushed. $2; ');
+    expect(pinned).toContain('[ -z "$LFSP" ] || _unpushed "this delivery changes $LFSP, which Git LFS tracks');
+    expect(pinned).toContain('|| _unpushed "could not read which paths of this delivery Git LFS tracks');
+    expect(pinned).toContain('|| _unpushed "the repository\'s pre-push hook refused the push of $B');
+    expect(script).not.toContain('_unpushed');
     expect(script).toContain('_norecord() { VERDICT=rejected; ');
     expect(script).toContain('VERDICT=stranded; echo "deliver: LIFT-CONFLICT');
   });

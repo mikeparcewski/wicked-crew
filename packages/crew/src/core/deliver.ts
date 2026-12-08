@@ -2020,21 +2020,27 @@ export function deliverPrScript(intent?: string, opts: DeliverScriptOptions = {}
     // options or GIT_CONFIG_* reach it (GIT_CONFIG_PARAMETERS is only the fsmonitor pin). No prompt; git-lfs's part is
     // skipped (GIT_LFS_SKIP_PUSH), as the check above found no LFS path. A hook that fails, or moves $B, refuses the
     // push: the work stays committed on $B, as when the remote refuses.
-    'if [ -n "$NETGIT" ]; then',
-    // Every refusal here comes after the commit: the work stays on $B, the sentinel keeps the worktree, the marker parks it.
-    `  _unpushed() { : > "$S"; VERDICT=rejected; echo "deliver: $1; the work is committed on $B and nothing was pushed. $2; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; }`,
-    '  PSHA=$(git rev-parse --verify "refs/heads/$B^{commit}")',
-    '  PPR=$(_gnet ls-remote "$NETGIT" "refs/heads/${TARGET:-$B}" | awk -v r="refs/heads/${TARGET:-$B}" \'$2 == r { print $1 }\') || PPR=\'\'',
-    '  if [ -n "$TARGET" ]; then LB="origin/$TARGET"; else LB="$D"; fi',
-    '  PX=\'\'; if [ -n "$PPR" ] && git cat-file -e "$PPR^{commit}" 2>/dev/null; then PX="$PPR"; fi',
-    `  LFSP=$(git rev-list "$PSHA" --not "$LB" $PX | git diff-tree --stdin --no-commit-id -r -c --name-only --no-renames --diff-filter=d | git check-attr --stdin filter | awk '/: filter: lfs$/ && q == "" { q = substr($0, 1, length($0) - 13) } END { print q }') || _unpushed "could not read which paths of this delivery Git LFS tracks (git check-attr, above)" "Approve to retry the deliver phase"`,
-    '  [ -z "$LFSP" ] || _unpushed "this delivery changes $LFSP, which Git LFS tracks (filter=lfs). A delivery with a credential does not hand it to git-lfs, so the push could carry LFS pointers without their objects" "Push $B and its LFS objects yourself (git push runs git-lfs), or take the LFS change out of $B and approve to retry the deliver phase"',
-    '  PPH=$(git rev-parse --path-format=absolute --git-path hooks/pre-push) || _unpushed "could not resolve the repository\'s pre-push hook (above)" "Fix core.hooksPath, then approve to retry the deliver phase"',
-    '  if [ -f "$PPH" ] && [ -x "$PPH" ]; then',
-    `    PPIN=/dev/null; if [ "$PSHA" != "$PPR" ]; then printf '%s\\n' "refs/heads/$B $PSHA refs/heads/\${TARGET:-$B} \${PPR:-\${PSHA//?/0}}" > "$TD/prepush"; PPIN="$TD/prepush"; fi`,
-    `    ( cd "$(git rev-parse --show-toplevel)" && GIT_DIR=$(git rev-parse --absolute-git-dir) && unset GH_TOKEN GIT_CONFIG_COUNT GIT_ASKPASS SSH_ASKPASS && export GIT_DIR GIT_CONFIG_PARAMETERS="${FSMONITOR_OFF_PARAMETER}" GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_PUSH=1 && "$PPH" origin "$NETGIT" < "$PPIN" ) && [ "$(git rev-parse --verify -q "refs/heads/$B^{commit}" || true)" = "$PSHA" ] || _unpushed "the repository's pre-push hook refused the push of $B, or moved it (its output is above)" "Fix what the hook reports, then approve to retry the deliver phase"`,
-    '  fi',
-    'fi',
+    // Composed only where a credentialed arm can be taken (an Azure DevOps or GitLab origin, or a github.com origin that
+    // a pinned token can make one); every other script is as before.
+    ...(ado === null && glHost === '' && ghRepo === ''
+      ? []
+      : [
+        'if [ -n "$NETGIT" ]; then',
+        // Every refusal here comes after the commit: the work stays on $B, the sentinel keeps the worktree, the marker parks it.
+        `  _unpushed() { : > "$S"; VERDICT=rejected; echo "deliver: $1; the work is committed on $B and nothing was pushed. $2; ${DELIVER_PUSH_REJECTED_MARKER}"; exit 1; }`,
+        '  PSHA=$(git rev-parse --verify "refs/heads/$B^{commit}")',
+        '  PPR=$(_gnet ls-remote "$NETGIT" "refs/heads/${TARGET:-$B}" | awk -v r="refs/heads/${TARGET:-$B}" \'$2 == r { print $1 }\') || PPR=\'\'',
+        '  if [ -n "$TARGET" ]; then LB="origin/$TARGET"; else LB="$D"; fi',
+        '  PX=\'\'; if [ -n "$PPR" ] && git cat-file -e "$PPR^{commit}" 2>/dev/null; then PX="$PPR"; fi',
+        `  LFSP=$(git rev-list "$PSHA" --not "$LB" $PX | git diff-tree --stdin --no-commit-id -r -c --name-only --no-renames --diff-filter=d | git check-attr --stdin filter | awk '/: filter: lfs$/ && q == "" { q = substr($0, 1, length($0) - 13) } END { print q }') || _unpushed "could not read which paths of this delivery Git LFS tracks (git check-attr, above)" "Approve to retry the deliver phase"`,
+        '  [ -z "$LFSP" ] || _unpushed "this delivery changes $LFSP, which Git LFS tracks (filter=lfs). A delivery with a credential does not hand it to git-lfs, so the push could carry LFS pointers without their objects" "Push $B and its LFS objects yourself (git push runs git-lfs), or take the LFS change out of $B and approve to retry the deliver phase"',
+        '  PPH=$(git rev-parse --path-format=absolute --git-path hooks/pre-push) || _unpushed "could not resolve the repository\'s pre-push hook (above)" "Fix core.hooksPath, then approve to retry the deliver phase"',
+        '  if [ -f "$PPH" ] && [ -x "$PPH" ]; then',
+        `    PPIN=/dev/null; if [ "$PSHA" != "$PPR" ]; then printf '%s\\n' "refs/heads/$B $PSHA refs/heads/\${TARGET:-$B} \${PPR:-\${PSHA//?/0}}" > "$TD/prepush"; PPIN="$TD/prepush"; fi`,
+        `    ( cd "$(git rev-parse --show-toplevel)" && GIT_DIR=$(git rev-parse --absolute-git-dir) && unset GH_TOKEN GIT_CONFIG_COUNT GIT_ASKPASS SSH_ASKPASS && export GIT_DIR GIT_CONFIG_PARAMETERS="${FSMONITOR_OFF_PARAMETER}" GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_PUSH=1 && "$PPH" origin "$NETGIT" < "$PPIN" ) && [ "$(git rev-parse --verify -q "refs/heads/$B^{commit}" || true)" = "$PSHA" ] || _unpushed "the repository's pre-push hook refused the push of $B, or moved it (its output is above)" "Fix what the hook reports, then approve to retry the deliver phase"`,
+        '  fi',
+        'fi',
+        ]),
     '_push() { if [ -n "$NETGIT" ]; then _gnet push "$NETGIT" "$PSHA:refs/heads/${TARGET:-$B}" && _gnet fetch -q "$NETGIT" "+refs/heads/${TARGET:-$B}:refs/remotes/origin/${TARGET:-$B}"; elif [ -n "$TARGET" ]; then git push origin "$B:refs/heads/$TARGET"; else git push -u origin "$B"; fi; }',
     // (crew#739) The branch-pushed fact is said in the script's own words, so a later failure (a gh
     // error on `gh pr create`) still records that the branch reached the remote.

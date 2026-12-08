@@ -1188,8 +1188,10 @@ describe('deliver script, driven for real (crew#317)', () => {
   it('(crew#2115 fold 2) after an LFS refusal, the branch pushed by hand (git runs git-lfs) lets the retry open the PR', async () => {
     const { fx, r } = await lfsDelivery((fx) => writeFileSync(join(fx.workdir, '.gitattributes'), LFS_RULE));
     expectLfsRefused({ fx, r }, 'data.bin');
-    // The recovery the refusal names: push the branch with git (here to the bare origin; git-lfs would upload too).
-    git(fx.workdir, 'push', '-q', fx.origin, `wicked/${RUN_ID}`);
+    // The recovery the refusal names: push the branch with git, which runs git-lfs from its pre-push hook. There is no
+    // LFS server here, so this push skips hooks (where git-lfs is installed, its clean filter put a pointer in the commit
+    // and its hook would ask the absent server).
+    git(fx.workdir, 'push', '-q', '--no-verify', fx.origin, `wicked/${RUN_ID}`);
     const again = await runDeliver(fx, {
       githubOrigin: true,
       gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' },
