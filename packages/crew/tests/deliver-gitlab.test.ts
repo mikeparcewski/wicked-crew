@@ -333,11 +333,13 @@ describe('crew#2011 C2 the deliver script on a GitLab origin, driven for real', 
   });
 
   it('(crew#2115 fold 2) a check-attr that fails refuses the delivery before the push (fail-closed)', async () => {
-    // Every check-attr; then (crew#2120) only the per-commit read, or the scratch index it reads a commit's rules from.
+    // Every check-attr; then (crew#2120) only the per-commit read, the scratch index it reads a commit's rules from, or
+    // the per-commit list of paths.
     for (const inject of [
       'case "$1" in check-attr) echo "fatal: check-attr failed (injected)" >&2; exit 128;; esac',
       'case "$1 $2" in "check-attr --cached") echo "fatal: check-attr failed (injected)" >&2; exit 128;; esac',
       'case "$1" in read-tree) [ -z "${GIT_INDEX_FILE:-}" ] || { echo "fatal: check-attr failed (injected)" >&2; exit 128; };; esac',
+      'case "$1 $2 $3" in "diff-tree --root --no-commit-id") echo "fatal: check-attr failed (injected)" >&2; exit 128;; esac',
     ]) {
       const fx = fixture();
       const shim = join(fx.bin, 'git');

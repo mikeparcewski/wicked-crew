@@ -1211,7 +1211,7 @@ describe('deliver script, driven for real (crew#317)', () => {
       }),
       'assets/old.bin',
     );
-    // No false refusal: data.bin committed before the rule came and after it went is never an LFS pointer.
+    // No false refusal: data.bin, committed before the rule came and never changed under it, is no LFS pointer.
     expectDelivered(
       await lfsDelivery((fx) => {
         git(fx.workdir, 'add', 'data.bin');
@@ -1466,6 +1466,39 @@ describe('deliver script, driven for real (crew#317)', () => {
     expect(r.output).toContain('deliver: this delivery changes old.bin, which Git LFS tracks (filter=lfs)');
     expect(r.gitCreds.some((c) => c.startsWith('push '))).toBe(false);
   }, 60_000);
+
+  it('(crew#2120) REVISION: an unrelated history merged in (a root commit) is read whole, with the LFS rule kept or later removed', async () => {
+    for (const dropRule of [false, true]) {
+      const fx = fixture({ worktree: false });
+      prBranchOnOrigin(fx.root, fx.origin);
+      git(fx.clone, 'fetch', '-q', 'origin');
+      const revised = { ...fx, workdir: join(fx.root, RUN_ID) };
+      git(fx.clone, 'worktree', 'add', '-q', '-b', `wicked/${RUN_ID}`, revised.workdir, `origin/${PR_BRANCH}`);
+      const w = revised.workdir;
+      // Another project's history, as `git subtree add` or a merge with --allow-unrelated-histories brings it in.
+      git(w, 'checkout', '-q', '--orphan', 'vendor');
+      git(w, 'rm', '-rqf', '.');
+      writeFileSync(join(w, '.gitattributes'), LFS_RULE);
+      writeFileSync(join(w, 'vendor.bin'), 'not a pointer\n');
+      git(w, 'add', '.gitattributes', 'vendor.bin');
+      git(w, 'commit', '-qm', 'vendor root');
+      git(w, 'checkout', '-q', `wicked/${RUN_ID}`);
+      git(w, 'merge', '-q', '--allow-unrelated-histories', '--no-edit', 'vendor');
+      if (dropRule) {
+        git(w, 'rm', '-q', '.gitattributes');
+        git(w, 'commit', '-qm', 'drop the LFS rule');
+      }
+      const r = await runDeliver(revised, {
+        githubOrigin: true,
+        gh: { login: 'someone-else', tokenFor: 'release-bot', tokenLogin: 'release-bot' },
+        env: { GH_ACCOUNT: 'release-bot' },
+        script: { runId: RUN_ID, revisesPr: PR },
+      });
+      expect(r.outcome, `dropRule=${dropRule}\n${r.output}`).toBe('rejected');
+      expect(r.output).toContain('deliver: this delivery changes vendor.bin, which Git LFS tracks (filter=lfs)');
+      expect(r.gitCreds.some((c) => c.startsWith('push '))).toBe(false);
+    }
+  }, 120_000);
 
   it('REVISION: pushes exactly the run’s commits onto the PR’s branch, opens no PR, comments the record, prints the PR URL last', async () => {
     const fx = fixture({ worktree: false });
