@@ -51,8 +51,8 @@ import type {
 import { cliKeyOf, distinctJudgePair, needsLevel } from './needs.js';
 import { storesWords, type DiskStore } from './disk-stores.js';
 import { plainRuntimeCause, scrubHomePaths } from './ui-text.js';
-import { callEstateToolRaw, estateMcpExe, ESTATE_INSTALL_HINT } from '../core/estate-mcp-client.js';
-import { childEnvWithBootEstateDb } from '../core/governance-store.js';
+import { callEstateToolRaw, estateErrorSummary, estateRefusalDetail, estateMcpExe, ESTATE_INSTALL_HINT, ESTATE_SPAWN_FAILED_PREFIX } from '../core/estate-mcp-client.js';
+import { childEnvWithBootEstateDb, estateChildEnv } from '../core/governance-store.js';
 import { runTouchesWindow } from './seat-record.js';
 import { GARDEN_INSTALL_COMMAND, GARDEN_NOT_PUBLISHED, GARDEN_UPDATE_COMMAND } from '../skills/plugin-source.js';
 import { repoFolderMissing } from '../core/repoPaths.js';
@@ -503,9 +503,9 @@ export function estateReadonlyCall(memoryDbPath: string): (timeoutMs: number) =>
     callEstateToolRaw('memory.coverage', {}, {
       timeoutMs,
       spawn: () =>
-        nodeSpawn(estateMcpExe(), ['--readonly'], {
+        nodeSpawn(estateMcpExe(), ['--readonly', '--db', ':memory:'], {
           stdio: ['pipe', 'pipe', 'pipe'],
-          env: { ...childEnvWithBootEstateDb(process.env), WICKED_MEMORY_DB: memoryDbPath, WICKED_ESTATE_DB: ':memory:' },
+          env: { ...estateChildEnv(childEnvWithBootEstateDb(process.env)), WICKED_MEMORY_DB: memoryDbPath },
           windowsHide: true,
         }),
     });
@@ -515,13 +515,17 @@ export function estateReadonlyCall(memoryDbPath: string): (timeoutMs: number) =>
 export async function probeEstate(input: EstateProbeInput): Promise<SystemInfraRow> {
   const started = Date.now();
   const timeoutMs = input.timeoutMs ?? PROBE_TIMEOUT_MS;
-  const details: Record<string, unknown> = { memoryStore: input.memoryStore, call: 'memory.coverage (--readonly)' };
+  // Display even a rejected uppercase scheme without exposing its credentials.
+  const pgMemory = /^postgres(?:ql)?:\/\//i.test(input.memoryStore.path);
+  const memoryStore = pgMemory
+    ? { ...input.memoryStore, path: 'Postgres (WICKED_MEMORY_DB)', notice: null } : input.memoryStore;
+  const details: Record<string, unknown> = { memoryStore, call: 'memory.coverage (--readonly)' };
   const exists = input.exists ?? (async (p: string): Promise<boolean> => (await stat(p)).isFile());
   // No binary is the first thing to say: a missing store is only "nothing remembered yet" when estate is there.
   if (!(input.resolvable ?? estateMcpResolvable)()) {
     return infraRow('estate', 'down', "wicked-estate isn't installed: repositories need it to build their code map", `${ESTATE_INSTALL_HINT} Then re-check.`, started, details);
   }
-  if (input.memoryStore.path !== ':memory:') {
+  if (input.memoryStore.path !== ':memory:' && !pgMemory) {
     const present = await settleWithin(() => exists(input.memoryStore.path), timeoutMs);
     if (present.kind === 'timeout') {
       return infraRow('estate', 'unknown', `the memory store did not answer a stat within ${secondsWord(timeoutMs)}`, 'Re-check.', started, details, timeoutMs);
@@ -530,29 +534,44 @@ export async function probeEstate(input: EstateProbeInput): Promise<SystemInfraR
       return infraRow('estate', 'degraded', 'the memory store has not been created yet: nothing has been remembered on this daemon', 'Nothing to fix; it is created on the first memory write.', started, details);
     }
   }
-  const settled = await settleWithin(() => input.call(timeoutMs), timeoutMs);
+  const settled = await settleWithin(async () => {
+    try { return await input.call(timeoutMs); }
+    catch (err) {
+      // settleWithin's general probe formatter reads a first line. Preserve this store's
+      // full cause chain before that formatter runs, preferring child stderr when present.
+      const stderr = err !== null && typeof err === 'object' && typeof (err as { stderr?: unknown }).stderr === 'string'
+        ? (err as { stderr: string }).stderr : '';
+      throw new Error(estateErrorSummary(stderr.trim() || (err instanceof Error ? err.message : String(err))));
+    }
+  }, timeoutMs);
   if (settled.kind === 'timeout') {
     return infraRow('estate', 'unknown', `wicked-estate-mcp did not answer within ${secondsWord(timeoutMs)}`, 'Re-check; a store under a long write answers late.', started, details, timeoutMs);
   }
   if (settled.kind === 'error') {
-    const missing = settled.error.toLowerCase().includes('enoent');
+    const error = estateErrorSummary(settled.full ?? settled.error);
+    const raw = settled.full ?? settled.error;
+    const missing = (raw.startsWith(ESTATE_SPAWN_FAILED_PREFIX) || /^spawn wicked-estate-mcp(?:\.exe)? ENOENT$/.test(raw)) && /\bENOENT\b/.test(raw);
     return infraRow(
       'estate',
       'down',
-      missing ? "wicked-estate isn't installed: repositories need it to build their code map" : `wicked-estate-mcp failed: ${settled.error}`,
+      missing ? "wicked-estate isn't installed: repositories need it to build their code map" : `wicked-estate-mcp failed: ${error}`,
       missing ? `${ESTATE_INSTALL_HINT} Then re-check.` : 'Check the memory store, then re-check.',
       started,
-      { ...details, error: settled.error },
+      { ...details, error },
       timeoutMs,
     );
   }
   const answer = settled.value;
   const rpcError = answer['error'];
   if (rpcError !== undefined && rpcError !== null) {
-    const msg = typeof (rpcError as { message?: unknown }).message === 'string' ? (rpcError as { message: string }).message.slice(0, 200) : 'an error';
+    const msg = typeof (rpcError as { message?: unknown }).message === 'string' ? estateErrorSummary((rpcError as { message: string }).message) : 'an error';
     return infraRow('estate', 'down', `estate answered ${msg}`, 'Check the memory store, then re-check.', started, { ...details, error: msg }, timeoutMs);
   }
   const text = (answer['result'] as { content?: Array<{ text?: unknown }> } | undefined)?.content?.[0]?.text;
+  if ((answer['result'] as { isError?: unknown } | undefined)?.isError === true) {
+    const error = estateErrorSummary(estateRefusalDetail(text));
+    return infraRow('estate', 'down', `estate refused: ${error}`, 'Check the configured memory store, then re-check.', started, { ...details, error }, timeoutMs);
+  }
   let total: number | undefined;
   try {
     const parsed = typeof text === 'string' ? (JSON.parse(text) as { total?: unknown }) : null;

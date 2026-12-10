@@ -26,8 +26,9 @@
 
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { resolve } from 'node:path';
 import { withoutAdoCredential } from './ado-env.js';
-import { childEnvWithBootEstateDb } from './governance-store.js';
+import { childEnvWithBootEstateDb, estateChildEnv, isPostgresStore } from './governance-store.js';
 import { isDirectoryPresent } from './repoPaths.js';
 
 const execFileAsync = promisify(execFile);
@@ -60,9 +61,52 @@ export function gitChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Proces
   return out;
 }
 
-/** A crew child's environment for `file`: {@link gitChildEnv} for git, else {@link childEnvWithBootEstateDb}. */
-export function childEnvFor(file: string, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  return isGitProgram(file) ? gitChildEnv(env) : childEnvWithBootEstateDb(env);
+/** Compare configured executable paths even when a caller supplies a trimmed environment. */
+function isEstateProgram(file: string, env: NodeJS.ProcessEnv): boolean {
+  if (/^wicked-estate(?:-mcp)?(?:\.exe)?$/i.test(file.split(/[\\/]/).pop() ?? '')) return true;
+  const normalized = (path: string): string => process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
+  return ['WICKED_ESTATE_BIN', 'WICKED_ESTATE_MCP_EXE'].some((key) => {
+    const read = (values: NodeJS.ProcessEnv): string | undefined => values[key] ?? values[Object.keys(values).find((k) => k.toUpperCase() === key) ?? key];
+    const configured = read(env) ?? read(process.env);
+    return configured !== undefined && configured.trim() !== '' && normalized(file) === normalized(configured.trim());
+  });
+}
+
+/** One argv/env decision shared by buffered and streaming Estate launches. Metadata commands
+ * keep their arguments; positional data after -- never selects a store. Repeated --db pairs
+ * use the last value, as current Estate MCP does (the CLI may instead reject duplicates). */
+export function childLaunchFor(file: string, env: NodeJS.ProcessEnv = process.env, args: readonly string[] = []): { args: string[]; env: NodeJS.ProcessEnv } {
+  if (!isEstateProgram(file, env)) return { args: [...args], env: isGitProgram(file) ? gitChildEnv(env) : childEnvWithBootEstateDb(env) };
+  const separator = args.indexOf('--');
+  const end = separator < 0 ? args.length : separator;
+  const flags = args.slice(0, end);
+  const metadata = flags.some((a) => ['--help', '-h', '--version', '-V'].includes(a));
+  let graph: string | undefined;
+  const dbTokens = new Set<number>();
+  const pgTokens = new Set<number>();
+  for (let i = 0; i < end; i += 1) {
+    const arg = args[i]!;
+    if (arg === '--db' || arg.startsWith('--db=')) {
+      const at = i;
+      const value = arg === '--db' ? (++i < end ? args[i] : undefined) : arg.slice(5);
+      if (value === undefined || value === '' || value.startsWith('--')) throw new Error('Estate --db needs a nonempty value');
+      graph = value;
+      dbTokens.add(at);
+      dbTokens.add(i);
+      if (isPostgresStore(value)) { pgTokens.add(at); pgTokens.add(i); }
+    }
+  }
+  const out = estateChildEnv(env, graph ?? ':memory:');
+  // A PG connection string may contain a password: never place it in process arguments.
+  // With a PG selection remove every --db override; both env pins select that same graph.
+  const omit = graph !== undefined && isPostgresStore(graph) ? dbTokens : pgTokens;
+  const argv = graph === undefined && !metadata ? [...args.slice(0, end), '--db', out['WICKED_ESTATE_DB']!, ...args.slice(end)] : args.filter((_arg, i) => !omit.has(i));
+  return { args: argv, env: out };
+}
+
+/** Environment-only callers still share the explicit argument interpretation. */
+export function childEnvFor(file: string, env: NodeJS.ProcessEnv = process.env, args: readonly string[] = []): NodeJS.ProcessEnv {
+  return childLaunchFor(file, env, args).env;
 }
 
 /** 64 MiB. Chosen to clear the largest `blast-radius` output observed in the corpus by a wide
@@ -165,6 +209,7 @@ export async function execCapped(
   // unbounded heap allocation this module's finite cap exists to prevent. The cap is not
   // overridable by ACCIDENT, only on purpose.
   const maxBuffer = resolveMaxBuffer(opts);
+  const launch = childLaunchFor(file, opts.env ?? process.env, args);
   try {
     // Every crew child gets the process env with the engine-only store variables restored to their
     // BOOT values (`childEnvWithBootEstateDb`): the daemon exports its governance store as
@@ -172,10 +217,10 @@ export async function execCapped(
     // uv's, the estate CLI's or a version probe's. An explicit `opts.env` is scrubbed the same way,
     // so a caller that spreads `process.env` is covered too. A git also loses the raw Azure DevOps credential and runs
     // with fsmonitor off (`gitChildEnv`, crew#1843).
-    return await execFileAsync(file, args, {
+    return await execFileAsync(file, launch.args, {
       ...opts,
       maxBuffer,
-      env: childEnvFor(file, opts.env ?? process.env),
+      env: launch.env,
     });
   } catch (err) {
     if (isMaxBufferError(err)) throw new ExecOutputTooLarge(file, maxBuffer);
@@ -196,7 +241,8 @@ export async function execCapped(
  */
 export function execHeadBytes(file: string, args: string[], limit: number, opts: Pick<ExecOpts, 'timeout' | 'cwd' | 'env' | 'windowsHide'> = {}): Promise<Buffer> {
   return new Promise((resolveOut, rejectOut) => {
-    const child = spawn(file, args, { cwd: opts.cwd, env: childEnvFor(file, opts.env ?? process.env), windowsHide: opts.windowsHide ?? true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const launch = childLaunchFor(file, opts.env ?? process.env, args);
+    const child = spawn(file, launch.args, { cwd: opts.cwd, env: launch.env, windowsHide: opts.windowsHide ?? true, stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks: Buffer[] = [];
     let got = 0;
     let full = false;

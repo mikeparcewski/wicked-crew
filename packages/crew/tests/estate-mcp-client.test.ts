@@ -174,7 +174,8 @@ describe('callEstateTool', () => {
     const result = { content: [{ type: 'text', text: `${firstLine}\nAdditional diagnostic body` }], isError: true };
     const err = await callEstateTool('knowledge.replace_source', {}, { spawn: spawnFake(fx, 'result', result) }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(EstateMcpError);
-    expect((err as EstateMcpError).message).toBe(firstLine.length > 200 ? `${firstLine.slice(0, 200)}… (${firstLine.length} chars)` : firstLine);
+    expect((err as EstateMcpError).message.length).toBeLessThanOrEqual(200);
+    expect((err as EstateMcpError).message).toContain(firstLine.slice(-70));
     expect((err as EstateMcpError).message).not.toContain('not JSON');
     expect((err as EstateMcpError).refusal).toBe(firstLine);
   });
@@ -185,6 +186,20 @@ describe('callEstateTool', () => {
     const result = { content: [{ type: 'text', text: '{"message":"estate refused this generation"}' }], isError: true };
     await expect(callEstateTool('knowledge.replace_source', {}, { spawn: spawnFake(fx, 'result', result) }))
       .rejects.toMatchObject({ name: 'EstateMcpError', message: 'estate refused this generation', refusal: 'estate refused this generation' });
+  });
+
+  it('keeps the terminal cause of a long estate refusal in the bounded display message', async () => {
+    const fx = makeFixture();
+    dirs.push(fx.dir);
+    // Estate 0.35.3 knowledge.replace_source's captured refusal (same wire shape as above).
+    const refusal = "replace_source committed nothing and tombstoned nothing (any link rows it staged stay hidden, and the source's next generation deletes them): invalid argument: generation 1 is older than the stored generation 2 for source src-1";
+    const result = { content: [{ type: 'text', text: refusal }], isError: true };
+    const err = await callEstateTool('knowledge.replace_source', {}, { spawn: spawnFake(fx, 'result', result) }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(EstateMcpError);
+    expect((err as EstateMcpError).message).toContain('replace_source committed nothing');
+    expect((err as EstateMcpError).message).toContain('older than the stored generation 2');
+    expect((err as EstateMcpError).message.length).toBeLessThanOrEqual(200);
+    expect((err as EstateMcpError).refusal).toBe(refusal);
   });
 
   it.each([
@@ -220,10 +235,11 @@ describe('callEstateTool', () => {
     expect(call).toHaveBeenCalledTimes(retry ? 3 : 1);
     expect(sleep.mock.calls).toEqual(retry ? [[250], [1_000]] : []);
     expect(errors).toHaveLength(retry ? 2 : 1);
-    const detail = firstLine.length > 200 ? `${firstLine.slice(0, 200)}… (${firstLine.length} chars)` : firstLine;
     for (const err of errors) {
       expect(err.refusal).toBe(isError ? firstLine : undefined);
-      expect(err.message).toBe(isError ? detail : `estate-mcp knowledge.replace_source answered text, not JSON: ${detail}`);
+      expect(err.message).toContain(firstLine.slice(-50));
+      expect(err.message.replace(/^estate-mcp knowledge\.replace_source answered text, not JSON: /, '').length).toBeLessThanOrEqual(200);
+      if (!isError) expect(err.message).toMatch(/^estate-mcp knowledge\.replace_source answered text, not JSON:/);
     }
     for (const [tool, sent] of call.mock.calls) {
       expect(tool).toBe('knowledge.replace_source');
@@ -235,9 +251,12 @@ describe('callEstateTool', () => {
     const fx = makeFixture();
     dirs.push(fx.dir);
     const result = { content: [{ type: 'text', text: `${firstLine}\r\nAdditional diagnostic body` }], isError: false };
-    const detail = firstLine.length > 200 ? `${firstLine.slice(0, 200)}… (${firstLine.length} chars)` : firstLine;
-    await expect(callEstateTool('knowledge.replace_source', {}, { spawn: spawnFake(fx, 'result', result) }))
-      .rejects.toMatchObject({ name: 'EstateMcpError', message: `estate-mcp knowledge.replace_source answered text, not JSON: ${detail}` });
+    const err = await callEstateTool('knowledge.replace_source', {}, { spawn: spawnFake(fx, 'result', result) }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(EstateMcpError);
+    expect((err as Error).message).toMatch(/^estate-mcp knowledge\.replace_source answered text, not JSON:/);
+    expect((err as Error).message).toContain(firstLine.slice(-50));
+    expect((err as Error).message).not.toContain('Additional diagnostic body');
+    expect((err as Error).message.replace(/^estate-mcp knowledge\.replace_source answered text, not JSON: /, '').length).toBeLessThanOrEqual(200);
   });
 
   it('rejects (EstateMcpError) when the server exits before answering', async () => {

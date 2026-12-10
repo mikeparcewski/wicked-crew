@@ -1,7 +1,7 @@
 // DES-SYSTEM-VIEW — the pure parts of `GET /system`: every infra state, every liveness verdict, the
 // 7-day CLI fold and the governance cards over fixture stores, and the attention ordering.
 
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { RunHistoryUnreadable } from '../src/core/run-history.js';
 import type { RecordedEvent, SessionView, SystemCli } from 'wicked-crew-api-types';
 
@@ -128,6 +128,34 @@ describe('interactive probe', () => {
 
 describe('estate, bus, vault probes', () => {
   const store = { path: '/s/memory.db', source: 'explicit', notice: null };
+  it('probes a PG memory store without local stat and does not publish its credentials', async () => {
+    const path = 'postgres://example:made-up-password@db.example/team?schema=memories'; // ggignore: made-up test value
+    const exists = vi.fn(async () => false);
+    const call = vi.fn(async () => ({ error: { code: -32603, message: `cannot open ${path}: permission denied for schema memories` } }));
+    const row = await probeEstate({ memoryStore: { ...store, path }, resolvable: () => true, exists, call });
+    expect(exists).not.toHaveBeenCalled();
+    expect(call).toHaveBeenCalledOnce();
+    expect(row.state).toBe('down');
+    expect(row.reason).toContain('permission denied for schema memories');
+    expect(JSON.stringify(row)).not.toContain('made-up-password');
+  });
+  it.each(['rpc', 'tool-text', 'tool-json', 'transport'] as const)('estate names the refused store cause for %s, even beyond the display cap', async (kind) => {
+    const cause = 'permission denied for schema team_memory';
+    const message = `opening the configured memory store: ${'store context '.repeat(24)}${cause}`;
+    // The newline MCP client's real envelope: RPC error or content[0].text + isError;
+    // plain and JSON refusals are both accepted by core/estate-mcp-client.ts.
+    const call = async (): Promise<Record<string, unknown>> => {
+      if (kind === 'transport') throw new Error(message);
+      if (kind === 'rpc') return { jsonrpc: '2.0', id: 2, error: { code: -32603, message } };
+      return { jsonrpc: '2.0', id: 2, result: { content: [{ type: 'text', text: kind === 'tool-json' ? JSON.stringify({ message }) : message }], isError: true } };
+    };
+    const row = await probeEstate({ memoryStore: store, resolvable: () => true, exists: async () => true, call });
+    expect(row.state).toBe('down');
+    expect(row.reason).toContain(cause);
+    expect(row.details?.['error']).toContain(cause);
+    expect(String(row.details?.['error']).length).toBeLessThanOrEqual(200);
+  });
+
   it('estate: one read-only call answered → ok; missing binary → down; rpc error → down; hang → unknown; no store yet → degraded (no call)', async () => {
     const answer = { result: { content: [{ text: JSON.stringify({ total: 12 }) }] } };
     const ok = await probeEstate({ memoryStore: store, resolvable: () => true, exists: async () => true, call: async () => answer });

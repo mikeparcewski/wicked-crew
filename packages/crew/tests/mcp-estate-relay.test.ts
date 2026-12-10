@@ -140,9 +140,21 @@ describe('estateRefusal: what the relay never makes', () => {
     expect(estateRefusal('proposal.submit', SCOPED, '/m.db', store(false))?.ruleId).toBe('estate:no-memory-store');
     expect(estateRefusal('proposal.submit', SCOPED, '/m.db', store(true))).toBeNull();
   });
+  it('lets Estate check a configured PG proposal store instead of statting its URL as a local file', () => {
+    expect(estateRefusal('proposal.submit', SCOPED, 'postgres://db.example/team?schema=memories', () => false)).toBeNull();
+  });
 });
 
 describe('estateRelayEnv: which store, whose provenance', () => {
+  it('does not let Crew team auth replace the run graph with an ambient team store', () => {
+    const base = { WICKED_RUNTIME: 'team', WICKED_STORE_URL: 'postgres://db.example/team?schema=shared_graph' };
+    const env = estateRelayEnv(SCOPED, base);
+    expect(env['WICKED_RUNTIME']).toBeUndefined();
+    expect(env['WICKED_STORE_URL']).toBeUndefined();
+    expect(env['WICKED_ESTATE_DB']).toBe(SCOPED.codeGraphDb);
+    expect(base.WICKED_RUNTIME).toBe('team');
+  });
+
   it("opens the run's graph (never the daemon's boot store) and stamps the unit's provenance", () => {
     const env = estateRelayEnv(SCOPED, { WICKED_ESTATE_DB: '/daemon/core.db', WICKED_RUN_PROJECT: 'leaked', WICKED_MEMORY_DB: '/mem/memory.db', PATH: '/bin' });
     expect(env['WICKED_ESTATE_DB']).toBe('/state/repo-graphs/k1/estate.db');
@@ -665,7 +677,7 @@ rl.on('line', (line) => {
     expect('result' in got).toBe(true);
     const text = ((got as { result: { content: Array<{ text: string }> } }).result.content[0]?.text) ?? '';
     const echoed = JSON.parse(text) as { argv: string[]; env: Record<string, string>; args: unknown };
-    expect(echoed.argv).toEqual(['--readonly']);
+    expect(echoed.argv).toEqual(['--readonly', '--db', SCOPED.codeGraphDb]);
     expect(echoed.env['WICKED_ESTATE_DB']).toBe(SCOPED.codeGraphDb);
     expect(echoed.env['WICKED_MEMORY_DB']).toMatch(/memory\.db$/);
     expect([echoed.env['WICKED_RUN_ID'], echoed.env['WICKED_RUN_UNIT'], echoed.env['WICKED_RUN_AGENT']]).toEqual(['run-b445', '4', 'pi']);

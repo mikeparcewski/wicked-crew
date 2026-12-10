@@ -39,7 +39,7 @@ function rig(opts: { runs?: Record<string, Status>; launch?: () => Promise<strin
   const runs = opts.runs ?? {};
   const launches: Record<string, unknown>[] = [];
   const frames: CoreEvent[] = [];
-  const execs: { cmd: string; args: string[]; env?: NodeJS.ProcessEnv | undefined }[] = [];
+  const execs: { cmd: string; args: string[]; env?: NodeJS.ProcessEnv | undefined; estateGraph?: string | undefined }[] = [];
   let clock = T0;
   const adapter = {
     listRepos: async () => [REPO],
@@ -51,7 +51,7 @@ function rig(opts: { runs?: Record<string, Status>; launch?: () => Promise<strin
     },
   } as unknown as Pick<CoreAdapter, 'listRepos' | 'sessionsDetail' | 'seatsForWorkflow' | 'launchRun'>;
   const exec: Exec = async (cmd, args, o) => {
-    execs.push({ cmd, args, env: o.env });
+    execs.push({ cmd, args, env: o.env, estateGraph: o.estateGraph });
     if (cmd === 'git' && args.includes('fetch')) return { code: opts.fetchCode ?? 0, stdout: '', stderr: '' };
     if (cmd === 'git') return opts.tree === undefined ? { code: 128, stdout: '', stderr: 'no path' } : { code: 0, stdout: `${opts.tree}\n`, stderr: '' };
     return { code: opts.indexCode ?? 0, stdout: '{"ok":true}', stderr: '' };
@@ -208,6 +208,7 @@ describe('LearnScheduler.sweep', () => {
     const spawns = r.execs.filter((e) => e.cmd !== 'git');
     expect(spawns).toHaveLength(1);
     expect(spawns[0]!.cmd).toBe('/garden/scripts/wicked-garden');
+    expect(spawns[0]!.estateGraph).toBe(':memory:');
     expect(spawns[0]!.args).toEqual(['run', 'scripts/learn/index.py', '--repo', '/repos/demo', '--ref', 'origin/main', '--name', 'demo', '--slug', 'sqlite-wal']);
     const revParse = r.execs.find((e) => e.cmd === 'git' && e.args.includes('rev-parse'))!;
     expect(revParse.args.at(-1)).toBe('origin/main:.wicked/knowledge/sqlite-wal');

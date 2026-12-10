@@ -60,7 +60,9 @@
  * ({@link childEnvWithBootEstateDb}) — the operator's instruction, not the daemon's sidecar.
  */
 
+import { readGitUrl, withoutCredentials } from './git-remote.js';
 import { mkdirSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 
 import { defaultStateHome } from '../projects/state-home.js';
@@ -359,6 +361,58 @@ export function childEnvWithBootEstateDb(
   // (crew#1843) Nor the daemon's raw Azure DevOps credential: the engine in this process reads it, no crew child does but
   // the two that mint a header from it, and they ask for it back by name (`withAdoCredential`, ado-env.ts).
   return withoutAdoCredential(out);
+}
+
+/** The canonical remote key used by Estate's per-repo schema rule, never a daemon-local repo id. */
+export function estateRepoKey(remote: string | null | undefined): string | null {
+  if (!remote) return null;
+  // Git's SSH aliases name the same transport. All other identity decisions use Crew's
+  // existing remote rule (including account-relative SCP paths and known-host case folding).
+  const raw = withoutCredentials(remote).replace(/^(?:git\+ssh|ssh\+git):/i, 'ssh:');
+  const parsed = readGitUrl(raw);
+  return parsed.ok ? parsed.key : null;
+}
+
+export function isPostgresStore(spec: string): boolean {
+  return spec.startsWith('postgres://') || spec.startsWith('postgresql://');
+}
+
+/** Like pg_spec.rs query_pairs: decode query keys only, without imposing WHATWG host syntax
+ * on libpq's empty-host / multi-host URLs or reserializing the operator's connection options. */
+export function hasExplicitPgSchema(spec: string): boolean {
+  if (spec.includes('#')) throw new Error('a Postgres store spec cannot carry a # fragment (percent-encode it as %23)');
+  const at = spec.indexOf('?');
+  return at >= 0 && new URLSearchParams(spec.slice(at + 1)).has('schema');
+}
+
+/** Same rule as wicked-estate-store pg_spec.rs PgSchema::for_store(Graph, repo). */
+export function estateGraphSpec(spec: string, repoKey?: string | null): string {
+  if (!isPostgresStore(spec)) return spec;
+  // Explicit means explicit, including an invalid/duplicate schema for Estate to refuse.
+  if (hasExplicitPgSchema(spec)) return spec;
+  // Rust str::trim uses Unicode White_Space (includes U+0085; excludes U+FEFF).
+  const key = repoKey?.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
+  if (!key) throw new Error('a Postgres graph without ?schema= needs a repository with a canonical git remote');
+  const hash = createHash('sha1').update(key, 'utf8').digest('hex').slice(0, 8);
+  const slug = key.replace(/[^A-Za-z0-9]+/g, '_').toLowerCase().slice(0, 40).replace(/^_+|_+$/g, '');
+  const schema = `estate_graph__${slug ? `${slug}_` : ''}${hash}`;
+  return `${spec}${spec.includes('?') ? '&' : '?'}schema=${schema}`;
+}
+
+/** Crew's auth runtime is not an Estate store selector. The caller owns the graph explicitly;
+ * no-repo callers use :memory:, and domain store pins keep their independent resolutions. */
+export function estateChildEnv(env: NodeJS.ProcessEnv, graph = ':memory:', repoKey?: string | null): NodeJS.ProcessEnv {
+  const out = childEnvWithBootEstateDb(env);
+  for (const key of Object.keys(out)) {
+    if (['WICKED_RUNTIME', 'WICKED_STORE_URL', ESTATE_DB_ENGINE_ENV].includes(key.toUpperCase())) delete out[key];
+  }
+  const spec = estateGraphSpec(graph, repoKey);
+  out[ESTATE_DB_ENGINE_ENV] = spec;
+  // Temporary compatibility pin: current Estate ignores STORE_URL without team runtime.
+  // The identical legacy DB env selects PG (or its explicit refusal), never an empty graph.
+  // Remove the legacy PG pin once Estate's independent STORE_URL selector is available.
+  if (isPostgresStore(spec)) out['WICKED_STORE_URL'] = spec;
+  return out;
 }
 
 /**
