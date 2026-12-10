@@ -9,7 +9,7 @@
  * or hidden, is skipped and counted.
  */
 
-import type { KnowledgeMapEdge, KnowledgeMapNode, KnowledgeMapResponse } from '../../core/types.js';
+import type { KnowledgeMapEdge, KnowledgeMapNode, KnowledgeMapResponse, RepoEntry } from '../../core/types.js';
 import { catalogDocId, currentShapes, type EstateCall, proposalIdOfNode, proposalNodeId, readCatalog } from './shapes.js';
 
 export const MAP_SHAPES_MAX = 60;
@@ -44,6 +44,7 @@ const str = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? 
 const nodeKey = (store: string, id: string): string => `${store}:${id}`;
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
+
 /** A code symbol id's short name (`… src/models/ticket.ts/Ticket#` -> `Ticket`), for an endpoint the graph did not hydrate. */
 export function symbolName(id: string): string {
   const core = id.replace(/[#.:()\s]+$/, '');
@@ -52,14 +53,20 @@ export function symbolName(id: string): string {
 }
 
 /** Build the map (module doc). Never throws for one bad read: it is counted in `skipped` or named in `notes`. */
-export async function buildKnowledgeMap(estate: EstateCall, sources: readonly MapSource[], repos: readonly string[]): Promise<KnowledgeMapResponse> {
-  const visible = [...sources.map((s) => `source:${s.id}`), ...repos.map((r) => `repo:${r}`)];
+export async function buildKnowledgeMap(estate: EstateCall, sources: readonly MapSource[], repos: readonly Pick<RepoEntry, 'id' | 'git_url' | 'code_graph_db'>[]): Promise<KnowledgeMapResponse> {
+  const visible = [...sources.map((s) => `source:${s.id}`), ...repos.map((r) => `repo:${r.id}`)];
   const nodes = new Map<string, KnowledgeMapNode>();
   const edges = new Map<string, KnowledgeMapEdge>();
   const notes: string[] = [];
   let truncated = false;
   const sourceOfDoc = new Map<string, string>();
   const unhydrated = new Set<string>();
+  const bindings = new Map<string, Set<string>>();
+  const bind = (key: string, repo: string): void => {
+    const held = bindings.get(key) ?? new Set<string>();
+    held.add(repo);
+    bindings.set(key, held);
+  };
   /** Sources whose catalog could not be read whole: none of their tables is drawn, from any read. */
   const unread = new Set<string>();
   /** (crew#1625) Every relation of each source whose catalog was read whole. */
@@ -152,8 +159,12 @@ export async function buildKnowledgeMap(estate: EstateCall, sources: readonly Ma
       const id = str(n.id);
       if (store === null || id === null) continue;
       const k = nodeKey(store, id);
-      if (nodes.has(k)) continue;
       const deps = Array.isArray(n.deps) ? n.deps.filter((d): d is string => typeof d === 'string') : [];
+      if (store === 'estate') {
+        const owners = deps.filter((d) => d.startsWith('repo:')).map((d) => d.slice(5));
+        for (const owner of owners.length > 0 ? owners : ['']) bind(k, owner);
+      }
+      if (nodes.has(k)) continue;
       if (store === 'estate') {
         const repo = deps.find((d) => d.startsWith('repo:'))?.slice(5) ?? null;
         if (n.hydrated !== true) unhydrated.add(k);
@@ -190,6 +201,11 @@ export async function buildKnowledgeMap(estate: EstateCall, sources: readonly Ma
       const ti = str(e.to?.id);
       if (rel === null || fs === null || fi === null || ts === null || ti === null) continue;
       const meta = isObj(e.meta) ? e.meta : {};
+      const repo = str(meta['repo']);
+      if (repo !== null) {
+        if (fs === 'estate') bind(nodeKey(fs, fi), repo);
+        if (ts === 'estate') bind(nodeKey(ts, ti), repo);
+      }
       const evidence = isObj(meta['evidence']) ? (meta['evidence'] as Record<string, unknown>) : null;
       addEdge({ rel, from: nodeKey(fs, fi), to: nodeKey(ts, ti), confidence: typeof e.confidence === 'number' ? e.confidence : null, evidence, owner: str(e.owner) });
     }
@@ -201,6 +217,31 @@ export async function buildKnowledgeMap(estate: EstateCall, sources: readonly Ma
     if (n === undefined || n.kind !== 'code' || !unhydrated.has(n.key) || e.evidence === null) continue;
     const named = str(e.evidence['label']) ?? str(e.evidence['name']);
     if (named !== null) nodes.set(n.key, { ...n, label: named.slice(0, 120) });
+  }
+  // Finish all graph-free reads first: Estate deduplicates (store,id) nodes but different
+  // incident edges/neighborhoods can bind that id to different repos. Never guess between them.
+  // Retrieve the exact symbol directly; a second neighborhood walk would filter graph-free
+  // shape links stamped at epoch 0 when the indexed symbol has since acquired a newer epoch.
+  const deadline = performance.now() + 2000;
+  const failedRepos = new Set<string>();
+  for (const key of unhydrated) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    const owners = bindings.get(key);
+    if (owners?.size !== 1) continue;
+    const repo = repos.find((r) => r.id === [...owners][0]);
+    if (!repo?.code_graph_db || repo.code_graph_db.trim() === '' || repo.code_graph_db === ':memory:' || failedRepos.has(repo.id)) continue;
+    try {
+      const symbol = key.slice('estate:'.length);
+      const got = await estate('RetrieveEntity', { symbol }, { repo, readonly: true, timeoutMs: Math.min(1000, remaining) });
+      if (!isObj(got) || got['found'] !== true || got['symbol'] !== symbol) continue;
+      const label = str(got['name']);
+      const node = nodes.get(key);
+      if (label !== null && node !== undefined) nodes.set(key, { ...node, label: label.slice(0, 120) });
+    } catch {
+      // Labels are optional: bound the total extra wait and never retry a failed graph this request.
+      failedRepos.add(repo.id);
+    }
   }
   // Only edges whose both ends are drawn.
   const drawn = [...edges.values()].filter((e) => nodes.has(e.from) && nodes.has(e.to));

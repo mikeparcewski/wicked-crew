@@ -85,7 +85,7 @@ describe.skipIf(EXE === '')('data shapes through a real wicked-estate-mcp', () =
     expect(again).toEqual({ written: [], unchanged: 2, replaced: 0, kept: 0 });
     const pending = (await estate('proposal.list', { kind_type: 'knowledge', state: 'pending' })) as { proposals: unknown[] };
     expect(pending.proposals).toEqual([]);
-    const m = await buildKnowledgeMap(estate, [{ id: SID, name: 'support-pg', described: true }], ['escalations']);
+    const m = await buildKnowledgeMap(estate, [{ id: SID, name: 'support-pg', described: true }], [{ id: 'escalations' }]);
     expect(m.nodes.filter((n) => n.kind === 'shape').map((n) => n.proposalId).sort()).toEqual([ids['support.regions'], ids['support.tickets']].sort());
     const rel = (r: string) => m.edges.filter((e) => e.rel === r).map((e) => [e.from, e.to]);
     expect(rel('joins')).toEqual([[`knowledge:${catalogDocId(SID, 'support.tickets')}`, `knowledge:${catalogDocId(SID, 'support.regions')}`]]);
@@ -108,7 +108,7 @@ describe.skipIf(EXE === '')('data shapes through a real wicked-estate-mcp', () =
     const code = new Map([['support.tickets', [{ repo: 'escalations', symbolId: CODE, name: 'Ticket', kind: 'class', file: 'src/ticket.ts' }]]]);
     const out = await writeShapes(estate, SID, shapeProposals({ id: SID, name: 'support-pg' }, unread, code, '2026-11-22T00:00:00.000Z', 'mike'), async () => BOTH, VISIBLE);
     expect(out).toEqual({ written: [], unchanged: 1, replaced: 0, kept: 1 });
-    const m = await buildKnowledgeMap(estate, [{ id: SID, name: 'support-pg', described: true }], ['escalations']);
+    const m = await buildKnowledgeMap(estate, [{ id: SID, name: 'support-pg', described: true }], [{ id: 'escalations' }]);
     expect(m.nodes.filter((n) => n.kind === 'shape').map((n) => n.proposalId).sort()).toEqual([ids['support.regions'], ids['support.tickets']].sort());
     const rel = (r: string) => m.edges.filter((e) => e.rel === r).map((e) => [e.from, e.to]);
     expect(rel('joins')).toEqual([[`knowledge:${catalogDocId(SID, 'support.tickets')}`, `knowledge:${catalogDocId(SID, 'support.regions')}`]]);
@@ -129,7 +129,7 @@ describe.skipIf(EXE === '')('data shapes through a real wicked-estate-mcp', () =
     const items = shapeItems(await recall([`source:${SID}`, 'repo:escalations']));
     expect(items).toHaveLength(1);
     expect(JSON.stringify(items[0])).toContain('10,000-999,999');
-    const m = await buildKnowledgeMap(estate, [{ id: SID, name: 'support-pg', described: true }], ['escalations']);
+    const m = await buildKnowledgeMap(estate, [{ id: SID, name: 'support-pg', described: true }], [{ id: 'escalations' }]);
     expect(m.nodes.filter((n) => n.kind === 'shape').map((n) => n.proposalId)).toEqual([out.written[0]!.id]);
     expect(m.edges.filter((e) => e.rel === 'describes')).toEqual([]);
   }, 90_000);

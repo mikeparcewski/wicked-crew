@@ -288,9 +288,9 @@ export function registerShapeRoutes(app: FastifyInstance, deps: ShapeRouteDeps):
         if (err instanceof McpRegistryCorruptError) return reply.code(503).send({ error: err.message, code: 'registry_corrupt' });
         return reply.code(503).send({ error: 'the connector registry could not be read', code: 'registry_unavailable' });
       }
-      let repos: string[];
+      let repos: RepoEntry[];
       try {
-        repos = (await deps.repos()).map((r) => r.id);
+        repos = await deps.repos();
       } catch {
         return reply.code(503).send({ error: 'the repositories could not be read', code: 'repos_unavailable' });
       }
@@ -299,7 +299,7 @@ export function registerShapeRoutes(app: FastifyInstance, deps: ShapeRouteDeps):
         // DES-PM-001 §3.4: the trackers, their tracked_in links and the issues runs address.
         if (deps.trackers === undefined) return map;
         const [trackers, projects] = await Promise.all([deps.trackers().catch(() => []), (deps.projects?.() ?? Promise.resolve([])).catch(() => [])]);
-        return await withTrackers(deps.estate, map, trackers, projects, [...sources.map((s) => `source:${s.id}`), ...repos.map((r) => `repo:${r}`)]);
+        return await withTrackers(deps.estate, map, trackers, projects, [...sources.map((s) => `source:${s.id}`), ...repos.map((r) => `repo:${r.id}`)]);
       } catch (err) {
         return reply.code(502).send({ error: `estate could not be read: ${capped(err)}`, code: 'estate_unavailable' });
       }
