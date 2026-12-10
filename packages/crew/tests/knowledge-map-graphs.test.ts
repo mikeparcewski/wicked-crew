@@ -5,6 +5,10 @@ import { join } from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LOCAL_ACTOR, resolveAuthMode } from '../src/api/auth.js';
+import { registerRoutes } from '../src/api/routes.js';
+import { GateCache } from '../src/api/gate-cache.js';
+import { ElicitationCache } from '../src/api/elicitation-cache.js';
+import type { CoreAdapter } from '../src/core/adapter.js';
 import { callEstateTool } from '../src/core/estate-mcp-client.js';
 import { estateGraphSpec, estateRepoKey } from '../src/core/governance-store.js';
 import type { KnowledgeMapResponse, RepoEntry } from '../src/core/types.js';
@@ -27,7 +31,8 @@ const TABLE = `kdoc synthetic source:${SOURCE}/support.customers:`;
 // Estate's MCP framing and the neighbor wire from wicked-estate-knowledge/src/shape.rs
 // code_neighbor:950-987 and neighbors_once:1193 at 53521304: graph.get_node(id) hydrates
 // the name, but the endpoint's repo dependency comes from the link, NOT the selected graph.
-// Selecting the wrong graph can therefore supply a plausible, wrong name.
+// Selecting the wrong graph can therefore supply a plausible, wrong name. RetrieveEntity
+// follows wicked-estate-retrieve/src/lib.rs:623-704 at the same revision (found/symbol/name).
 const SERVER = `
 const fs = require('fs');
 const fixture = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
@@ -44,26 +49,37 @@ require('readline').createInterface({input:process.stdin}).on('line', line => {
   }
   if (q.method !== 'tools/call') return;
   const {name, arguments: params} = q.params;
-  if (name === 'knowledge.source_catalog') return send(q.id, {generation:1,pages:1,docs:[{key:'support.customers'}]});
+  if (name === 'knowledge.source_catalog') return send(q.id, {generation:1,pages:1,docs:fixture.proposals.map(p => ({key:p.payload.shape.relation}))});
   if (name === 'proposal.list') return send(q.id, {proposals:fixture.proposals});
+  if (graph !== ':memory:' && fixture.slow) return setTimeout(() => send(q.id, {message:'stalled graph'}, true), 3000);
+  if (name === 'RetrieveEntity') {
+    const label = fixture.graphs[graph]?.[params.symbol];
+    if (!fixture.graphs[graph]) return send(q.id, {message:'selected graph unavailable'}, true);
+    return send(q.id, {found:label !== undefined,symbol:params.symbol,name:label,
+      nodes:[{store:'estate',id:'not-in-baseline',label:'must not be admitted'}],edges:[{rel:'injected'}]});
+  }
   if (name !== 'knowledge.neighbors') return send(q.id, {message:'unexpected tool'}, true);
   if (graph !== ':memory:' && !fixture.graphs[graph]) return send(q.id, {message:'selected graph unavailable'}, true);
-  const proposal = fixture.proposals[0];
+  const proposal = fixture.proposals.find(p => params.id === 'kconcept synthetic proposal:' + p.id + ':') || fixture.proposals[0];
+  const shape = 'kconcept synthetic proposal:' + proposal.id + ':';
+  const table = proposal.payload.relate_code[0].from;
   const links = proposal.payload.relate_code;
   const deps = ['source:' + fixture.source, ...links.map(c => 'repo:' + c.repo)];
   if (!deps.every(d => params.visible.includes(d))) return send(q.id, {message:'no visible knowledge node'}, true);
-  const nodes = [
-    {store:'knowledge',id:fixture.shape,class:'kconcept',label:proposal.payload.content,scope:'source:'+fixture.source,deps,hydrated:true},
-    {store:'knowledge',id:fixture.table,class:'kdoc',label:'support.customers',scope:'source:'+fixture.source,deps:['source:'+fixture.source],hydrated:true},
+  let nodes = [
+    {store:'knowledge',id:shape,class:'kconcept',label:proposal.payload.content,scope:'source:'+fixture.source,deps,hydrated:true},
+    {store:'knowledge',id:table,class:'kdoc',label:'support.customers',scope:'source:'+fixture.source,deps:['source:'+fixture.source],hydrated:true},
     ...links.map(c => {
       const label = fixture.graphs[graph]?.[c.code_id];
       return {store:'estate',id:c.code_id,class:label ? 'class' : null,label:label ?? c.code_id,
-        deps:fixture.ambiguous ? ['repo:repo-a','repo:repo-b'] : ['repo:'+c.repo],hydrated:label !== undefined};
+        deps:fixture.ambiguous ? ['repo:repo-a','repo:repo-b'] : fixture.duplicateDeps ? ['repo:'+c.repo,'repo:'+c.repo] : ['repo:'+c.repo],hydrated:label !== undefined};
     }),
   ];
+  nodes = nodes.filter((n, i) => nodes.findIndex(other => other.store === n.store && other.id === n.id) === i);
+  if (graph !== ':memory:' && fixture.epoch) nodes = nodes.filter(n => n.store !== 'estate');
   if (graph !== ':memory:') nodes.push({store:'estate',id:'not-in-baseline',label:'must not be admitted',deps:['repo:repo-a'],hydrated:true});
-  const edges = [{rel:'derived_from',from:{store:'knowledge',id:fixture.shape},to:{store:'knowledge',id:fixture.table},owner:fixture.shape,confidence:1,meta:{}},
-    ...links.map(c => ({rel:c.rel,from:{store:'knowledge',id:fixture.table},to:{store:'estate',id:c.code_id},owner:fixture.shape,confidence:c.confidence,meta:{repo:c.repo,evidence:c.evidence}}))];
+  const edges = [{rel:'derived_from',from:{store:'knowledge',id:shape},to:{store:'knowledge',id:table},owner:shape,confidence:1,meta:{}},
+    ...links.map(c => ({rel:c.rel,from:{store:'knowledge',id:table},to:{store:'estate',id:c.code_id},owner:shape,confidence:c.confidence,meta:{repo:c.repo,evidence:c.evidence}}))];
   send(q.id, {nodes,edges,truncated:false});
 });
 `;
@@ -80,6 +96,9 @@ describe('knowledge-map repository graph hydration through the HTTP and MCP entr
     proposals: Array<{ id: string; payload: ReturnType<typeof shapeProposals>[number]['payload'] }>;
     graphs: Record<string, Record<string, string>>;
     ambiguous?: boolean;
+    epoch?: boolean;
+    slow?: boolean;
+    duplicateDeps?: boolean;
   };
   const save = (): void => writeFileSync(fixtureFile, JSON.stringify(fixture));
   const readMap = async (): Promise<KnowledgeMapResponse> => {
@@ -142,7 +161,7 @@ describe('knowledge-map repository graph hydration through the HTTP and MCP entr
     for (const [, args, opts] of spawns) {
       expect(opts?.env?.['WICKED_RUNTIME']).toBeUndefined();
       expect(opts?.env?.['WICKED_STORE_URL']).toBeUndefined();
-      expect(args).toEqual(['--db', opts?.env?.['WICKED_ESTATE_DB']]);
+      expect(args).toEqual([...(opts?.env?.['WICKED_ESTATE_DB'] === ':memory:' ? [] : ['--readonly']), '--db', opts?.env?.['WICKED_ESTATE_DB']]);
       for (const domain of ['MEMORY', 'KNOWLEDGE', 'XEDGE']) expect(opts?.env?.[`WICKED_${domain}_DB`]).toBe(process.env[`WICKED_${domain}_DB`]);
     }
     expect(resolveAuthMode()).toBe('required');
@@ -160,10 +179,11 @@ describe('knowledge-map repository graph hydration through the HTTP and MCP entr
     expect(pg).toHaveLength(2);
     expect(new Set(pg.map(([, , opts]) => opts?.env?.['WICKED_STORE_URL'])).size).toBe(2);
     for (const [, args, opts] of pg) {
-      expect(args).toEqual([]);
+      expect(args).toEqual(['--readonly']);
       expect(opts?.env?.['WICKED_STORE_URL']).toBe(opts?.env?.['WICKED_ESTATE_DB']);
       expect(opts?.env?.['WICKED_STORE_URL']).toMatch(/^postgres:\/\/db.example\/team\?schema=estate_graph__/);
       expect(opts?.env?.['WICKED_RUNTIME']).toBeUndefined();
+      for (const domain of ['MEMORY', 'KNOWLEDGE', 'XEDGE']) expect(opts?.env?.[`WICKED_${domain}_DB`]).toBe(process.env[`WICKED_${domain}_DB`]);
     }
   });
 
@@ -188,5 +208,102 @@ describe('knowledge-map repository graph hydration through the HTTP and MCP entr
     const map = await readMap();
     expect(map.nodes.filter((n) => n.kind === 'code').map((n) => n.label)).toEqual(['old customer evidence', 'old account evidence']);
     expect(vi.mocked(cp.spawn).mock.calls.every(([, , opts]) => opts?.env?.['WICKED_ESTATE_DB'] === ':memory:')).toBe(true);
+  });
+
+  it('keeps fallback when graph-free edges bind one symbol to two repositories', async () => {
+    fixture.proposals[0]!.payload.relate_code[1]!.code_id = A;
+    const map = await readMap();
+    expect(map.nodes.filter(n => n.kind === 'code')).toHaveLength(1);
+    expect(map.nodes.find(n => n.kind === 'code')?.label).toMatch(/^old /);
+    expect(vi.mocked(cp.spawn).mock.calls.every(([, , opts]) => opts?.env?.['WICKED_ESTATE_DB'] === ':memory:')).toBe(true);
+  });
+
+  it('names exact symbols even when graph epochs filter their knowledge links', async () => {
+    fixture.epoch = true;
+    const map = await readMap();
+    expect(map.nodes.filter(n => n.kind === 'code').map(n => n.label)).toEqual(['Current Customer', 'Current Account']);
+    expect(map.edges.some(e => e.rel === 'injected')).toBe(false);
+  });
+
+  it('bounds optional label work across stalled graphs and returns the baseline', async () => {
+    fixture.slow = true;
+    const started = performance.now();
+    const map = await readMap();
+    expect(performance.now() - started).toBeLessThan(4500);
+    expect(map.nodes.filter(n => n.kind === 'code').map(n => n.label)).toEqual(['old customer evidence', 'old account evidence']);
+  }, 10000);
+
+  it.each(['pg://fixture:fixture@db.example/team', 'https://fixture:fixture@db.example/graph'])('refuses unsupported URL graph schemes before spawning', async (spec) => { // ggignore: synthetic credentials
+    repos[0]!.code_graph_db = spec;
+    const map = await readMap();
+    expect(map.nodes.find(n => n.repo === 'repo-a' && n.kind === 'code')?.label).toBe('old customer evidence');
+    expect(vi.mocked(cp.spawn).mock.calls.some(([, args]) => args?.includes(spec))).toBe(false);
+  });
+
+  it('forwards repository context through the full daemon route registration', async () => {
+    await app.close();
+    app = Fastify({ logger: false });
+    registerRoutes(app, { listRepos: async () => repos, listProjects: async () => [] } as unknown as CoreAdapter, new GateCache(), new ElicitationCache(), undefined, undefined, {
+      callEstateTool,
+      dataGate: { sources: async () => [{ id: SOURCE, name: 'support', description: {} }] } as never,
+    });
+    const map = await readMap();
+    expect(map.nodes.filter(n => n.kind === 'code').map(n => n.label)).toEqual(['Current Customer', 'Current Account']);
+  });
+
+  it.each(['', '   ', ':memory:', 'POSTGRES://db.example/team', 'postgres://db.example/team#fragment'])('falls back without spawning for an unusable binding: %s', async (spec) => {
+    repos[0]!.code_graph_db = spec;
+    const map = await readMap();
+    expect(map.nodes.find(n => n.repo === 'repo-a' && n.kind === 'code')?.label).toBe('old customer evidence');
+    expect(vi.mocked(cp.spawn).mock.calls.filter(([, , opts]) => opts?.env?.['WICKED_ESTATE_DB'] !== ':memory:')).toHaveLength(1);
+  });
+
+  it('preserves an explicit PG schema with no remote and keeps credentials out of argv', async () => {
+    const repo = repos[0]!;
+    const labels = fixture.graphs[repo.code_graph_db!]!;
+    repo.code_graph_db = 'postgres://fixture:fixture@db.example/team?schema=explicit'; // ggignore: synthetic credentials
+    delete repo.git_url;
+    fixture.graphs[repo.code_graph_db] = labels;
+    const map = await readMap();
+    expect(map.nodes.find(n => n.repo === repo.id && n.kind === 'code')?.label).toBe('Current Customer');
+    const pg = vi.mocked(cp.spawn).mock.calls.find(([, , opts]) => opts?.env?.['WICKED_STORE_URL']);
+    expect(pg?.[1]).toEqual(['--readonly']);
+    expect(pg?.[2]?.env?.['WICKED_STORE_URL']).toBe(repo.code_graph_db);
+  });
+
+  it('retains symbol-id fallback without evidence and refuses a bare PG graph without a remote', async () => {
+    repos[0]!.code_graph_db = 'postgres://db.example/team';
+    delete repos[0]!.git_url;
+    fixture.proposals[0]!.payload.relate_code[0]!.evidence = {};
+    const map = await readMap();
+    expect(map.nodes.find(n => n.repo === 'repo-a' && n.kind === 'code')?.label).toBe('Customer');
+    expect(vi.mocked(cp.spawn).mock.calls.some(([, , opts]) => opts?.env?.['WICKED_STORE_URL'])).toBe(false);
+  });
+
+  it('collects conflicting repository bindings across separate approved shapes before naming code', async () => {
+    fixture.proposals[0]!.payload.relate_code = fixture.proposals[0]!.payload.relate_code.slice(0, 1);
+    const other = shapeProposals({ id: SOURCE, name: 'support' }, {
+      relations: [{ key: 'support.accounts', rows: '1-99', columns: [], error: null }], joins: [],
+    }, new Map([['support.accounts', [{ repo: 'repo-b', symbolId: A, name: 'old shared evidence', kind: 'class', file: 'src/customer.ts' }]]]), '2026-12-10T00:00:00Z')[0]!;
+    fixture.proposals.push({ id: 'second-shape', payload: other.payload });
+    const map = await readMap();
+    expect(map.shapes).toBe(2);
+    expect(map.nodes.filter(n => n.kind === 'code')).toHaveLength(1);
+    expect(map.nodes.find(n => n.kind === 'code')?.label).toMatch(/^old /);
+    expect(vi.mocked(cp.spawn).mock.calls.every(([, , opts]) => opts?.env?.['WICKED_ESTATE_DB'] === ':memory:')).toBe(true);
+  });
+
+  it('deduplicates identical repository dependencies', async () => {
+    fixture.duplicateDeps = true;
+    const map = await readMap();
+    expect(map.nodes.filter(n => n.kind === 'code').map(n => n.label)).toEqual(['Current Customer', 'Current Account']);
+  });
+
+  it('does not retry a failed repository for another code endpoint', async () => {
+    fixture.proposals[0]!.payload.relate_code[1]!.repo = 'repo-a';
+    delete fixture.graphs[repos[0]!.code_graph_db!];
+    const map = await readMap();
+    expect(map.nodes.filter(n => n.kind === 'code')).toHaveLength(2);
+    expect(vi.mocked(cp.spawn).mock.calls.filter(([, , opts]) => opts?.env?.['WICKED_ESTATE_DB'] !== ':memory:')).toHaveLength(1);
   });
 });

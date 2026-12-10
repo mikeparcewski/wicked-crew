@@ -91,8 +91,11 @@ export class EstateMcpError extends Error {
 
 /** Injectable IO — tests substitute a fake MCP (a spawned node script) for the real `wicked-estate-mcp`. */
 export interface EstateMcpIo {
-  /** Trusted repository registry entry, never tool arguments. Omitted calls use an empty graph. */
+  /** Trusted registry entry for the default spawn only; a custom spawn owns its context.
+   * Never tool arguments. Omitted calls use an empty graph. */
   repo?: Pick<RepoEntry, 'id' | 'git_url' | 'code_graph_db'>;
+  /** Default spawn only: read existing graph/store files without creating or migrating them. */
+  readonly?: boolean;
   /** Spawn the server process (stdio piped). Defaults to `wicked-estate-mcp`, NON-`--readonly`,
    *  with `WICKED_MEMORY_DB` pinned to this daemon's store ({@link resolveMemoryDbPath}). */
   spawn?: () => ChildProcess;
@@ -271,7 +274,8 @@ let isolationNoticePrinted = false;
  *  to this daemon's own store (F5 — never the operator's global one from a throwaway state home).
  *  Calls without a registered repo use an empty graph. Neither Crew's auth runtime nor
  *  the daemon's governance store can select its graph. Domain store pins are independent. */
-function defaultSpawn(env: NodeJS.ProcessEnv, repo?: EstateMcpIo['repo']): ChildProcess {
+function defaultSpawn(env: NodeJS.ProcessEnv, io: EstateMcpIo): ChildProcess {
+  const repo = io.repo;
   if (!isolationNoticePrinted) {
     const notice = memoryStoreIsolationNotice(env);
     if (notice !== null) process.stderr.write(`${notice}\n`);
@@ -279,7 +283,7 @@ function defaultSpawn(env: NodeJS.ProcessEnv, repo?: EstateMcpIo['repo']): Child
   }
   const stores = ensureEstateStoreDirs(env);
   const childEnv = { ...estateChildEnv(childEnvWithBootEstateDb(env), repo?.code_graph_db || ':memory:', estateRepoKey(repo?.git_url)), ...stores };
-  return nodeSpawn(estateMcpExe(env), childEnv['WICKED_STORE_URL'] ? [] : ['--db', childEnv['WICKED_ESTATE_DB']!], {
+  return nodeSpawn(estateMcpExe(env), [...(io.readonly ? ['--readonly'] : []), ...(childEnv['WICKED_STORE_URL'] ? [] : ['--db', childEnv['WICKED_ESTATE_DB']!])], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: childEnv,
     windowsHide: true,
@@ -391,7 +395,7 @@ export async function callEstateToolRaw(
   args: Record<string, unknown>,
   io: EstateMcpIo = {},
 ): Promise<Record<string, unknown>> {
-  const child = (io.spawn ?? (() => defaultSpawn(process.env, io.repo)))();
+  const child = (io.spawn ?? (() => defaultSpawn(process.env, io)))();
   const timeoutMs = io.timeoutMs ?? DEFAULT_ESTATE_MCP_TIMEOUT_MS;
 
   return new Promise<Record<string, unknown>>((resolvePromise, rejectPromise) => {

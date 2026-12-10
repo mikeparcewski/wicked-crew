@@ -43,10 +43,7 @@ interface NeighborEdgeWire {
 const str = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
 const nodeKey = (store: string, id: string): string => `${store}:${id}`;
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-const soleRepo = (n: NeighborNodeWire): string | null => {
-  const deps = Array.isArray(n.deps) ? n.deps.filter((d): d is string => typeof d === 'string' && d.startsWith('repo:')) : [];
-  return deps.length === 1 ? deps[0]!.slice(5) : null;
-};
+
 
 /** A code symbol id's short name (`… src/models/ticket.ts/Ticket#` -> `Ticket`), for an endpoint the graph did not hydrate. */
 export function symbolName(id: string): string {
@@ -64,6 +61,12 @@ export async function buildKnowledgeMap(estate: EstateCall, sources: readonly Ma
   let truncated = false;
   const sourceOfDoc = new Map<string, string>();
   const unhydrated = new Set<string>();
+  const bindings = new Map<string, Set<string>>();
+  const bind = (key: string, repo: string): void => {
+    const held = bindings.get(key) ?? new Set<string>();
+    held.add(repo);
+    bindings.set(key, held);
+  };
   /** Sources whose catalog could not be read whole: none of their tables is drawn, from any read. */
   const unread = new Set<string>();
   /** (crew#1625) Every relation of each source whose catalog was read whole. */
@@ -151,37 +154,21 @@ export async function buildKnowledgeMap(estate: EstateCall, sources: readonly Ma
       continue;
     }
     if (got.truncated === true) truncated = true;
-    // The graph-free read defines membership. A graph can name only its own already-visible
-    // endpoints: Estate resolves symbol ids in the selected graph, without checking their repo.
-    const labels = new Map<string, string>();
-    for (const repo of repos) {
-      if (!repo.code_graph_db) continue;
-      const wanted = new Set(got.nodes.filter((n) => n.store === 'estate' && n.hydrated !== true && soleRepo(n) === repo.id && typeof n.id === 'string' && !nodes.has(nodeKey('estate', n.id))).map((n) => n.id));
-      if (wanted.size === 0) continue;
-      try {
-        const named = await estate('knowledge.neighbors', { id: proposalNodeId(pid, p.payload?.class), store: 'knowledge', depth: 2, visible }, { repo });
-        if (!isObj(named) || !Array.isArray(named['nodes'])) continue;
-        for (const n of named['nodes'] as NeighborNodeWire[]) {
-          if (n.store === 'estate' && wanted.has(n.id) && soleRepo(n) === repo.id && n.hydrated === true && typeof n.id === 'string') {
-            const label = str(n.label);
-            if (label !== null) labels.set(n.id, label);
-          }
-        }
-      } catch {
-        // An absent/unavailable graph leaves the existing evidence/id fallback intact.
-      }
-    }
     for (const n of got.nodes) {
       const store = str(n.store);
       const id = str(n.id);
       if (store === null || id === null) continue;
       const k = nodeKey(store, id);
-      if (nodes.has(k)) continue;
       const deps = Array.isArray(n.deps) ? n.deps.filter((d): d is string => typeof d === 'string') : [];
       if (store === 'estate') {
+        const owners = deps.filter((d) => d.startsWith('repo:')).map((d) => d.slice(5));
+        for (const owner of owners.length > 0 ? owners : ['']) bind(k, owner);
+      }
+      if (nodes.has(k)) continue;
+      if (store === 'estate') {
         const repo = deps.find((d) => d.startsWith('repo:'))?.slice(5) ?? null;
-        if (n.hydrated !== true && !labels.has(id)) unhydrated.add(k);
-        nodes.set(k, { key: k, kind: 'code', label: labels.get(id) ?? (n.hydrated === true ? (str(n.label) ?? symbolName(id)) : symbolName(id)), ...(repo !== null ? { repo } : {}) });
+        if (n.hydrated !== true) unhydrated.add(k);
+        nodes.set(k, { key: k, kind: 'code', label: n.hydrated === true ? (str(n.label) ?? symbolName(id)) : symbolName(id), ...(repo !== null ? { repo } : {}) });
         if (repo !== null) {
           const rk = nodeKey('repo', repo);
           if (!nodes.has(rk)) nodes.set(rk, { key: rk, kind: 'repo', label: repo });
@@ -214,6 +201,11 @@ export async function buildKnowledgeMap(estate: EstateCall, sources: readonly Ma
       const ti = str(e.to?.id);
       if (rel === null || fs === null || fi === null || ts === null || ti === null) continue;
       const meta = isObj(e.meta) ? e.meta : {};
+      const repo = str(meta['repo']);
+      if (repo !== null) {
+        if (fs === 'estate') bind(nodeKey(fs, fi), repo);
+        if (ts === 'estate') bind(nodeKey(ts, ti), repo);
+      }
       const evidence = isObj(meta['evidence']) ? (meta['evidence'] as Record<string, unknown>) : null;
       addEdge({ rel, from: nodeKey(fs, fi), to: nodeKey(ts, ti), confidence: typeof e.confidence === 'number' ? e.confidence : null, evidence, owner: str(e.owner) });
     }
@@ -225,6 +217,31 @@ export async function buildKnowledgeMap(estate: EstateCall, sources: readonly Ma
     if (n === undefined || n.kind !== 'code' || !unhydrated.has(n.key) || e.evidence === null) continue;
     const named = str(e.evidence['label']) ?? str(e.evidence['name']);
     if (named !== null) nodes.set(n.key, { ...n, label: named.slice(0, 120) });
+  }
+  // Finish all graph-free reads first: Estate deduplicates (store,id) nodes but different
+  // incident edges/neighborhoods can bind that id to different repos. Never guess between them.
+  // Retrieve the exact symbol directly; a second neighborhood walk would filter graph-free
+  // shape links stamped at epoch 0 when the indexed symbol has since acquired a newer epoch.
+  const deadline = performance.now() + 2000;
+  const failedRepos = new Set<string>();
+  for (const key of unhydrated) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    const owners = bindings.get(key);
+    if (owners?.size !== 1) continue;
+    const repo = repos.find((r) => r.id === [...owners][0]);
+    if (!repo?.code_graph_db || repo.code_graph_db.trim() === '' || repo.code_graph_db === ':memory:' || failedRepos.has(repo.id)) continue;
+    try {
+      const symbol = key.slice('estate:'.length);
+      const got = await estate('RetrieveEntity', { symbol }, { repo, readonly: true, timeoutMs: Math.min(1000, remaining) });
+      if (!isObj(got) || got['found'] !== true || got['symbol'] !== symbol) continue;
+      const label = str(got['name']);
+      const node = nodes.get(key);
+      if (label !== null && node !== undefined) nodes.set(key, { ...node, label: label.slice(0, 120) });
+    } catch {
+      // Labels are optional: bound the total extra wait and never retry a failed graph this request.
+      failedRepos.add(repo.id);
+    }
   }
   // Only edges whose both ends are drawn.
   const drawn = [...edges.values()].filter((e) => nodes.has(e.from) && nodes.has(e.to));

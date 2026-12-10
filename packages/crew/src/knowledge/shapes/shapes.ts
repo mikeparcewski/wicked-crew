@@ -250,7 +250,7 @@ export function shapeIdentity(shape: { sourceId?: unknown; relation?: unknown; p
 }
 
 /** One estate tool call (the operator client: write mode, this daemon's stores). */
-export type EstateCall = (tool: string, args: Record<string, unknown>, context?: Pick<EstateMcpIo, 'repo'>) => Promise<unknown>;
+export type EstateCall = (tool: string, args: Record<string, unknown>, context?: Pick<EstateMcpIo, 'repo' | 'readonly' | 'timeoutMs'>) => Promise<unknown>;
 
 /** A catalog estate replaced while it was being paged, again on every retry. */
 export class CatalogChangedError extends Error {}

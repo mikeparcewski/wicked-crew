@@ -402,7 +402,10 @@ export function hasExplicitPgSchema(spec: string): boolean {
 /** Same rule as wicked-estate-store pg_spec.rs PgSchema::for_store(Graph, repo). */
 export function estateGraphSpec(spec: string, repoKey?: string | null): string {
   const selected = classifyEstateStore(spec);
-  if (!selected.postgres) return selected.spec;
+  if (!selected.postgres) {
+    if (isUrlSpec(spec.trim())) throw new Error('an Estate graph URL must use postgres:// or postgresql://');
+    return selected.spec;
+  }
   spec = selected.spec;
   requireLowercasePgScheme(spec);
   // Explicit means explicit, including an invalid/duplicate schema for Estate to refuse.
