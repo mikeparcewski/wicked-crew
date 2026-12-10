@@ -19,6 +19,7 @@
  */
 
 import type { JoinProfile, RelationProfile, SourceProfile } from './profile.js';
+import type { EstateMcpIo } from '../../core/estate-mcp-client.js';
 
 /** The shape payload's crew-owned record (studio's review card reads it; estate stores it as given). */
 export interface ShapeRecord {
@@ -249,7 +250,7 @@ export function shapeIdentity(shape: { sourceId?: unknown; relation?: unknown; p
 }
 
 /** One estate tool call (the operator client: write mode, this daemon's stores). */
-export type EstateCall = (tool: string, args: Record<string, unknown>) => Promise<unknown>;
+export type EstateCall = (tool: string, args: Record<string, unknown>, context?: Pick<EstateMcpIo, 'repo'>) => Promise<unknown>;
 
 /** A catalog estate replaced while it was being paged, again on every retry. */
 export class CatalogChangedError extends Error {}

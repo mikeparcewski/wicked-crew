@@ -435,7 +435,7 @@ describe('the Knowledge map', () => {
         { id: 'memo', payload: { content: 'a plain knowledge note, no links' } },
       ]),
       [{ id: SID, name: 'support-pg', described: true }],
-      ['escalations'],
+      [{ id: 'escalations' }],
     );
     const kinds = Object.fromEntries(m.nodes.map((n) => [n.key, n.kind]));
     expect(kinds).toEqual({

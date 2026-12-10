@@ -41,7 +41,8 @@ import { fileURLToPath } from 'node:url';
 
 import { mcpStateDir } from '../mcp/registry-store.js';
 import { isDefaultStateHome } from '../projects/state-home.js';
-import { childEnvWithBootEstateDb, classifyEstateStore, estateChildEnv } from './governance-store.js';
+import { childEnvWithBootEstateDb, classifyEstateStore, estateChildEnv, estateRepoKey } from './governance-store.js';
+import type { RepoEntry } from './types.js';
 import { wickedHome } from './wicked-home.js';
 
 /** The MCP protocol version crew declares in the handshake (the version the estate server speaks). */
@@ -90,6 +91,8 @@ export class EstateMcpError extends Error {
 
 /** Injectable IO — tests substitute a fake MCP (a spawned node script) for the real `wicked-estate-mcp`. */
 export interface EstateMcpIo {
+  /** Trusted repository registry entry, never tool arguments. Omitted calls use an empty graph. */
+  repo?: Pick<RepoEntry, 'id' | 'git_url' | 'code_graph_db'>;
   /** Spawn the server process (stdio piped). Defaults to `wicked-estate-mcp`, NON-`--readonly`,
    *  with `WICKED_MEMORY_DB` pinned to this daemon's store ({@link resolveMemoryDbPath}). */
   spawn?: () => ChildProcess;
@@ -266,18 +269,19 @@ let isolationNoticePrinted = false;
 
 /** The default spawn: `wicked-estate-mcp` with no `--readonly` flag and WICKED_MEMORY_DB pinned
  *  to this daemon's own store (F5 — never the operator's global one from a throwaway state home).
- *  This client has no repo identity and uses an empty graph. Neither Crew's auth runtime nor
+ *  Calls without a registered repo use an empty graph. Neither Crew's auth runtime nor
  *  the daemon's governance store can select its graph. Domain store pins are independent. */
-function defaultSpawn(env: NodeJS.ProcessEnv): ChildProcess {
+function defaultSpawn(env: NodeJS.ProcessEnv, repo?: EstateMcpIo['repo']): ChildProcess {
   if (!isolationNoticePrinted) {
     const notice = memoryStoreIsolationNotice(env);
     if (notice !== null) process.stderr.write(`${notice}\n`);
     isolationNoticePrinted = true;
   }
   const stores = ensureEstateStoreDirs(env);
-  return nodeSpawn(estateMcpExe(env), ['--db', ':memory:'], {
+  const childEnv = { ...estateChildEnv(childEnvWithBootEstateDb(env), repo?.code_graph_db || ':memory:', estateRepoKey(repo?.git_url)), ...stores };
+  return nodeSpawn(estateMcpExe(env), childEnv['WICKED_STORE_URL'] ? [] : ['--db', childEnv['WICKED_ESTATE_DB']!], {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...estateChildEnv(childEnvWithBootEstateDb(env)), ...stores },
+    env: childEnv,
     windowsHide: true,
   });
 }
@@ -387,7 +391,7 @@ export async function callEstateToolRaw(
   args: Record<string, unknown>,
   io: EstateMcpIo = {},
 ): Promise<Record<string, unknown>> {
-  const child = (io.spawn ?? (() => defaultSpawn(process.env)))();
+  const child = (io.spawn ?? (() => defaultSpawn(process.env, io.repo)))();
   const timeoutMs = io.timeoutMs ?? DEFAULT_ESTATE_MCP_TIMEOUT_MS;
 
   return new Promise<Record<string, unknown>>((resolvePromise, rejectPromise) => {

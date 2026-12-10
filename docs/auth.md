@@ -40,8 +40,12 @@ remain independent. Surrounding whitespace is removed from Postgres pins before 
 reports a refused or unavailable memory store as down and retains the cause
 in its bounded error text.
 
-The empty graph also means these no-repository calls cannot hydrate code entities
-for graph-backed knowledge neighbors. Knowledge-map code labels fall back to shape evidence or symbol ids ([#2125](https://github.com/mikeparcewski/wicked-crew/issues/2125), W8). Run-scoped calls retain their assigned graph.
+The knowledge map first reads visible shapes with an empty graph, then names their
+code endpoints using each linked repository's registered graph and canonical remote.
+Those reads can supply labels only for that repository's already-visible endpoints;
+they cannot add nodes or edges to the map. Missing, unavailable or ambiguous graph
+bindings retain the shape-evidence or symbol-id fallback. Domain pins stay independent
+and `WICKED_RUNTIME` stays stripped. Run-scoped calls retain their assigned graph.
 
 The current Estate MCP binary still refuses a Postgres graph: its MCP async graph
 path is SQLite-only. This change prepares explicit store selection and reports that

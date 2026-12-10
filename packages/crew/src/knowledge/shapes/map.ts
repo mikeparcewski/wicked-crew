@@ -9,7 +9,7 @@
  * or hidden, is skipped and counted.
  */
 
-import type { KnowledgeMapEdge, KnowledgeMapNode, KnowledgeMapResponse } from '../../core/types.js';
+import type { KnowledgeMapEdge, KnowledgeMapNode, KnowledgeMapResponse, RepoEntry } from '../../core/types.js';
 import { catalogDocId, currentShapes, type EstateCall, proposalIdOfNode, proposalNodeId, readCatalog } from './shapes.js';
 
 export const MAP_SHAPES_MAX = 60;
@@ -43,6 +43,10 @@ interface NeighborEdgeWire {
 const str = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
 const nodeKey = (store: string, id: string): string => `${store}:${id}`;
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const soleRepo = (n: NeighborNodeWire): string | null => {
+  const deps = Array.isArray(n.deps) ? n.deps.filter((d): d is string => typeof d === 'string' && d.startsWith('repo:')) : [];
+  return deps.length === 1 ? deps[0]!.slice(5) : null;
+};
 
 /** A code symbol id's short name (`… src/models/ticket.ts/Ticket#` -> `Ticket`), for an endpoint the graph did not hydrate. */
 export function symbolName(id: string): string {
@@ -52,8 +56,8 @@ export function symbolName(id: string): string {
 }
 
 /** Build the map (module doc). Never throws for one bad read: it is counted in `skipped` or named in `notes`. */
-export async function buildKnowledgeMap(estate: EstateCall, sources: readonly MapSource[], repos: readonly string[]): Promise<KnowledgeMapResponse> {
-  const visible = [...sources.map((s) => `source:${s.id}`), ...repos.map((r) => `repo:${r}`)];
+export async function buildKnowledgeMap(estate: EstateCall, sources: readonly MapSource[], repos: readonly Pick<RepoEntry, 'id' | 'git_url' | 'code_graph_db'>[]): Promise<KnowledgeMapResponse> {
+  const visible = [...sources.map((s) => `source:${s.id}`), ...repos.map((r) => `repo:${r.id}`)];
   const nodes = new Map<string, KnowledgeMapNode>();
   const edges = new Map<string, KnowledgeMapEdge>();
   const notes: string[] = [];
@@ -147,6 +151,26 @@ export async function buildKnowledgeMap(estate: EstateCall, sources: readonly Ma
       continue;
     }
     if (got.truncated === true) truncated = true;
+    // The graph-free read defines membership. A graph can name only its own already-visible
+    // endpoints: Estate resolves symbol ids in the selected graph, without checking their repo.
+    const labels = new Map<string, string>();
+    for (const repo of repos) {
+      if (!repo.code_graph_db) continue;
+      const wanted = new Set(got.nodes.filter((n) => n.store === 'estate' && n.hydrated !== true && soleRepo(n) === repo.id && typeof n.id === 'string' && !nodes.has(nodeKey('estate', n.id))).map((n) => n.id));
+      if (wanted.size === 0) continue;
+      try {
+        const named = await estate('knowledge.neighbors', { id: proposalNodeId(pid, p.payload?.class), store: 'knowledge', depth: 2, visible }, { repo });
+        if (!isObj(named) || !Array.isArray(named['nodes'])) continue;
+        for (const n of named['nodes'] as NeighborNodeWire[]) {
+          if (n.store === 'estate' && wanted.has(n.id) && soleRepo(n) === repo.id && n.hydrated === true && typeof n.id === 'string') {
+            const label = str(n.label);
+            if (label !== null) labels.set(n.id, label);
+          }
+        }
+      } catch {
+        // An absent/unavailable graph leaves the existing evidence/id fallback intact.
+      }
+    }
     for (const n of got.nodes) {
       const store = str(n.store);
       const id = str(n.id);
@@ -156,8 +180,8 @@ export async function buildKnowledgeMap(estate: EstateCall, sources: readonly Ma
       const deps = Array.isArray(n.deps) ? n.deps.filter((d): d is string => typeof d === 'string') : [];
       if (store === 'estate') {
         const repo = deps.find((d) => d.startsWith('repo:'))?.slice(5) ?? null;
-        if (n.hydrated !== true) unhydrated.add(k);
-        nodes.set(k, { key: k, kind: 'code', label: n.hydrated === true ? (str(n.label) ?? symbolName(id)) : symbolName(id), ...(repo !== null ? { repo } : {}) });
+        if (n.hydrated !== true && !labels.has(id)) unhydrated.add(k);
+        nodes.set(k, { key: k, kind: 'code', label: labels.get(id) ?? (n.hydrated === true ? (str(n.label) ?? symbolName(id)) : symbolName(id)), ...(repo !== null ? { repo } : {}) });
         if (repo !== null) {
           const rk = nodeKey('repo', repo);
           if (!nodes.has(rk)) nodes.set(rk, { key: rk, kind: 'repo', label: repo });

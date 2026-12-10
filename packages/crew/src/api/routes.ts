@@ -1696,7 +1696,7 @@ interface RuntimeServices {
    *  `memory.erase`). Injectable so route tests never spawn `wicked-estate-mcp`; defaults to the
    *  real spawn-per-call client (NON-`--readonly`, `WICKED_MEMORY_DB` pinned to the operator global
    *  store — memory.erase is a WRITE). */
-  callEstateTool?: (tool: string, args: Record<string, unknown>) => Promise<unknown>;
+  callEstateTool?: typeof callEstateTool;
   /** Seat sign-in presence probe (seat sign-in) — injectable so route tests never read the
    *  developer's real dotfiles. Defaults to the file/env heuristic in seat-signin.ts. */
   signedIn?: (seatKey: string, workerConfigRoot?: string) => boolean | null;

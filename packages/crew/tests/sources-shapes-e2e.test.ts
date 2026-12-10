@@ -190,7 +190,7 @@ for (const target of EXE === '' ? [] : PG_TARGETS) {
       expect(pending.proposals).toEqual([]);
       const recall = async (): Promise<string> => JSON.stringify(await estate('knowledge.recall', { query: 'support.tickets joins support.regions value-free', visible: [`source:${SID}`, 'repo:escalations'] }));
       expect(await recall()).toContain('value-free: counts in bands');
-      const m = await buildKnowledgeMap(estate, [{ id: SID, name: 'support-pg', described: true }], ['escalations']);
+      const m = await buildKnowledgeMap(estate, [{ id: SID, name: 'support-pg', described: true }], [{ id: 'escalations' }]);
       expect(m.nodes.filter((n) => n.kind === 'shape').map((n) => n.proposalId).sort()).toEqual(body.written!.map((w) => w.id).sort());
       expect(m.sources).toEqual([{ id: SID, name: 'support-pg', described: true, inKnowledge: true, tables: 4 }]);
       const joins = m.edges.filter((e) => e.rel === 'joins').map((e) => [m.nodes.find((n) => n.key === e.from)?.label, m.nodes.find((n) => n.key === e.to)?.label]);
