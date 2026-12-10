@@ -52,7 +52,7 @@ import { cliKeyOf, distinctJudgePair, needsLevel } from './needs.js';
 import { storesWords, type DiskStore } from './disk-stores.js';
 import { plainRuntimeCause, scrubHomePaths } from './ui-text.js';
 import { callEstateToolRaw, estateErrorSummary, estateRefusalDetail, estateMcpExe, ESTATE_INSTALL_HINT, ESTATE_SPAWN_FAILED_PREFIX } from '../core/estate-mcp-client.js';
-import { childEnvWithBootEstateDb, estateChildEnv } from '../core/governance-store.js';
+import { childEnvWithBootEstateDb, estateChildEnv, isPostgresStore } from '../core/governance-store.js';
 import { runTouchesWindow } from './seat-record.js';
 import { GARDEN_INSTALL_COMMAND, GARDEN_NOT_PUBLISHED, GARDEN_UPDATE_COMMAND } from '../skills/plugin-source.js';
 import { repoFolderMissing } from '../core/repoPaths.js';
@@ -516,7 +516,7 @@ export async function probeEstate(input: EstateProbeInput): Promise<SystemInfraR
   const started = Date.now();
   const timeoutMs = input.timeoutMs ?? PROBE_TIMEOUT_MS;
   // Display even a rejected uppercase scheme without exposing its credentials.
-  const pgMemory = /^postgres(?:ql)?:\/\//i.test(input.memoryStore.path);
+  const pgMemory = isPostgresStore(input.memoryStore.path);
   const memoryStore = pgMemory
     ? { ...input.memoryStore, path: 'Postgres (WICKED_MEMORY_DB)', notice: null } : input.memoryStore;
   const details: Record<string, unknown> = { memoryStore, call: 'memory.coverage (--readonly)' };

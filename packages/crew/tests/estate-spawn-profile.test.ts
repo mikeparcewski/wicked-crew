@@ -116,6 +116,21 @@ describe('Estate child profiles at the real spawn boundary', () => {
     expect(row.reason).toContain('cannot serve a Postgres store yet');
     expect(String(row.details?.['error']).length).toBeLessThanOrEqual(200);
   });
+  it.each(['upper', 'leading', 'trailing'] as const)('relay never places a formatted PG URL in argv: %s', async (format) => {
+    const graph = 'postgres://user:fixture-password@db.example/team?schema=graph'; // ggignore: synthetic credential
+    const supplied = format === 'upper' ? graph.replace('postgres:', 'POSTGRES:') : format === 'leading' ? ` ${graph}` : `${graph}\n`;
+    const call = defaultEstateInvoker()({ tool: 'SearchEntity', args: {}, scope: { ...scope, codeGraphDb: supplied }, timeoutMs: 2000 });
+    if (format === 'upper') {
+      await expect(call).rejects.toThrow(/lowercase/);
+      expect(cp.spawn).not.toHaveBeenCalled();
+    } else {
+      await call;
+      const [, args, opts] = vi.mocked(cp.spawn).mock.calls.at(-1)!;
+      expect(args).toEqual(['--readonly']);
+      expect(opts?.env?.['WICKED_STORE_URL']).toBe(graph);
+      expect(opts?.env?.['WICKED_ESTATE_DB']).toBe(graph);
+    }
+  });
 
   it.each([
     ['org/a-b', 'estate_graph__org_a_b_75b67ba1'],

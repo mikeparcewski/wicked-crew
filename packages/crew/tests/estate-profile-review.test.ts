@@ -106,9 +106,10 @@ describe('Estate profile review regressions', () => {
     } });
     expect(row.reason).toContain(cause);
   });
-  it('/system hides an invalid uppercase PG URL and isolation notice', async () => {
-    const row = await probeEstate({ memoryStore: { path: spec.toUpperCase(), source: 'explicit', notice: spec.toUpperCase() }, resolvable: () => true, exists: async () => false, call: async () => refusal(cause) });
-    expect(JSON.stringify(row)).not.toContain('PASSWORD');
+  it.each(['upper', 'leading', 'trailing'] as const)('/system hides a formatted PG URL and isolation notice: %s', async (format) => {
+    const path = format === 'upper' ? spec.toUpperCase() : format === 'leading' ? ` ${spec}` : `${spec}\n`;
+    const row = await probeEstate({ memoryStore: { path, source: 'explicit', notice: path }, resolvable: () => true, exists: async () => false, call: async () => refusal(cause) });
+    expect(JSON.stringify(row)).not.toMatch(/password/i);
     expect(row.reason).toContain(cause);
   });
   it.each(['rpc', 'tool'] as const)('redacts %s refusal messages before returning them to a worker', async (kind) => {

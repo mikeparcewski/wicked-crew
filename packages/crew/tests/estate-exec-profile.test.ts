@@ -69,6 +69,17 @@ describe('Estate exec and scheduled index launch boundaries', () => {
     expect(out.args).toEqual(['--help']);
     expect(out.url).toBe(graph);
   });
+  it.each(['upper', 'leading', 'trailing'] as const)('keeps a formatted PG URL out of argv: %s', async (format) => {
+    const graph = 'postgres://user:fixture-password@db.example/team?schema=graph'; // ggignore: synthetic credential
+    const supplied = format === 'upper' ? graph.replace('postgres:', 'POSTGRES:') : format === 'leading' ? ` ${graph}` : `${graph}\n`;
+    const call = execCapped('wicked-estate', ['--db', supplied, 'stats']);
+    if (format === 'upper') {
+      await expect(call).rejects.toThrow(/lowercase/);
+      expect(cp.execFile).not.toHaveBeenCalled();
+    } else {
+      expect(JSON.parse((await call).stdout)).toMatchObject({ args: ['stats'], graph, url: graph, runtime: null });
+    }
+  });
   it('profiles Garden indexing after generic boot-store restoration without adding Estate CLI flags', async () => {
     const args = ['run', 'scripts/learn/index.py', '--repo', '/repo'];
     const out = await defaultExec('garden-launcher', args, { env: process.env, timeoutMs: 2000, estateGraph: ':memory:' });
