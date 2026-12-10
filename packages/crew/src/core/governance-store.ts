@@ -373,10 +373,22 @@ export function estateRepoKey(remote: string | null | undefined): string | null 
   return parsed.ok ? parsed.key : null;
 }
 
+/** Classify and normalize together so a PG pin cannot later be forwarded as a filename.
+ * Local filename bytes (including whitespace) remain significant. */
+export function classifyEstateStore(spec: string): { spec: string; postgres: boolean } {
+  const trimmed = spec.trim();
+  const postgres = /^postgres(?:ql)?:\/\//i.test(trimmed);
+  return { spec: postgres ? trimmed : spec, postgres };
+}
+
 export function isPostgresStore(spec: string): boolean {
-  // Recognize PG-shaped input before choosing an argv/file path, even when the operator
-  // used surrounding config whitespace or an invalid scheme spelling. Validation is below.
-  return /^postgres(?:ql)?:\/\//i.test(spec.trim());
+  return classifyEstateStore(spec).postgres;
+}
+
+function requireLowercasePgScheme(spec: string): void {
+  if (!spec.startsWith('postgres://') && !spec.startsWith('postgresql://')) {
+    throw new Error('an Estate Postgres store URL must use lowercase postgres:// or postgresql://');
+  }
 }
 
 /** Like pg_spec.rs query_pairs: decode query keys only, without imposing WHATWG host syntax
@@ -389,12 +401,10 @@ export function hasExplicitPgSchema(spec: string): boolean {
 
 /** Same rule as wicked-estate-store pg_spec.rs PgSchema::for_store(Graph, repo). */
 export function estateGraphSpec(spec: string, repoKey?: string | null): string {
-  if (!isPostgresStore(spec)) return spec;
-  // Estate's resolver trims surrounding configuration whitespace. URI bytes stay untouched.
-  spec = spec.trim();
-  if (!spec.startsWith('postgres://') && !spec.startsWith('postgresql://')) {
-    throw new Error('an Estate Postgres graph URL must use lowercase postgres:// or postgresql://');
-  }
+  const selected = classifyEstateStore(spec);
+  if (!selected.postgres) return selected.spec;
+  spec = selected.spec;
+  requireLowercasePgScheme(spec);
   // Explicit means explicit, including an invalid/duplicate schema for Estate to refuse.
   if (hasExplicitPgSchema(spec)) return spec;
   // Rust str::trim uses Unicode White_Space (includes U+0085; excludes U+FEFF).
@@ -412,6 +422,11 @@ export function estateChildEnv(env: NodeJS.ProcessEnv, graph = ':memory:', repoK
   const out = childEnvWithBootEstateDb(env);
   for (const key of Object.keys(out)) {
     if (['WICKED_RUNTIME', 'WICKED_STORE_URL', ESTATE_DB_ENGINE_ENV].includes(key.toUpperCase())) delete out[key];
+    else if (['WICKED_MEMORY_DB', 'WICKED_KNOWLEDGE_DB', 'WICKED_XEDGE_DB'].includes(key.toUpperCase()) && out[key] !== undefined) {
+      const selected = classifyEstateStore(out[key]!);
+      if (selected.postgres) requireLowercasePgScheme(selected.spec);
+      out[key] = selected.spec;
+    }
   }
   const spec = estateGraphSpec(graph, repoKey);
   out[ESTATE_DB_ENGINE_ENV] = spec;

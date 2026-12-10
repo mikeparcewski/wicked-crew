@@ -68,6 +68,26 @@ describe('Estate child profiles at the real spawn boundary', () => {
     expect(resolveAuthMode()).toBe('required');
   });
 
+  for (const format of ['leading', 'trailing'] as const) {
+    it.each(['operator', 'system', 'relay', 'learning'] as const)(`%s forwards normalized domain pins (${format})`, async (path) => {
+      const expected = Object.fromEntries(['WICKED_MEMORY_DB', 'WICKED_KNOWLEDGE_DB', 'WICKED_XEDGE_DB'].map((key) => [key, process.env[key]!]));
+      for (const [key, pin] of Object.entries(expected)) vi.stubEnv(key, format === 'leading' ? ` \t${pin}` : `${pin}\n`);
+      if (path === 'operator') await callEstateTool('memory.coverage', {});
+      if (path === 'system') await estateReadonlyCall(process.env['WICKED_MEMORY_DB']!)(2000);
+      if (path === 'relay') await defaultEstateInvoker()({ tool: 'SearchEntity', args: {}, scope, timeoutMs: 2000 });
+      if (path === 'learning') await submitLearning('r', 'codex', { kind_type: 'memory', payload: { content: 'example' }, facets: {} });
+      // This fixture proves the real spawn environment, not backend availability.
+      // The native Estate health reproduction is recorded separately.
+      expect(vi.mocked(cp.spawn).mock.calls.at(-1)?.[2]?.env).toMatchObject(expected);
+    });
+  }
+
+  it.each(['WICKED_MEMORY_DB', 'WICKED_KNOWLEDGE_DB', 'WICKED_XEDGE_DB'])('refuses an uppercase PG scheme in %s before spawning', async (key) => {
+    vi.stubEnv(key, ' POSTGRES://db.example/team?schema=domain ');
+    await expect(callEstateTool('memory.coverage', {})).rejects.toThrow(/lowercase/);
+    expect(cp.spawn).not.toHaveBeenCalled();
+  });
+
   it('derives separate stable schemas only for an explicitly PG run graph', async () => {
     const pg = { ...scope, repoKey: 'github.com/Owner/Wicked-Estate', codeGraphDb: 'postgres://user:fixture-password@db.example/team?sslmode=require' /* ggignore: synthetic credential */ };
     const a = estateRelayEnv(pg);

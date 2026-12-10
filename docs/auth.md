@@ -36,12 +36,12 @@ generic SSH accounts and relative paths remain distinct. The checkout's mutable
 The operator memory/proposal client, learning submissions, scheduled knowledge
 indexing and `/system` probes have no repository graph: they pass `--db :memory:`. Explicit
 `WICKED_MEMORY_DB`, `WICKED_KNOWLEDGE_DB` and `WICKED_XEDGE_DB` store pins
-remain independent. Postgres pins must include their schema. `/system`
+remain independent. Surrounding whitespace is removed from Postgres pins before forwarding; local filename whitespace is preserved. Uppercase Postgres schemes are refused before spawning. Postgres pins must include their schema. `/system`
 reports a refused or unavailable memory store as down and retains the cause
 in its bounded error text.
 
 The empty graph also means these no-repository calls cannot hydrate code entities
-for graph-backed knowledge neighbors. Run-scoped calls retain their assigned graph.
+for graph-backed knowledge neighbors. Knowledge-map code labels fall back to shape evidence or symbol ids ([#2125](https://github.com/mikeparcewski/wicked-crew/issues/2125), W8). Run-scoped calls retain their assigned graph.
 
 The current Estate MCP binary still refuses a Postgres graph: its MCP async graph
 path is SQLite-only. This change prepares explicit store selection and reports that

@@ -21,7 +21,7 @@ describe('Estate exec and scheduled index launch boundaries', () => {
   beforeEach(async () => {
     root = mkdtempSync(join(tmpdir(), 'crew-estate-exec-'));
     const script = join(root, 'receipt.cjs');
-    writeFileSync(script, `process.stdout.write(JSON.stringify({args:process.argv.slice(2),graph:process.env.WICKED_ESTATE_DB,runtime:process.env.WICKED_RUNTIME??null,url:process.env.WICKED_STORE_URL??null,memory:process.env.WICKED_MEMORY_DB}));`);
+    writeFileSync(script, `process.stdout.write(JSON.stringify({args:process.argv.slice(2),graph:process.env.WICKED_ESTATE_DB,runtime:process.env.WICKED_RUNTIME??null,url:process.env.WICKED_STORE_URL??null,memory:process.env.WICKED_MEMORY_DB,knowledge:process.env.WICKED_KNOWLEDGE_DB,xedge:process.env.WICKED_XEDGE_DB}));`);
     const actual = await vi.importActual<typeof cp>('node:child_process');
     vi.mocked(cp.execFile).mockImplementation(((file: string, args: string[], opts: cp.ExecFileOptions, callback: (err: Error | null, stdout: string, stderr: string) => void) => actual.execFile(process.execPath, [script, ...args], { ...opts, encoding: 'utf8' }, callback)) as typeof cp.execFile);
     vi.mocked(cp.spawn).mockImplementation((_file, args, opts) => actual.spawn(process.execPath, [script, ...args as string[]], opts));
@@ -30,6 +30,16 @@ describe('Estate exec and scheduled index launch boundaries', () => {
     vi.stubEnv('WICKED_MEMORY_DB', 'postgres://db.example/team?schema=memory');
   });
   afterEach(() => { vi.clearAllMocks(); vi.unstubAllEnvs(); removeScratch(root); });
+  for (const format of ['leading', 'trailing'] as const) {
+    it.each(['capped', 'head', 'scheduler'] as const)(`%s forwards normalized domain pins (${format})`, async (kind) => {
+      const pin = 'postgres://db.example/team?schema=domain';
+      for (const key of ['WICKED_MEMORY_DB', 'WICKED_KNOWLEDGE_DB', 'WICKED_XEDGE_DB']) vi.stubEnv(key, format === 'leading' ? ` ${pin}` : `${pin}\n`);
+      const text = kind === 'scheduler'
+        ? (await defaultExec('garden-launcher', ['index'], { env: process.env, timeoutMs: 2000, estateGraph: ':memory:' })).stdout
+        : kind === 'capped' ? (await execCapped('wicked-estate', ['stats'])).stdout : (await execHeadBytes('wicked-estate', ['stats'], 8192)).toString();
+      expect(JSON.parse(text)).toMatchObject({ memory: pin, knowledge: pin, xedge: pin });
+    });
+  }
   it.each(['capped', 'head'] as const)('%s keeps an explicit graph through the real process boundary', async (kind) => {
     const graph = 'postgres://user:fixture-password@db.example/team?schema=graph'; // ggignore: synthetic credential
     const args = ['--db', graph, 'search', 'needle'];

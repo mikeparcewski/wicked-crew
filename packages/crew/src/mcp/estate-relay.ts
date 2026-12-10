@@ -58,7 +58,7 @@ import { existsSync } from 'node:fs';
 import { spawn as nodeSpawn } from 'node:child_process';
 
 import { callEstateToolRaw, estateErrorSummary, redactPostgresUrls, estateStoresEnv, estateMcpExe, resolveMemoryDbPath, type EstateMcpIo } from '../core/estate-mcp-client.js';
-import { childEnvWithBootEstateDb, estateChildEnv, estateRepoKey, hasExplicitPgSchema, isPostgresStore } from '../core/governance-store.js';
+import { childEnvWithBootEstateDb, classifyEstateStore, estateChildEnv, estateRepoKey, hasExplicitPgSchema, isPostgresStore } from '../core/governance-store.js';
 import type { InForceRead } from '../decisions/consider.js';
 import { orderBySeverity } from '../decisions/rules-text.js';
 import type { SourcePicks } from './run-fence.js';
@@ -456,7 +456,7 @@ export class EstateRelay {
       unit: parsed.unit,
       projectId: typeof parsed.projectId === 'string' ? parsed.projectId : null,
       repoId: typeof parsed.repoId === 'string' ? parsed.repoId : null,
-      codeGraphDb: typeof parsed.codeGraphDb === 'string' ? parsed.codeGraphDb : null,
+      codeGraphDb: typeof parsed.codeGraphDb === 'string' ? classifyEstateStore(parsed.codeGraphDb).spec : null,
     };
     if (scope.codeGraphDb !== null && isPostgresStore(scope.codeGraphDb)) {
       const explicit = hasExplicitPgSchema(scope.codeGraphDb);

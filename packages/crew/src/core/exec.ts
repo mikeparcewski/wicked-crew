@@ -28,7 +28,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { resolve } from 'node:path';
 import { withoutAdoCredential } from './ado-env.js';
-import { childEnvWithBootEstateDb, estateChildEnv, isPostgresStore } from './governance-store.js';
+import { childEnvWithBootEstateDb, classifyEstateStore, estateChildEnv } from './governance-store.js';
 import { isDirectoryPresent } from './repoPaths.js';
 
 const execFileAsync = promisify(execFile);
@@ -81,7 +81,7 @@ export function childLaunchFor(file: string, env: NodeJS.ProcessEnv = process.en
   const end = separator < 0 ? args.length : separator;
   const flags = args.slice(0, end);
   const metadata = flags.some((a) => ['--help', '-h', '--version', '-V'].includes(a));
-  let graph: string | undefined;
+  let graph: ReturnType<typeof classifyEstateStore> | undefined;
   const dbTokens = new Set<number>();
   const pgTokens = new Set<number>();
   for (let i = 0; i < end; i += 1) {
@@ -90,16 +90,16 @@ export function childLaunchFor(file: string, env: NodeJS.ProcessEnv = process.en
       const at = i;
       const value = arg === '--db' ? (++i < end ? args[i] : undefined) : arg.slice(5);
       if (value === undefined || value === '' || value.startsWith('--')) throw new Error('Estate --db needs a nonempty value');
-      graph = value;
+      graph = classifyEstateStore(value);
       dbTokens.add(at);
       dbTokens.add(i);
-      if (isPostgresStore(value)) { pgTokens.add(at); pgTokens.add(i); }
+      if (graph.postgres) { pgTokens.add(at); pgTokens.add(i); }
     }
   }
-  const out = estateChildEnv(env, graph ?? ':memory:');
+  const out = estateChildEnv(env, graph?.spec ?? ':memory:');
   // A PG connection string may contain a password: never place it in process arguments.
   // With a PG selection remove every --db override; both env pins select that same graph.
-  const omit = graph !== undefined && isPostgresStore(graph) ? dbTokens : pgTokens;
+  const omit = graph?.postgres ? dbTokens : pgTokens;
   const argv = graph === undefined && !metadata ? [...args.slice(0, end), '--db', out['WICKED_ESTATE_DB']!, ...args.slice(end)] : args.filter((_arg, i) => !omit.has(i));
   return { args: argv, env: out };
 }

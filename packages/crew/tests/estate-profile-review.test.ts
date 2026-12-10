@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { probeEstate } from '../src/api/system-snapshot.js';
-import { callEstateTool, EstateMcpError, estateErrorSummary } from '../src/core/estate-mcp-client.js';
+import { callEstateTool, EstateMcpError, estateErrorSummary, redactPostgresUrls } from '../src/core/estate-mcp-client.js';
 import { estateGraphSpec, estateRepoKey } from '../src/core/governance-store.js';
 import { defaultEstateInvoker, EstateRelay, type EstateUnitScope } from '../src/mcp/estate-relay.js';
 
@@ -60,6 +60,11 @@ describe('Estate profile review regressions', () => {
     expect(schema).toMatch(/^estate_graph__x{39}_[a-f0-9]{8}$/);
     expect(Buffer.byteLength(schema)).toBeLessThanOrEqual(63);
   });
+  it('redacts both raw and normalized configured Postgres pins', () => {
+    const pin = 'postgres://db.example/team?schema=domain&application_name=two words';
+    const env = { WICKED_MEMORY_DB: ` ${pin}\n` };
+    expect(redactPostgresUrls(`open ${pin}; raw ${env.WICKED_MEMORY_DB}`, env)).toBe('open [configured Postgres store]; raw [configured Postgres store]');
+  });
   it('redacts an apostrophe-bearing URL and flattens whitespace before the 200-character cap', () => {
     const summary = estateErrorSummary(`opening ${spec}\n${' '.repeat(300)}${cause}`);
     expect(summary).not.toContain('password');
@@ -106,7 +111,7 @@ describe('Estate profile review regressions', () => {
     } });
     expect(row.reason).toContain(cause);
   });
-  it.each(['upper', 'leading', 'trailing'] as const)('/system hides a formatted PG URL and isolation notice: %s', async (format) => {
+  it.each(['upper', 'leading', 'trailing'] as const)('/system redacts a formatted PG URL in an injected refusal: %s', async (format) => {
     const path = format === 'upper' ? spec.toUpperCase() : format === 'leading' ? ` ${spec}` : `${spec}\n`;
     const row = await probeEstate({ memoryStore: { path, source: 'explicit', notice: path }, resolvable: () => true, exists: async () => false, call: async () => refusal(cause) });
     expect(JSON.stringify(row)).not.toMatch(/password/i);

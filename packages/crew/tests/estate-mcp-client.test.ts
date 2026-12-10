@@ -312,6 +312,20 @@ describe('resolveMemoryDbPath', () => {
   it('honors WICKED_MEMORY_DB when set', () => {
     expect(resolveMemoryDbPath({ WICKED_MEMORY_DB: '/custom/mem.db' })).toBe('/custom/mem.db');
   });
+  it.each(['leading', 'trailing'] as const)('normalizes explicit Postgres domain pins: %s', (format) => {
+    const pin = 'postgresql://db.example/team?schema=domain';
+    const supplied = format === 'leading' ? ` ${pin}` : `${pin}\n`;
+    const env = { WICKED_MEMORY_DB: supplied, WICKED_KNOWLEDGE_DB: supplied, WICKED_XEDGE_DB: supplied };
+    expect(resolveMemoryDb(env)).toEqual({ path: pin, source: 'explicit' });
+    expect(estateStoresEnv(env)).toEqual({ WICKED_MEMORY_DB: pin, WICKED_KNOWLEDGE_DB: pin, WICKED_XEDGE_DB: pin });
+  });
+  it('preserves whitespace in explicit local filenames', async () => {
+    const pin = ' local memory.db ';
+    const env = { WICKED_MEMORY_DB: pin, WICKED_KNOWLEDGE_DB: pin, WICKED_XEDGE_DB: pin };
+    const { estateChildEnv } = await import('../src/core/governance-store.js');
+    expect(resolveMemoryDbPath(env)).toBe(pin);
+    expect(estateChildEnv(env)).toMatchObject(env);
+  });
   it('falls back to ${WICKED_HOME}/memory.db', () => {
     expect(resolveMemoryDbPath({ WICKED_HOME: '/opt/wk' })).toBe(join('/opt/wk', 'memory.db'));
   });

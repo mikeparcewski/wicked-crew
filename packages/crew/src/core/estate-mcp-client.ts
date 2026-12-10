@@ -41,7 +41,7 @@ import { fileURLToPath } from 'node:url';
 
 import { mcpStateDir } from '../mcp/registry-store.js';
 import { isDefaultStateHome } from '../projects/state-home.js';
-import { childEnvWithBootEstateDb, estateChildEnv } from './governance-store.js';
+import { childEnvWithBootEstateDb, classifyEstateStore, estateChildEnv } from './governance-store.js';
 import { wickedHome } from './wicked-home.js';
 
 /** The MCP protocol version crew declares in the handshake (the version the estate server speaks). */
@@ -177,14 +177,14 @@ export type MemoryDbSource = 'explicit' | 'state-home' | 'global';
 /** {@link resolveMemoryDbPath} with the reason, for the callers that need to know which arm won. */
 export function resolveMemoryDb(env: NodeJS.ProcessEnv = process.env): { path: string; source: MemoryDbSource } {
   const explicit = env['WICKED_MEMORY_DB'];
-  if (explicit !== undefined && explicit !== '') return { path: explicit, source: 'explicit' };
+  if (explicit !== undefined && explicit !== '') return { path: classifyEstateStore(explicit).spec, source: 'explicit' };
   if (!isDefaultStateHome()) return { path: join(mcpStateDir(), 'memory.db'), source: 'state-home' };
   return { path: join(wickedHome(env), 'memory.db'), source: 'global' };
 }
 
 /**
  * Always pins WICKED_MEMORY_DB through resolveMemoryDb. Knowledge and xedge inherit explicit
- * non-empty values; otherwise isolated homes use <state home>/mcp/<file>, and the default home
+ * non-empty values (normalized for Postgres); otherwise isolated homes use <state home>/mcp/<file>, and the default home
  * keeps estate's default. Empty values on the default home are pinned to ${WICKED_HOME:-~/.wicked}/<file>
  * because estate reads empty as a temporary db. Every crew estate spawn uses this ladder:
  * client, relay, learnings submit and learn scheduler index.
@@ -193,7 +193,11 @@ export function estateStoresEnv(env: NodeJS.ProcessEnv = process.env): Record<st
   const stores: Record<string, string> = { WICKED_MEMORY_DB: resolveMemoryDbPath(env) };
   for (const [key, file] of [['WICKED_KNOWLEDGE_DB', 'knowledge.db'], ['WICKED_XEDGE_DB', 'xedge.db']] as const) {
     const explicit = env[key];
-    if (explicit !== undefined && explicit !== '') continue;
+    if (explicit !== undefined && explicit !== '') {
+      const selected = classifyEstateStore(explicit);
+      if (selected.postgres) stores[key] = selected.spec;
+      continue;
+    }
     if (!isDefaultStateHome()) {
       stores[key] = join(mcpStateDir(), file);
     } else if (explicit === '') {
@@ -214,7 +218,7 @@ export function ensureEstateStoreDirs(env: NodeJS.ProcessEnv = process.env): Rec
   const stores = estateStoresEnv(env);
   const memoryExplicit = resolveMemoryDb(env).source === 'explicit';
   for (const [key, path] of Object.entries(stores)) {
-    if (key === 'WICKED_MEMORY_DB' && memoryExplicit) continue;
+    if ((key === 'WICKED_MEMORY_DB' && memoryExplicit) || classifyEstateStore(path).postgres) continue;
     try {
       mkdirSync(dirname(path), { recursive: true });
     } catch {
@@ -288,7 +292,10 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 export function redactPostgresUrls(s: string, env: NodeJS.ProcessEnv = process.env): string {
   for (const key of ['WICKED_STORE_URL', 'WICKED_ESTATE_DB', 'WICKED_MEMORY_DB', 'WICKED_KNOWLEDGE_DB', 'WICKED_XEDGE_DB']) {
     const spec = env[key];
-    if (spec && /^postgres(?:ql)?:\/\//i.test(spec)) s = s.split(spec).join('[configured Postgres store]');
+    if (spec) {
+      const selected = classifyEstateStore(spec);
+      if (selected.postgres) s = s.split(spec).join('[configured Postgres store]').split(selected.spec).join('[configured Postgres store]');
+    }
   }
   return s.replace(/\bpostgres(?:ql)?:\/\/[^\s"<>\\]+/gi, '[configured Postgres store]');
 }
