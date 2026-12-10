@@ -14,6 +14,7 @@
 //
 // Names only: every probe prints whether a variable is set, never its value; the value is made up.
 
+import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,7 +22,7 @@ import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { ADO_RAW_ENV, execCapped, withAdoCredential } from '../src/core/exec.js';
-import { childEnvWithBootEstateDb } from '../src/core/governance-store.js';
+import { childEnvWithBootEstateDb, estateChildEnv } from '../src/core/governance-store.js';
 import { defaultAdoHelperExec, deliverAdoTarget } from '../src/core/deliver.js';
 import { adoRepoOf } from '../src/core/deliver-credentials.js';
 import { deliverShellEnv } from '../src/api/post-hoc-deliver.js';
@@ -69,6 +70,16 @@ describe('crew#1843 every crew child but the header minters runs without the raw
     const viaCaller = await execCapped(process.execPath, ['-e', PROBE], { timeout: 20_000, env: { ...process.env } });
     expect(viaCaller.stdout.trim().split('\n')).toEqual(ADO_RAW_ENV.map((n) => `${n}=unset`));
     expect(seen.stdout + viaCaller.stdout).not.toContain(FAKE);
+  }, 30_000);
+
+  it('the explicit Estate profiles scrub the raw credential before a real child sees the env', () => {
+    for (const graph of [':memory:', 'postgres://store.example.invalid/db?schema=estate_graph']) {
+      const seen = execFileSync(process.execPath, ['-e', PROBE], {
+        env: estateChildEnv({ ...process.env }, graph), encoding: 'utf8', timeout: 20_000,
+      });
+      expect(seen.trim().split('\n')).toEqual(ADO_RAW_ENV.map((n) => `${n}=unset`));
+      expect(seen).not.toContain(FAKE);
+    }
   }, 30_000);
 
   it('the post-hoc deliver shell keeps the credential for an Azure DevOps origin only, and nothing else comes back', () => {
@@ -150,9 +161,10 @@ function adoOptInSites(files: Src[]): string[] {
 }
 
 const CHILD_PROCESS = new Set(['spawn', 'spawnSync', 'execFile', 'execFileSync', 'exec', 'execSync', 'fork']);
-/** The crew child-env helpers: each builds on childEnvWithBootEstateDb (gitChildEnv / childEnvFor in core/exec.ts,
- *  deliverShellEnv in api/post-hoc-deliver.ts, runnerEnv in sources/drivers/sqlite.ts). */
-const HELPERS = new Set(['childEnvWithBootEstateDb', 'gitChildEnv', 'childEnvFor', 'deliverShellEnv', 'runnerEnv']);
+/** The crew child-env helpers: each builds on childEnvWithBootEstateDb (estateChildEnv in core/governance-store.ts,
+ *  gitChildEnv / childEnvFor in core/exec.ts, deliverShellEnv in api/post-hoc-deliver.ts,
+ *  runnerEnv in sources/drivers/sqlite.ts). */
+const HELPERS = new Set(['childEnvWithBootEstateDb', 'estateChildEnv', 'gitChildEnv', 'childEnvFor', 'deliverShellEnv', 'runnerEnv']);
 /** Wrappers that add to (or take from) the env they are given, and the argument that env is: built iff that one is.
  *  The guard below checks none of them reads `process.env` in its body. */
 const WRAPPERS = new Map([['withAdoCredential', 0], ['withoutAdoCredential', 0], ['nonInteractiveGitEnv', 0], ['ghChildEnv', 0], ['glabChildEnv', 0], ['learningSubmitEnv', 2], ['estateRelayEnv', 1]]);
@@ -336,6 +348,21 @@ describe('crew#1843 STATIC (AST): every crew child-process call passes an env bu
     const { calls, uncovered } = uncoveredChildCalls(srcFiles());
     expect(calls, 'the scan saw the child-process calls').toBeGreaterThan(40);
     expect(uncovered, 'these calls hand a child the daemon env (the raw Azure DevOps credential among it)').toEqual([]);
+  });
+
+  it('recognizes the Estate scrubber while rejecting raw env reintroduction after it', () => {
+    const S = 'spawn';
+    const E = 'estateChildEnv(process.env)';
+    const { calls, uncovered } = uncoveredChildCalls([{ rel: 'estate.ts', text: [
+      "import { spawn } from 'node:child_process';",
+      S + "('ok', [], { env: " + E + ' });',
+      S + "('ok', [], { env: { ..." + E + ", EXTRA: '1' } });",
+      S + "('raw', [], { env: { ..." + E + ', ...process.env } });',
+      S + "('raw', [], { env: x ? " + E + ' : process.env });',
+      S + "('raw', [], { env: { ..." + E + ", AZURE_DEVOPS_EXT_PAT: 'v' } });",
+    ].join('\n') }]);
+    expect(calls).toBe(5);
+    expect(uncovered).toEqual([4, 5, 6].map((line) => `estate.ts:${line} spawn`));
   });
 
   it('sees aliases, namespaces, requires and injected seams, and an env that is only partly built (review r1 delta)', () => {
