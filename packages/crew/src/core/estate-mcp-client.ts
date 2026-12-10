@@ -41,7 +41,7 @@ import { fileURLToPath } from 'node:url';
 
 import { mcpStateDir } from '../mcp/registry-store.js';
 import { isDefaultStateHome } from '../projects/state-home.js';
-import { childEnvWithBootEstateDb } from './governance-store.js';
+import { childEnvWithBootEstateDb, classifyEstateStore, estateChildEnv } from './governance-store.js';
 import { wickedHome } from './wicked-home.js';
 
 /** The MCP protocol version crew declares in the handshake (the version the estate server speaks). */
@@ -177,14 +177,14 @@ export type MemoryDbSource = 'explicit' | 'state-home' | 'global';
 /** {@link resolveMemoryDbPath} with the reason, for the callers that need to know which arm won. */
 export function resolveMemoryDb(env: NodeJS.ProcessEnv = process.env): { path: string; source: MemoryDbSource } {
   const explicit = env['WICKED_MEMORY_DB'];
-  if (explicit !== undefined && explicit !== '') return { path: explicit, source: 'explicit' };
+  if (explicit !== undefined && explicit !== '') return { path: classifyEstateStore(explicit).spec, source: 'explicit' };
   if (!isDefaultStateHome()) return { path: join(mcpStateDir(), 'memory.db'), source: 'state-home' };
   return { path: join(wickedHome(env), 'memory.db'), source: 'global' };
 }
 
 /**
  * Always pins WICKED_MEMORY_DB through resolveMemoryDb. Knowledge and xedge inherit explicit
- * non-empty values; otherwise isolated homes use <state home>/mcp/<file>, and the default home
+ * non-empty values (normalized for Postgres); otherwise isolated homes use <state home>/mcp/<file>, and the default home
  * keeps estate's default. Empty values on the default home are pinned to ${WICKED_HOME:-~/.wicked}/<file>
  * because estate reads empty as a temporary db. Every crew estate spawn uses this ladder:
  * client, relay, learnings submit and learn scheduler index.
@@ -193,7 +193,11 @@ export function estateStoresEnv(env: NodeJS.ProcessEnv = process.env): Record<st
   const stores: Record<string, string> = { WICKED_MEMORY_DB: resolveMemoryDbPath(env) };
   for (const [key, file] of [['WICKED_KNOWLEDGE_DB', 'knowledge.db'], ['WICKED_XEDGE_DB', 'xedge.db']] as const) {
     const explicit = env[key];
-    if (explicit !== undefined && explicit !== '') continue;
+    if (explicit !== undefined && explicit !== '') {
+      const selected = classifyEstateStore(explicit);
+      if (selected.postgres) stores[key] = selected.spec;
+      continue;
+    }
     if (!isDefaultStateHome()) {
       stores[key] = join(mcpStateDir(), file);
     } else if (explicit === '') {
@@ -214,7 +218,7 @@ export function ensureEstateStoreDirs(env: NodeJS.ProcessEnv = process.env): Rec
   const stores = estateStoresEnv(env);
   const memoryExplicit = resolveMemoryDb(env).source === 'explicit';
   for (const [key, path] of Object.entries(stores)) {
-    if (key === 'WICKED_MEMORY_DB' && memoryExplicit) continue;
+    if ((key === 'WICKED_MEMORY_DB' && memoryExplicit) || classifyEstateStore(path).postgres) continue;
     try {
       mkdirSync(dirname(path), { recursive: true });
     } catch {
@@ -262,10 +266,8 @@ let isolationNoticePrinted = false;
 
 /** The default spawn: `wicked-estate-mcp` with no `--readonly` flag and WICKED_MEMORY_DB pinned
  *  to this daemon's own store (F5 — never the operator's global one from a throwaway state home).
- *  The server resolves its GRAPH store from `WICKED_ESTATE_DB`, which the daemon exports as its
- *  own governance store (crew#495) — the child gets the process's BOOT-TIME value back instead
- *  (`childEnvWithBootEstateDb`): the daemon's sidecar is the engine's business, and a newer estate
- *  binary must never migrate that file's schema past what the engine's vendored store opens. */
+ *  This client has no repo identity and uses an empty graph. Neither Crew's auth runtime nor
+ *  the daemon's governance store can select its graph. Domain store pins are independent. */
 function defaultSpawn(env: NodeJS.ProcessEnv): ChildProcess {
   if (!isolationNoticePrinted) {
     const notice = memoryStoreIsolationNotice(env);
@@ -273,9 +275,9 @@ function defaultSpawn(env: NodeJS.ProcessEnv): ChildProcess {
     isolationNoticePrinted = true;
   }
   const stores = ensureEstateStoreDirs(env);
-  return nodeSpawn(estateMcpExe(env), [], {
+  return nodeSpawn(estateMcpExe(env), ['--db', ':memory:'], {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...childEnvWithBootEstateDb(env), ...stores },
+    env: { ...estateChildEnv(childEnvWithBootEstateDb(env)), ...stores },
     windowsHide: true,
   });
 }
@@ -284,17 +286,41 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-/** Cap any external text (upstream stderr / JSON-RPC error / tool-result body) carried into an
- *  {@link EstateMcpError}: route code surfaces `err.message` in a 502, so an uncapped body could
- *  leak large/sensitive payloads and bloat the HTTP error. */
-function capText(s: string): string {
-  return s.length > 200 ? `${s.slice(0, 200)}… (${s.length} chars)` : s;
+/** Never return configured connection credentials in an Estate failure. Exact configured specs
+ * are removed first, including unusual valid URI characters; the fallback also covers driver
+ * reformattings and deliberately does not stop at a legal user-info apostrophe. */
+export function redactPostgresUrls(s: string, env: NodeJS.ProcessEnv = process.env): string {
+  for (const key of ['WICKED_STORE_URL', 'WICKED_ESTATE_DB', 'WICKED_MEMORY_DB', 'WICKED_KNOWLEDGE_DB', 'WICKED_XEDGE_DB']) {
+    const spec = env[key];
+    if (spec) {
+      const selected = classifyEstateStore(spec);
+      if (selected.postgres) s = s.split(spec).join('[configured Postgres store]').split(selected.spec).join('[configured Postgres store]');
+    }
+  }
+  return s.replace(/\bpostgres(?:ql)?:\/\/[^\s"<>\\]+/gi, '[configured Postgres store]');
+}
+
+/** A single bounded display line that keeps opening context and the terminal store cause. */
+export function estateErrorSummary(s: string): string {
+  s = redactPostgresUrls(s).replace(/\s+/g, ' ').trim();
+  return s.length > 200 ? `${s.slice(0, 80)} … ${s.slice(-117)}` : s;
+}
+
+/** Plain-text and structured MCP refusals share the same fallback and full multiline cause. */
+export function estateRefusalDetail(text: unknown): string {
+  if (typeof text !== 'string') return 'the memory store refused the read';
+  let detail = text;
+  try {
+    const payload: unknown = JSON.parse(text);
+    if (isRecord(payload) && typeof payload['message'] === 'string') detail = payload['message'];
+  } catch { /* Estate also returns plain text. */ }
+  return detail.trim() ? detail : 'the memory store refused the read';
 }
 
 /** Build an {@link EstateMcpError} from a JSON-RPC `error` object. */
 function estateErrorFrom(err: Record<string, unknown>): EstateMcpError {
   const message =
-    typeof err['message'] === 'string' ? capText(err['message']) : 'unknown estate-mcp error';
+    typeof err['message'] === 'string' ? estateErrorSummary(err['message']) : 'unknown estate-mcp error';
   return typeof err['code'] === 'number' ? new EstateMcpError(message, err['code']) : new EstateMcpError(message);
 }
 
@@ -316,19 +342,14 @@ function unwrapToolResult(msg: Record<string, unknown>, tool: string): unknown {
   const firstLine = text.split(/\r?\n/, 1)[0]!;
   // Estate 0.35.3 returns plain text for refusals, including SQLite writer contention (crew#1524).
   if (result['isError'] === true) {
-    let detail = firstLine;
-    try {
-      const payload: unknown = JSON.parse(text);
-      detail = isRecord(payload) && typeof payload['message'] === 'string' ? payload['message'] : text;
-    } catch {
-      // A plain-text refusal carries its own cause; only its first line belongs in the error.
-    }
-    throw new EstateMcpError(capText(detail), undefined, undefined, detail.split(/\r?\n/, 1)[0]!);
+    const detail = estateRefusalDetail(text);
+    // Retry classification still reads only the first line; it must not retain credentials.
+    throw new EstateMcpError(estateErrorSummary(detail), undefined, undefined, redactPostgresUrls(detail.split(/\r?\n/, 1)[0]!));
   }
   try {
     return JSON.parse(text) as unknown;
   } catch {
-    throw new EstateMcpError(`estate-mcp ${tool} answered text, not JSON: ${capText(firstLine)}`);
+    throw new EstateMcpError(`estate-mcp ${tool} answered text, not JSON: ${estateErrorSummary(firstLine)}`);
   }
 }
 
@@ -373,6 +394,7 @@ export async function callEstateToolRaw(
     let settled = false;
     let stdoutBuf = '';
     let stderrBuf = '';
+    let inputError: string | undefined;
 
     const finish = (fn: () => void): void => {
       if (settled) return;
@@ -388,7 +410,7 @@ export async function callEstateToolRaw(
 
     const timer = setTimeout(() => {
       finish(() =>
-        rejectPromise(new EstateMcpError(`wicked-estate-mcp did not answer ${tool} within ${timeoutMs}ms`)),
+        rejectPromise(new EstateMcpError(`wicked-estate-mcp did not answer ${tool} within ${timeoutMs}ms${stderrBuf.trim() || inputError ? `: ${estateErrorSummary(stderrBuf.trim() || inputError!)}` : ''}`)),
       );
     }, timeoutMs);
 
@@ -436,14 +458,16 @@ export async function callEstateToolRaw(
     }
 
     child.on('error', (err) => {
-      finish(() => rejectPromise(new EstateMcpError(`${ESTATE_SPAWN_FAILED_PREFIX} ${err.message}`, undefined, (err as NodeJS.ErrnoException).code)));
+      finish(() => rejectPromise(new EstateMcpError(`${ESTATE_SPAWN_FAILED_PREFIX} ${estateErrorSummary(err.message)}`, undefined, (err as NodeJS.ErrnoException).code)));
     });
     child.on('close', () => {
       finish(() =>
         rejectPromise(
           new EstateMcpError(
-            `wicked-estate-mcp exited before answering ${tool}` +
-              (stderrBuf.trim() !== '' ? `: ${capText(stderrBuf.trim())}` : ''),
+            // Keep a real store diagnosis at the start: wrapping an already capped cause
+            // makes /system's own cap discard that cause on a second pass.
+            stderrBuf.trim() ? estateErrorSummary(stderrBuf) :
+              estateErrorSummary(`wicked-estate-mcp exited before answering ${tool}${inputError ? `: ${inputError}` : ''}`),
           ),
         ),
       );
@@ -452,7 +476,9 @@ export async function callEstateToolRaw(
     // A server that exits while its input is still buffered (a large tools/call, a crashed start-up) makes stdin
     // emit EPIPE on its own: without a listener that error is unhandled and takes the daemon down with it.
     stdin.on('error', (err) => {
-      finish(() => rejectPromise(new EstateMcpError(`wicked-estate-mcp stopped reading its input before ${tool} was sent: ${err.message}`)));
+      // A startup refusal can close stdin before stderr is delivered. Drain until close (or
+      // the existing deadline) so EPIPE cannot replace the actual store diagnosis.
+      inputError = `stopped reading its input before ${tool} was sent: ${err.message}`;
     });
 
     // Handshake + call, then EOF so the server drains its buffered lines and exits cleanly.

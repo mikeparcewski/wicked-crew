@@ -10,6 +10,11 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+- Crew's team authentication no longer changes an Estate child's graph implicitly. Every Estate child receives an explicit graph; run lookups keep the engine-assigned graph, while memory, proposal and health calls use an empty graph with their separate store pins. Explicit Postgres run graphs keep their configured schema, or derive it from the repository's canonical remote using Estate's naming rule.
+- Estate failures retain their terminal cause in bounded error messages. `/system` reports refused memory reads as down, normalizes Postgres store pins before forwarding them so surrounding whitespace cannot produce false healthy empty coverage, and hides connection strings in diagnostic errors. Current Estate MCP still refuses Postgres graphs; this prepares store selection and reports that limit without migrating local graphs.
+
+- **Known limit — W8, #2125:** no-repository knowledge maps use an empty graph, so code labels fall back to shape evidence or symbol ids. Run-scoped calls retain their assigned graph.
+
 ## [0.27.2] — 2026-12-08
 
 Requires wicked-core-ts 0.18.9 or a later compatible patch. Upgrade the running product after both packages are available.

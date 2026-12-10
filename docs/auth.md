@@ -17,6 +17,43 @@ model is the loopback bind. What changed is only that every request now
 gate decisions, and bus events downstream have ONE shape whether or not auth
 is on.
 
+## Authentication and Estate stores
+
+`WICKED_RUNTIME=team` requires authentication in Crew. It does not select an
+Estate database. Crew removes that variable from Estate children and passes
+a local graph explicitly with `--db`. Postgres graph URLs are passed only in the
+child environment, never in process arguments.
+
+A run keeps the graph the engine assigned it. A local graph stays local even
+when the daemon has an ambient `WICKED_STORE_URL`. An explicitly configured
+Postgres graph is passed as the child's `WICKED_STORE_URL`. Its `schema`
+query parameter is preserved; if absent, Crew uses Estate's per-repository
+naming rule on the engine's recorded repository remote (`RepoEntry.git_url`).
+It uses Crew's repository identity rules: known forge paths are case-insensitive;
+generic SSH accounts and relative paths remain distinct. The checkout's mutable
+`origin` is never used. A missing remote requires an explicit schema.
+
+The operator memory/proposal client, learning submissions, scheduled knowledge
+indexing and `/system` probes have no repository graph: they pass `--db :memory:`. Explicit
+`WICKED_MEMORY_DB`, `WICKED_KNOWLEDGE_DB` and `WICKED_XEDGE_DB` store pins
+remain independent. Surrounding whitespace is removed from Postgres pins before forwarding; local filename whitespace is preserved. Uppercase Postgres schemes are refused before spawning. Postgres pins must include their schema. `/system`
+reports a refused or unavailable memory store as down and retains the cause
+in its bounded error text.
+
+The empty graph also means these no-repository calls cannot hydrate code entities
+for graph-backed knowledge neighbors. Knowledge-map code labels fall back to shape evidence or symbol ids ([#2125](https://github.com/mikeparcewski/wicked-crew/issues/2125), W8). Run-scoped calls retain their assigned graph.
+
+The current Estate MCP binary still refuses a Postgres graph: its MCP async graph
+path is SQLite-only. This change prepares explicit store selection and reports that
+refusal; it does not enable shared-store serving or migrate existing local graphs.
+Support for the selected graph and each domain store must land in Estate separately.
+
+Until Estate selects a store from `WICKED_STORE_URL` alone, Crew also sets the
+legacy `WICKED_ESTATE_DB` variable to the identical Postgres URL. This prevents
+older builds from silently falling back to a local graph: current MCP refuses
+that PG selection with its named cause. The legacy pin will be removed when
+Estate's independent store-selector support lands.
+
 ## The actor model
 
 Every request under `/api/v1` and `/ws` acts as an **actor**:

@@ -57,8 +57,8 @@
 import { existsSync } from 'node:fs';
 import { spawn as nodeSpawn } from 'node:child_process';
 
-import { callEstateToolRaw, estateStoresEnv, estateMcpExe, resolveMemoryDbPath, type EstateMcpIo } from '../core/estate-mcp-client.js';
-import { childEnvWithBootEstateDb } from '../core/governance-store.js';
+import { callEstateToolRaw, estateErrorSummary, redactPostgresUrls, estateStoresEnv, estateMcpExe, resolveMemoryDbPath, type EstateMcpIo } from '../core/estate-mcp-client.js';
+import { childEnvWithBootEstateDb, classifyEstateStore, estateChildEnv, estateRepoKey, hasExplicitPgSchema, isPostgresStore } from '../core/governance-store.js';
 import type { InForceRead } from '../decisions/consider.js';
 import { orderBySeverity } from '../decisions/rules-text.js';
 import type { SourcePicks } from './run-fence.js';
@@ -124,6 +124,8 @@ export interface EstateUnitScope {
   projectId: string | null;
   repoId: string | null;
   codeGraphDb: string | null;
+  /** Derived by Crew from the engine repo's git remote, never accepted from a worker or resolver payload. */
+  repoKey?: string | null;
 }
 
 /** One relayed call as the estate server answered it: its MCP envelope, or its JSON-RPC error. */
@@ -181,7 +183,7 @@ export function estateRefusal(
       remedy: 'keep the learning in your output; the operator can file it from there',
     };
   }
-  if (tool === ESTATE_PROPOSAL_TOOL && !exists(memoryDb)) {
+  if (tool === ESTATE_PROPOSAL_TOOL && !isPostgresStore(memoryDb) && !exists(memoryDb)) {
     return {
       ruleId: 'estate:no-memory-store',
       reason: 'this daemon has no memory store yet, so a proposal has no queue to land in',
@@ -291,13 +293,12 @@ export function rulesRecallAnswer(read: InForceRead, args: Record<string, unknow
  * built on `base`, the daemon's env as every crew child gets it (`childEnvWithBootEstateDb`).
  */
 export function estateRelayEnv(scope: EstateUnitScope, base: NodeJS.ProcessEnv = childEnvWithBootEstateDb(process.env)): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base };
+  const env = estateChildEnv(base, scope.codeGraphDb ?? ':memory:', scope.repoKey);
   for (const k of Object.keys(env)) if (k.startsWith('WICKED_RUN_')) delete env[k];
   return {
     ...env,
     ...estateStoresEnv(base),
     // Never the daemon's boot store (its governance store): the run's graph, or nothing.
-    WICKED_ESTATE_DB: scope.codeGraphDb ?? ':memory:',
     WICKED_RUN_ID: scope.unit.runId,
     WICKED_RUN_UNIT: String(scope.unit.ord),
     WICKED_RUN_AGENT: scope.unit.seat,
@@ -325,12 +326,13 @@ export class Semaphore {
 /** The real invocation: a spawn-per-call `wicked-estate-mcp --readonly` with {@link estateRelayEnv}. */
 export function defaultEstateInvoker(io: Pick<EstateMcpIo, 'spawn'> = {}): EstateInvoker {
   return async ({ tool, args, scope, timeoutMs }) => {
+    const env = estateRelayEnv(scope, childEnvWithBootEstateDb(process.env));
     const spawn =
       io.spawn ??
       (() =>
-        nodeSpawn(estateMcpExe(), ['--readonly'], {
+        nodeSpawn(estateMcpExe(), env['WICKED_STORE_URL'] ? ['--readonly'] : ['--readonly', '--db', env['WICKED_ESTATE_DB']!], {
           stdio: ['pipe', 'pipe', 'pipe'],
-          env: estateRelayEnv(scope, childEnvWithBootEstateDb(process.env)),
+          env,
           windowsHide: true,
         }));
     const msg = await callEstateToolRaw(tool, args, { spawn, timeoutMs });
@@ -339,13 +341,17 @@ export function defaultEstateInvoker(io: Pick<EstateMcpIo, 'spawn'> = {}): Estat
       return {
         rpcError: {
           code: typeof error['code'] === 'number' ? error['code'] : null,
-          message: typeof error['message'] === 'string' ? error['message'].slice(0, 2000) : 'estate error',
+          message: typeof error['message'] === 'string' ? estateErrorSummary(error['message']) : 'estate error',
         },
       };
     }
     const result = msg['result'];
     if (!isRecord(result)) throw new Error('estate answered with no result');
-    return { result };
+    // Successful tool payloads remain untouched. Failure envelopes retain their shape while
+    // every text field (including inner JSON strings) loses connection credentials.
+    return { result: result['isError'] === true
+      ? JSON.parse(JSON.stringify(result), (_key: string, value: unknown) => typeof value === 'string' ? redactPostgresUrls(value) : value) as Record<string, unknown>
+      : result };
   };
 }
 
@@ -363,6 +369,8 @@ export interface EstateProposalLanded {
 export interface EstateRelayDeps {
   /** `Core.resolveEstateScope`, read per call; `null` = the linked engine predates it. */
   resolver: () => ((requestJson: string) => Promise<string>) | null;
+  /** Engine repo registry lookup; needed only to derive a schema for a bare PG run graph. */
+  repoRemote?: (repoId: string) => Promise<string | null>;
   invoke?: EstateInvoker;
   /** The daemon's memory store path (proposals land there). Default {@link resolveMemoryDbPath}. */
   memoryDb?: () => string;
@@ -444,12 +452,20 @@ export class EstateRelay {
     const resolver = this.deps.resolver();
     if (resolver === null) return null;
     const parsed = JSON.parse(await resolver(JSON.stringify({ token }))) as EstateUnitScope;
-    return {
+    const scope: EstateUnitScope = {
       unit: parsed.unit,
       projectId: typeof parsed.projectId === 'string' ? parsed.projectId : null,
       repoId: typeof parsed.repoId === 'string' ? parsed.repoId : null,
-      codeGraphDb: typeof parsed.codeGraphDb === 'string' ? parsed.codeGraphDb : null,
+      codeGraphDb: typeof parsed.codeGraphDb === 'string' ? classifyEstateStore(parsed.codeGraphDb).spec : null,
     };
+    if (scope.codeGraphDb !== null && isPostgresStore(scope.codeGraphDb)) {
+      const explicit = hasExplicitPgSchema(scope.codeGraphDb);
+      if (!explicit) {
+        scope.repoKey = estateRepoKey(scope.repoId !== null && this.deps.repoRemote
+          ? await this.deps.repoRemote(scope.repoId) : null);
+      }
+    }
+    return scope;
   }
 
   /**

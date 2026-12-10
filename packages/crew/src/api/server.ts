@@ -2950,6 +2950,11 @@ export async function createServer(
     // landed proposal is also written to the audit trail against its run (`estate.proposal.submitted`).
     estate: new EstateRelay({
       resolver: () => CoreAdapter.estateScopeResolver(),
+      repoRemote: async (repoId) => {
+        const repo = (await adapter.listRepos()).find((r) => r.id === repoId);
+        // Only engine-persisted identity is authoritative; a worker can change checkout origin.
+        return repo?.git_url ?? null;
+      },
       visible: unitVisible,
       picks: runSourcePicks,
       sourceNames: sourceOwnerNames,

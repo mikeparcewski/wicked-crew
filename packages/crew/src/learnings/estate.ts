@@ -8,12 +8,12 @@
 
 import { spawn as nodeSpawn } from 'node:child_process';
 import { callEstateTool, ensureEstateStoreDirs, estateMcpExe, estateStoresEnv } from '../core/estate-mcp-client.js';
-import { childEnvWithBootEstateDb } from '../core/governance-store.js';
+import { childEnvWithBootEstateDb, estateChildEnv } from '../core/governance-store.js';
 import type { ProposalRow, SubmitArgs } from './service.js';
 
 /** The estate server's env for one attributed submit (exported for its test). */
 export function learningSubmitEnv(runId: string, agent: string, base: NodeJS.ProcessEnv = childEnvWithBootEstateDb(process.env)): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base };
+  const env = estateChildEnv(base);
   for (const k of Object.keys(env)) if (k.startsWith('WICKED_RUN_')) delete env[k];
   return {
     ...env,
@@ -29,9 +29,9 @@ export async function submitLearning(runId: string, agent: string, args: SubmitA
   ensureEstateStoreDirs(childEnvWithBootEstateDb(process.env));
   const res = (await callEstateTool('proposal.submit', args as unknown as Record<string, unknown>, {
     spawn: () =>
-      nodeSpawn(estateMcpExe(), [], {
+      nodeSpawn(estateMcpExe(), ['--db', ':memory:'], {
         stdio: ['pipe', 'pipe', 'pipe'],
-        // The daemon's boot-time estate db, never its exported governance store (crew#495).
+        // No repo identity: an empty graph, with separately pinned domain stores.
         env: learningSubmitEnv(runId, agent, childEnvWithBootEstateDb(process.env)),
         windowsHide: true,
       }),
