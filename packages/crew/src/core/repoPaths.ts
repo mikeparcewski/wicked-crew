@@ -99,11 +99,30 @@ export const TEAM_PROBE_BUDGET_MS = 10_000;
  */
 export const TEAM_PROBE_TIMING = { callMs: 10_000 };
 
-/** The engine did not say in time whether a team graph is built: "cannot tell", never "not built". */
+/** The engine did not answer in time about a team graph: "cannot tell", never "not built" or an empty read. */
 export class TeamGraphProbeTimeoutError extends Error {
-  constructor(repoId: string, ms: number) {
-    super(`cannot tell whether repo '${repoId}' has a built team code graph: the engine did not answer within ${Math.round(ms / 1000)} s (is the team store reachable?)`);
+  constructor(repoId: string, ms: number, what = 'whether it has a built team code graph') {
+    super(`cannot tell ${what} for repo '${repoId}': the engine did not answer within ${Math.round(ms / 1000)} s (is the team store reachable?)`);
     this.name = 'TeamGraphProbeTimeoutError';
+  }
+}
+
+/**
+ * One engine call about a team graph, raced against a timer of at most {@link TEAM_PROBE_TIMING} (R-B r1, r2): past
+ * it the caller gets {@link TeamGraphProbeTimeoutError} naming `what`, and a late answer or rejection is dropped. It
+ * bounds the caller, not the engine: the native worker runs on until the engine returns (module limits).
+ */
+export async function withTeamDeadline<T>(repoId: string, call: Promise<T>, what?: string, deadlineMs: number = TEAM_PROBE_TIMING.callMs): Promise<T> {
+  const ms = Math.max(0, Math.min(deadlineMs, TEAM_PROBE_TIMING.callMs));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new TeamGraphProbeTimeoutError(repoId, ms, what)), ms);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([call, expired]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -123,18 +142,7 @@ export async function codeGraphBuilt(
 ): Promise<boolean> {
   if (!isPostgresStore(db)) return exists(db);
   if (typeof probe.repoGraphIndexed !== 'function') throw new TeamGraphUnsupportedError();
-  const ms = Math.max(0, Math.min(deadlineMs, TEAM_PROBE_TIMING.callMs));
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new TeamGraphProbeTimeoutError(repo.id, ms)), ms);
-    timer.unref?.();
-  });
-  try {
-    // A late answer or rejection after the deadline is dropped: `race` already handles both settlements.
-    return await Promise.race([probe.repoGraphIndexed(repo.id), expired]);
-  } finally {
-    clearTimeout(timer);
-  }
+  return withTeamDeadline(repo.id, probe.repoGraphIndexed(repo.id), undefined, deadlineMs);
 }
 
 /**

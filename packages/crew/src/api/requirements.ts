@@ -38,7 +38,7 @@ import { dirname } from 'node:path';
 import { WICKED_CORE_EXE_NAME } from '../core/adapter.js';
 import { execCapped } from '../core/exec.js';
 import { isPostgresStore } from '../core/governance-store.js';
-import { codeGraphBuilt, codeGraphDb, requirementsOverrides, type TeamGraphProbe } from '../core/repoPaths.js';
+import { codeGraphBuilt, codeGraphDb, requirementsOverrides, withTeamDeadline, type TeamGraphProbe } from '../core/repoPaths.js';
 import type { RepoEntry } from '../core/types.js';
 import { domainModelOf } from './domain-model.js';
 import type {
@@ -185,7 +185,10 @@ export async function readRequirementsGraph(
   // Looked up after the check: a read started by a concurrent call meanwhile is shared, not repeated.
   const hit = cached();
   if (hit !== null) return hit;
-  const read = reader.getRequirementsGraphForRepo(repo.id);
+  // (R-B r2) A team graph's read is a native engine call on the team store: it gets the probe's deadline, and past it
+  // the caller gets "cannot tell" (TeamGraphProbeTimeoutError), never `graph: null`; the rejection is not kept below.
+  const raw = reader.getRequirementsGraphForRepo(repo.id);
+  const read = isPostgresStore(db) ? withTeamDeadline(repo.id, raw, 'its requirements graph') : raw;
   reads.set(key, { at: Date.now(), read });
   read.catch(() => {
     if (reads.get(key)?.read === read) reads.delete(key);

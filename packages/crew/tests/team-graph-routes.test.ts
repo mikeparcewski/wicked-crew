@@ -150,6 +150,33 @@ describe.skipIf(process.platform === 'win32')('team repo surfaces ask the engine
     }
   });
 
+  it('a requirements read the engine never answers, after the probe said built: "cannot tell" within the deadline, not cached, never graph: null (R-B r2)', async () => {
+    const saved = TEAM_PROBE_TIMING.callMs;
+    TEAM_PROBE_TIMING.callMs = 40;
+    try {
+      const never = vi.fn(() => new Promise<never>(() => undefined));
+      const reader = { repoGraphIndexed: async () => true, getRequirementsGraphForRepo: never } as unknown as RequirementsGraphReader;
+      forgetRequirementsReads();
+      await expect(readRequirementsGraph(teamRepo(), reader)).rejects.toThrow(/cannot tell its requirements graph for repo 'team': the engine did not answer within/);
+      // The timed-out read is not kept: the next read asks the engine again.
+      await expect(readRequirementsGraph(teamRepo(), reader)).rejects.toThrow(/did not answer within/);
+      expect(never).toHaveBeenCalledTimes(2);
+
+      // Through the domain-graph route, which reads requirements after the probe: a 500 naming it, within the deadline.
+      forgetRequirementsReads();
+      const app = await build([teamRepo()], { repoGraphIndexed: async () => true, getRequirementsGraphForRepo: never });
+      const started = Date.now();
+      const res = await app.inject({ method: 'GET', url: '/api/v1/repos/team/domain-graph' });
+      expect(res.statusCode).toBe(500);
+      expect((res.json() as { error: string }).error).toMatch(/cannot tell its requirements graph .*did not answer within/);
+      expect(Date.now() - started).toBeLessThan(5_000);
+      await app.close();
+    } finally {
+      TEAM_PROBE_TIMING.callMs = saved;
+      forgetRequirementsReads();
+    }
+  });
+
   it('an engine without repoGraphIndexed is named, never read as "not built"', async () => {
     const app = await build([teamRepo()]);
     const res = await app.inject({ method: 'GET', url: '/api/v1/repos/team/graph' });
