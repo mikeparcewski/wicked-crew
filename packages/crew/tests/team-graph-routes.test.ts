@@ -17,7 +17,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { registerRoutes } from '../src/api/routes.js';
 import { GateCache } from '../src/api/gate-cache.js';
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
-import { forgetRequirementsReads, retireRequirement, type EstateRequirementsRead, type RequirementsGraphReader } from '../src/api/requirements.js';
+import { forgetRequirementsReads, readRequirementsGraph, retireRequirement, type EstateRequirementsRead, type RequirementsGraphReader } from '../src/api/requirements.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import type { RepoEntry } from '../src/core/types.js';
 import { removeScratch } from './setup/scratch.js';
@@ -128,8 +128,8 @@ describe.skipIf(process.platform === 'win32')('team repo surfaces ask the engine
     const app = await build([teamRepo()]);
     const res = await app.inject({ method: 'GET', url: '/api/v1/repos/team/graph' });
     await app.close();
-    expect(res.statusCode).toBe(500);
-    expect((res.json() as { error: string }).error).toMatch(/repoGraphIndexed.*wicked-core-ts/);
+    expect(res.statusCode).toBe(501);
+    expect(res.json()).toMatchObject({ code: 'team_graph_unsupported', error: expect.stringMatching(/repoGraphIndexed.*wicked-core-ts/) });
   });
 
   it('GET /repos/:id/graph/blast-radius reaches estate for an indexed team graph (not the "not built" 404)', async () => {
@@ -138,6 +138,17 @@ describe.skipIf(process.platform === 'win32')('team repo surfaces ask the engine
     await app.close();
     expect(res.statusCode, res.body).not.toBe(404);
     expect(res.body).toContain('stub estate blast-radius pg-ok');
+  });
+
+  it('reads of one team repo within the TTL share one engine check and one read (review r1)', async () => {
+    const reader = {
+      repoGraphIndexed: vi.fn<Indexed>().mockResolvedValue(true),
+      getRequirementsGraphForRepo: vi.fn().mockResolvedValue({ graph: { stub: 'requirements' }, coverage: null }),
+    } as unknown as RequirementsGraphReader;
+    await readRequirementsGraph(teamRepo(), reader);
+    await readRequirementsGraph(teamRepo(), reader);
+    expect(reader.repoGraphIndexed).toHaveBeenCalledTimes(1);
+    expect(reader.getRequirementsGraphForRepo).toHaveBeenCalledTimes(1);
   });
 
   it('GET /repos/:id/domain-graph reads coverage and the requirements graph of an indexed team graph', async () => {

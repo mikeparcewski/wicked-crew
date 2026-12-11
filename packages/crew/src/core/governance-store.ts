@@ -434,7 +434,7 @@ function percentDecoded(s: string): string | null {
     } else bytes.push(s.charCodeAt(i));
   }
   try {
-    const out = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(bytes));
+    const out = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(bytes));
     return out.includes('\0') ? null : out;
   } catch {
     return null;
@@ -534,8 +534,22 @@ export function estateChildEnv(env: NodeJS.ProcessEnv, graph = ':memory:', repoK
   // Remove the legacy PG pin once Estate's independent STORE_URL selector is available.
   if (isPostgresStore(spec)) out['WICKED_STORE_URL'] = spec;
   const password = teamGraphPassword(spec, env);
-  if (password !== null) out['PGPASSWORD'] = password;
+  if (password !== null && everyPostgresUrlOnStore(out, spec, teamStoreOf(env['WICKED_STORE_URL'])!.shownBase)) out['PGPASSWORD'] = password;
   return out;
+}
+
+/**
+ * `PGPASSWORD` is a process-wide default: every Postgres connection the child opens without its own password uses it,
+ * so it is handed over only when EVERY Postgres URL in a `WICKED_*` variable of the child (the graph, any domain store
+ * pin: the stores estate opens) is on this daemon's own team store (xreview r1). A pin on another store, or one that
+ * does not parse, keeps it out. Other programs' variables (`DATABASE_URL`) are not estate's and do not count. The
+ * graph `spec` itself was already matched by {@link teamGraphPassword}.
+ */
+function everyPostgresUrlOnStore(out: NodeJS.ProcessEnv, spec: string, shownBase: string): boolean {
+  return Object.entries(out).every(([key, value]) => {
+    if (value === undefined || !key.toUpperCase().startsWith('WICKED_') || !/^\s*postgres(?:ql)?:/i.test(value)) return true;
+    return value === spec || teamStoreOf(value.trim())?.shownBase === shownBase;
+  });
 }
 
 /**

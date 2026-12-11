@@ -31,7 +31,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { fileURLToPath } from 'node:url';
 import { videoPalette } from '../appearance/video-palette.js';
 import { CampaignsUnsupportedError, ChatUnsupportedError, CoreAdapter, DomainRulingUnsupportedError, MaintenanceDrainError, RepoSeatBaseUnsupportedError, RepoUnregisterUnsupportedError, TERMINAL_RUN_STATUSES, ElicitationUnsupportedError, GovernanceReplayUnsupportedError, PlanGateNoteUnsupportedError, PlanLaunchUnsupportedError, SteeringUnsupportedError, addonSupportsDomainScope, addonSupportsQeOverride, addonSupportsReducedAssurance, humanGatePhaseIds, readNewWorkSeats, settingsFilePath, type RunViewsSnapshot } from '../core/adapter.js';
-import { codeGraphBuilt, codeGraphDb, codeGraphErrorStatus, repoFolderMissing, repoFolderMissingBody, type TeamGraphProbe } from '../core/repoPaths.js';
+import { codeGraphBuilt, codeGraphDb, codeGraphErrorStatus, repoFolderMissing, repoFolderMissingBody, TeamGraphUnsupportedError, type TeamGraphProbe } from '../core/repoPaths.js';
 import type {
   ConformanceRule,
   CodeGraphData,
@@ -177,7 +177,8 @@ import {
 import { DocRunIndex } from '../interactive/doc-run-index.js';
 import { listInteractiveDocs } from '../interactive/docs-index.js';
 import { SearchService, registerSearchRoutes } from './search-routes.js';
-import { RepoOrigins, originOf } from './repo-origins.js';
+import { RepoOrigins } from './repo-origins.js';
+import { originOf } from '../core/repo-origin.js';
 import type { FreshenCheckout } from './chat-freshness.js';
 import { TestSetIndex } from '../qe/test-sets.js';
 import { estateExe, parseEstateTotals, projectGraphRefreshDiagnostics, readBlastRadiusPages, resolveProjectGraphBinding } from '../projects/graph.js';
@@ -561,14 +562,16 @@ export { parseEstateTotals };
 
 /**
  * (core#2173) Whether the repo's graph at `dbPath` is built ({@link codeGraphBuilt}: a file on disk, a team graph by
- * the engine), or `null` after answering **500** with the reason when the engine cannot tell. A team graph the engine
- * cannot read is never "not built".
+ * the engine), or `null` after answering **500** with the reason when the engine cannot tell (**501**
+ * `team_graph_unsupported` on an engine without the call, as the other engine-capability refusals). A team graph the
+ * engine cannot read is never "not built".
  */
 async function codeGraphBuiltOr500(repo: RepoEntry, dbPath: string, probe: TeamGraphProbe, reply: FastifyReply): Promise<boolean | null> {
   try {
     return await codeGraphBuilt(repo, dbPath, probe);
   } catch (err) {
-    void reply.code(500).send({ error: message(err) });
+    if (err instanceof TeamGraphUnsupportedError) void reply.code(501).send({ code: 'team_graph_unsupported', error: message(err) });
+    else void reply.code(500).send({ error: message(err) });
     return null;
   }
 }

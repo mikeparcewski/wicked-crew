@@ -22,7 +22,8 @@ import { CoreAdapter } from '../src/core/adapter.js';
 import { callEstateTool } from '../src/core/estate-mcp-client.js';
 import { execCapped } from '../src/core/exec.js';
 import { estateChildEnv, estateRepoKey } from '../src/core/governance-store.js';
-import { codeGraphDb, codeGraphErrorStatus } from '../src/core/repoPaths.js';
+import { codeGraphDb, codeGraphErrorStatus, TEAM_PROBE_BUDGET_MS } from '../src/core/repoPaths.js';
+import { CODE_SEARCH_REPOS, searchableRepos } from '../src/knowledge/shapes/code-search.js';
 import type { Actor, RepoEntry } from '../src/core/types.js';
 import { registerShapeRoutes } from '../src/knowledge/shapes/routes.js';
 import { defaultEstateInvoker, type EstateUnitScope } from '../src/mcp/estate-relay.js';
@@ -42,7 +43,7 @@ beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'team-graph-seams-'));
   // `stats` prints a node count only for the team password, so a chat bound through it proves both.
   const estate = join(dir, 'wicked-estate');
-  writeFileSync(estate, ['#!/bin/sh', PG_STATUS, 'case "$1" in', '  stats) if [ "$pg" = pg-unset ]; then echo "nodes=0 edges=0 files=0 ($pg)"; else echo "nodes=7 edges=1 files=2 ($pg)"; fi ;;', '  *) echo "$pg" ;;', 'esac', ''].join('\n'));
+  writeFileSync(estate, ['#!/bin/sh', PG_STATUS, 'case "$1" in', '  stats) if [ "$pg" = pg-ok ]; then echo "nodes=7 edges=1 files=2 ($pg)"; else echo "nodes=0 edges=0 files=0 ($pg)"; fi ;;', '  *) echo "$pg" ;;', 'esac', ''].join('\n'));
   chmodSync(estate, 0o755);
   const mcp = join(dir, 'wicked-estate-mcp');
   writeFileSync(
@@ -116,6 +117,31 @@ describe('estateChildEnv: PGPASSWORD only for a graph on this daemon\'s own team
     ['a daemon URL with another parameter', `postgres://wicked:${PW}@db.example:5432/wicked?application_name=x`],
   ])('%s sets none', (_why, url) => {
     expect(estateChildEnv(env(url), SPEC)['PGPASSWORD']).toBeUndefined();
+  });
+
+  it('a password that starts with a byte-order mark keeps it, as core decodes it (xreview r1)', () => {
+    const bom = 'postgres://wicked:%EF%BB%BFs3cret@db.example:5432/wicked'; // ggignore: made-up test value
+    expect(estateChildEnv(env(bom), SPEC)['PGPASSWORD']).toBe('\uFEFFs3cret');
+  });
+
+  // PGPASSWORD is a default for EVERY Postgres connection the child opens (xreview r1, P1).
+  it.each([
+    ['WICKED_KNOWLEDGE_DB', 'postgres://wicked@other.example:5432/wicked?schema=estate_knowledge'],
+    ['WICKED_MEMORY_DB', 'postgres://admin@db.example:5432/wicked?schema=estate_memory'],
+    ['WICKED_XEDGE_DB', 'postgres://wicked@db.example:5432/wicked?schema=estate_xedge&host=evil.example'],
+  ])('a %s on another store keeps the password out of the child', (key, pin) => {
+    expect(estateChildEnv({ ...env(STORE_URL), [key]: pin }, SPEC)['PGPASSWORD']).toBeUndefined();
+  });
+
+  it('another program\'s Postgres URL (not a WICKED_ store estate opens) does not withhold it (review r1)', () => {
+    expect(estateChildEnv({ ...env(STORE_URL), DATABASE_URL: 'postgresql://someone@elsewhere.example:5432/app' }, SPEC)['PGPASSWORD']).toBe(PW);
+  });
+
+  it('a domain store pin on this same store still lets the graph child have it', () => {
+    const pin = 'postgres://wicked@db.example:5432/wicked?schema=estate_knowledge';
+    const out = estateChildEnv({ ...env(STORE_URL), WICKED_KNOWLEDGE_DB: pin }, SPEC);
+    expect(out['WICKED_KNOWLEDGE_DB']).toBe(pin);
+    expect(out['PGPASSWORD']).toBe(PW);
   });
 
   it.skipIf(process.platform === 'win32')('a real estate CLI child gets it (execCapped, the path code search, blast radius and stats take)', async () => {
@@ -236,6 +262,61 @@ describe('the shapes code search reaches team repos (W3)', () => {
   });
 });
 
+describe('team graph probes are one at a time and bounded (xreview r1)', () => {
+  /** A probe that records how many run at once and moves a fake clock by `stepMs` per call. */
+  function slowProbe(stepMs: number, answer: (id: string) => boolean = () => true) {
+    const clock = { t: 1_000 };
+    const asked: string[] = [];
+    let inFlight = 0;
+    let most = 0;
+    const repoGraphIndexed = async (id: string): Promise<boolean> => {
+      asked.push(id);
+      most = Math.max(most, (inFlight += 1));
+      await new Promise((r) => setTimeout(r, 1));
+      clock.t += stepMs;
+      inFlight -= 1;
+      return answer(id);
+    };
+    return { clock, asked, most: () => most, repoGraphIndexed };
+  }
+
+  it('code search asks one repo at a time, and past the budget names the rest as not searched, unasked', async () => {
+    const p = slowProbe(TEAM_PROBE_BUDGET_MS + 1);
+    const got = await searchableRepos([teamRepo('a'), teamRepo('b'), teamRepo('c')], undefined, p, () => p.clock.t);
+    expect(p.asked).toEqual(['a']);
+    expect(p.most()).toBe(1);
+    expect(got).toEqual({ repos: [{ id: 'a', db: SPEC }], capped: [], unread: ['b', 'c'] });
+  });
+
+  it('code search never asks about a team repo past the cap', async () => {
+    const p = slowProbe(1);
+    const repos = Array.from({ length: CODE_SEARCH_REPOS + 2 }, (_, i) => teamRepo(`r${String(i).padStart(2, '0')}`));
+    const got = await searchableRepos(repos, undefined, p, () => p.clock.t);
+    expect(p.asked).toHaveLength(CODE_SEARCH_REPOS);
+    expect(got.capped).toEqual(['r08', 'r09']);
+    expect(p.most()).toBe(1);
+  });
+
+  it('the watcher asks one repo at a time, and past the budget the rest keep their standing, unasked', async () => {
+    const p = slowProbe(TEAM_PROBE_BUDGET_MS + 1);
+    const w = new RepoWatcher({
+      listRepos: async () => [teamRepo('a'), teamRepo('b')],
+      runViews: async () => [],
+      indexRepoGraph: async () => ({ outcome: 'indexed' }),
+      refreshProjects: async () => true,
+      repoGraphIndexed: p.repoGraphIndexed,
+      now: () => p.clock.t,
+      statePath: join(dir, 'state', 'repo-watch-budget.json'),
+      stateHome: join(dir, 'state'),
+      enabled: true,
+      log: () => undefined,
+    } as ConstructorParameters<typeof RepoWatcher>[0]);
+    await w.syncRepos(true);
+    expect(p.asked).toEqual(['a']);
+    expect(w.status().repos.map((r) => r.repoId)).toEqual(['a']);
+  });
+});
+
 describe('the checkout watcher watches an indexed team repo (W10)', () => {
   function watcher(repos: RepoEntry[], repoGraphIndexed: (id: string) => Promise<boolean>): RepoWatcher {
     return new RepoWatcher({
@@ -282,14 +363,19 @@ describe.skipIf(process.platform === 'win32')('registration hands core the remot
     return root;
   }
 
-  function adapterWith(refuseRemote = false): { adapter: CoreAdapter; calls: Array<[string, string, Remote]> } {
+  // Core's own refusal texts, as `register_repo` writes them: wicked-core src/repo.rs:530-533 (with the reason at :587)
+  // and src/repo.rs:692-696 (a run on the repo is not over).
+  const SSH_REFUSAL = 'git_url is not a remote crew can key (an ssh login core cannot keep as given); give an https:// or ssh:// clone URL or a scp-style login@host:path';
+  const RUN_HOLD_REFUSAL = "this repo's remote cannot change while runs on it are not over (run-1); register it again once they end";
+
+  function adapterWith(refusal: string | null = null): { adapter: CoreAdapter; calls: Array<[string, string, Remote]> } {
     const calls: Array<[string, string, Remote]> = [];
     const adapter = Object.create(CoreAdapter.prototype) as CoreAdapter;
     Object.assign(adapter, {
       core: {
         registerRepo: async (name: string, root: string, remote?: Remote) => {
           calls.push([name, root, remote ?? undefined]);
-          if (refuseRemote && remote !== undefined) throw new Error('git_url is not a remote crew can key (an ssh login core cannot keep as given); give an https:// or ssh:// clone URL or a scp-style login@host:path');
+          if (refusal !== null && remote !== undefined) throw new Error(refusal);
           return JSON.stringify({ id: name, name, root_path: root, default_branch: 'main', registered_at: 0, code_graph_db: SPEC, findings: [] });
         },
       },
@@ -307,11 +393,33 @@ describe.skipIf(process.platform === 'win32')('registration hands core the remot
     expect(calls[1]?.[2]?.repoKey).toBe(calls[0]?.[2]?.repoKey);
   });
 
-  it('a clone passes the clone URL, not whatever origin the folder has', async () => {
+  it('a fresh clone passes the clone URL it cloned', async () => {
+    // A real `git clone` of the clone URL, which git rewrites to a local bare repository (no network).
+    const src = checkout('clone-src', null);
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'one'], { cwd: src });
+    const bare = join(dir, 'clone-src.git');
+    execFileSync('git', ['clone', '-q', '--bare', src, bare]);
+    const url = 'https://github.com/o/cloned.git';
+    vi.stubEnv('GIT_CONFIG_COUNT', '2');
+    vi.stubEnv('GIT_CONFIG_KEY_0', `url.${bare}.insteadOf`);
+    vi.stubEnv('GIT_CONFIG_VALUE_0', url);
+    vi.stubEnv('GIT_CONFIG_KEY_1', 'core.fsmonitor');
+    vi.stubEnv('GIT_CONFIG_VALUE_1', 'false');
+    try {
+      const { adapter, calls } = adapterWith();
+      await adapter.cloneAndRegister('cloned', url, join(dir, 'cloned'), { allowProtocols: 'file' });
+      expect(calls[0]?.[2]).toEqual({ gitUrl: url, repoKey: estateRepoKey(url) });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('a checkout that was already there registers with its OWN origin, never the requested URL (xreview r1)', async () => {
+    // Folder B under the name of repo A: handing core A's remote would index B into A's team graph.
     const { adapter, calls } = adapterWith();
-    const root = checkout('cloned', 'https://github.com/o/other.git');
-    await adapter.cloneAndRegister('cloned', 'https://github.com/o/cloned.git', root);
-    expect(calls[0]?.[2]).toEqual({ gitUrl: 'https://github.com/o/cloned.git', repoKey: estateRepoKey('https://github.com/o/cloned.git') });
+    const root = checkout('reused', 'https://github.com/o/other.git');
+    await adapter.cloneAndRegister('reused', 'https://github.com/o/cloned.git', root);
+    expect(calls[0]?.[2]).toEqual({ gitUrl: 'https://github.com/o/other.git', repoKey: estateRepoKey('https://github.com/o/other.git') });
   });
 
   it('no origin, or one crew cannot key, passes no remote', async () => {
@@ -322,10 +430,47 @@ describe.skipIf(process.platform === 'win32')('registration hands core the remot
   });
 
   it('a remote core refuses registers the repo without it', async () => {
-    const { adapter, calls } = adapterWith(true);
+    const { adapter, calls } = adapterWith(SSH_REFUSAL);
     const entry = await adapter.registerRepo('refused', checkout('refused', 'ssh://_git@corp.example/~/r.git'));
     expect(entry.id).toBe('refused');
     expect(calls.map((c) => c[2] === undefined)).toEqual([false, true]);
+  });
+
+  it('re-registering while a run on the repo is not over still registers, keeping the remote core holds (review r1)', async () => {
+    // Core keeps the stored remote when none is given (src/repo.rs:700-703), so the retry changes nothing it holds.
+    const { adapter, calls } = adapterWith(RUN_HOLD_REFUSAL);
+    const entry = await adapter.registerRepo('held', checkout('held', 'https://github.com/o/held.git'));
+    expect(entry.id).toBe('held');
+    expect(calls.map((c) => c[2] === undefined)).toEqual([false, true]);
+  });
+
+  it('any other refusal stands', async () => {
+    const { adapter } = adapterWith('not a git repository: /nowhere');
+    await expect(adapter.registerRepo('other', checkout('other', 'https://github.com/o/other2.git'))).rejects.toThrow(/not a git repository/);
+  });
+
+  it('a folder inside another checkout passes no remote: it is not that repository (review r1)', async () => {
+    const { adapter, calls } = adapterWith();
+    const mono = checkout('mono', 'https://github.com/o/mono.git');
+    const pkg = join(mono, 'packages', 'api');
+    mkdirSync(pkg, { recursive: true });
+    await adapter.registerRepo('mono-api', pkg);
+    await adapter.registerRepo('mono', mono);
+    expect(calls.map((c) => c[2])).toEqual([undefined, { gitUrl: 'https://github.com/o/mono.git', repoKey: estateRepoKey('https://github.com/o/mono.git') }]);
+  });
+
+  it('the engine\'s answer is checked: anything but true or false is an error, never read as built', async () => {
+    const adapter = Object.create(CoreAdapter.prototype) as CoreAdapter;
+    Object.assign(adapter, { core: { repoGraphIndexed: async () => '"false"' } });
+    await expect(adapter.repoGraphIndexed('team')).rejects.toThrow(/expected true or false/);
+    Object.assign(adapter, { core: { repoGraphIndexed: async () => 'true' } });
+    await expect(adapter.repoGraphIndexed('team')).resolves.toBe(true);
+  });
+
+  it('a CoreAdapter on an engine without repoGraphIndexed names the upgrade', async () => {
+    const adapter = Object.create(CoreAdapter.prototype) as CoreAdapter;
+    Object.assign(adapter, { core: {} });
+    await expect(adapter.repoGraphIndexed('team')).rejects.toThrow(/repoGraphIndexed.*wicked-core-ts/);
   });
 });
 

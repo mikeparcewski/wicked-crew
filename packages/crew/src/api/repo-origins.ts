@@ -12,8 +12,6 @@ import { originOf } from '../core/repo-origin.js';
 import type { RepoEntry } from '../core/types.js';
 import { shownGitUrl } from './proposal-onboard.js';
 
-export { originOf };
-
 const HOLD_MS = 60_000;
 const MAX_READS = 8;
 

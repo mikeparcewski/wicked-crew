@@ -85,6 +85,13 @@ export class TeamGraphUnsupportedError extends Error {
 }
 
 /**
+ * How long a caller that checks many repos keeps asking the engine about team graphs, one at a time (xreview r1). A
+ * probe on an unreachable store can wait for the store's connect timeout on an engine worker; past this budget the
+ * remaining team graphs are not asked and count as "cannot tell", so an outage never queues one probe per repo.
+ */
+export const TEAM_PROBE_BUDGET_MS = 10_000;
+
+/**
  * Whether a repo's code graph is built. A FILE graph by `existsSync`, as always (`exists`, for the sites that test it
  * their own way). A TEAM graph (a Postgres spec, core#2173) is never a file, so the engine answers
  * (`repoGraphIndexed`, by its own `existing_graph` rule). Rejects, never answers `false`, when the engine cannot tell

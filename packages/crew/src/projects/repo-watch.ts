@@ -55,7 +55,8 @@ import type { IndexBudgetInfo, RepoGraphWatch, RepoWatchHold, RepoWatchStatus } 
 import type { RepoEntry, SessionView } from '../core/types.js';
 import { runNameOf } from '../core/run-identity.js';
 import { execCapped } from '../core/exec.js';
-import { codeGraphBuilt } from '../core/repoPaths.js';
+import { codeGraphBuilt, TEAM_PROBE_BUDGET_MS } from '../core/repoPaths.js';
+import { isPostgresStore } from '../core/governance-store.js';
 import { formatBudget } from './graph.js';
 
 export const REPO_WATCH_CAP = 24;
@@ -570,17 +571,28 @@ export class RepoWatcher {
     }
     // A file graph is built when it is on disk; a team graph (core#2173, never a file) when the engine says it was
     // indexed. One the engine cannot read keeps the standing it had (a repo already watched stays, mid-index or not; a
-    // new one waits for the next sync), and the log says why.
-    const built = await Promise.all(listed.map(async (r) => {
+    // new one waits for the next sync), and the log says why. The engine is asked one repo at a time, and not after
+    // TEAM_PROBE_BUDGET_MS (the other team graphs keep their standing unasked), so a store outage holds at most one
+    // engine worker at a time and for a bounded while (xreview r1).
+    const built: boolean[] = [];
+    const probeUntil = this.now() + TEAM_PROBE_BUDGET_MS;
+    for (const r of listed) {
       const db = r.code_graph_db;
-      if (typeof db !== 'string' || db === '' || !this.exists(r.root_path)) return false;
+      if (typeof db !== 'string' || db === '' || !this.exists(r.root_path)) {
+        built.push(false);
+        continue;
+      }
+      if (isPostgresStore(db) && this.now() >= probeUntil) {
+        built.push(this.repos.has(r.id));
+        continue;
+      }
       try {
-        return await codeGraphBuilt(r, db, this.deps, this.exists);
+        built.push(await codeGraphBuilt(r, db, this.deps, this.exists));
       } catch (err) {
         this.deps.log(`[repo-watch] ${r.id}: cannot tell whether its code graph is built: ${message(err)}`);
-        return this.repos.has(r.id);
+        built.push(this.repos.has(r.id));
       }
-    }));
+    }
     const all = listed
       .filter((_r, i) => built[i] === true)
       .sort((a, b) => (a.registered_at ?? 0) - (b.registered_at ?? 0) || (a.id < b.id ? -1 : 1));

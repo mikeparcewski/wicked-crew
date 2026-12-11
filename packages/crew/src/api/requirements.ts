@@ -37,6 +37,7 @@ import { dirname } from 'node:path';
 
 import { WICKED_CORE_EXE_NAME } from '../core/adapter.js';
 import { execCapped } from '../core/exec.js';
+import { isPostgresStore } from '../core/governance-store.js';
 import { codeGraphBuilt, codeGraphDb, requirementsOverrides, type TeamGraphProbe } from '../core/repoPaths.js';
 import type { RepoEntry } from '../core/types.js';
 import { domainModelOf } from './domain-model.js';
@@ -168,12 +169,22 @@ export async function readRequirementsGraph(
   reader: RequirementsGraphReader,
 ): Promise<EstateRequirementsRead> {
   const key = repoKey(repo);
-  if (!(await codeGraphBuilt(repo, codeGraphDb(repo), reader))) {
+  const db = codeGraphDb(repo);
+  const cached = (): Promise<EstateRequirementsRead> | null => {
+    const hit = reads.get(key);
+    return hit !== undefined && Date.now() - hit.at < REQUIREMENTS_READ_TTL_MS ? hit.read : null;
+  };
+  // A team graph's read is cached only after the engine said it is built, so within the TTL it is reused without
+  // asking the engine again (one engine call per repo per TTL, as for a file graph's read; review r1).
+  const team = isPostgresStore(db) ? cached() : null;
+  if (team !== null) return team;
+  if (!(await codeGraphBuilt(repo, db, reader))) {
     forgetRequirementsReads(repo);
     return { graph: null, coverage: null };
   }
-  const hit = reads.get(key);
-  if (hit && Date.now() - hit.at < REQUIREMENTS_READ_TTL_MS) return hit.read;
+  // Looked up after the check: a read started by a concurrent call meanwhile is shared, not repeated.
+  const hit = cached();
+  if (hit !== null) return hit;
   const read = reader.getRequirementsGraphForRepo(repo.id);
   reads.set(key, { at: Date.now(), read });
   read.catch(() => {

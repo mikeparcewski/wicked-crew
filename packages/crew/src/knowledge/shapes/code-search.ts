@@ -12,7 +12,8 @@
 import { existsSync } from 'node:fs';
 
 import { execCapped } from '../../core/exec.js';
-import { codeGraphBuilt, type TeamGraphProbe } from '../../core/repoPaths.js';
+import { isPostgresStore } from '../../core/governance-store.js';
+import { codeGraphBuilt, TEAM_PROBE_BUDGET_MS, type TeamGraphProbe } from '../../core/repoPaths.js';
 import { estateExe } from '../../projects/graph.js';
 import type { CodeMatch } from './shapes.js';
 
@@ -62,27 +63,44 @@ export const cliLookup: NameLookup = async (repo, name, timeoutMs) => {
  * A file graph is built when it exists on disk; a team graph (core#2173, a Postgres spec) when the engine says it was
  * indexed (`probe`, core-ts `repoGraphIndexed`). A team graph the engine cannot read is `unread`: named as not
  * searched, never silently dropped.
+ *
+ * The engine is asked one repo at a time, never for a team repo past the cap (it is `capped` unasked), and not after
+ * {@link TEAM_PROBE_BUDGET_MS} (the rest are `unread` unasked), so a store outage holds at most one engine worker at a
+ * time and for a bounded while (xreview r1).
  */
 export async function searchableRepos(
   repos: ReadonlyArray<{ id: string; code_graph_db?: string | null }>,
   exists: (p: string) => boolean = existsSync,
   probe: TeamGraphProbe = {},
+  now: () => number = Date.now,
 ): Promise<{ repos: CodeSearchRepo[]; capped: string[]; unread: string[] }> {
+  const built: CodeSearchRepo[] = [];
+  const capped: string[] = [];
   const unread: string[] = [];
-  const checked = await Promise.all(
-    repos.map(async (r) => {
-      if (typeof r.code_graph_db !== 'string' || r.code_graph_db === '') return null;
-      const db = r.code_graph_db;
-      try {
-        return (await codeGraphBuilt(r, db, probe, exists)) ? { id: r.id, db } : null;
-      } catch {
-        unread.push(r.id);
-        return null;
-      }
-    }),
-  );
-  const built = checked.filter((r): r is CodeSearchRepo => r !== null).sort((a, b) => a.id.localeCompare(b.id));
-  return { repos: built.slice(0, CODE_SEARCH_REPOS), capped: built.slice(CODE_SEARCH_REPOS).map((r) => r.id), unread: unread.sort() };
+  const probeUntil = now() + TEAM_PROBE_BUDGET_MS;
+  const candidates = repos
+    .filter((r): r is { id: string; code_graph_db: string } => typeof r.code_graph_db === 'string' && r.code_graph_db !== '')
+    .sort((a, b) => a.id.localeCompare(b.id));
+  for (const r of candidates) {
+    const db = r.code_graph_db;
+    if (isPostgresStore(db) && built.length >= CODE_SEARCH_REPOS) {
+      capped.push(r.id);
+      continue;
+    }
+    if (isPostgresStore(db) && now() >= probeUntil) {
+      unread.push(r.id);
+      continue;
+    }
+    try {
+      if (!(await codeGraphBuilt(r, db, probe, exists))) continue;
+    } catch {
+      unread.push(r.id);
+      continue;
+    }
+    if (built.length < CODE_SEARCH_REPOS) built.push({ id: r.id, db });
+    else capped.push(r.id);
+  }
+  return { repos: built, capped, unread };
 }
 
 /**
