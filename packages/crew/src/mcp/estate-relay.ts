@@ -75,12 +75,21 @@ export { ESTATE_SERVER } from './classify.js';
  * is withheld. Estate's pages hold about 25,000 characters, so only a page that carries one very
  * wide record, or echoes a very large request, can reach the bound (how far depends on how much of
  * it the envelope escapes). Each of these reaches garden as a refusal, never as a partial scope.
+ *
+ * `FetchContent` and `ContextBundle` (crew#2130) are graph reads like the rest: garden's `repo-learn` reads a
+ * symbol's source with `FetchContent`, and its `context` action packs a seed's neighbourhood with `ContextBundle`.
+ * Both answer from the run's graph only. `FetchContent` returns the source slice the indexer STORED in the graph
+ * (estate `symbol_source` over the graph's `content` table, scrubbed when written), never a file on disk, and
+ * takes nothing but `symbol` (estate refuses any other argument, so no path reaches it). `ContextBundle`'s
+ * `budget` is capped by {@link ARG_CAPS}. Both answers pass the broker's result scrub like any relayed read.
  */
 export const ESTATE_GRAPH_TOOLS: ReadonlySet<string> = new Set([
   'SearchEntity',
   'RetrieveEntity',
   'TraverseGraph',
   'ExportScope',
+  'FetchContent',
+  'ContextBundle',
   'Path',
   'BlastRadius',
   'Lineage',
