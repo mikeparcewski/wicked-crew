@@ -626,6 +626,21 @@ describe('the broker relays mcp:estate/<tool>', () => {
     expect(fetched.body.outcome).toBe('withheld');
     expect(fetched.body.remedy).toMatch(/smaller symbol/);
     expect(fetched.body.remedy).not.toMatch(/cursor|limit|depth/);
+    // crew#2130 D2: the list reads take no paging argument, so each remedy names a control estate honours: memory.recall
+    // takes token_budget (estate ignores a top_k), proposal.list takes kind_type and state.
+    const big = 'x'.repeat(ESTATE_RELAY_MAX_RESULT_BYTES);
+    answer = async () => ({ result: envelope({ items: [{ memory_id: 'proposal:p1', content: big, facets: { repo: 'repo-core' } }] }) });
+    const listed = await call('mcp:estate/memory.list', {});
+    expect(listed.body.outcome).toBe('withheld');
+    expect(listed.body.ruleIds).toEqual(['estate:result-bound']);
+    expect(listed.body.remedy).toMatch(/memory\.recall .*token_budget/);
+    expect(listed.body.remedy).not.toMatch(/top_k|cursor/);
+    answer = async () => ({ result: envelope({ proposals: [{ id: 'p1', payload: { content: big }, provenance: { run_id: UNIT.runId } }] }) });
+    const proposals = await call('mcp:estate/proposal.list', {});
+    expect(proposals.body.outcome).toBe('withheld');
+    expect(proposals.body.ruleIds).toEqual(['estate:result-bound']);
+    expect(proposals.body.remedy).toMatch(/kind_type or state/);
+    expect(proposals.body.remedy).not.toMatch(/cursor/);
   });
 
   it('answers a deadline as a 504 and a crash as a 502, never a result', async () => {
