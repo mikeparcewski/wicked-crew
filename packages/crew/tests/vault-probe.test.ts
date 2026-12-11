@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -14,6 +14,49 @@ beforeEach(() => {
   vi.stubEnv('WICKED_RUNTIME', 'local');
 });
 afterEach(() => { vi.unstubAllEnvs(); removeScratch(scratch); });
+
+it('shares an active probe and reclaims a retained slot when its late executor settles', async () => {
+  let release: () => void = () => {};
+  const pending = new Promise<{ stdout: string; stderr: string }>((resolve) => {
+    release = () => resolve({ stdout: '', stderr: '' });
+  });
+  const vault = { bin: 'probe-vault', source: 'operator', finding: null };
+  let calls = 0;
+  const exec: ExecLike = async () => { calls += 1; return pending; };
+  try {
+    const rows = await Promise.all([probeVault({ vault, exec, timeoutMs: 30 }), probeVault({ vault, exec, timeoutMs: 30 })]);
+    expect(rows[0]).toBe(rows[1]);
+    expect(rows[0]!.state).toBe('down');
+    expect(calls).toBe(1);
+    expect((await probeVault({ vault, exec, timeoutMs: 30 })).reason).toBe('previous probe did not shut down');
+    expect(calls).toBe(1);
+    release();
+    await new Promise((resolve) => setImmediate(resolve));
+    const retry: ExecLike = async (_file, _args, opts) => {
+      calls += 1;
+      expect(existsSync(opts.cwd!)).toBe(true);
+      throw new Error('EACCES');
+    };
+    expect((await probeVault({ vault, exec: retry })).reason).toContain('initialization probe failed');
+    expect(calls).toBe(2);
+    expect(readdirSync(scratch)).toEqual([]);
+  } finally { release(); }
+});
+
+it('does not allocate, spawn or remove a fixed slot whose previous owner is unknown', async () => {
+  const slot = join(scratch, 'wicked-vault-probe', 'vault');
+  mkdirSync(slot, { recursive: true });
+  writeFileSync(join(slot, 'retained.txt'), 'keep until the previous processes are confirmed stopped');
+  const exec = vi.fn<ExecLike>();
+  for (let i = 0; i < 3; i += 1) {
+    const row = await probeVault({ vault: { bin: 'probe-vault', source: 'operator', finding: null }, exec });
+    expect(row.state).toBe('down');
+    expect(row.reason).toBe('previous probe did not shut down');
+  }
+  expect(exec).not.toHaveBeenCalled();
+  expect(readdirSync(join(scratch, 'wicked-vault-probe'))).toEqual(['vault']);
+  expect(readFileSync(join(slot, 'retained.txt'), 'utf8')).toContain('keep until');
+});
 
 it.each(['unsettled executor', 'unconfirmed process tree'])('retains the temporary vault for an %s', async (failure) => {
   let cwd: string | undefined;

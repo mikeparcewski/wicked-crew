@@ -13086,7 +13086,8 @@ export function registerRoutes(
           watchBus: (watchHealth?.sources.bus as 'up' | 'down' | 'degraded' | undefined) ?? null,
           tailLagMs: watchHealth?.tail_lag_ms ?? null,
         }),
-        probeVault({ vault: adapter.vaultBin != null ? vaultDiagnostics(adapter.vaultBin) : null, exec: systemExec }),
+        probeVault({ vault: adapter.vaultBin != null ? vaultDiagnostics(adapter.vaultBin) : null, exec: systemExec,
+          scratchParent: `${stateHome ?? crewStateHome()}-system-probe` }),
         diskRow(stateHome, undefined, undefined, undefined, stateHome === null ? null : (deadline) => diskStoresCache.get(stateHome, deadline)),
         probeSeatImages({
           containerFloor,

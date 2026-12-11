@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -62,6 +62,56 @@ async function vaultRow() {
 }
 
 describe.skipIf(process.platform === 'win32')('real /system Vault record/verify', () => {
+  it('caps retained scratch across repeated unconfirmed shutdowns and reclaims it after exit', async () => {
+    vi.stubEnv('WICKED_RUNTIME', 'local');
+    const wrapper = join(scratch, 'retained-wrapper');
+    const pidFile = join(scratch, 'retained-pids');
+    const cwdFile = join(scratch, 'retained-cwds');
+    vi.stubEnv('PROBE_TEST_PIDS', pidFile);
+    vi.stubEnv('PROBE_TEST_CWDS', cwdFile);
+    writeFileSync(wrapper, '#!/bin/sh\nprintf "%s\\n" "$$" >> "$PROBE_TEST_PIDS"\n' +
+      'printf "%s\\n" "$PWD" >> "$PROBE_TEST_CWDS"\nsleep 600 &\nwait "$!"\n');
+    chmodSync(wrapper, 0o755);
+    const lines = (path: string) => existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n') : [];
+    const pids = () => lines(pidFile).map(Number);
+    const kill = process.kill.bind(process);
+    // The real executor owns these groups. Prevent only their termination to reproduce
+    // an unconfirmed shutdown; spawning, deadline, exit detection and the route stay real.
+    const signals = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if ((signal === 'SIGTERM' || signal === 'SIGKILL') && pids().includes(-pid)) return true;
+      return kill(pid, signal);
+    });
+    const stopGroups = async () => {
+      for (const pid of pids()) {
+        let command = '';
+        try { command = execFileSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { /* gone */ }
+        if (command.includes(wrapper)) kill(-pid, 'SIGTERM');
+        await vi.waitFor(() => expect(() => kill(-pid, 0)).toThrow(), { timeout: 3000 });
+      }
+    };
+    try {
+      posture = { bin: wrapper, source: 'operator' };
+      const rows = [];
+      for (let i = 0; i < 3; i += 1) rows.push(await vaultRow());
+      const retained = lines(cwdFile).filter(existsSync);
+      const retainedRoot = retained[0] === undefined ? undefined : realpathSync(retained[0]);
+      const before = { directories: retained.length, spawns: pids().length, states: rows.map((r) => r.state) };
+      signals.mockRestore();
+      await stopGroups();
+      posture = { bin, source: 'shipped' };
+      const recovered = await vaultRow();
+      expect(before).toEqual({ directories: 1, spawns: 1, states: ['down', 'down', 'down'] });
+      expect(rows.slice(1).map((r) => r.reason)).toEqual(['previous probe did not shut down', 'previous probe did not shut down']);
+      expect(retainedRoot).toBe(join(realpathSync(scratch), 'state-home-system-probe', 'vault'));
+      expect(JSON.stringify(rows.map((r) => r.reason))).not.toContain(scratch);
+      expect(recovered.state).toBe('ok');
+      expect(lines(cwdFile).filter(existsSync)).toEqual([]);
+    } finally {
+      signals.mockRestore();
+      await stopGroups();
+    }
+  }, 30_000);
+
   it('reports down for the shipped Vault whose real evidence commands reject the team profile', async () => {
     // wicked-vault 0.8.0: bin/wicked-vault.mjs invokes its team guard after --version.
     // No injected refusal: both the route and the package CLI are real.

@@ -233,6 +233,7 @@ async function execProcessTree(file: string, args: string[], opts: ExecOpts, env
     const deadline = Date.now() + EXEC_PROCESS_TREE_DRAIN_MS;
     const pid = child.pid;
     let treeStopped = true;
+    let isProcessTreeStopped = () => treeStopped && closed;
     if (pid !== undefined) {
       if (windows) {
         if (!closed) {
@@ -247,6 +248,7 @@ async function execProcessTree(file: string, args: string[], opts: ExecOpts, env
           try { process.kill(-pid, 0); return false; }
           catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
         };
+        isProcessTreeStopped = () => groupGone() && closed;
         const signalGroup = (signal: NodeJS.Signals) => {
           try { process.kill(-pid, signal); } catch { /* absence or failure is checked below */ }
         };
@@ -263,7 +265,9 @@ async function execProcessTree(file: string, args: string[], opts: ExecOpts, env
       child.stdout.destroy();
       child.stderr.destroy();
       child.unref();
-      throw Object.assign(new Error('Probe process tree did not stop'), { code: 'EXEC_PROCESS_TREE_UNSETTLED' });
+      throw Object.assign(new Error('Probe process tree did not stop'), {
+        code: 'EXEC_PROCESS_TREE_UNSETTLED', isProcessTreeStopped,
+      });
     }
     if (failure !== undefined) throw failure;
     return { stdout: Buffer.concat(output.stdout).toString('utf8'), stderr: Buffer.concat(output.stderr).toString('utf8') };
