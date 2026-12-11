@@ -52,6 +52,7 @@ function runNow(runId = 'crew-run-now'): ReadSubject {
 let dir: string;
 /** Prior value of the ledger-dir override, restored after each test (never clobber the harness env). */
 let priorLedgerDirEnv: string | undefined;
+let priorRuntimeEnv: string | undefined;
 
 /**
  * A fresh workspace holding a copy of the fixture ledger (never mutate the
@@ -81,12 +82,15 @@ function treeDigest(root: string): Map<string, string> {
 
 beforeEach(() => {
   priorLedgerDirEnv = process.env['WICKED_QE_LEDGER_DIR'];
+  priorRuntimeEnv = process.env['WICKED_RUNTIME'];
   dir = mkdtempSync(join(tmpdir(), 'qe-ledger-'));
 });
 
 afterEach(() => {
   if (priorLedgerDirEnv === undefined) delete process.env['WICKED_QE_LEDGER_DIR'];
   else process.env['WICKED_QE_LEDGER_DIR'] = priorLedgerDirEnv;
+  if (priorRuntimeEnv === undefined) delete process.env['WICKED_RUNTIME'];
+  else process.env['WICKED_RUNTIME'] = priorRuntimeEnv;
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -228,36 +232,43 @@ describe('readAcceptanceState', () => {
     expect((state.attribution as { reason: string }).reason).toMatch(/outside this run's lifetime/);
   });
 
-  it('attributes a run the writer STAMPED with the crew run id, whatever the timing', async () => {
+  it.each(['local', 'team'])('attributes a run the writer STAMPED with the crew run id in %s mode, whatever the timing', async (runtime) => {
+    process.env['WICKED_RUNTIME'] = runtime;
     const ws = workspaceWithLedger();
     // A QE writer inside a governed run knows `WICKED_RUN_ID`; recording it on the ledger run is the
     // explicit linkage. Written through the ledger's own API (the writer side is allowed to write).
     const { createDomainStore } = await import('wicked-ledger');
     const store = createDomainStore({ root: qeLedgerRoot(ws) });
-    // The WRITER owns the derived index: the fixture ships JSON-only, so the writer builds it
-    // before writing (the reader no longer does this on its behalf — see the module header).
-    store.rebuildIndex();
-    const base = store.get('runs', QE_RUN_ID)!;
-    const stampedRun = store.create('runs', {
-      project_id: base.project_id,
-      scenario_id: base.scenario_id,
-      started_at: new Date().toISOString(),
-      finished_at: new Date().toISOString(),
-      status: 'passed',
-      [CREW_RUN_ID_FIELD]: 'crew-late',
-    } as unknown as CreateInput<'runs'>);
-    store.create('verdicts', {
-      run_id: stampedRun.id,
-      verdict: 'PASS',
-      reviewer: 'qe-ledger-test',
-      reason: 'stamped with the crew run id',
-    });
+    let stampedRunId: string;
+    try {
+      // The WRITER owns the derived index: the fixture ships JSON-only, so the writer builds it
+      // before writing (the reader no longer does this on its behalf — see the module header).
+      store.rebuildIndex();
+      const base = store.get('runs', QE_RUN_ID)!;
+      const stampedRun = store.create('runs', {
+        project_id: base.project_id,
+        scenario_id: base.scenario_id,
+        started_at: new Date().toISOString(),
+        finished_at: new Date().toISOString(),
+        status: 'passed',
+        [CREW_RUN_ID_FIELD]: 'crew-late',
+      } as unknown as CreateInput<'runs'>);
+      stampedRunId = stampedRun.id;
+      store.create('verdicts', {
+        run_id: stampedRunId,
+        verdict: 'PASS',
+        reviewer: 'qe-ledger-test',
+        reason: 'stamped with the crew run id',
+      });
+    } finally {
+      store.close();
+    }
 
     // Even with NO window at all, the stamp attributes it …
     const state = await readAcceptanceState(ws, {
       run: { runId: 'crew-late', startedAt: null, finishedAt: null },
     });
-    expect(state.attribution).toEqual({ kind: 'stamped', qeRunId: stampedRun.id });
+    expect(state.attribution).toEqual({ kind: 'stamped', qeRunId: stampedRunId });
     expect(state.verdict?.reviewer).toBe('qe-ledger-test');
     // … and to no other run.
     const other = await readAcceptanceState(ws, runNow('some-other-run'));
