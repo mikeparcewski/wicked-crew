@@ -15,8 +15,11 @@
  * field. One producer, one consumer, nothing to keep in step.
  */
 
+import { existsSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
+
+import { isPostgresStore } from './governance-store.js';
 
 import type { RepoEntry, RepoFinding } from './types.js';
 
@@ -31,7 +34,9 @@ import type { RepoEntry, RepoFinding } from './types.js';
  *   (no `WICKED_ESTATE_REPO_GRAPH_ROOT`, no state home, no `HOME`/`USERPROFILE`), so it published an
  *   EMPTY `code_graph_db` together with a `code_graph_root_unresolvable` finding (wicked-core#406).
  *   The remedy is the daemon's environment; the finding's message says so. Callers that classify
- *   "engine too old" must let this one through (`projects/graph.ts assertEngineFresh`).
+ *   "engine too old" must let this one through (`projects/graph.ts assertEngineFresh`). In team mode
+ *   (core#2173) the same class carries `team_graph_no_remote` (register the repo again from a checkout
+ *   with its remote) or `team_store_unusable` (the daemon's `WICKED_STORE_URL`), each with its remedy.
  * - a plain `Error` naming wicked-core#170: the field is ABSENT (or empty with no such finding),
  *   which means the running `wicked-core` addon predates it. The remedy is a rebuild/reinstall.
  *
@@ -40,9 +45,9 @@ import type { RepoEntry, RepoFinding } from './types.js';
 export function codeGraphDb(repo: RepoEntry): string {
   const db = repo.code_graph_db;
   if (typeof db !== 'string' || db === '') {
-    const unresolvable = repo.findings?.find((f) => f.code === CODE_GRAPH_ROOT_UNRESOLVABLE);
-    if (unresolvable !== undefined) {
-      throw new CodeGraphRootUnresolvableError(repo.id, unresolvable);
+    const noGraph = repo.findings?.find((f) => NO_GRAPH_FINDINGS.has(f.code));
+    if (noGraph !== undefined) {
+      throw new CodeGraphRootUnresolvableError(repo.id, noGraph);
     }
     throw new Error(
       `repo ${repo.id} carries no code_graph_db — the wicked-core addon in use predates the field ` +
@@ -54,6 +59,42 @@ export function codeGraphDb(repo: RepoEntry): string {
 
 /** The engine's finding code for "no repo-graph root resolves" (`RepoEntry.findings[]`, wicked-core#406). */
 export const CODE_GRAPH_ROOT_UNRESOLVABLE = 'code_graph_root_unresolvable';
+
+/**
+ * (core#2173) A CURRENT engine in team mode publishes an empty `code_graph_db` with one of these: the repo was
+ * registered without a remote (its graph is named from the remote), or the daemon's `WICKED_STORE_URL` is a Postgres
+ * URL core refuses. Like {@link CODE_GRAPH_ROOT_UNRESOLVABLE}, the finding's own message names the remedy.
+ */
+export const TEAM_GRAPH_NO_REMOTE = 'team_graph_no_remote';
+export const TEAM_STORE_UNUSABLE = 'team_store_unusable';
+
+/** Every finding with which a current engine says a repo has no graph handle (the {@link CodeGraphRootUnresolvableError} cases). */
+const NO_GRAPH_FINDINGS: ReadonlySet<string> = new Set([CODE_GRAPH_ROOT_UNRESOLVABLE, TEAM_GRAPH_NO_REMOTE, TEAM_STORE_UNUSABLE]);
+
+/** The engine call that answers whether a repo's TEAM graph is built (core-ts `repoGraphIndexed`, wicked-core#2185). */
+export interface TeamGraphProbe {
+  repoGraphIndexed?(repoId: string): Promise<boolean>;
+}
+
+/** The loaded engine has no `repoGraphIndexed`, so it cannot say whether a team graph is built. */
+export class TeamGraphUnsupportedError extends Error {
+  constructor() {
+    super('a team (Postgres) code graph needs an engine with repoGraphIndexed; upgrade wicked-core-ts');
+    this.name = 'TeamGraphUnsupportedError';
+  }
+}
+
+/**
+ * Whether a repo's code graph is built. A FILE graph by `existsSync`, as always (`exists`, for the sites that test it
+ * their own way). A TEAM graph (a Postgres spec, core#2173) is never a file, so the engine answers
+ * (`repoGraphIndexed`, by its own `existing_graph` rule). Rejects, never answers `false`, when the engine cannot tell
+ * (it cannot read the team graph) or has no such call ({@link TeamGraphUnsupportedError}).
+ */
+export async function codeGraphBuilt(repo: Pick<RepoEntry, 'id'>, db: string, probe: TeamGraphProbe, exists: (p: string) => boolean = existsSync): Promise<boolean> {
+  if (!isPostgresStore(db)) return exists(db);
+  if (typeof probe.repoGraphIndexed !== 'function') throw new TeamGraphUnsupportedError();
+  return probe.repoGraphIndexed(repo.id);
+}
 
 /**
  * The ONE HTTP mapping every code-graph consumer shares for a `codeGraphDb()` failure this daemon

@@ -33,6 +33,14 @@ It uses Crew's repository identity rules: known forge paths are case-insensitive
 generic SSH accounts and relative paths remain distinct. The checkout's mutable
 `origin` is never used. A missing remote requires an explicit schema.
 
+A team repository's graph spec carries no credential. When the spec names a
+graph schema (`estate_graph__…`) on the daemon's own team store (the same user,
+host, port, database and `sslmode` as `WICKED_STORE_URL`), Crew gives the
+Estate child that store's password as `PGPASSWORD`. Any other spec gets none.
+Registering a repository hands the engine its canonical remote so the engine can
+name its team graph. Whether a team graph is built is the engine's answer
+(`repoGraphIndexed`), not a file check; a local graph keeps the file check.
+
 The operator memory/proposal client, learning submissions, scheduled knowledge
 indexing and `/system` probes have no repository graph: they pass `--db :memory:`. Explicit
 `WICKED_MEMORY_DB`, `WICKED_KNOWLEDGE_DB` and `WICKED_XEDGE_DB` store pins

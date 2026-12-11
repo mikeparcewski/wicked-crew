@@ -87,7 +87,9 @@ export interface IndexBudget {
 export const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set(['completed', 'cancelled', 'failed']);
 const ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set(['planning', 'distributing', 'executing']);
 import { resolveProjectGraphBinding, type ProjectGraphBinding } from '../projects/graph.js';
-import { applyGovernanceStoreEnv, isStoreSpec, type GovernanceStoreLocation } from './governance-store.js';
+import { applyGovernanceStoreEnv, estateRepoKey, isStoreSpec, type GovernanceStoreLocation } from './governance-store.js';
+import { originOf } from './repo-origin.js';
+import { TeamGraphUnsupportedError } from './repoPaths.js';
 import { isCouncilSize, isCouncilStaggerMs } from './council-settings.js';
 import { ADVANCED_ENV_KEYS, applyEnvSettings, envSettingProblem } from './env-settings.js';
 import { QE_OFF_REASON, launchRequiresQe, qeAcceptanceMode, qeSettingSkipReason } from './qe-acceptance-setting.js';
@@ -102,6 +104,14 @@ import { isSettingConsent } from './stand-in.js';
  * that names the method — a bare `JSON.parse` throw is an unactionable "Unexpected token" (crew#227
  * review). At the current engine contract `raw` is always a valid JSON string.
  */
+/** (core#2173) Core's refusal of a registered remote or its key (`register_repo`'s checks, which never repeat the
+ *  value): the repo is registered without them. */
+const REMOTE_REFUSAL = /^(?:git_url|repo_key) /;
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 function parseEngineJson<T>(raw: unknown, method: string): T {
   if (typeof raw !== 'string') {
     throw new Error(`${method}: expected a JSON string from the engine, got ${typeof raw}`);
@@ -671,6 +681,12 @@ type CoreHandleFull = CoreHandle &
   TeamMethods &
   CampaignMethods & {
     unregisterRepo?: (repoId: string) => Promise<string>;
+    /** (core#2173) The repo's remote and its canonical key, which names its graph on a team store. The published
+     *  0.18.9 takes two arguments; core main takes the third (an older addon ignores it). */
+    registerRepo(name: string, rootPath: string, remote?: { gitUrl: string; repoKey: string } | null): Promise<string>;
+    /** (core#2173, wicked-core#2185) Whether a repo's code graph is indexed, by the engine's own rule: the JSON
+     *  `true` / `false`; rejects when it cannot tell. Absent on an older addon. */
+    repoGraphIndexed?: (repoRef: string) => Promise<string>;
     /** wicked-core#2023 (core#1043 part 3): a repo's own seat base image; `null` clears it. */
     setRepoSeatBaseImage?: (repoId: string, image?: string | null) => Promise<string>;
     /** wicked-core#2101: stop the engine and wait (at most 4 s) until its held output is on disk; absent on an older
@@ -3710,9 +3726,34 @@ export class CoreAdapter {
    * (or anything under macOS's `/tmp`, itself a symlink) was accepted and then failed every codex
    * unit. A path that does not resolve is handed on as typed, so the engine's own refusal names it.
    */
-  async registerRepo(name: string, rootPath: string): Promise<RepoEntry> {
+  async registerRepo(name: string, rootPath: string, opts: { gitUrl?: string } = {}): Promise<RepoEntry> {
     const real = await realpath(rootPath).catch(() => rootPath);
-    return JSON.parse(await this.core.registerRepo(name, real)) as RepoEntry;
+    // (core#2173) The repo's remote and its key: the clone URL when crew cloned it, else the checkout's `origin`, read
+    // once here (the operator's registration). Only a remote crew can key is passed; in team mode a repo without one
+    // has no graph, and the engine says so with its `team_graph_no_remote` finding.
+    const gitUrl = opts.gitUrl ?? (await originOf(real));
+    const repoKey = estateRepoKey(gitUrl);
+    if (gitUrl === null || repoKey === null) return JSON.parse(await this.core.registerRepo(name, real)) as RepoEntry;
+    try {
+      return JSON.parse(await this.core.registerRepo(name, real, { gitUrl, repoKey })) as RepoEntry;
+    } catch (err) {
+      // Core keeps fewer remote shapes than crew keys (an ssh login it cannot keep as given is refused whole, never
+      // altered): the repo registers without one. Any other refusal is the registration's own and stands.
+      if (!REMOTE_REFUSAL.test(errorText(err))) throw err;
+      console.warn(`[crew] repo '${name}': the engine refused its remote, so it is registered without one (${errorText(err).split(';')[0]})`);
+      return JSON.parse(await this.core.registerRepo(name, real)) as RepoEntry;
+    }
+  }
+
+  /**
+   * (core#2173) Whether a repo's code graph is indexed, by the engine's own rule (core-ts `repoGraphIndexed`). Asked
+   * for a TEAM graph (a Postgres spec), which is never a file; a file graph is checked on disk
+   * (`repoPaths.codeGraphBuilt`). Rejects when the engine cannot tell, and with {@link TeamGraphUnsupportedError} on
+   * an engine without the call.
+   */
+  async repoGraphIndexed(repoId: string): Promise<boolean> {
+    if (typeof this.core.repoGraphIndexed !== 'function') throw new TeamGraphUnsupportedError();
+    return parseEngineJson<boolean>(await this.core.repoGraphIndexed(repoId), 'repoGraphIndexed');
   }
 
   /** Remove only the engine registration; the checkout and graph stay on disk. */
@@ -3800,7 +3841,7 @@ export class CoreAdapter {
       }
     }
 
-    return this.registerRepo(name, cloneDir);
+    return this.registerRepo(name, cloneDir, { gitUrl });
   }
 
   /**

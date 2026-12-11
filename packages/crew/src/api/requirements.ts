@@ -32,13 +32,12 @@
  * operator's risk note to the wrong requirement.
  */
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { readFile, writeFile, rename, mkdir, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 import { WICKED_CORE_EXE_NAME } from '../core/adapter.js';
 import { execCapped } from '../core/exec.js';
-import { codeGraphDb, requirementsOverrides } from '../core/repoPaths.js';
+import { codeGraphBuilt, codeGraphDb, requirementsOverrides, type TeamGraphProbe } from '../core/repoPaths.js';
 import type { RepoEntry } from '../core/types.js';
 import { domainModelOf } from './domain-model.js';
 import type {
@@ -130,7 +129,7 @@ export interface EstateRequirementsRead {
 }
 
 /** The one read this module needs from the engine — `CoreAdapter.getRequirementsGraphForRepo`. */
-export interface RequirementsGraphReader {
+export interface RequirementsGraphReader extends TeamGraphProbe {
   getRequirementsGraphForRepo(repoRef: string): Promise<EstateRequirementsRead>;
 }
 
@@ -161,14 +160,15 @@ export function forgetRequirementsReads(repo?: RepoEntry): void {
 /** The repository's requirements graph from estate. Reads of one repository within
  * {@link REQUIREMENTS_READ_TTL_MS} — concurrent or not — share one engine call; a failed read is
  * never kept. A repo whose daemon resolved no graph root throws `CodeGraphRootUnresolvableError`
- * (the routes' 503); a repo not indexed yet has nothing to read (`graph: null`, the 404) and costs
- * no engine call. */
+ * (the routes' 503); a repo not indexed yet has nothing to read (`graph: null`, the 404). A file graph
+ * is checked on disk at no engine call; a team graph (core#2173) by the engine, and a team graph it
+ * cannot read rejects (never `graph: null`). */
 export async function readRequirementsGraph(
   repo: RepoEntry,
   reader: RequirementsGraphReader,
 ): Promise<EstateRequirementsRead> {
   const key = repoKey(repo);
-  if (!existsSync(codeGraphDb(repo))) {
+  if (!(await codeGraphBuilt(repo, codeGraphDb(repo), reader))) {
     forgetRequirementsReads(repo);
     return { graph: null, coverage: null };
   }

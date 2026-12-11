@@ -46,12 +46,13 @@ import { detectable } from '../workflow-catalog/detect.js';
 import { crewPending } from '../workflow-catalog/build-v2.js';
 import type { ConformanceRule } from '../core/types.js';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import type { CoreAdapter } from '../core/adapter.js';
 import { execCapped } from '../core/exec.js';
-import { codeGraphDb, REPO_FOLDER_MISSING, repoFolderMissing } from '../core/repoPaths.js';
+import { codeGraphBuilt, codeGraphDb, REPO_FOLDER_MISSING, repoFolderMissing, type TeamGraphProbe } from '../core/repoPaths.js';
+import { isPostgresStore } from '../core/governance-store.js';
 import type { ChatScope, ChatScopeRepo, ChatScopeRequestKind, RepoEntry } from '../core/types.js';
 import { freshnessClause, type CheckoutFreshness, type FreshenCheckout } from './chat-freshness.js';
 import { estateExe, parseEstateTotals, readProjectGraph, resolveProjectGraphBinding, type ProjectGraphBindingDecision } from '../projects/graph.js';
@@ -119,6 +120,10 @@ export interface ChatScopeDeps {
    * grounded, which is the very defect crew#642 fixed (review of #651).
    */
   entityCount?: (dbPath: string) => Promise<number | null>;
+  /** (core#2173) Whether a repo's TEAM graph (a Postgres spec, never a file) is indexed, by the engine (core-ts
+   *  `repoGraphIndexed`); a file graph is checked on disk. Omitted: a team graph cannot be confirmed, so the chat
+   *  is unbound with the reason ({@link codeGraphBuilt}). */
+  repoGraphIndexed?: (repoId: string) => Promise<boolean>;
   /** crew#899: bring each in-scope checkout to its upstream when safe, else report how stale it
    *  is ({@link freshenCheckout}). Omitted = checkouts are read as they are and nothing is said
    *  (tests; the daemon wires it in `server.ts`). */
@@ -246,6 +251,7 @@ export function chatScopeDeps(adapter: CoreAdapter): ChatScopeDeps {
     bindProjectGraph: (projectId, repoRef) =>
       resolveProjectGraphBinding(adapter, projectId, repoRef, { subject: 'chat' }),
     entityCount: estateEntityCount,
+    repoGraphIndexed: (repoId) => adapter.repoGraphIndexed(repoId),
   };
 }
 
@@ -587,14 +593,14 @@ async function graphForRepos(
     // no-project path takes — rather than hand the engine no graph behind a reason that promises
     // one (Copilot, #518). Both reasons are kept: why the project graph was declined, and what
     // the chat actually got.
-    const own = await ownGraph(repos[0]!, deps.entityCount);
+    const own = await ownGraph(repos[0]!, deps.entityCount, deps);
     return {
       wire: { bound: own.wire.bound, reason: `${decision.reason} ${own.wire.reason}` },
       dbPath: own.dbPath,
     };
   }
   if (repos.length === 1) {
-    return ownGraph(repos[0]!, deps.entityCount);
+    return ownGraph(repos[0]!, deps.entityCount, deps);
   }
   return {
     wire: {
@@ -614,14 +620,17 @@ async function graphForRepos(
 async function ownGraph(
   only: RepoEntry,
   entityCount: (dbPath: string) => Promise<number | null> = estateEntityCount,
+  probe: TeamGraphProbe = {},
 ): Promise<{ wire: ChatScope['graph']; dbPath: string | null }> {
   try {
     const dbPath = codeGraphDb(only);
     // The registry field says WHERE the repo's graph lives, not that it was ever built
     // (Copilot, #518): a repo indexed by nothing would otherwise be reported as grounded while
     // the estate MCP answers "not found" about everything. Existence is the honest floor here
-    // (the project path gets the same from `projectGraphStatus`).
-    if (!existsSync(dbPath)) {
+    // (the project path gets the same from `projectGraphStatus`). A team graph (core#2173) is
+    // never a file: the engine says whether it was indexed, and one it cannot read leaves the
+    // chat unbound with the engine's reason (the catch below), never "not built".
+    if (!(await codeGraphBuilt(only, dbPath, probe))) {
       return {
         wire: {
           bound: false,
@@ -633,7 +642,7 @@ async function ownGraph(
       };
     }
     // crew#1356: estate cannot count a zero-byte file; other probe failures do not prove emptiness.
-    const nodes = statSync(dbPath).size === 0 ? 0 : await entityCount(dbPath);
+    const nodes = !isPostgresStore(dbPath) && statSync(dbPath).size === 0 ? 0 : await entityCount(dbPath);
     if (nodes !== null && (nodes <= 0 || !Number.isFinite(nodes))) {
       return {
         wire: {

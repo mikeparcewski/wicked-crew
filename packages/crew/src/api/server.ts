@@ -2615,6 +2615,7 @@ export async function createServer(
     listRepos: () => adapter.listRepos(),
     runViews: async () => (await adapter.runViewsSnapshot()).views,
     indexRepoGraph: (repoId) => adapter.indexRepoGraph(repoId),
+    repoGraphIndexed: (repoId) => adapter.repoGraphIndexed(repoId),
     indexBudget: async (root) => {
       const b = await adapter.indexBudget(root);
       return { budgetMs: b.budgetMs, trackedFiles: b.trackedFiles };

@@ -12,6 +12,7 @@
 import { existsSync } from 'node:fs';
 
 import { execCapped } from '../../core/exec.js';
+import { codeGraphBuilt, type TeamGraphProbe } from '../../core/repoPaths.js';
 import { estateExe } from '../../projects/graph.js';
 import type { CodeMatch } from './shapes.js';
 
@@ -56,13 +57,32 @@ export const cliLookup: NameLookup = async (repo, name, timeoutMs) => {
   });
 };
 
-/** The repos to search: those with a built code graph, by id, at most {@link CODE_SEARCH_REPOS}; the rest are `capped`. */
-export function searchableRepos(repos: ReadonlyArray<{ id: string; code_graph_db?: string | null }>, exists: (p: string) => boolean = existsSync): { repos: CodeSearchRepo[]; capped: string[] } {
-  const built = repos
-    .filter((r) => typeof r.code_graph_db === 'string' && r.code_graph_db !== '' && exists(r.code_graph_db))
-    .map((r) => ({ id: r.id, db: r.code_graph_db as string }))
-    .sort((a, b) => a.id.localeCompare(b.id));
-  return { repos: built.slice(0, CODE_SEARCH_REPOS), capped: built.slice(CODE_SEARCH_REPOS).map((r) => r.id) };
+/**
+ * The repos to search: those with a built code graph, by id, at most {@link CODE_SEARCH_REPOS}; the rest are `capped`.
+ * A file graph is built when it exists on disk; a team graph (core#2173, a Postgres spec) when the engine says it was
+ * indexed (`probe`, core-ts `repoGraphIndexed`). A team graph the engine cannot read is `unread`: named as not
+ * searched, never silently dropped.
+ */
+export async function searchableRepos(
+  repos: ReadonlyArray<{ id: string; code_graph_db?: string | null }>,
+  exists: (p: string) => boolean = existsSync,
+  probe: TeamGraphProbe = {},
+): Promise<{ repos: CodeSearchRepo[]; capped: string[]; unread: string[] }> {
+  const unread: string[] = [];
+  const checked = await Promise.all(
+    repos.map(async (r) => {
+      if (typeof r.code_graph_db !== 'string' || r.code_graph_db === '') return null;
+      const db = r.code_graph_db;
+      try {
+        return (await codeGraphBuilt(r, db, probe, exists)) ? { id: r.id, db } : null;
+      } catch {
+        unread.push(r.id);
+        return null;
+      }
+    }),
+  );
+  const built = checked.filter((r): r is CodeSearchRepo => r !== null).sort((a, b) => a.id.localeCompare(b.id));
+  return { repos: built.slice(0, CODE_SEARCH_REPOS), capped: built.slice(CODE_SEARCH_REPOS).map((r) => r.id), unread: unread.sort() };
 }
 
 /**
@@ -71,14 +91,14 @@ export function searchableRepos(repos: ReadonlyArray<{ id: string; code_graph_db
  */
 export async function searchEntities(
   names: ReadonlyMap<string, readonly string[]>,
-  target: { repos: readonly CodeSearchRepo[]; capped?: readonly string[] },
+  target: { repos: readonly CodeSearchRepo[]; capped?: readonly string[]; unread?: readonly string[] },
   lookup: NameLookup = cliLookup,
   totalMs: number = CODE_SEARCH_TOTAL_MS,
   now: () => number = Date.now,
 ): Promise<CodeSearchResult> {
   const matches = new Map<string, CodeMatch[]>();
   const searched: string[] = [];
-  const notSearched: string[] = [...(target.capped ?? [])];
+  const notSearched: string[] = [...(target.capped ?? []), ...(target.unread ?? [])];
   const deadline = now() + totalMs;
   const queue = [...target.repos];
   const worker = async (): Promise<void> => {

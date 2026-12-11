@@ -55,6 +55,7 @@ import type { IndexBudgetInfo, RepoGraphWatch, RepoWatchHold, RepoWatchStatus } 
 import type { RepoEntry, SessionView } from '../core/types.js';
 import { runNameOf } from '../core/run-identity.js';
 import { execCapped } from '../core/exec.js';
+import { codeGraphBuilt } from '../core/repoPaths.js';
 import { formatBudget } from './graph.js';
 
 export const REPO_WATCH_CAP = 24;
@@ -383,6 +384,8 @@ export interface RepoWatchDeps {
   /** The engine's index budget for a checkout (core-ts `indexBudget`, wicked-crew#1481), shown while it indexes. The
    *  engine bounds the index by it itself; this read is for the status only, and a failure shows no budget. */
   indexBudget?: (root: string) => Promise<IndexBudgetInfo>;
+  /** (core#2173) Whether a repo's TEAM graph is indexed (core-ts `repoGraphIndexed`); a file graph is checked on disk. */
+  repoGraphIndexed?: (repoId: string) => Promise<boolean>;
   /** `<state home>/repo-watch.json`. */
   statePath: string;
   /** The daemon's state home (changes under it never count). */
@@ -565,8 +568,21 @@ export class RepoWatcher {
       ids.push(r.id);
       aliases.set(root, ids);
     }
+    // A file graph is built when it is on disk; a team graph (core#2173, never a file) when the engine says it was
+    // indexed. One the engine cannot read keeps the standing it had (a repo already watched stays, mid-index or not; a
+    // new one waits for the next sync), and the log says why.
+    const built = await Promise.all(listed.map(async (r) => {
+      const db = r.code_graph_db;
+      if (typeof db !== 'string' || db === '' || !this.exists(r.root_path)) return false;
+      try {
+        return await codeGraphBuilt(r, db, this.deps, this.exists);
+      } catch (err) {
+        this.deps.log(`[repo-watch] ${r.id}: cannot tell whether its code graph is built: ${message(err)}`);
+        return this.repos.has(r.id);
+      }
+    }));
     const all = listed
-      .filter((r) => typeof r.code_graph_db === 'string' && r.code_graph_db !== '' && this.exists(r.code_graph_db) && this.exists(r.root_path))
+      .filter((_r, i) => built[i] === true)
       .sort((a, b) => (a.registered_at ?? 0) - (b.registered_at ?? 0) || (a.id < b.id ? -1 : 1));
     const keep = new Set(all.map((r) => r.id));
     for (const id of [...this.repos.keys()]) if (!keep.has(id)) this.repos.delete(id);
