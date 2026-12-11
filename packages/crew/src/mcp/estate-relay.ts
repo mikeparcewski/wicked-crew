@@ -83,7 +83,8 @@ export { ESTATE_SERVER } from './classify.js';
  * (`validate_arguments`, `additionalProperties: false`) refuses anything but `symbol`, so no path reaches it.
  * `ContextBundle` renders signatures and first doc lines, and its `budget` is capped by {@link ARG_CAPS}. What
  * keeps a secret out of the slice is estate's store-time redaction; the broker's result scrub adds token shapes
- * only. The text is the run's own repo, which the seat already has checked out.
+ * only. The text comes from the graph the engine bound to the run: the run's repo, or for a project run the
+ * project's co-located graph, which also holds its member repos (the same reach as every other graph lookup).
  */
 export const ESTATE_GRAPH_TOOLS: ReadonlySet<string> = new Set([
   'SearchEntity',

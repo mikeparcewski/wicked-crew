@@ -51,8 +51,9 @@ and `WICKED_RUNTIME` stays stripped. Run-scoped calls retain their assigned grap
 Estate MCP releases up to 0.39.2 refuse a Postgres graph: their MCP graph path is SQLite-only.
 Direct store checks report that refusal; the knowledge map retains fallback labels. Estate main serves a
 Postgres code graph over MCP since wicked-estate#733 and selects the store from `WICKED_STORE_URL` since
-wicked-estate#748, so the first Estate release cut after #748 is the minimum for every graph read on a
-team run (the relay's graph lookups, `FetchContent` and `ContextBundle` included). Explicit store selection
+wicked-estate#748, so the first Estate release cut after #748 is the minimum for every read of a Postgres
+code graph (the relay's graph lookups, `FetchContent` and `ContextBundle` included). A local graph on a
+team daemon needs neither. Explicit store selection
 does not migrate existing local graphs.
 
 Crew also sets the legacy `WICKED_ESTATE_DB` variable to the identical Postgres URL,
