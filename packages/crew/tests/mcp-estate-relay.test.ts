@@ -101,9 +101,11 @@ describe('scopeEstateArgs: the run decides project and repo, never the worker', 
     expect(scopeEstateArgs('proposal.submit', { kind_type: 'policy:architecture', payload: {}, facets }, capture)['facets']).toEqual(facets);
   });
 
-  it("crew#2130 D2: memory.list is recall's admission on the run's facets; the worker's scope_prefix, retired and own project are dropped", () => {
+  it("crew#2130 D2: memory.list is admission on the run's project and repo alone; nothing the worker sends reaches estate", () => {
     const out = scopeEstateArgs('memory.list', { scope_prefix: '', retired: true, admit_for: { scope: 'org:acme', intent: { project: 'other', cli: 'pi' } }, limit: 5 }, SCOPED);
-    expect(out).toEqual({ admit_for: { scope: 'org:acme', intent: { project: 'proj_abc', repo: 'repo-core', cli: 'pi' } } });
+    // R-A: the worker's scope and its other axes (cli) would widen what estate admits; neither is sent.
+    expect(out).toEqual({ admit_for: { intent: { project: 'proj_abc', repo: 'repo-core' } } });
+    expect(scopeEstateArgs('memory.list', { admit_for: { scope: 'org:acme', intent: { cli: 'pi' } } }, { ...SCOPED, projectId: null })).toEqual({ admit_for: { intent: { repo: 'repo-core' } } });
     // No admit_for at all still lists only what recall would admit for the run, never the whole store.
     expect(scopeEstateArgs('memory.list', {}, BARE)).toEqual({ admit_for: { intent: {} } });
   });
@@ -405,12 +407,42 @@ describe('the broker relays mcp:estate/<tool>', () => {
     expect(bad.body.ruleIds).toEqual(['estate:own-proposals']);
   });
 
-  it("crew#2130 D2: memory.list reaches estate as recall's admission on the run's facets, never the whole-store inventory", async () => {
+  it("crew#2130 D2: memory.list reaches estate as admission on the run's facets, never the whole-store inventory", async () => {
     answer = async () => ({ result: envelope({ items: [] }) });
     await boot();
     const r = await call('mcp:estate/memory.list', { scope_prefix: '', retired: true });
     expect(r.body.outcome).toBe('ok');
     expect(invocations[0]?.args).toEqual({ admit_for: { intent: { project: 'proj_abc', repo: 'repo-core' } } });
+  });
+
+  it("crew#2130 D2 R-A: memory.list releases only what launch recall could brief the run with, even when estate lists the whole store", async () => {
+    // An estate that predates admit_for ignores it and answers the whole store (estate memory.list's default inventory):
+    // the run's approved learnings sit beside another project's, another repo's, and memories nobody approved.
+    const item = (memory_id: string, facets: unknown) => ({ memory_id, scope: 'project:x', content: `content of ${memory_id}`, tier: 'semantic', facets, created_at: 1 });
+    const mine = item('proposal:p-mine', { project: 'proj_abc', repo: 'repo-core' });
+    const general = item('proposal:p-general', {});
+    const projectWide = item('proposal:p-project', { project: 'proj_abc' });
+    const theirs = [
+      item('proposal:p-other-project', { project: 'proj_other', repo: 'repo-core' }),
+      item('proposal:p-other-repo', { project: 'proj_abc', repo: 'repo-billing' }),
+      item('m-unapproved', { project: 'proj_abc', repo: 'repo-core' }),
+      item('proposal:', {}),
+      item('proposal:p-no-facets', 'not-an-object'),
+      { memory_id: 'proposal:p-shapeless' },
+    ];
+    answer = async () => ({ result: envelope({ items: [mine, ...theirs, general, projectWide] }, 'a diagnostics line') });
+    await boot();
+    const r = await call('mcp:estate/memory.list', {});
+    expect(r.body.outcome).toBe('ok');
+    expect(r.body.result).toEqual({ content: [{ type: 'text', text: JSON.stringify({ items: [mine, general, projectWide] }) }], isError: false });
+    const released = (JSON.parse((r.body.result as { content: Array<{ text: string }> }).content[0]?.text ?? '{}') as { items: Array<{ memory_id: string }> }).items;
+    expect(released.map((m) => m.memory_id)).toEqual(['proposal:p-mine', 'proposal:p-general', 'proposal:p-project']);
+    // An answer with no items list is withheld (fail closed), with a remedy the seat can act on.
+    answer = async () => ({ result: { content: [{ type: 'text', text: JSON.stringify({ memories: [mine] }) }], isError: false } });
+    const bad = await call('mcp:estate/memory.list', {});
+    expect(bad.body.outcome).toBe('withheld');
+    expect(bad.body.ruleIds).toEqual(['estate:run-memories']);
+    expect(bad.body.remedy).toMatch(/memory\.recall/);
   });
 
   it('lands a proposal under the run, scoped, and hands it to the audit hook', async () => {

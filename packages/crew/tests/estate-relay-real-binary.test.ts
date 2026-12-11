@@ -51,6 +51,26 @@ describe.skipIf(!HAVE_BINARIES)('crew#2130: graph and list reads through the rel
     return { status: res.statusCode, body: res.json() as McpCallResponse };
   }
 
+  /**
+   * The operator's side, on the host: one writable wicked-estate-mcp session over the scratch stores (no run unit, so
+   * nothing is stamped as a run's). Answers each call's parsed payload, in order.
+   */
+  async function operator(calls: Array<[string, Record<string, unknown>]>): Promise<Array<Record<string, unknown>>> {
+    const rpc = (id: number, method: string, params: unknown): string => JSON.stringify({ jsonrpc: '2.0', id, method, params });
+    const lines = [rpc(0, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'crew-test', version: '0' } })];
+    calls.forEach(([name, args], i) => lines.push(rpc(i + 1, 'tools/call', { name, arguments: args })));
+    const out = execFileSync(join(BIN_DIR, 'wicked-estate-mcp'), ['--db', db], { env: { ...process.env }, input: `${lines.join('\n')}\n`, stdio: ['pipe', 'pipe', 'pipe'], timeout: 30_000 }).toString();
+    const byId = new Map<number, Record<string, unknown>>();
+    for (const line of out.split('\n')) {
+      if (line.trim() === '') continue;
+      const msg = JSON.parse(line) as { id?: number; result?: { content?: Array<{ text: string }>; isError?: boolean } };
+      if (typeof msg.id !== 'number' || msg.id === 0) continue;
+      expect(msg.result?.isError, `operator call ${calls[msg.id - 1]?.[0]}: ${line}`).not.toBe(true);
+      byId.set(msg.id, JSON.parse(msg.result?.content?.[0]?.text ?? '{}') as Record<string, unknown>);
+    }
+    return calls.map((_, i) => byId.get(i + 1) ?? {});
+  }
+
   beforeAll(async () => {
     base = mkdtempSync(join(tmpdir(), 'crew-estate-real-'));
     repo = join(base, 'repo');
@@ -76,13 +96,7 @@ describe.skipIf(!HAVE_BINARIES)('crew#2130: graph and list reads through the rel
     expect(symbol).not.toBe('');
     // A read-only server lands a proposal only in an existing memory store, so one writable start creates the scratch
     // store first (as the operator's Steering does once on a daemon).
-    const rpc = (id: number, method: string, params: unknown): string => JSON.stringify({ jsonrpc: '2.0', id, method, params });
-    execFileSync(join(BIN_DIR, 'wicked-estate-mcp'), ['--db', db], {
-      env,
-      input: [rpc(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'crew-test', version: '0' } }), rpc(2, 'tools/call', { name: 'memory.coverage', arguments: {} }), ''].join('\n'),
-      stdio: ['pipe', 'pipe', 'pipe'],
-      timeout: 30_000,
-    });
+    await operator([['memory.coverage', {}]]);
     expect(existsSync(join(base, 'memory.db'))).toBe(true);
 
     const scope: EstateUnitScope = { unit: { runId: 'run-d1', ord: 1, attempt: 1, phase: 'unit-1', seat: 'pi' }, projectId: null, repoId: 'repo', codeGraphDb: db };
@@ -175,11 +189,35 @@ describe.skipIf(!HAVE_BINARIES)('crew#2130: graph and list reads through the rel
     expect(payloadOf(theirs.body)['proposals']).toEqual([]);
   });
 
-  it("(crew#2130 D2) memory.list is answered as recall's admission: estate accepts the admit_for crew sends, whatever the seat asked", async () => {
-    const r = await call('mcp:estate/memory.list', { scope_prefix: '', retired: true });
+  it("(crew#2130 D2) memory.list releases exactly the approved learnings that apply to the run, whatever the seat asked", async () => {
+    // The run's own learning, filed by its seat and approved by the operator (estate writes it as memory proposal:<id>).
+    const filed = await call('mcp:estate/proposal.submit', { kind_type: 'memory', payload: { content: 'MINE: arm_worker returns 7', tier: 'semantic' }, facets: { repo: 'repo' } });
+    expect(filed.body.outcome).toBe('ok');
+    const mineId = String(payloadOf(filed.body)['id']);
+    // Beside it, on the host: an approved learning for every run (no facets), one for another repo, and two memories
+    // nobody approved (one faceted to the run's repo, which estate's admission alone would let through).
+    const [general, otherRepo] = await operator([
+      ['proposal.submit', { kind_type: 'memory', payload: { content: 'GENERAL: approved for every run', tier: 'semantic' }, facets: {} }],
+      ['proposal.submit', { kind_type: 'memory', payload: { content: 'OTHER REPO: approved for another repo', tier: 'semantic' }, facets: { repo: 'other-repo' } }],
+      ['memory.capture', { content: 'UNAPPROVED: a host note on the run repo', tier: 'semantic', facets: { repo: 'repo' } }],
+      ['memory.capture', { content: 'UNAPPROVED: a host note for nobody', tier: 'semantic' }],
+    ]);
+    const generalId = String(general?.['id']);
+    const otherId = String(otherRepo?.['id']);
+    await operator([mineId, generalId, otherId].map((id) => ['proposal.approve', { id }]));
+
+    // The seat asks for the whole inventory and for retired memories; crew sends neither.
+    const r = await call('mcp:estate/memory.list', { scope_prefix: '', retired: true, admit_for: { scope: '', intent: { repo: 'other-repo' } } });
     expect(r.body.outcome).toBe('ok');
     expect((r.body.result as { isError?: boolean }).isError).not.toBe(true);
-    expect(Array.isArray(payloadOf(r.body)['items'])).toBe(true);
+    const items = payloadOf(r.body)['items'] as Array<{ memory_id: string; content: string; facets: Record<string, unknown> }>;
+    const byId = Object.fromEntries(items.map((m) => [m.memory_id, m]));
+    expect(Object.keys(byId).sort()).toEqual([`proposal:${generalId}`, `proposal:${mineId}`].sort());
+    expect(byId[`proposal:${mineId}`]?.content).toBe('MINE: arm_worker returns 7');
+    expect(byId[`proposal:${mineId}`]?.facets).toEqual({ repo: 'repo' });
+    expect(byId[`proposal:${generalId}`]?.content).toBe('GENERAL: approved for every run');
+    const text = JSON.stringify(r.body.result);
+    for (const hidden of ['OTHER REPO', 'UNAPPROVED']) expect(text).not.toContain(hidden);
   });
 });
 

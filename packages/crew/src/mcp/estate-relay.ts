@@ -33,8 +33,9 @@
  * - **Which project**: a recall's facet intent and a proposal's facets are set to the run's
  *   project and repo (and a project or repo the run does not have is removed), so a worker
  *   neither reads another project's faceted memories nor files a proposal under one. `memory.list`
- *   (crew#2130) is always recall's admission without ranking (`admit_for` on those facets): a
- *   worker's `scope_prefix` or `retired` never reaches estate. `proposal.list` releases only the
+ *   (crew#2130) is estate's admission without ranking, on the run's project and repo alone
+ *   (nothing the worker sent reaches estate), and releases only what launch recall could brief the
+ *   run with: approved learnings that apply to it ({@link releaseRunMemories}). `proposal.list` releases only the
  *   proposals this run filed ({@link releaseOwnProposals}); the whole-store coverage counts are
  *   refused, each with the read to use instead. A memory
  *   proposal is filed with reach `project` (only the operator widens one, at accept), and one from a
@@ -49,7 +50,7 @@
  *   source catalog outside the set is withheld; a block that is not a JSON object is dropped; the
  *   envelope is rebuilt from the checked blocks alone; and an answer with nothing it can check is
  *   withheld (fail closed).
- * - **How much**: numeric size arguments are clamped ({@link ARG_CAPS}), each call has a deadline
+ * - **How much**: size arguments are clamped and long id lists cut ({@link ARG_CAPS}), each call has a deadline
  *   ({@link ESTATE_RELAY_TIMEOUT_MS}), at most {@link ESTATE_RELAY_CONCURRENCY} run at once, and
  *   a result over {@link ESTATE_RELAY_MAX_RESULT_BYTES} is withheld with a remedy. The broker's
  *   per-unit call budget covers relayed calls too.
@@ -65,6 +66,7 @@ import { callEstateToolRaw, estateErrorSummary, redactPostgresUrls, estateStores
 import { childEnvWithBootEstateDb, classifyEstateStore, estateChildEnv, estateRepoKey, hasExplicitPgSchema, isPostgresStore } from '../core/governance-store.js';
 import type { InForceRead } from '../decisions/consider.js';
 import { orderBySeverity } from '../decisions/rules-text.js';
+import { appliesTo, isApproved } from '../learnings/recall.js';
 import type { SourcePicks } from './run-fence.js';
 
 export { ESTATE_SERVER } from './classify.js';
@@ -148,7 +150,7 @@ export const ESTATE_RELAY_TIMEOUT_MS = 30_000;
 export const ESTATE_RELAY_CONCURRENCY = 4;
 export const ESTATE_RELAY_MAX_RESULT_BYTES = 512 * 1024;
 
-/** The upper bound for each numeric size argument a worker may pass; a larger value is lowered. */
+/** The upper bound for each size argument a worker may pass: a larger number is lowered, a longer array is cut. */
 export const ARG_CAPS: Readonly<Record<string, number>> = {
   limit: 200,
   depth: 12,
@@ -262,6 +264,9 @@ function scopeFacets(facets: unknown, scope: EstateUnitScope): Record<string, un
   return out;
 }
 
+/** The run's own facets and nothing else: its project and repo, each only when the run has one. */
+const runFacets = (scope: EstateUnitScope): Record<string, unknown> => scopeFacets(undefined, scope);
+
 /**
  * The arguments estate is actually sent: capped, and scoped to the run (module doc). A worker's own
  * `provenance` is dropped: the server stamps it from the unit.
@@ -282,12 +287,10 @@ export function scopeEstateArgs(tool: string, args: Record<string, unknown>, sco
   if (tool === 'memory.recall') {
     out['intent'] = scopeFacets(out['intent'], scope);
   } else if (tool === MEMORY_LIST_TOOL) {
-    // crew#2130: the list is recall's admission without ranking, on the run's facets as for memory.recall. A worker's
-    // scope_prefix, retired flag and own intent are dropped: the whole-store inventory is the operator's, on the host.
-    const asked = isRecord(out['admit_for']) ? out['admit_for'] : {};
-    const admit: Record<string, unknown> = { intent: scopeFacets(asked['intent'], scope) };
-    if (typeof asked['scope'] === 'string') admit['scope'] = asked['scope'];
-    return { admit_for: admit };
+    // crew#2130: the list is recall's admission without ranking, built from the run alone: its project and repo, and
+    // nothing the worker sent (no scope, no other axis, no scope_prefix or retired flag). The whole-store inventory is
+    // the operator's, on the host. What comes back is checked again before release ({@link releaseRunMemories}).
+    return { admit_for: { intent: runFacets(scope) } };
   } else if (tool === ESTATE_PROPOSAL_TOOL) {
     delete out['provenance'];
     // crew#2099: what a memory is about is the run's scope; only the operator widens it, at accept (capture.ts).
@@ -621,6 +624,48 @@ export function effectiveDeps(rec: Record<string, unknown>): string[] {
 const within = (rec: Record<string, unknown>, visible: ReadonlySet<string>): boolean => effectiveDeps(rec).every((d) => visible.has(d));
 
 /**
+ * (crew#2130) `memory.list` releases exactly what launch recall could put in the run's brief, checked here and not only
+ * by estate's `admit_for` (an estate that predates `admit_for` ignores it and lists the whole store; R-A). An item is
+ * kept when it is an approved learning ({@link isApproved}: the id estate gives a memory `proposal.approve` wrote) whose
+ * `facets` are a JSON object that applies to the run ({@link appliesTo}: a `project` or `repo` facet, where set, is the
+ * run's own). Anything else is dropped, a block that is not JSON `{items: [...]}` is dropped, and an answer with nothing
+ * it can check is withheld (fail closed). The envelope is rebuilt from the checked blocks alone. A tool error passes.
+ */
+export function releaseRunMemories(result: Record<string, unknown>, scope: EstateUnitScope): VisibleRelease {
+  if (result['isError'] === true) return { ok: true, result, dropped: 0, withheld: 0 };
+  const content = result['content'];
+  if (!Array.isArray(content)) return { ok: false, reason: 'mcp:estate/memory.list answered no content the relay can check' };
+  const mayList = (m: unknown): boolean => isRecord(m) && isApproved(m) && isRecord(m['facets']) && appliesTo(m['facets'], scope.repoId, scope.projectId);
+  let dropped = 0;
+  let withheld = 0;
+  const checked: unknown[] = [];
+  for (const block of content) {
+    const payload = jsonBlock(block);
+    const items = isRecord(payload) && Array.isArray(payload['items']) ? payload['items'] : null;
+    if (items === null) {
+      dropped += 1;
+      continue;
+    }
+    const kept = items.filter(mayList);
+    dropped += items.length - kept.length;
+    withheld += items.length - kept.length;
+    checked.push({ type: 'text', text: JSON.stringify({ items: kept }) });
+  }
+  if (checked.length === 0) return { ok: false, reason: 'mcp:estate/memory.list answered nothing the relay can check, so the answer is withheld' };
+  return { ok: true, result: { content: checked, isError: false }, dropped, withheld };
+}
+
+/** A content block's JSON payload, or null when it is not a text block holding JSON. */
+function jsonBlock(block: unknown): unknown {
+  if (!isRecord(block) || block['type'] !== 'text' || typeof block['text'] !== 'string') return null;
+  try {
+    return JSON.parse(block['text']);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * (crew#2130) `proposal.list` releases only the proposals this run filed: an item whose `provenance.run_id` (stamped by
  * the estate server from the unit, never from args) is `runId`. Every other item is dropped, a block that is not a
  * JSON `{proposals: [...]}` is dropped, and an answer with nothing it can check is withheld (fail closed). The envelope
@@ -634,14 +679,7 @@ export function releaseOwnProposals(result: Record<string, unknown>, runId: stri
   let withheld = 0;
   const checked: unknown[] = [];
   for (const block of content) {
-    let payload: unknown = null;
-    if (isRecord(block) && block['type'] === 'text' && typeof block['text'] === 'string') {
-      try {
-        payload = JSON.parse(block['text']);
-      } catch {
-        payload = null;
-      }
-    }
+    const payload = jsonBlock(block);
     const items = isRecord(payload) && Array.isArray(payload['proposals']) ? payload['proposals'] : null;
     if (items === null) {
       dropped += 1;
