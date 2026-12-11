@@ -15,6 +15,28 @@ beforeEach(() => {
 });
 afterEach(() => { vi.unstubAllEnvs(); removeScratch(scratch); });
 
+it.each(['unsettled executor', 'unconfirmed process tree'])('retains the temporary vault for an %s', async (failure) => {
+  let cwd: string | undefined;
+  let release: () => void = () => {};
+  const pending = new Promise<{ stdout: string; stderr: string }>((resolve) => {
+    release = () => resolve({ stdout: '', stderr: '' });
+  });
+  const exec: ExecLike = async (_file, _args, opts) => {
+    cwd = opts.cwd;
+    if (failure === 'unconfirmed process tree') {
+      throw Object.assign(new Error('process tree did not stop'), { code: 'EXEC_PROCESS_TREE_UNSETTLED' });
+    }
+    return pending;
+  };
+  try {
+    const row = await probeVault({ vault: { bin: 'probe-vault', source: 'operator', finding: null }, exec, timeoutMs: 30 });
+    expect({ state: row.state, kept: cwd !== undefined && existsSync(cwd) })
+      .toEqual({ state: 'down', kept: true });
+    expect(row.reason).toMatch(/processes did not stop.*retained/);
+    expect(JSON.stringify(row)).not.toContain(cwd);
+  } finally { release(); }
+});
+
 describe.skipIf(process.platform === 'win32')('Vault evidence health proof', () => {
   it('refuses initialization that would let record fall back to an ancestor vault', async () => {
     const vault = { bin: resolveShippedVaultBin(), source: 'shipped', finding: null };

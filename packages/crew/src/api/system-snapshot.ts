@@ -26,6 +26,7 @@ import { cpus, homedir, loadavg, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
 import { HOST_FLOOR_UNKNOWN_COPY, hostFloorBenchCopy } from './seat-standing.js';
+import { EXEC_PROCESS_TREE_DRAIN_MS } from '../core/exec.js';
 
 import type {
   AcpCliDiagnostics,
@@ -135,7 +136,7 @@ const iso = (ms: number): string => new Date(ms).toISOString();
 export type ExecLike = (
   file: string,
   args: string[],
-  opts: { timeout: number; cwd?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal; killSignal?: NodeJS.Signals; maxBuffer?: number; waitForClose?: boolean },
+  opts: { timeout: number; cwd?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal; killSignal?: NodeJS.Signals; maxBuffer?: number; killProcessTree?: boolean },
 ) => Promise<{ stdout: string; stderr: string }>;
 
 const LABELS: Record<SystemInfraKey, string> = {
@@ -640,6 +641,7 @@ export async function probeVault(input: VaultProbeInput): Promise<SystemInfraRow
   let timedOut = false;
   let failed = false;
   let cleanupFailed = false;
+  let processesUnsettled = false;
   let root: string | undefined;
   let stage = 'initialization';
   const deadline = started + timeoutMs;
@@ -651,13 +653,20 @@ export async function probeVault(input: VaultProbeInput): Promise<SystemInfraRow
     const command = async (args: string[]) => {
       abort.signal.throwIfAborted();
       const remaining = Math.max(1, deadline - Date.now());
-      // One deadline owns cancellation. Allow a short drain after SIGKILL before removing cwd;
-      // the fallback bounds injected executors that never settle, while execCapped waits for close.
-      const result = await settleWithin(() => input.exec(v.bin as string, [...args, '--cwd', cwd], {
-        timeout: 0, cwd, env, signal: abort.signal, killSignal: 'SIGKILL', maxBuffer: 64 * 1024, waitForClose: true,
-      }), remaining + 250);
+      // Cancellation owns the whole tree. The outer bound also covers an injected executor that
+      // never settles; without confirmation of termination its directory must remain in place.
+      const result = await settleWithin(async () => {
+        try {
+          return await input.exec(v.bin as string, [...args, '--cwd', cwd], {
+            timeout: 0, cwd, env, signal: abort.signal, maxBuffer: 64 * 1024, killProcessTree: true,
+          });
+        } catch (error) {
+          if ((error as { code?: unknown } | null)?.code === 'EXEC_PROCESS_TREE_UNSETTLED') processesUnsettled = true;
+          throw error;
+        }
+      }, remaining + EXEC_PROCESS_TREE_DRAIN_MS + 250);
       if (result.kind !== 'ok') {
-        if (result.kind === 'timeout') timedOut = true;
+        if (result.kind === 'timeout') { timedOut = true; processesUnsettled = true; }
         abort.abort();
         throw new Error('probe command failed');
       }
@@ -690,11 +699,12 @@ export async function probeVault(input: VaultProbeInput): Promise<SystemInfraRow
     failed = true;
   } finally {
     clearTimeout(timer);
-    if (root !== undefined) {
+    if (root !== undefined && !processesUnsettled) {
       try { await rm(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 25 }); }
       catch { cleanupFailed = true; }
     }
   }
+  if (processesUnsettled) return infraRow('vault', 'down', 'wicked-vault probe processes did not stop; temporary vault retained', 'Stop the configured Vault wrapper and its children, then re-check.', started, { vault: v }, timeoutMs);
   if (cleanupFailed) return infraRow('vault', 'down', 'wicked-vault temporary probe cleanup failed', 'Check temporary storage permissions and free space, then re-check.', started, { vault: v }, timeoutMs);
   if (timedOut) return infraRow('vault', 'unknown', `wicked-vault did not answer within ${secondsWord(timeoutMs)}`, 'Re-check.', started, { vault: v }, timeoutMs);
   if (failed) {

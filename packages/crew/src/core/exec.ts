@@ -179,9 +179,99 @@ type ExecOpts = {
   /** Abort kills the child with `killSignal` and rejects, whatever it exits with (a deadline longer than a Node timer). */
   signal?: AbortSignal;
   killSignal?: NodeJS.Signals;
-  /** A caller deleting the working directory must wait for child/stdio close after abort. */
-  waitForClose?: boolean;
+  /** Own the probe's process tree and confirm its exit before releasing its working directory. */
+  killProcessTree?: boolean;
 };
+
+export const EXEC_PROCESS_TREE_DRAIN_MS = 1000;
+
+async function waitUntil(check: () => boolean, deadline: number): Promise<boolean> {
+  while (!check()) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return true;
+}
+
+/** Probe-only execution: execFile's abort kills just the wrapper, not its descendants. */
+async function execProcessTree(file: string, args: string[], opts: ExecOpts, env: NodeJS.ProcessEnv, maxBuffer: number): Promise<{ stdout: string; stderr: string }> {
+  opts.signal?.throwIfAborted();
+  const windows = process.platform === 'win32';
+  const child = spawn(file, args, {
+    cwd: opts.cwd, env, detached: !windows, windowsHide: opts.windowsHide ?? true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const output = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
+  const bytes = { stdout: 0, stderr: 0 };
+  let failure: unknown;
+  let closed = false;
+  let requestStop: () => void = () => {};
+  const stopped = new Promise<void>((resolve) => { requestStop = resolve; });
+  const fail = (error: unknown) => { failure ??= error; requestStop(); };
+  const completed = new Promise<void>((resolve) => {
+    child.once('error', fail);
+    child.once('close', (code, signal) => {
+      closed = true;
+      if (code !== 0) failure ??= Object.assign(new Error('Probe command failed'), { code, signal });
+      resolve();
+    });
+  });
+  for (const stream of ['stdout', 'stderr'] as const) {
+    child[stream].on('data', (chunk: Buffer) => {
+      if (failure !== undefined) return;
+      bytes[stream] += chunk.length;
+      if (bytes[stream] > maxBuffer) fail(new ExecOutputTooLarge(file, maxBuffer));
+      else output[stream].push(chunk);
+    });
+  }
+  const abort = () => fail(Object.assign(new Error('Probe command aborted'), { code: 'ABORT_ERR', killed: true }));
+  opts.signal?.addEventListener('abort', abort, { once: true });
+  if (opts.signal?.aborted) abort();
+  const timer = opts.timeout !== undefined && opts.timeout > 0 ? setTimeout(abort, opts.timeout) : undefined;
+  try {
+    await Promise.race([completed, stopped]);
+    const deadline = Date.now() + EXEC_PROCESS_TREE_DRAIN_MS;
+    const pid = child.pid;
+    let treeStopped = true;
+    if (pid !== undefined) {
+      if (windows) {
+        if (!closed) {
+          try {
+            await execFileAsync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+              env, windowsHide: true, timeout: EXEC_PROCESS_TREE_DRAIN_MS, killSignal: 'SIGKILL', maxBuffer: 4096,
+            });
+          } catch { treeStopped = false; }
+        }
+      } else {
+        const groupGone = () => {
+          try { process.kill(-pid, 0); return false; }
+          catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
+        };
+        const signalGroup = (signal: NodeJS.Signals) => {
+          try { process.kill(-pid, signal); } catch { /* absence or failure is checked below */ }
+        };
+        if (!groupGone()) {
+          signalGroup('SIGTERM');
+          if (!(await waitUntil(groupGone, Math.min(deadline, Date.now() + 150)))) signalGroup('SIGKILL');
+        }
+        treeStopped = await waitUntil(groupGone, deadline);
+      }
+    }
+    const pipesClosed = await waitUntil(() => closed, deadline);
+    if (!treeStopped || !pipesClosed) {
+      // Preserve the caller's directory. A process we could not stop may still be using it.
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+      throw Object.assign(new Error('Probe process tree did not stop'), { code: 'EXEC_PROCESS_TREE_UNSETTLED' });
+    }
+    if (failure !== undefined) throw failure;
+    return { stdout: Buffer.concat(output.stdout).toString('utf8'), stderr: Buffer.concat(output.stderr).toString('utf8') };
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener('abort', abort);
+  }
+}
 
 /** The cap that will actually apply. Exported so the rule can be tested directly: proving it
  *  end-to-end means making the process buffer 64 MiB, which is a disproportionate cost in CI for a
@@ -219,15 +309,13 @@ export async function execCapped(
     // uv's, the estate CLI's or a version probe's. An explicit `opts.env` is scrubbed the same way,
     // so a caller that spreads `process.env` is covered too. A git also loses the raw Azure DevOps credential and runs
     // with fsmonitor off (`gitChildEnv`, crew#1843).
-    const { waitForClose, ...execOpts } = opts;
-    const operation = execFileAsync(file, launch.args, {
+    const { killProcessTree, ...execOpts } = opts;
+    if (killProcessTree) return await execProcessTree(file, launch.args, opts, launch.env, maxBuffer);
+    return await execFileAsync(file, launch.args, {
       ...execOpts,
       maxBuffer,
       env: launch.env,
     });
-    // Abort can reject the promise before the child and its stdio have closed.
-    const closed = waitForClose ? new Promise<void>((resolve) => operation.child.once('close', () => resolve())) : undefined;
-    try { return await operation; } finally { await closed; }
   } catch (err) {
     if (isMaxBufferError(err)) throw new ExecOutputTooLarge(file, maxBuffer);
     // Only on a failed spawn, so a healthy call pays nothing: ENOENT with a cwd that is not there

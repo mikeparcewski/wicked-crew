@@ -1,4 +1,5 @@
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -83,4 +84,43 @@ describe.skipIf(process.platform === 'win32')('real /system Vault record/verify'
     expect(row.reason).toMatch(/record.*verif/i);
     expect(readdirSync(join(scratch, 'tmp'))).toEqual([]);
   });
+
+  it.each([false, true])('stops a non-exec wrapper and its hung descendant (ignores TERM: %s)', async (ignoresTerm) => {
+    const wrapper = join(scratch, 'vault-wrapper');
+    const childPidFile = join(scratch, 'descendant.pid');
+    const wrapperPidFile = join(scratch, 'wrapper.pid');
+    vi.stubEnv('PROBE_TEST_CHILD_PID', childPidFile);
+    vi.stubEnv('PROBE_TEST_WRAPPER_PID', wrapperPidFile);
+    writeFileSync(wrapper, '#!/bin/sh\n' + (ignoresTerm ? "trap '' TERM\n" : '') +
+      'printf "%s" "$$" > "$PROBE_TEST_WRAPPER_PID"\nsleep 600 &\nchild=$!\nprintf "%s" "$child" > "$PROBE_TEST_CHILD_PID"\nwait "$child"\n');
+    chmodSync(wrapper, 0o755);
+    posture = { bin: wrapper, source: 'operator' };
+    let pid: number | undefined;
+    try {
+      const row = await vaultRow();
+      expect(existsSync(childPidFile)).toBe(true);
+      pid = Number(readFileSync(childPidFile, 'utf8'));
+      let alive = false;
+      try { process.kill(pid, 0); alive = true; } catch { /* the descendant exited */ }
+      let wrapperAlive = false;
+      try { process.kill(Number(readFileSync(wrapperPidFile, 'utf8')), 0); wrapperAlive = true; } catch { /* exited */ }
+      expect({ state: row.state, wrapperAlive, descendantAlive: alive, temporaryVaults: readdirSync(join(scratch, 'tmp')) })
+        .toEqual({ state: 'unknown', wrapperAlive: false, descendantAlive: false, temporaryVaults: [] });
+    } finally {
+      // The red implementation orphans this exact test child. Reap only our recorded sleep PID.
+      if (pid === undefined && existsSync(childPidFile)) pid = Number(readFileSync(childPidFile, 'utf8'));
+      if (pid !== undefined) {
+        let command = '';
+        try { command = execFileSync('ps', ['-p', String(pid), '-o', 'comm='], { encoding: 'utf8' }).trim(); } catch { /* gone */ }
+        if (command.split('/').pop() === 'sleep') process.kill(pid, 'SIGKILL');
+        await vi.waitFor(() => expect(() => process.kill(pid!, 0)).toThrow(), { timeout: 2000 });
+      }
+      if (existsSync(wrapperPidFile)) {
+        const wrapperPid = Number(readFileSync(wrapperPidFile, 'utf8'));
+        let command = '';
+        try { command = execFileSync('ps', ['-p', String(wrapperPid), '-o', 'args='], { encoding: 'utf8' }).trim(); } catch { /* gone */ }
+        if (command.includes(wrapper)) process.kill(wrapperPid, 'SIGKILL');
+      }
+    }
+  }, 12_000);
 });

@@ -10,7 +10,7 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
-- Check Vault by recording and verifying disposable evidence. A version response alone no longer reports a working evidence store. Probe evidence is removed and bus events are disabled.
+- Check Vault by recording and verifying disposable evidence. A version response alone no longer reports a working evidence store. Timed-out probes stop their process group on POSIX or process tree on Windows before removing temporary evidence; if shutdown cannot be confirmed, health reports down and keeps that evidence directory. Probe bus events are disabled.
 
 - Crew's team authentication no longer changes an Estate child's graph implicitly. Every Estate child receives an explicit graph; run lookups keep the engine-assigned graph, while memory, proposal and health calls use an empty graph with their separate store pins. Explicit Postgres run graphs keep their configured schema, or derive it from the repository's canonical remote using Estate's naming rule.
 - Estate failures retain their terminal cause in bounded error messages. `/system` reports refused memory reads as down, normalizes Postgres store pins before forwarding them so surrounding whitespace cannot produce false healthy empty coverage, and hides connection strings in diagnostic errors. Current Estate MCP still refuses Postgres graphs; this prepares store selection and reports that limit without migrating local graphs.
