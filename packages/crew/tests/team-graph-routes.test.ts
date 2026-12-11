@@ -45,7 +45,7 @@ beforeAll(() => {
     ].join('\n'),
   );
   chmodSync(estate, 0o755);
-  const core = join(dir, 'wicked-core');
+  const core = join(dir, 'core-cli-stub');
   writeFileSync(core, '#!/bin/sh\necho \'{"stub":"coverage"}\'\n');
   chmodSync(core, 0o755);
 });
@@ -57,7 +57,7 @@ afterAll(() => {
 beforeEach(() => {
   vi.stubEnv('WICKED_STORE_URL', STORE_URL);
   vi.stubEnv('WICKED_ESTATE_BIN', join(dir, 'wicked-estate'));
-  vi.stubEnv('WICKED_CORE_EXE', join(dir, 'wicked-core'));
+  vi.stubEnv('WICKED_CORE_EXE', join(dir, 'core-cli-stub'));
   vi.stubEnv('PATH', `${dir}${delimiter}${process.env['PATH'] ?? ''}`);
   vi.stubEnv('PGPASSWORD', '');
   delete process.env['PGPASSWORD'];
