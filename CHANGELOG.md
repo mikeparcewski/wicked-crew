@@ -10,6 +10,8 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+- The estate relay answers three more reads for a governed seat (crew#2130): `memory.list` (always recall's admission on the run's project and repo facets; a seat's `scope_prefix`, `retired` and own project are dropped), `proposal.list` (only the proposals this run filed, by the `provenance.run_id` estate stamped; an answer the relay cannot check is withheld) and `knowledge.recall_about_code` (under the same `visible` rule as `knowledge.recall`: crew sets `visible`, re-checks each item before release, and caps `code_ids` at 200). `memory.coverage` and `knowledge.coverage` stay refused, now naming the read to use instead: their counts cover the whole store.
+
 - The estate relay answers `FetchContent` and `ContextBundle` for a governed seat (crew#2130), under the rules of every other graph lookup: only on the run's own code graph (refused `estate:no-code-graph` when the run has none), `budget` capped at 16 000, and the relay's deadline, size bound and call budget. `FetchContent` returns the source slice estate stored in the graph, redacted when it was stored, never a file on disk; estate's argument check refuses anything but `symbol`. A `FetchContent` answer over the size bound now names its remedy: fetch a smaller symbol. Before, both were refused as `estate:not-relayed`, so garden's `repo-learn` and `context` reads failed on a container seat. Like every read of a Postgres code graph, they need an Estate release cut after wicked-estate#748 on one.
 
 - Require wicked-ledger `^0.7.0` and wicked-vault `^0.9.0` so Crew's team authentication setting no longer blocks QE evidence writes or Vault record/verify checks. The libraries retain their existing evidence formats and storage.

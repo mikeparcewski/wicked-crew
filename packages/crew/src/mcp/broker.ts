@@ -70,6 +70,8 @@ import {
   RULES_RECALL_TOOL,
   proposalIdOf,
   releaseVisible,
+  releaseOwnProposals,
+  PROPOSAL_LIST_TOOL,
   rpcErrorEnvelope,
   scopeEstateArgs,
   type EstateRelay,
@@ -472,6 +474,12 @@ export class McpBroker {
       const failure = classifyUpstreamError(err);
       const timedOut = /did not answer .* within/.test(failure.message);
       return this.refuse(span, 'upstream_error', 'allow', 'broker:estate', [], `mcp:estate/${tool} failed: ${failure.message}`, write ? 'keep the proposal in your output; it may or may not have landed' : 'continue without it, or try again later', timedOut ? 'timeout' : failure.errorClass, null);
+    }
+    if (tool === PROPOSAL_LIST_TOOL) {
+      // crew#2130: only this run's own proposals leave; anything the relay cannot check is withheld.
+      const own = releaseOwnProposals(result, scope.unit.runId);
+      if (!own.ok) return this.refuse(span, 'withheld', 'deny', 'broker:estate-proposals', ['estate:own-proposals'], own.reason, 'continue without the list; the operator reviews proposals in Steering', null, null);
+      result = own.result;
     }
     if (gated) {
       // The release re-check, against a FRESH read: a switch turned off while estate answered holds now.
