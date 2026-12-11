@@ -573,7 +573,8 @@ export class RepoWatcher {
     // indexed. One the engine cannot read keeps the standing it had (a repo already watched stays, mid-index or not; a
     // new one waits for the next sync), and the log says why. The engine is asked one repo at a time, and not after
     // TEAM_PROBE_BUDGET_MS (the other team graphs keep their standing unasked), so a store outage holds at most one
-    // engine worker at a time and for a bounded while (xreview r1).
+    // engine worker at a time and for a bounded while (xreview r1). Each probe is cut off at what is left of the budget,
+    // so the whole check ends within it (R-B r1).
     const built: boolean[] = [];
     const probeUntil = this.now() + TEAM_PROBE_BUDGET_MS;
     for (const r of listed) {
@@ -587,7 +588,7 @@ export class RepoWatcher {
         continue;
       }
       try {
-        built.push(await codeGraphBuilt(r, db, this.deps, this.exists));
+        built.push(await codeGraphBuilt(r, db, this.deps, this.exists, probeUntil - this.now()));
       } catch (err) {
         this.deps.log(`[repo-watch] ${r.id}: cannot tell whether its code graph is built: ${message(err)}`);
         built.push(this.repos.has(r.id));

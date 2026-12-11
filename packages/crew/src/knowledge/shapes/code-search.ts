@@ -66,7 +66,7 @@ export const cliLookup: NameLookup = async (repo, name, timeoutMs) => {
  *
  * The engine is asked one repo at a time, never for a team repo past the cap (it is `capped` unasked), and not after
  * {@link TEAM_PROBE_BUDGET_MS} (the rest are `unread` unasked), so a store outage holds at most one engine worker at a
- * time and for a bounded while (xreview r1).
+ * time and for a bounded while (xreview r1). Each probe is cut off at what is left of the budget (R-B r1).
  */
 export async function searchableRepos(
   repos: ReadonlyArray<{ id: string; code_graph_db?: string | null }>,
@@ -92,7 +92,8 @@ export async function searchableRepos(
       continue;
     }
     try {
-      if (!(await codeGraphBuilt(r, db, probe, exists))) continue;
+      // Each probe gets at most what is left of the budget, so the whole check ends within it (R-B r1).
+      if (!(await codeGraphBuilt(r, db, probe, exists, probeUntil - now()))) continue;
     } catch {
       unread.push(r.id);
       continue;

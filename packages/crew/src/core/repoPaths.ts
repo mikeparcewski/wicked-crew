@@ -85,22 +85,56 @@ export class TeamGraphUnsupportedError extends Error {
 }
 
 /**
- * How long a caller that checks many repos keeps asking the engine about team graphs, one at a time (xreview r1). A
- * probe on an unreachable store can wait for the store's connect timeout on an engine worker; past this budget the
- * remaining team graphs are not asked and count as "cannot tell", so an outage never queues one probe per repo.
+ * How long a caller that checks many repos keeps asking the engine about team graphs, one at a time (xreview r1). Past
+ * this budget the remaining team graphs are not asked and count as "cannot tell", so an outage never queues one probe
+ * per repo. Each probe also has its own deadline ({@link TEAM_PROBE_TIMING}).
  */
 export const TEAM_PROBE_BUDGET_MS = 10_000;
+
+/**
+ * The longest any caller waits for ONE engine answer about a team graph (R-B r1). The engine's open of an unreachable
+ * or refusing store waits up to the pinned estate pool's 30 s acquire timeout, holding a libuv worker meanwhile; the
+ * caller stops waiting after `callMs` and treats it as "cannot tell" ({@link TeamGraphProbeTimeoutError}). The worker
+ * stays busy until the engine gives up: this bounds the request, not the engine. Mutable only so tests can shorten it.
+ */
+export const TEAM_PROBE_TIMING = { callMs: 10_000 };
+
+/** The engine did not say in time whether a team graph is built: "cannot tell", never "not built". */
+export class TeamGraphProbeTimeoutError extends Error {
+  constructor(repoId: string, ms: number) {
+    super(`cannot tell whether repo '${repoId}' has a built team code graph: the engine did not answer within ${Math.round(ms / 1000)} s (is the team store reachable?)`);
+    this.name = 'TeamGraphProbeTimeoutError';
+  }
+}
 
 /**
  * Whether a repo's code graph is built. A FILE graph by `existsSync`, as always (`exists`, for the sites that test it
  * their own way). A TEAM graph (a Postgres spec, core#2173) is never a file, so the engine answers
  * (`repoGraphIndexed`, by its own `existing_graph` rule). Rejects, never answers `false`, when the engine cannot tell
- * (it cannot read the team graph) or has no such call ({@link TeamGraphUnsupportedError}).
+ * (it cannot read the team graph), does not answer within `deadlineMs` ({@link TeamGraphProbeTimeoutError}; at most
+ * {@link TEAM_PROBE_TIMING}), or has no such call ({@link TeamGraphUnsupportedError}).
  */
-export async function codeGraphBuilt(repo: Pick<RepoEntry, 'id'>, db: string, probe: TeamGraphProbe, exists: (p: string) => boolean = existsSync): Promise<boolean> {
+export async function codeGraphBuilt(
+  repo: Pick<RepoEntry, 'id'>,
+  db: string,
+  probe: TeamGraphProbe,
+  exists: (p: string) => boolean = existsSync,
+  deadlineMs: number = TEAM_PROBE_TIMING.callMs,
+): Promise<boolean> {
   if (!isPostgresStore(db)) return exists(db);
   if (typeof probe.repoGraphIndexed !== 'function') throw new TeamGraphUnsupportedError();
-  return probe.repoGraphIndexed(repo.id);
+  const ms = Math.max(0, Math.min(deadlineMs, TEAM_PROBE_TIMING.callMs));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new TeamGraphProbeTimeoutError(repo.id, ms)), ms);
+    timer.unref?.();
+  });
+  try {
+    // A late answer or rejection after the deadline is dropped: `race` already handles both settlements.
+    return await Promise.race([probe.repoGraphIndexed(repo.id), expired]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**

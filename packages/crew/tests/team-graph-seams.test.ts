@@ -22,7 +22,7 @@ import { CoreAdapter } from '../src/core/adapter.js';
 import { callEstateTool } from '../src/core/estate-mcp-client.js';
 import { execCapped } from '../src/core/exec.js';
 import { estateChildEnv, estateRepoKey } from '../src/core/governance-store.js';
-import { codeGraphDb, codeGraphErrorStatus, TEAM_PROBE_BUDGET_MS } from '../src/core/repoPaths.js';
+import { codeGraphBuilt, codeGraphDb, codeGraphErrorStatus, TEAM_PROBE_BUDGET_MS, TEAM_PROBE_TIMING, TeamGraphProbeTimeoutError } from '../src/core/repoPaths.js';
 import { CODE_SEARCH_REPOS, searchableRepos } from '../src/knowledge/shapes/code-search.js';
 import type { Actor, RepoEntry } from '../src/core/types.js';
 import { registerShapeRoutes } from '../src/knowledge/shapes/routes.js';
@@ -259,6 +259,63 @@ describe('the shapes code search reaches team repos (W3)', () => {
     const got = await profile([teamRepo('team'), { ...teamRepo('loc'), code_graph_db: join(dir, 'missing.db') } as RepoEntry], async () => false);
     expect(got.looked).toEqual([]);
     expect(got.body['codeSearch']).toMatchObject({ searched: [], notSearched: [] });
+  });
+});
+
+describe('a probe the engine never answers ends within its deadline at every site (R-B r1)', () => {
+  const never = (): Promise<boolean> => new Promise<boolean>(() => undefined);
+  const saved = TEAM_PROBE_TIMING.callMs;
+  beforeEach(() => {
+    TEAM_PROBE_TIMING.callMs = 40;
+  });
+  afterEach(() => {
+    TEAM_PROBE_TIMING.callMs = saved;
+  });
+
+  it('code search: the repo is named as not searched', async () => {
+    const started = Date.now();
+    const got = await searchableRepos([teamRepo('a'), teamRepo('b')], undefined, { repoGraphIndexed: never });
+    expect(got).toEqual({ repos: [], capped: [], unread: ['a', 'b'] });
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it('the watcher: the sync ends, a new repo is not watched, and the log says why', async () => {
+    const lines: string[] = [];
+    const w = new RepoWatcher({
+      listRepos: async () => [teamRepo('a')],
+      runViews: async () => [],
+      indexRepoGraph: async () => ({ outcome: 'indexed' }),
+      refreshProjects: async () => true,
+      repoGraphIndexed: never,
+      statePath: join(dir, 'state', 'repo-watch-never.json'),
+      stateHome: join(dir, 'state'),
+      enabled: true,
+      log: (line: string) => lines.push(line),
+    } as ConstructorParameters<typeof RepoWatcher>[0]);
+    await w.syncRepos(true);
+    expect(w.status().repos).toEqual([]);
+    expect(lines.join('\n')).toMatch(/cannot tell .*did not answer within/);
+  });
+
+  it('chat grounding: unbound, saying the engine did not answer', async () => {
+    const res = await resolveChatScope(
+      { chatId: 'team-never', repoRefs: ['team'] },
+      {
+        listRepos: async () => [{ ...teamRepo(), root_path: join(dir, 'checkout') }],
+        projectRepoRefs: async () => [],
+        bindProjectGraph: async () => ({ binding: null, reason: 'unused' }),
+        scratchBase: join(dir, 'chats'),
+        repoGraphIndexed: never,
+      } as ChatScopeDeps,
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.scope.graph.bound).toBe(false);
+    expect(res.scope.graph.reason).toMatch(/did not answer within/);
+  });
+
+  it('the shared check rejects with the named timeout, never "not built"', async () => {
+    await expect(codeGraphBuilt(teamRepo(), SPEC, { repoGraphIndexed: never })).rejects.toBeInstanceOf(TeamGraphProbeTimeoutError);
   });
 });
 

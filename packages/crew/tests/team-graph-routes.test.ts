@@ -19,6 +19,7 @@ import { GateCache } from '../src/api/gate-cache.js';
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
 import { forgetRequirementsReads, readRequirementsGraph, retireRequirement, type EstateRequirementsRead, type RequirementsGraphReader } from '../src/api/requirements.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
+import { TEAM_PROBE_TIMING } from '../src/core/repoPaths.js';
 import type { RepoEntry } from '../src/core/types.js';
 import { removeScratch } from './setup/scratch.js';
 
@@ -122,6 +123,31 @@ describe.skipIf(process.platform === 'win32')('team repo surfaces ask the engine
       expect((res.json() as { error: string }).error).toContain(why);
     }
     await app.close();
+  });
+
+  it('an engine that never answers: the graph routes answer 500 naming the timeout, and a requirements read rejects (R-B r1)', async () => {
+    const saved = TEAM_PROBE_TIMING.callMs;
+    TEAM_PROBE_TIMING.callMs = 40;
+    try {
+      const never = (): Promise<boolean> => new Promise<boolean>(() => undefined);
+      const app = await build([teamRepo()], {
+        repoGraphIndexed: never,
+        getCoverageReportForRepo: vi.fn().mockRejectedValue(new Error('open team code graph at "postgres://": connection refused')),
+      });
+      for (const url of ['/api/v1/repos/team/graph', '/api/v1/repos/team/graph/blast-radius?name=thing', '/api/v1/repos/team/domain-graph']) {
+        const res = await app.inject({ method: 'GET', url });
+        expect(res.statusCode, url).toBe(500);
+        expect((res.json() as { error: string }).error, url).toMatch(/did not answer within/);
+      }
+      // Governance coverage: "cannot tell" is never "not indexed", so the engine's own 500 stands.
+      const cov = await app.inject({ method: 'GET', url: '/api/v1/governance/coverage?repo=team' });
+      expect(cov.statusCode).toBe(500);
+      await app.close();
+      const reader = { repoGraphIndexed: never, getRequirementsGraphForRepo: vi.fn() } as unknown as RequirementsGraphReader;
+      await expect(readRequirementsGraph(teamRepo(), reader)).rejects.toThrow(/did not answer within/);
+    } finally {
+      TEAM_PROBE_TIMING.callMs = saved;
+    }
   });
 
   it('an engine without repoGraphIndexed is named, never read as "not built"', async () => {
