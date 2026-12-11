@@ -110,7 +110,7 @@ describe('scopeEstateArgs: the run decides project and repo, never the worker', 
 describe('estateRefusal: what the relay never makes', () => {
   const store = (present: boolean) => () => present;
   it('refuses a tool off the list (a write, an approval) by name', () => {
-    for (const tool of ['memory.capture', 'proposal.approve', 'knowledge.ingest', 'FetchContent']) {
+    for (const tool of ['memory.capture', 'proposal.approve', 'knowledge.ingest', 'memory.coverage', 'SemanticSearch']) {
       expect(estateRefusal(tool, SCOPED, '/m.db', store(true))?.ruleId).toBe('estate:not-relayed');
     }
   });
@@ -124,6 +124,12 @@ describe('estateRefusal: what the relay never makes', () => {
   it("(wicked-garden#1652) relays ExportScope as a graph lookup: answered on the run's graph, refused without one", () => {
     expect(estateRefusal('ExportScope', SCOPED, '/m.db', store(true))).toBeNull();
     expect(estateRefusal('ExportScope', BARE, '/m.db', store(true))?.ruleId).toBe('estate:no-code-graph');
+  });
+  it("crew#2130: relays FetchContent and ContextBundle as graph lookups: answered on the run's graph, refused without one", () => {
+    for (const tool of ['FetchContent', 'ContextBundle']) {
+      expect(estateRefusal(tool, SCOPED, '/m.db', store(true)), tool).toBeNull();
+      expect(estateRefusal(tool, BARE, '/m.db', store(true))?.ruleId, tool).toBe('estate:no-code-graph');
+    }
   });
   it('crew#2099: refuses a memory proposal from a run with no project and no repo (it would apply in every project once approved)', () => {
     const memory = { kind_type: 'memory', payload: { content: 'c' } };
@@ -288,6 +294,51 @@ describe('the broker relays mcp:estate/<tool>', () => {
     expect(stale.body.outcome).toBe('ok');
     expect(stale.body.result).toEqual({ content: [{ type: 'text', text: refusal }], isError: true });
     expect(recorded().at(-1)?.status.errorClass).toBe('tool_error');
+  });
+
+  it("crew#2130: FetchContent and ContextBundle reach estate on the run's graph, with the worker's seed and a capped budget", async () => {
+    await boot();
+    // As estate answers FetchContent (wicked-estate-retrieve FetchContent::invoke): the stored slice, file:line, and
+    // the staleness and privacy diagnostics.
+    const fetched = { found: true, symbol: 'rust:crate/src/lib.rs#fn:arm', name: 'arm', file: 'src/lib.rs', line: 12, source: 'fn arm() -> u32 { 7 }' };
+    answer = async () => ({ result: envelope(fetched, 'STALENESS: 0 commits behind') });
+    const f = await call('mcp:estate/FetchContent', { symbol: fetched.symbol });
+    expect(f.status).toBe(200);
+    expect(f.body.outcome).toBe('ok');
+    expect(f.body.result).toEqual(envelope(fetched, 'STALENESS: 0 commits behind'));
+    expect(invocations[0]).toMatchObject({ tool: 'FetchContent', args: { symbol: fetched.symbol }, scope: SCOPED });
+    answer = async () => ({ result: envelope({ seed: 'arm', included: 3, omitted: 0, context: 'fn arm() -> u32 { 7 }' }) });
+    const b = await call('mcp:estate/ContextBundle', { query: 'arm', budget: 1e9 });
+    expect(b.body.outcome).toBe('ok');
+    expect(invocations[1]).toMatchObject({ tool: 'ContextBundle', args: { query: 'arm', budget: ARG_CAPS['budget'] }, scope: SCOPED });
+    expect(recorded().map((r) => r.attrs['mcp.subject'])).toEqual(['mcp:estate/FetchContent', 'mcp:estate/ContextBundle']);
+  });
+
+  it('crew#2130: a run with no code graph gets neither, and estate is not asked', async () => {
+    scope = BARE;
+    await boot();
+    for (const tool of ['FetchContent', 'ContextBundle']) {
+      const r = await call(`mcp:estate/${tool}`, { symbol: 's' });
+      expect(r.body.outcome, tool).toBe('denied');
+      expect(r.body.ruleIds, tool).toEqual(['estate:no-code-graph']);
+    }
+    expect(invocations).toEqual([]);
+  });
+
+  it("crew#2130: the broker's token-shape scrub covers FetchContent and ContextBundle answers too", async () => {
+    await boot();
+    // A made-up bearer value inside a slice: the broker's value-shape layer replaces it (not a real secret). Estate's
+    // store-time redaction is the main layer for source text (estate-relay-real-binary.test.ts); this one catches token
+    // shapes only.
+    const leaky = 'const auth = "Bearer abcdefghijklmnop0123";'; // ggignore: made-up test value
+    for (const tool of ['FetchContent', 'ContextBundle']) {
+      answer = async () => ({ result: envelope({ found: true, source: leaky, context: leaky }) });
+      const r = await call(`mcp:estate/${tool}`, { symbol: 's' });
+      expect(r.body.outcome, tool).toBe('ok');
+      const text = JSON.stringify(r.body.result);
+      expect(text, tool).not.toContain('abcdefghijklmnop0123');
+      expect(text, tool).toContain('[REDACTED:bearer]');
+    }
   });
 
   it('lands a proposal under the run, scoped, and hands it to the audit hook', async () => {
@@ -466,6 +517,11 @@ describe('the broker relays mcp:estate/<tool>', () => {
     expect(r.body.outcome).toBe('withheld');
     expect(r.body.result).toBeUndefined();
     expect(r.body.remedy).toMatch(/narrow/);
+    // crew#2130: FetchContent takes only a symbol, so its remedy names the one way to ask for less.
+    const fetched = await call('mcp:estate/FetchContent', { symbol: 's' });
+    expect(fetched.body.outcome).toBe('withheld');
+    expect(fetched.body.remedy).toMatch(/smaller symbol/);
+    expect(fetched.body.remedy).not.toMatch(/cursor|limit|depth/);
   });
 
   it('answers a deadline as a 504 and a crash as a 502, never a result', async () => {

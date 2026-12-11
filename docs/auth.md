@@ -48,16 +48,19 @@ two-second total budget, with at most one second per call and no retry of a fail
 Missing, unavailable or ambiguous graph bindings retain the shape-evidence or symbol-id fallback. Domain pins stay independent
 and `WICKED_RUNTIME` stays stripped. Run-scoped calls retain their assigned graph.
 
-The current Estate MCP binary still refuses a Postgres graph: its MCP async graph
-path is SQLite-only. Direct store checks report that refusal; the knowledge map retains fallback labels.
-Explicit store selection does not enable shared-store serving or migrate existing local graphs.
-Support for the selected graph and each domain store must land in Estate separately.
+Estate MCP releases up to 0.39.2 refuse a Postgres graph: their MCP graph path is SQLite-only.
+Direct store checks report that refusal; the knowledge map retains fallback labels. Estate main serves a
+Postgres code graph over MCP since wicked-estate#733 and selects the store from `WICKED_STORE_URL` since
+wicked-estate#748, so the first Estate release cut after #748 is the minimum for every read of a Postgres
+code graph (the relay's graph lookups, `FetchContent` and `ContextBundle` included). A local graph on a
+team daemon needs neither. Explicit store selection
+does not migrate existing local graphs.
 
-Until Estate selects a store from `WICKED_STORE_URL` alone, Crew also sets the
-legacy `WICKED_ESTATE_DB` variable to the identical Postgres URL. This prevents
-older builds from silently falling back to a local graph: current MCP refuses
-that PG selection with its named cause. The legacy pin will be removed when
-Estate's independent store-selector support lands.
+Crew also sets the legacy `WICKED_ESTATE_DB` variable to the identical Postgres URL,
+because Estate releases up to 0.39.2 do not select a store from `WICKED_STORE_URL` alone.
+This prevents those builds from silently falling back to a local graph: they refuse
+that PG selection with its named cause. The legacy pin can be removed once crew's minimum
+Estate includes wicked-estate#748.
 
 ## The actor model
 
