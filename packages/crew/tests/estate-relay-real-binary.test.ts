@@ -63,12 +63,18 @@ describe.skipIf(!HAVE_BINARIES)('crew#2130: graph and list reads through the rel
     const byId = new Map<number, Record<string, unknown>>();
     for (const line of out.split('\n')) {
       if (line.trim() === '') continue;
-      const msg = JSON.parse(line) as { id?: number; result?: { content?: Array<{ text: string }>; isError?: boolean } };
+      const msg = JSON.parse(line) as { id?: number; error?: unknown; result?: { content?: Array<{ text: string }>; isError?: boolean } };
       if (typeof msg.id !== 'number' || msg.id === 0) continue;
+      // A seed that failed (a JSON-RPC error or a tool error) fails here, so no assertion below rests on a missing seed.
+      expect(msg.error, `operator call ${calls[msg.id - 1]?.[0]}: ${line}`).toBeUndefined();
       expect(msg.result?.isError, `operator call ${calls[msg.id - 1]?.[0]}: ${line}`).not.toBe(true);
       byId.set(msg.id, JSON.parse(msg.result?.content?.[0]?.text ?? '{}') as Record<string, unknown>);
     }
-    return calls.map((_, i) => byId.get(i + 1) ?? {});
+    return calls.map(([name], i) => {
+      const answer = byId.get(i + 1);
+      expect(answer, `operator call ${name} got no answer`).toBeDefined();
+      return answer ?? {};
+    });
   }
 
   beforeAll(async () => {
@@ -196,12 +202,14 @@ describe.skipIf(!HAVE_BINARIES)('crew#2130: graph and list reads through the rel
     const mineId = String(payloadOf(filed.body)['id']);
     // Beside it, on the host: an approved learning for every run (no facets), one for another repo, and two memories
     // nobody approved (one faceted to the run's repo, which estate's admission alone would let through).
-    const [general, otherRepo] = await operator([
+    const [general, otherRepo, hostNote, nobodyNote] = await operator([
       ['proposal.submit', { kind_type: 'memory', payload: { content: 'GENERAL: approved for every run', tier: 'semantic' }, facets: {} }],
       ['proposal.submit', { kind_type: 'memory', payload: { content: 'OTHER REPO: approved for another repo', tier: 'semantic' }, facets: { repo: 'other-repo' } }],
       ['memory.capture', { content: 'UNAPPROVED: a host note on the run repo', tier: 'semantic', facets: { repo: 'repo' } }],
       ['memory.capture', { content: 'UNAPPROVED: a host note for nobody', tier: 'semantic' }],
     ]);
+    // Both unapproved memories landed, so their absence below is the release check, not a missing seed.
+    for (const note of [hostNote, nobodyNote]) expect(String(note?.['memory_id'] ?? '')).toMatch(/\S/);
     const generalId = String(general?.['id']);
     const otherId = String(otherRepo?.['id']);
     await operator([mineId, generalId, otherId].map((id) => ['proposal.approve', { id }]));
