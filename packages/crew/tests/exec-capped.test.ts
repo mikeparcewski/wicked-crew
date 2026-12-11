@@ -58,10 +58,11 @@ describe('every child process goes through the capped helper (FINDING-016)', () 
 
   /// A REAL overflow, not a mocked one: node prints more than the cap and the helper must convert
   /// the raw ERR_CHILD_PROCESS_STDIO_MAXBUFFER into something an operator can act on.
-  it('turns an overflow into a named, actionable error', async () => {
+  it.each([false, true])('turns an overflow into a named, actionable error (process tree: %s)', async (killProcessTree) => {
     await expect(
       execCapped(process.execPath, ['-e', 'process.stdout.write("x".repeat(200000))'], {
         maxBuffer: 1024,
+        killProcessTree,
       }),
     ).rejects.toBeInstanceOf(ExecOutputTooLarge);
 
@@ -70,6 +71,7 @@ describe('every child process goes through the capped helper (FINDING-016)', () 
     try {
       await execCapped(process.execPath, ['-e', 'process.stdout.write("x".repeat(200000))'], {
         maxBuffer: 1024,
+        killProcessTree,
       });
     } catch (e) {
       message = (e as Error).message;
@@ -80,8 +82,8 @@ describe('every child process goes through the capped helper (FINDING-016)', () 
 
   /// Output UNDER the cap must be untouched — a fix that broke the ordinary path would be worse
   /// than the defect.
-  it('passes ordinary output straight through', async () => {
-    const { stdout } = await execCapped(process.execPath, ['-e', 'process.stdout.write("ok")']);
+  it.each([false, true])('passes ordinary output straight through (process tree: %s)', async (killProcessTree) => {
+    const { stdout } = await execCapped(process.execPath, ['-e', 'process.stdout.write("ok")'], { killProcessTree });
     expect(stdout).toBe('ok');
   });
 
@@ -118,10 +120,10 @@ describe('every child process goes through the capped helper (FINDING-016)', () 
   });
 
   /// A non-overflow failure must NOT be relabelled as an overflow.
-  it('does not mistake an ordinary failure for an overflow', async () => {
+  it.each([false, true])('does not mistake an ordinary failure for an overflow (process tree: %s)', async (killProcessTree) => {
     let caught: unknown;
     try {
-      await execCapped(process.execPath, ['-e', 'process.exit(3)']);
+      await execCapped(process.execPath, ['-e', 'process.exit(3)'], { killProcessTree });
     } catch (e) {
       caught = e;
     }

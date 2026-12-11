@@ -21,11 +21,12 @@ import { execFile, spawn as nodeSpawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { setImmediate as yieldNow } from 'node:timers/promises';
-import { lstat, readFile, statfs, stat } from 'node:fs/promises';
-import { cpus, homedir, loadavg } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { lstat, readFile, statfs, stat, mkdir, writeFile, rm, rmdir } from 'node:fs/promises';
+import { cpus, homedir, loadavg, tmpdir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
 
 import { HOST_FLOOR_UNKNOWN_COPY, hostFloorBenchCopy } from './seat-standing.js';
+import { EXEC_PROCESS_TREE_DRAIN_MS } from '../core/exec.js';
 
 import type {
   AcpCliDiagnostics,
@@ -135,7 +136,7 @@ const iso = (ms: number): string => new Date(ms).toISOString();
 export type ExecLike = (
   file: string,
   args: string[],
-  opts: { timeout: number },
+  opts: { timeout: number; cwd?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal; killSignal?: NodeJS.Signals; maxBuffer?: number; killProcessTree?: boolean },
 ) => Promise<{ stdout: string; stderr: string }>;
 
 const LABELS: Record<SystemInfraKey, string> = {
@@ -625,7 +626,12 @@ export interface VaultProbeInput {
   vault: { bin: string | null; source: string; finding: { message: string; remedy: string } | null } | null;
   exec: ExecLike;
   timeoutMs?: number;
+  /** One private parent beside the daemon's state home; standalone probes use temporary storage. */
+  scratchParent?: string;
 }
+
+const vaultProbesInFlight = new Map<string, Promise<SystemInfraRow>>();
+const retainedVaultProbes = new Map<string, () => boolean>();
 
 export async function probeVault(input: VaultProbeInput): Promise<SystemInfraRow> {
   const started = Date.now();
@@ -636,12 +642,130 @@ export async function probeVault(input: VaultProbeInput): Promise<SystemInfraRow
   if (v.bin === null) {
     return infraRow('vault', 'degraded', v.finding?.message ?? 'no wicked-vault CLI could be resolved', v.finding?.remedy ?? 'Reinstall wicked-crew.', started, { vault: v });
   }
-  const settled = await settleWithin(() => input.exec(v.bin as string, ['--version'], { timeout: timeoutMs }), timeoutMs);
-  if (settled.kind === 'timeout') return infraRow('vault', 'unknown', `wicked-vault did not answer within ${secondsWord(timeoutMs)}`, 'Re-check.', started, { vault: v }, timeoutMs);
-  if (settled.kind === 'error') {
-    return infraRow('vault', 'down', `wicked-vault cannot run: ${settled.error}`, 'Reinstall wicked-crew (it ships wicked-vault), then re-check.', started, { vault: v, error: settled.error }, timeoutMs);
+  const parent = resolve(input.scratchParent ?? join(tmpdir(), 'wicked-vault-probe'));
+  const active = vaultProbesInFlight.get(parent);
+  if (active !== undefined) return active;
+  const work = runVaultProbe(input, v, parent, started, timeoutMs)
+    .finally(() => { vaultProbesInFlight.delete(parent); });
+  vaultProbesInFlight.set(parent, work);
+  return work;
+}
+
+async function runVaultProbe(input: VaultProbeInput, v: NonNullable<VaultProbeInput['vault']>, parent: string, started: number, timeoutMs: number): Promise<SystemInfraRow> {
+  const abort = new AbortController();
+  let timedOut = false;
+  let failed = false;
+  let cleanupFailed = false;
+  let processesUnsettled = false;
+  let root: string | undefined;
+  let canReleaseScratch = () => true;
+  let stage = 'initialization';
+  const slot = join(parent, 'vault');
+  const previousUnsettled = () => infraRow('vault', 'down', 'previous probe did not shut down',
+    'Stop the configured Vault wrapper and its children, then re-check. After a daemon restart, remove the retained probe directory once its processes have stopped.', started, { vault: v }, timeoutMs);
+  const deadline = started + timeoutMs;
+  const timer = setTimeout(() => { timedOut = true; abort.abort(); }, Math.max(1, deadline - Date.now()));
+  try {
+    await mkdir(parent, { recursive: true });
+    const previous = retainedVaultProbes.get(parent);
+    if (previous !== undefined) {
+      let stopped = false;
+      try { stopped = previous(); } catch { /* no confirmed exit */ }
+      if (!stopped) return previousUnsettled();
+      try { await rm(slot, { recursive: true, force: true, maxRetries: 2, retryDelay: 25 }); }
+      catch { return previousUnsettled(); }
+      retainedVaultProbes.delete(parent);
+    }
+    try { await mkdir(slot); }
+    catch (error) {
+      // The fixed slot also caps storage across daemon restarts or another daemon using this home.
+      // Without the old process's exit evidence, an existing slot must stay untouched.
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return previousUnsettled();
+      throw error;
+    }
+    root = slot;
+    const cwd = root;
+    const env = { ...childEnvWithBootEstateDb(), WICKED_VAULT_NO_BUS: '1' };
+    const command = async (args: string[]) => {
+      abort.signal.throwIfAborted();
+      const remaining = Math.max(1, deadline - Date.now());
+      // Cancellation owns the whole tree. The outer bound also covers an injected executor that
+      // never settles; without confirmation of termination its directory must remain in place.
+      let completed = false;
+      let confirmedExit: (() => boolean) | undefined;
+      canReleaseScratch = () => confirmedExit !== undefined ? confirmedExit() : completed;
+      const result = await settleWithin(async () => {
+        try {
+          return await input.exec(v.bin as string, [...args, '--cwd', cwd], {
+            timeout: 0, cwd, env, signal: abort.signal, maxBuffer: 64 * 1024, killProcessTree: true,
+          });
+        } catch (error) {
+          const unsettled = error as { code?: unknown; isProcessTreeStopped?: unknown } | null;
+          if (unsettled?.code === 'EXEC_PROCESS_TREE_UNSETTLED') {
+            processesUnsettled = true;
+            confirmedExit = typeof unsettled.isProcessTreeStopped === 'function'
+              ? unsettled.isProcessTreeStopped as () => boolean : () => false;
+          }
+          throw error;
+        } finally {
+          completed = true;
+        }
+      }, remaining + EXEC_PROCESS_TREE_DRAIN_MS + 250);
+      if (result.kind !== 'ok') {
+        if (result.kind === 'timeout') { timedOut = true; processesUnsettled = true; }
+        abort.abort();
+        throw new Error('probe command failed');
+      }
+      return result.value.stdout;
+    };
+    // Explicit init pins this disposable vault before record can search parent directories.
+    await command(['init']);
+    if (!(await lstat(join(root, '.wicked-vault'))).isDirectory()) {
+      throw new Error('temporary vault was not initialized');
+    }
+    const artifact = join(root, 'probe.txt');
+    await writeFile(artifact, 'wicked vault health probe\n');
+    stage = 'record';
+    // Parse the real CLI contract (wicked-vault bin/wicked-vault.mjs record/verify).
+    const recorded = JSON.parse(await command(['record', '--scope', 'health', '--phase', 'probe',
+      '--claim', 'roundtrip', '--kind', 'file', '--source', 'probe.txt', '--artifact', artifact,
+      '--criteria', 'contains the probe text', '--verifier', 'regex_match:^wicked vault health probe',
+      '--actor', 'crew-health-probe'])) as { id?: unknown; status_at_record?: unknown } | null;
+    if (typeof recorded?.id !== 'string' || recorded.id === '' || recorded.status_at_record !== 'pass') {
+      throw new Error('record did not pass');
+    }
+    stage = 'verify';
+    const verified = JSON.parse(await command(['verify', recorded.id])) as {
+      id?: unknown; hash_ok?: unknown; status?: unknown; rederived?: unknown;
+    } | null;
+    if (verified?.id !== recorded.id || verified.hash_ok !== true || verified.status !== 'pass' || verified.rederived !== true) {
+      throw new Error('verification did not pass');
+    }
+  } catch {
+    failed = true;
+  } finally {
+    clearTimeout(timer);
+    if (root !== undefined) {
+      if (processesUnsettled) retainedVaultProbes.set(parent, () => canReleaseScratch());
+      else {
+        try {
+          await rm(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 25 });
+          await rmdir(parent).catch(() => {}); // A different process may already have acquired the slot.
+        } catch {
+          cleanupFailed = true;
+          retainedVaultProbes.set(parent, () => true);
+        }
+      }
+    }
   }
-  return infraRow('vault', 'ok', `answers (${settled.value.stdout.split('\n', 1)[0]?.trim() || 'no version text'})`, null, started, { vault: v }, timeoutMs);
+  if (processesUnsettled) return infraRow('vault', 'down', 'wicked-vault probe processes did not stop; temporary vault retained', 'Stop the configured Vault wrapper and its children, then re-check.', started, { vault: v }, timeoutMs);
+  if (cleanupFailed) return infraRow('vault', 'down', 'wicked-vault temporary probe cleanup failed', 'Check temporary storage permissions and free space, then re-check.', started, { vault: v }, timeoutMs);
+  if (timedOut) return infraRow('vault', 'unknown', `wicked-vault did not answer within ${secondsWord(timeoutMs)}`, 'Re-check.', started, { vault: v }, timeoutMs);
+  if (failed) {
+    // A broken binary can echo credentials or store URLs; never surface its stdout/stderr.
+    return infraRow('vault', 'down', `wicked-vault ${stage} probe failed`, 'Upgrade or repair the configured wicked-vault, then re-check.', started, { vault: v }, timeoutMs);
+  }
+  return infraRow('vault', 'ok', 'record and verification passed in a temporary vault', null, started, { vault: v }, timeoutMs);
 }
 
 /** crew#1447: the Nerve Center's fix for a published generation built from a garden below the floor. */
