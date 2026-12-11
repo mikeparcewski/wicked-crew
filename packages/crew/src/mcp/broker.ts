@@ -502,7 +502,7 @@ export class McpBroker {
     }
     span.bytesOut = Buffer.byteLength(raw, 'utf8');
     if (span.bytesOut > relay.maxResultBytes) {
-      return this.refuse(span, 'withheld', 'deny', 'broker:estate-bound', ['estate:result-bound'], `mcp:estate/${tool} answered ${span.bytesOut} bytes, over the relay's ${relay.maxResultBytes}-byte bound`, tool === RULES_RECALL_TOOL ? 'pull fewer rules at once: name them in "ids", or page with "limit" and "offset"' : 'narrow the call (a lower limit or depth, a narrower query), or page it with cursor', null, null);
+      return this.refuse(span, 'withheld', 'deny', 'broker:estate-bound', ['estate:result-bound'], `mcp:estate/${tool} answered ${span.bytesOut} bytes, over the relay's ${relay.maxResultBytes}-byte bound`, estateBoundRemedy(tool), null, null);
     }
     const record = this.record(span, 'ok', 'allow', 'broker:estate', [], scrubbed['isError'] === true ? 'tool_error' : null, null);
     try {
@@ -769,6 +769,14 @@ export class McpBroker {
  * not re-computed silently (DES-data-connectors §3): the operator re-saves it, which also withdraws
  * its earlier approvals and leaves its write tools off until they are granted again.
  */
+/** What a seat can do when a relayed answer is over the bound: each tool's own way to ask for less. */
+function estateBoundRemedy(tool: string): string {
+  if (tool === RULES_RECALL_TOOL) return 'pull fewer rules at once: name them in "ids", or page with "limit" and "offset"';
+  // FetchContent takes only a symbol (crew#2130): the one way to ask for less is a smaller symbol.
+  if (tool === 'FetchContent') return 'fetch a smaller symbol (a function or method rather than its file, module or class)';
+  return 'narrow the call (a lower limit or depth, a narrower query), or page it with cursor';
+}
+
 function resaveReason(subject: string): string {
   return `${subject} is refused: its saved approval does not cover where the API's calls go (the base URL's origin and path, and the auth header), because it was saved before crew bound REST approvals to that target or the target changed without a save. The operator must re-save the server`;
 }

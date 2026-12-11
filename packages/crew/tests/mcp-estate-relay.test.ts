@@ -110,7 +110,7 @@ describe('scopeEstateArgs: the run decides project and repo, never the worker', 
 describe('estateRefusal: what the relay never makes', () => {
   const store = (present: boolean) => () => present;
   it('refuses a tool off the list (a write, an approval) by name', () => {
-    for (const tool of ['memory.capture', 'proposal.approve', 'knowledge.ingest', 'memory.coverage']) {
+    for (const tool of ['memory.capture', 'proposal.approve', 'knowledge.ingest', 'memory.coverage', 'SemanticSearch']) {
       expect(estateRefusal(tool, SCOPED, '/m.db', store(true))?.ruleId).toBe('estate:not-relayed');
     }
   });
@@ -325,9 +325,11 @@ describe('the broker relays mcp:estate/<tool>', () => {
     expect(invocations).toEqual([]);
   });
 
-  it('crew#2130: source text from FetchContent and ContextBundle is scrubbed before the seat sees it', async () => {
+  it("crew#2130: the broker's token-shape scrub covers FetchContent and ContextBundle answers too", async () => {
     await boot();
-    // A made-up bearer value inside a stored slice: the broker's value-shape layer replaces it (not a real secret).
+    // A made-up bearer value inside a slice: the broker's value-shape layer replaces it (not a real secret). Estate's
+    // store-time redaction is the main layer for source text (estate-relay-real-binary.test.ts); this one catches token
+    // shapes only.
     const leaky = 'const auth = "Bearer abcdefghijklmnop0123";'; // ggignore: made-up test value
     for (const tool of ['FetchContent', 'ContextBundle']) {
       answer = async () => ({ result: envelope({ found: true, source: leaky, context: leaky }) });
@@ -515,6 +517,11 @@ describe('the broker relays mcp:estate/<tool>', () => {
     expect(r.body.outcome).toBe('withheld');
     expect(r.body.result).toBeUndefined();
     expect(r.body.remedy).toMatch(/narrow/);
+    // crew#2130: FetchContent takes only a symbol, so its remedy names the one way to ask for less.
+    const fetched = await call('mcp:estate/FetchContent', { symbol: 's' });
+    expect(fetched.body.outcome).toBe('withheld');
+    expect(fetched.body.remedy).toMatch(/smaller symbol/);
+    expect(fetched.body.remedy).not.toMatch(/cursor|limit|depth/);
   });
 
   it('answers a deadline as a 504 and a crash as a 502, never a result', async () => {
@@ -732,42 +739,6 @@ rl.on('line', (line) => {
     expect([echoed.env['WICKED_RUN_ID'], echoed.env['WICKED_RUN_UNIT'], echoed.env['WICKED_RUN_AGENT']]).toEqual(['run-b445', '4', 'pi']);
     expect(echoed.args).toEqual({ symbol: 's' });
     expect(await invoke({ tool: 'fail', args: {}, scope: SCOPED, timeoutMs: 10_000 })).toEqual({ rpcError: { code: -32602, message: 'bad args' } });
-  });
-
-  it("crew#2130: FetchContent spawns estate on the run's graph alone, with the worker's symbol and no path of the checkout", async () => {
-    const exe = join(dir, 'fake-estate-mcp');
-    // Reports its argv, every WICKED_* variable it was given, the tool and its arguments.
-    writeFileSync(
-      exe,
-      `#!/usr/bin/env node
-const readline = require('readline');
-const rl = readline.createInterface({ input: process.stdin });
-const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
-rl.on('line', (line) => {
-  const msg = JSON.parse(line);
-  if (msg.method === 'initialize') return send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'wicked-estate' } } });
-  if (msg.method !== 'tools/call') return;
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith('WICKED_')));
-  send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ argv: process.argv.slice(2), env, tool: msg.params.name, args: msg.params.arguments }) }], isError: false } });
-});
-`,
-    );
-    chmodSync(exe, 0o755);
-    mkdirSync(join(dir, 'state'));
-    process.env['WICKED_ESTATE_MCP_EXE'] = exe;
-    const checkout = join(dir, 'checkout');
-    const invoke = defaultEstateInvoker();
-    for (const graph of [SCOPED.codeGraphDb!, 'postgres://wicked@db.example:5432/wicked?schema=estate_graph__k1']) {
-      const got = await invoke({ tool: 'FetchContent', args: { symbol: 's' }, scope: { ...SCOPED, codeGraphDb: graph }, timeoutMs: 10_000 });
-      const text = ((got as { result: { content: Array<{ text: string }> } }).result.content[0]?.text) ?? '';
-      const echoed = JSON.parse(text) as { argv: string[]; env: Record<string, string>; tool: string; args: unknown };
-      expect(echoed.tool).toBe('FetchContent');
-      // A file graph is named by --db; a team (Postgres) graph reaches estate through its environment alone.
-      expect(echoed.argv).toEqual(graph.startsWith('postgres:') ? ['--readonly'] : ['--readonly', '--db', graph]);
-      expect(echoed.env['WICKED_ESTATE_DB']).toBe(graph);
-      expect(echoed.args).toEqual({ symbol: 's' });
-      expect(JSON.stringify(echoed), graph).not.toContain(checkout);
-    }
   });
 });
 

@@ -79,9 +79,11 @@ export { ESTATE_SERVER } from './classify.js';
  * `FetchContent` and `ContextBundle` (crew#2130) are graph reads like the rest: garden's `repo-learn` reads a
  * symbol's source with `FetchContent`, and its `context` action packs a seed's neighbourhood with `ContextBundle`.
  * Both answer from the run's graph only. `FetchContent` returns the source slice the indexer STORED in the graph
- * (estate `symbol_source` over the graph's `content` table, scrubbed when written), never a file on disk, and
- * takes nothing but `symbol` (estate refuses any other argument, so no path reaches it). `ContextBundle`'s
- * `budget` is capped by {@link ARG_CAPS}. Both answers pass the broker's result scrub like any relayed read.
+ * (estate `symbol_source` over the graph's `content` table), never a file on disk; estate's argument check
+ * (`validate_arguments`, `additionalProperties: false`) refuses anything but `symbol`, so no path reaches it.
+ * `ContextBundle` renders signatures and first doc lines, and its `budget` is capped by {@link ARG_CAPS}. What
+ * keeps a secret out of the slice is estate's store-time redaction; the broker's result scrub adds token shapes
+ * only. The text is the run's own repo, which the seat already has checked out.
  */
 export const ESTATE_GRAPH_TOOLS: ReadonlySet<string> = new Set([
   'SearchEntity',

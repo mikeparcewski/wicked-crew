@@ -5,9 +5,9 @@
 //      deleted (estate `symbol_source` reads the graph's `content` table, never the checkout);
 //   2. it takes nothing but `symbol`: a path a worker adds is refused by estate's argument check, so no path reaches a
 //      reader;
-//   3. what reaches the seat is redacted: a credential-shaped value in the source is gone (estate scrubs it when it
-//      stores the file, and the broker scrubs the result again);
-//   4. ContextBundle packs from the same graph, with crew's budget cap.
+//   3. what reaches the seat is redacted: a credential-shaped value in the source is stored scrubbed (estate's
+//      store-time redaction, the layer that covers source text; the broker's scrub only adds token shapes);
+//   4. ContextBundle packs from the same graph: its seed is the indexed symbol and its signature is the stored one.
 //
 // It needs real estate binaries, which crew CI does not build. Set WICKED_ESTATE_REAL_BIN_DIR to a directory holding
 // `wicked-estate` and `wicked-estate-mcp` (a release's out/ directory) to run it; without it the suite is skipped and
@@ -34,7 +34,8 @@ const HAVE_BINARIES = BIN_DIR !== '' && existsSync(join(BIN_DIR, 'wicked-estate'
 
 // A made-up bearer value (not a real secret): estate's store scrub and crew's result scrub must both keep it from the seat.
 const FAKE_SECRET = 'abcdefghijklmnop0123'; // ggignore: made-up test value
-const SOURCE = ['def arm_worker():', `    auth = "Bearer ${FAKE_SECRET}"`, '    return 7', ''].join('\n');
+// The value sits in the signature (a default argument) so that ContextBundle, which renders signatures, carries it too.
+const SOURCE = [`def arm_worker(auth="Bearer ${FAKE_SECRET}"):`, '    return 7', ''].join('\n');
 
 describe.skipIf(!HAVE_BINARIES)('crew#2130: FetchContent and ContextBundle through the relay to a real wicked-estate-mcp', () => {
   let base: string;
@@ -110,7 +111,7 @@ describe.skipIf(!HAVE_BINARIES)('crew#2130: FetchContent and ContextBundle throu
     expect(String(stored['source'])).toContain('def arm_worker');
     // The slice covers the line that held the value, and estate stored it scrubbed (a same-length REDACTED run), so
     // its absence below is redaction, not a shorter slice.
-    expect(String(stored['source'])).toMatch(/auth = "(?:REDACTED)+[A-Z]*"/);
+    expect(String(stored['source'])).toMatch(/arm_worker\(auth="(?:REDACTED)+[A-Z]*"\)/);
     expect(JSON.stringify(first.body.result)).not.toContain(FAKE_SECRET);
 
     writeFileSync(join(repo, 'worker.py'), 'def arm_worker():\n    return "CHANGED ON DISK"\n');
@@ -133,18 +134,23 @@ describe.skipIf(!HAVE_BINARIES)('crew#2130: FetchContent and ContextBundle throu
     expect(text).not.toContain('OUTSIDE THE GRAPH');
   });
 
-  it('ContextBundle packs from the same graph under the capped budget, redacted', async () => {
+  it('ContextBundle packs from the same graph, redacted', async () => {
     const r = await call('mcp:estate/ContextBundle', { query: 'arm_worker', budget: 1e9 });
     expect(r.body.outcome).toBe('ok');
     expect((r.body.result as { isError?: boolean }).isError).not.toBe(true);
-    const text = JSON.stringify(r.body.result);
-    expect(text).toContain('arm_worker');
-    expect(text).not.toContain(FAKE_SECRET);
+    // The seed is the indexed symbol (an unresolved seed answers resolved:false), and the rendered signature is the
+    // stored one: the value it held is a REDACTED run, so its absence is redaction, not an empty bundle.
+    const bundle = payloadOf(r.body) as { resolved?: boolean; seed?: { symbol?: string }; rendered?: string };
+    expect(bundle.resolved).toBe(true);
+    expect(bundle.seed?.symbol).toBe(symbol);
+    expect(bundle.rendered).toMatch(/arm_worker\(auth="(?:REDACTED)+[A-Z]*"\)/);
+    expect(JSON.stringify(r.body.result)).not.toContain(FAKE_SECRET);
   });
 });
 
+// Crew CI builds no estate, so there this names what was not run (E6 runs it on the batch's estate release).
 describe.skipIf(HAVE_BINARIES)('crew#2130: the real-binary relay checks', () => {
-  it('are skipped: set WICKED_ESTATE_REAL_BIN_DIR to a directory with wicked-estate and wicked-estate-mcp to run them', () => {
+  it('did NOT run: set WICKED_ESTATE_REAL_BIN_DIR to a directory with wicked-estate and wicked-estate-mcp to run them', () => {
     expect(HAVE_BINARIES).toBe(false);
   });
 });
