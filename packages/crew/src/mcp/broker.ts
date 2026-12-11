@@ -471,6 +471,7 @@ export class McpBroker {
     }
     const args = scopeEstateArgs(tool, body.args ?? {}, scope, visible);
     let result: Record<string, unknown>;
+    const started = Date.now();
     try {
       const answer = await relay.run({ tool, args, scope, timeoutMs: relay.timeoutMs });
       result = 'rpcError' in answer ? rpcErrorEnvelope(answer.rpcError) : answer.result;
@@ -494,13 +495,19 @@ export class McpBroker {
     }
     if (tool === MEMORY_RECALL_TOOL) {
       // crew#2135: recall items carry no facets, so what may leave is checked against the run's own memory list, read
-      // now (approved learnings that apply to the run). No list, no release.
+      // now (approved learnings that apply to the run). No list, no release. Both reads share the one relay deadline, so
+      // a recall answers within the time a single call has (garden's broker client waits only a little longer).
       let listed: Record<string, unknown> | null = null;
-      try {
-        const answer = await relay.run({ tool: MEMORY_LIST_TOOL, args: scopeEstateArgs(MEMORY_LIST_TOOL, {}, scope), scope, timeoutMs: relay.timeoutMs });
-        listed = 'rpcError' in answer ? null : answer.result;
-      } catch (err) {
-        this.deps.log?.(`[mcp] ${body.subject}: the run's memory list could not be read to check the recall: ${message(err)}`);
+      const remaining = relay.timeoutMs - (Date.now() - started);
+      if (remaining > 0) {
+        try {
+          const read = relay.run({ tool: MEMORY_LIST_TOOL, args: scopeEstateArgs(MEMORY_LIST_TOOL, {}, scope), scope, timeoutMs: remaining });
+          const answer = await withinMs(read, remaining);
+          if (answer === null) this.deps.log?.(`[mcp] ${body.subject}: the run's memory list did not answer within the recall's deadline`);
+          else listed = 'rpcError' in answer ? null : answer.result;
+        } catch (err) {
+          this.deps.log?.(`[mcp] ${body.subject}: the run's memory list could not be read to check the recall: ${message(err)}`);
+        }
       }
       const mine = releaseRecalled(result, listed, scope);
       if (!mine.ok) return this.refuse(span, 'withheld', 'deny', 'broker:estate-memories', ['estate:run-memories'], mine.reason, "continue without recalled memories; the run's brief already carries the approved learnings that apply", null, null);
@@ -822,6 +829,19 @@ const RESAVE_REMEDY =
   'the operator re-saves the server in studio → MCP tools (preview it, then save), re-granting any write tools; the first call then asks again. ' +
   'If the preview says the host is a loopback or private address, a human operator previews it again with address.allow naming a range that covers it (and address.plaintext for plain http on a private range); ' +
   "if the save answers egress_unconfirmed (a base URL the spec's servers don't name), a human operator saves it through POST /api/v1/mcp/servers with allowOrigin set to the preview's egress.origin";
+
+/** `work`'s answer, or null once `ms` have passed (the work is left to its own deadline). */
+async function withinMs<T>(work: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), ms);
+  });
+  try {
+    return await Promise.race([work, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);

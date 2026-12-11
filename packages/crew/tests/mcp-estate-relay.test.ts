@@ -216,6 +216,7 @@ describe('the broker relays mcp:estate/<tool>', () => {
   let resolverPresent: boolean;
   let memoryStorePresent: boolean;
   let visibleSet: string[] | undefined;
+  let relayTimeoutMs: number | undefined;
 
   async function boot(budgetPerUnit = 200, rules?: (projectId: string | null) => Promise<InForceRead>): Promise<void> {
     const relay = new EstateRelay({
@@ -236,6 +237,7 @@ describe('the broker relays mcp:estate/<tool>', () => {
       memoryDb: () => '/daemon/memory.db',
       exists: () => memoryStorePresent,
       onProposal: (p) => landed.push(p),
+      ...(relayTimeoutMs !== undefined ? { timeoutMs: relayTimeoutMs } : {}),
     });
     const broker = new McpBroker({
       registry: { resolveCall: async () => null, callSecret: async () => ({ secret: null, missing: false }) } as never,
@@ -272,6 +274,7 @@ describe('the broker relays mcp:estate/<tool>', () => {
     resolverPresent = true;
     memoryStorePresent = true;
     visibleSet = undefined;
+    relayTimeoutMs = undefined;
     answer = async () => ({ result: envelope({ dependents: ['a', 'b'] }, 'STALENESS: 0 commits behind') });
   });
 
@@ -491,6 +494,34 @@ describe('the broker relays mcp:estate/<tool>', () => {
     list = async () => ({ result: envelope({ items: store }) });
     answer = async (c) => (c.tool === 'memory.list' ? list() : { result: envelope({ memories: ids.map(recalled) }) });
     expect((await call('mcp:estate/memory.recall', { query: 'q' })).body.outcome).toBe('withheld');
+  });
+
+  it("crew#2135 R-A: a recall and its list check share one relay deadline, so the seat's answer never outlasts a single call", async () => {
+    // Each read alone is inside the deadline; together they are not. The list gets only what is left, and a recall
+    // whose check cannot finish in that time is withheld rather than answered late (garden's broker client waits 35 s
+    // against the relay's 30 s).
+    relayTimeoutMs = 200;
+    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    const item = { memory_id: 'proposal:p1', content: 'c', facets: {} };
+    answer = async (c) => {
+      await sleep(c.tool === 'memory.recall' ? 120 : 1_000);
+      return { result: envelope({ items: [item] }) };
+    };
+    await boot();
+    const t0 = Date.now();
+    const slow = await call('mcp:estate/memory.recall', { query: 'q' });
+    expect(slow.body.outcome).toBe('withheld');
+    expect(slow.body.ruleIds).toEqual(['estate:run-memories']);
+    // It answers at the deadline, not when the slow list would have (120 + 1000 ms).
+    expect(Date.now() - t0).toBeLessThan(800);
+    expect(invocations[1]?.tool).toBe('memory.list');
+    expect(invocations[1]?.timeoutMs).toBeLessThanOrEqual(200 - 120);
+    // The same two reads inside the deadline answer.
+    answer = async () => {
+      await sleep(10);
+      return { result: envelope({ items: [item] }) };
+    };
+    expect((await call('mcp:estate/memory.recall', { query: 'q' })).body.outcome).toBe('ok');
   });
 
   it('lands a proposal under the run, scoped, and hands it to the audit hook', async () => {
