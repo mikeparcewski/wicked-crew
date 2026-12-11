@@ -32,7 +32,12 @@
  *   (`ids`) or whole ({@link rulesRecallAnswer}); garden's shim sends it here from every governed seat.
  * - **Which project**: a recall's facet intent and a proposal's facets are set to the run's
  *   project and repo (and a project or repo the run does not have is removed), so a worker
- *   neither reads another project's faceted memories nor files a proposal under one. A memory
+ *   neither reads another project's faceted memories nor files a proposal under one. `memory.list`
+ *   (crew#2130) is estate's admission without ranking, on the run's project and repo alone
+ *   (nothing the worker sent reaches estate), and releases only what launch recall could brief the
+ *   run with: approved learnings that apply to it ({@link releaseRunMemories}). `proposal.list` releases only the
+ *   proposals this run filed ({@link releaseOwnProposals}); the whole-store coverage counts are
+ *   refused, each with the read to use instead. A memory
  *   proposal is filed with reach `project` (only the operator widens one, at accept), and one from a
  *   run with no project and no repo is refused (crew#2099). Provenance
  *   (`run_id`, `run_unit`, `run_agent`) is stamped by the server from the unit, never from args.
@@ -45,7 +50,7 @@
  *   source catalog outside the set is withheld; a block that is not a JSON object is dropped; the
  *   envelope is rebuilt from the checked blocks alone; and an answer with nothing it can check is
  *   withheld (fail closed).
- * - **How much**: numeric size arguments are clamped ({@link ARG_CAPS}), each call has a deadline
+ * - **How much**: size arguments are clamped and long id lists cut ({@link ARG_CAPS}), each call has a deadline
  *   ({@link ESTATE_RELAY_TIMEOUT_MS}), at most {@link ESTATE_RELAY_CONCURRENCY} run at once, and
  *   a result over {@link ESTATE_RELAY_MAX_RESULT_BYTES} is withheld with a remedy. The broker's
  *   per-unit call budget covers relayed calls too.
@@ -61,6 +66,7 @@ import { callEstateToolRaw, estateErrorSummary, redactPostgresUrls, estateStores
 import { childEnvWithBootEstateDb, classifyEstateStore, estateChildEnv, estateRepoKey, hasExplicitPgSchema, isPostgresStore } from '../core/governance-store.js';
 import type { InForceRead } from '../decisions/consider.js';
 import { orderBySeverity } from '../decisions/rules-text.js';
+import { appliesTo, isApproved } from '../learnings/recall.js';
 import type { SourcePicks } from './run-fence.js';
 
 export { ESTATE_SERVER } from './classify.js';
@@ -105,13 +111,37 @@ export const ESTATE_GRAPH_TOOLS: ReadonlySet<string> = new Set([
 export const RULES_RECALL_TOOL = 'rules.recall';
 
 /**
- * The knowledge reads that carry `visible` (DES-KNOWLEDGE-DATA-001 §4.3): recall, a source's typed catalog and
- * the combined view's neighbourhood. Each is filtered by estate before ranking and re-checked here before release.
+ * The knowledge reads that carry `visible` (DES-KNOWLEDGE-DATA-001 §4.3): recall, recall about code symbols
+ * (crew#2130: estate filters it by the same `visible` rule and answers recall's item shape), a source's typed catalog
+ * and the combined view's neighbourhood. Each is filtered by estate before ranking and re-checked here before release.
  */
-export const ESTATE_VISIBLE_TOOLS: ReadonlySet<string> = new Set(['knowledge.recall', 'knowledge.source_catalog', 'knowledge.neighbors']);
+export const ESTATE_VISIBLE_TOOLS: ReadonlySet<string> = new Set(['knowledge.recall', 'knowledge.recall_about_code', 'knowledge.source_catalog', 'knowledge.neighbors']);
 
-/** Every read-only tool the relay answers: the graph lookups, the rules in force, memory recall and the knowledge reads. */
-export const ESTATE_READ_TOOLS: ReadonlySet<string> = new Set([...ESTATE_GRAPH_TOOLS, RULES_RECALL_TOOL, 'memory.recall', ...ESTATE_VISIBLE_TOOLS]);
+/** The memory list (crew#2130): only the memories recall would admit for the run ({@link scopeEstateArgs}). */
+export const MEMORY_LIST_TOOL = 'memory.list';
+
+/** The proposal list (crew#2130): only this run's own proposals leave ({@link releaseOwnProposals}). */
+export const PROPOSAL_LIST_TOOL = 'proposal.list';
+
+/** Every read-only tool the relay answers: the graph lookups, the rules in force, memory recall and list, the knowledge
+ *  reads and the run's own proposals. */
+export const ESTATE_READ_TOOLS: ReadonlySet<string> = new Set([
+  ...ESTATE_GRAPH_TOOLS,
+  RULES_RECALL_TOOL,
+  'memory.recall',
+  MEMORY_LIST_TOOL,
+  PROPOSAL_LIST_TOOL,
+  ...ESTATE_VISIBLE_TOOLS,
+]);
+
+/**
+ * Reads the relay never makes, each with its own remedy (crew#2130). The coverage counts are taken over the whole
+ * store, with no facet or `visible` filter, so they would tell a seat how much other projects hold.
+ */
+const REFUSED_WITH_REMEDY: ReadonlyMap<string, { reason: string; remedy: string }> = new Map([
+  ['memory.coverage', { reason: "its counts cover every project's memories", remedy: 'list what this run may see with memory.list' }],
+  ['knowledge.coverage', { reason: 'its counts cover every source', remedy: 'read what this run may see with knowledge.recall' }],
+]);
 
 /** The one write: an inert proposal for human review. */
 export const ESTATE_PROPOSAL_TOOL = 'proposal.submit';
@@ -120,7 +150,7 @@ export const ESTATE_RELAY_TIMEOUT_MS = 30_000;
 export const ESTATE_RELAY_CONCURRENCY = 4;
 export const ESTATE_RELAY_MAX_RESULT_BYTES = 512 * 1024;
 
-/** The upper bound for each numeric size argument a worker may pass; a larger value is lowered. */
+/** The upper bound for each size argument a worker may pass: a larger number is lowered, a longer array is cut. */
 export const ARG_CAPS: Readonly<Record<string, number>> = {
   limit: 200,
   depth: 12,
@@ -128,6 +158,8 @@ export const ARG_CAPS: Readonly<Record<string, number>> = {
   top_k: 200,
   token_budget: 16_000,
   budget: 16_000,
+  // An array argument is cut to this many entries (crew#2130: knowledge.recall_about_code).
+  code_ids: 200,
 };
 
 /** What the engine resolved a token to (`Core.resolveEstateScope`). */
@@ -172,6 +204,8 @@ export function estateRefusal(
   exists: (p: string) => boolean = existsSync,
   args: Record<string, unknown> = {},
 ): EstateRefusal | null {
+  const named = REFUSED_WITH_REMEDY.get(tool);
+  if (named !== undefined) return { ruleId: 'estate:not-relayed', reason: `mcp:estate/${tool} is not relayed: ${named.reason}`, remedy: named.remedy };
   if (!isEstateTool(tool)) {
     return {
       ruleId: 'estate:not-relayed',
@@ -215,6 +249,7 @@ function clampArgs(args: Record<string, unknown>): Record<string, unknown> {
   for (const [key, cap] of Object.entries(ARG_CAPS)) {
     const v = out[key];
     if (typeof v === 'number' && Number.isFinite(v) && v > cap) out[key] = cap;
+    else if (Array.isArray(v) && v.length > cap) out[key] = v.slice(0, cap);
   }
   return out;
 }
@@ -228,6 +263,9 @@ function scopeFacets(facets: unknown, scope: EstateUnitScope): Record<string, un
   }
   return out;
 }
+
+/** The run's own facets and nothing else: its project and repo, each only when the run has one. */
+const runFacets = (scope: EstateUnitScope): Record<string, unknown> => scopeFacets(undefined, scope);
 
 /**
  * The arguments estate is actually sent: capped, and scoped to the run (module doc). A worker's own
@@ -248,6 +286,11 @@ export function scopeEstateArgs(tool: string, args: Record<string, unknown>, sco
   if (ESTATE_VISIBLE_TOOLS.has(tool)) out['visible'] = [...visible];
   if (tool === 'memory.recall') {
     out['intent'] = scopeFacets(out['intent'], scope);
+  } else if (tool === MEMORY_LIST_TOOL) {
+    // crew#2130: the list is recall's admission without ranking, built from the run alone: its project and repo, and
+    // nothing the worker sent (no scope, no other axis, no scope_prefix or retired flag). The whole-store inventory is
+    // the operator's, on the host. What comes back is checked again before release ({@link releaseRunMemories}).
+    return { admit_for: { intent: runFacets(scope) } };
   } else if (tool === ESTATE_PROPOSAL_TOOL) {
     delete out['provenance'];
     // crew#2099: what a memory is about is the run's scope; only the operator widens it, at accept (capture.ts).
@@ -580,6 +623,77 @@ export function effectiveDeps(rec: Record<string, unknown>): string[] {
 
 const within = (rec: Record<string, unknown>, visible: ReadonlySet<string>): boolean => effectiveDeps(rec).every((d) => visible.has(d));
 
+/**
+ * (crew#2130) `memory.list` releases exactly what launch recall could put in the run's brief, checked here and not only
+ * by estate's `admit_for` (an estate that predates `admit_for` ignores it and lists the whole store; R-A). An item is
+ * kept when it is an approved learning ({@link isApproved}: the id estate gives a memory `proposal.approve` wrote) whose
+ * `facets` are a JSON object that applies to the run ({@link appliesTo}: a `project` or `repo` facet, where set, is the
+ * run's own). Anything else is dropped, a block that is not JSON `{items: [...]}` is dropped, and an answer with nothing
+ * it can check is withheld (fail closed). The envelope is rebuilt from the checked blocks alone. A tool error passes.
+ */
+export function releaseRunMemories(result: Record<string, unknown>, scope: EstateUnitScope): VisibleRelease {
+  if (result['isError'] === true) return { ok: true, result, dropped: 0, withheld: 0 };
+  const content = result['content'];
+  if (!Array.isArray(content)) return { ok: false, reason: 'mcp:estate/memory.list answered no content the relay can check' };
+  const mayList = (m: unknown): boolean => isRecord(m) && isApproved(m) && isRecord(m['facets']) && appliesTo(m['facets'], scope.repoId, scope.projectId);
+  let dropped = 0;
+  let withheld = 0;
+  const checked: unknown[] = [];
+  for (const block of content) {
+    const payload = jsonBlock(block);
+    const items = isRecord(payload) && Array.isArray(payload['items']) ? payload['items'] : null;
+    if (items === null) {
+      dropped += 1;
+      continue;
+    }
+    const kept = items.filter(mayList);
+    dropped += items.length - kept.length;
+    withheld += items.length - kept.length;
+    checked.push({ type: 'text', text: JSON.stringify({ items: kept }) });
+  }
+  if (checked.length === 0) return { ok: false, reason: 'mcp:estate/memory.list answered nothing the relay can check, so the answer is withheld' };
+  return { ok: true, result: { content: checked, isError: false }, dropped, withheld };
+}
+
+/** A content block's JSON payload, or null when it is not a text block holding JSON. */
+function jsonBlock(block: unknown): unknown {
+  if (!isRecord(block) || block['type'] !== 'text' || typeof block['text'] !== 'string') return null;
+  try {
+    return JSON.parse(block['text']);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * (crew#2130) `proposal.list` releases only the proposals this run filed: an item whose `provenance.run_id` (stamped by
+ * the estate server from the unit, never from args) is `runId`. Every other item is dropped, a block that is not a
+ * JSON `{proposals: [...]}` is dropped, and an answer with nothing it can check is withheld (fail closed). The envelope
+ * is rebuilt from the checked blocks alone. A tool error passes as it is.
+ */
+export function releaseOwnProposals(result: Record<string, unknown>, runId: string): VisibleRelease {
+  if (result['isError'] === true) return { ok: true, result, dropped: 0, withheld: 0 };
+  const content = result['content'];
+  if (!Array.isArray(content)) return { ok: false, reason: 'mcp:estate/proposal.list answered no content the relay can check' };
+  let dropped = 0;
+  let withheld = 0;
+  const checked: unknown[] = [];
+  for (const block of content) {
+    const payload = jsonBlock(block);
+    const items = isRecord(payload) && Array.isArray(payload['proposals']) ? payload['proposals'] : null;
+    if (items === null) {
+      dropped += 1;
+      continue;
+    }
+    const kept = items.filter((p) => isRecord(p) && isRecord(p['provenance']) && p['provenance']['run_id'] === runId);
+    dropped += items.length - kept.length;
+    withheld += items.length - kept.length;
+    checked.push({ type: 'text', text: JSON.stringify({ proposals: kept }) });
+  }
+  if (checked.length === 0) return { ok: false, reason: 'mcp:estate/proposal.list answered nothing the relay can check, so the answer is withheld' };
+  return { ok: true, result: { content: checked, isError: false }, dropped, withheld };
+}
+
 /** What {@link releaseVisible} decided: the result to hand back (possibly narrowed), or a withhold. */
 /** `dropped` counts every block and record left out; `withheld` only the records (items, nodes, edges) the visible set
  *  left out, never a diagnostics block the relay cannot check (crew#1442: what a call record reports as withheld). */
@@ -610,9 +724,9 @@ export function releaseVisible(tool: string, result: Record<string, unknown>, vi
       dropped += 1;
       continue;
     }
-    if (tool === 'knowledge.recall') {
+    if (tool === 'knowledge.recall' || tool === 'knowledge.recall_about_code') {
       const items = Array.isArray(payload['items']) ? payload['items'] : null;
-      if (items === null) return { ok: false, reason: 'mcp:estate/knowledge.recall answered no items list, so the answer is withheld' };
+      if (items === null) return { ok: false, reason: `mcp:estate/${tool} answered no items list, so the answer is withheld` };
       const kept = items.filter((i) => isRecord(i) && within(i, visible));
       dropped += items.length - kept.length;
       withheld += items.length - kept.length;

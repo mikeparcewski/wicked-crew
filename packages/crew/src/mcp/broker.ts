@@ -70,6 +70,10 @@ import {
   RULES_RECALL_TOOL,
   proposalIdOf,
   releaseVisible,
+  releaseOwnProposals,
+  releaseRunMemories,
+  MEMORY_LIST_TOOL,
+  PROPOSAL_LIST_TOOL,
   rpcErrorEnvelope,
   scopeEstateArgs,
   type EstateRelay,
@@ -473,6 +477,19 @@ export class McpBroker {
       const timedOut = /did not answer .* within/.test(failure.message);
       return this.refuse(span, 'upstream_error', 'allow', 'broker:estate', [], `mcp:estate/${tool} failed: ${failure.message}`, write ? 'keep the proposal in your output; it may or may not have landed' : 'continue without it, or try again later', timedOut ? 'timeout' : failure.errorClass, null);
     }
+    if (tool === PROPOSAL_LIST_TOOL) {
+      // crew#2130: only this run's own proposals leave; anything the relay cannot check is withheld.
+      const own = releaseOwnProposals(result, scope.unit.runId);
+      if (!own.ok) return this.refuse(span, 'withheld', 'deny', 'broker:estate-proposals', ['estate:own-proposals'], own.reason, 'continue without the list; the operator reviews proposals in Steering', null, null);
+      result = own.result;
+    }
+    if (tool === MEMORY_LIST_TOOL) {
+      // crew#2130: only what launch recall could brief the run with leaves (approved, and applying to the run), so
+      // neither an estate that ignores admit_for nor a host memory nobody approved reaches the seat.
+      const mine = releaseRunMemories(result, scope);
+      if (!mine.ok) return this.refuse(span, 'withheld', 'deny', 'broker:estate-memories', ['estate:run-memories'], mine.reason, 'continue without the list, or recall what you need with memory.recall', null, null);
+      result = mine.result;
+    }
     if (gated) {
       // The release re-check, against a FRESH read: a switch turned off while estate answered holds now.
       let released: VisibleRelease;
@@ -774,6 +791,10 @@ function estateBoundRemedy(tool: string): string {
   if (tool === RULES_RECALL_TOOL) return 'pull fewer rules at once: name them in "ids", or page with "limit" and "offset"';
   // FetchContent takes only a symbol (crew#2130): the one way to ask for less is a smaller symbol.
   if (tool === 'FetchContent') return 'fetch a smaller symbol (a function or method rather than its file, module or class)';
+  // memory.list takes nothing from the worker (crew#2130): ask by query instead, under memory.recall's own size control
+  // (estate takes token_budget there; it has no top_k).
+  if (tool === MEMORY_LIST_TOOL) return 'recall what you need with memory.recall (a query and a lower token_budget)';
+  if (tool === PROPOSAL_LIST_TOOL) return 'narrow the list with kind_type or state';
   return 'narrow the call (a lower limit or depth, a narrower query), or page it with cursor';
 }
 
