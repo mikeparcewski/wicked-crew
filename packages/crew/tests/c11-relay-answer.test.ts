@@ -165,11 +165,12 @@ describe('the relay answer through the broker (crew#1520, crew#1442 item 1)', ()
     expect(r.status).toBe(200);
     const parsed = JSON.parse(textOf(r.body.result)) as { items: Array<{ text: string }> };
     expect(parsed.items[0]?.text).toBe('seed with "password=[REDACTED:kv]"');
-    // memory.recall (no release re-check) passes through the same scrub.
+    // memory.recall passes through the same scrub (its item is in the run's memory list, so the crew#2135 check keeps it).
     await app!.close();
-    await boot(async () => ({ result: envelope({ memories: [{ text: 'use "password=admin" locally' }] }) }));
+    const learning = { memory_id: 'proposal:p1', content: 'use "password=admin" locally' };
+    await boot(async (c) => ({ result: envelope({ items: [c.tool === 'memory.list' ? { ...learning, facets: {} } : learning] }) }));
     const m = await call('mcp:estate/memory.recall', { query: 'seed' });
-    expect((JSON.parse(textOf(m.body.result)) as { memories: Array<{ text: string }> }).memories[0]?.text).toBe('use "password=[REDACTED:kv]" locally');
+    expect((JSON.parse(textOf(m.body.result)) as { items: Array<{ content: string }> }).items[0]?.content).toBe('use "password=[REDACTED:kv]" locally');
   });
 
   it('records how many items the pick withheld, with the pick rule (fails before the fix)', async () => {

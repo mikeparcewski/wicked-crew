@@ -73,6 +73,8 @@ import {
   releaseOwnProposals,
   releaseRunMemories,
   MEMORY_LIST_TOOL,
+  MEMORY_RECALL_TOOL,
+  releaseRecalled,
   PROPOSAL_LIST_TOOL,
   rpcErrorEnvelope,
   scopeEstateArgs,
@@ -490,6 +492,20 @@ export class McpBroker {
       if (!mine.ok) return this.refuse(span, 'withheld', 'deny', 'broker:estate-memories', ['estate:run-memories'], mine.reason, 'continue without the list, or recall what you need with memory.recall', null, null);
       result = mine.result;
     }
+    if (tool === MEMORY_RECALL_TOOL) {
+      // crew#2135: recall items carry no facets, so what may leave is checked against the run's own memory list, read
+      // now (approved learnings that apply to the run). No list, no release.
+      let listed: Record<string, unknown> | null = null;
+      try {
+        const answer = await relay.run({ tool: MEMORY_LIST_TOOL, args: scopeEstateArgs(MEMORY_LIST_TOOL, {}, scope), scope, timeoutMs: relay.timeoutMs });
+        listed = 'rpcError' in answer ? null : answer.result;
+      } catch (err) {
+        this.deps.log?.(`[mcp] ${body.subject}: the run's memory list could not be read to check the recall: ${message(err)}`);
+      }
+      const mine = releaseRecalled(result, listed, scope);
+      if (!mine.ok) return this.refuse(span, 'withheld', 'deny', 'broker:estate-memories', ['estate:run-memories'], mine.reason, "continue without recalled memories; the run's brief already carries the approved learnings that apply", null, null);
+      result = mine.result;
+    }
     if (gated) {
       // The release re-check, against a FRESH read: a switch turned off while estate answered holds now.
       let released: VisibleRelease;
@@ -795,6 +811,7 @@ function estateBoundRemedy(tool: string): string {
   // (estate takes token_budget there; it has no top_k).
   if (tool === MEMORY_LIST_TOOL) return 'recall what you need with memory.recall (a query and a lower token_budget)';
   if (tool === PROPOSAL_LIST_TOOL) return 'narrow the list with kind_type or state';
+  if (tool === MEMORY_RECALL_TOOL) return 'recall with a narrower query or a lower token_budget';
   return 'narrow the call (a lower limit or depth, a narrower query), or page it with cursor';
 }
 

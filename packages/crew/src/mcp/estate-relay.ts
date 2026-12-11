@@ -30,9 +30,12 @@
  *   the run's project (`considerations.inForceFor`, the engine store the rule judge reads), never the
  *   code graph, which holds no steering rules. So a seat pulls exactly the set it is judged on, by id
  *   (`ids`) or whole ({@link rulesRecallAnswer}); garden's shim sends it here from every governed seat.
- * - **Which project**: a recall's facet intent and a proposal's facets are set to the run's
- *   project and repo (and a project or repo the run does not have is removed), so a worker
- *   neither reads another project's faceted memories nor files a proposal under one. `memory.list`
+ * - **Which project**: a proposal's facets are set to the run's project and repo (and a project
+ *   or repo the run does not have is removed), so a worker never files a proposal under another
+ *   project. `memory.recall` (crew#2135) sends estate the worker's query, seeds and capped
+ *   `token_budget` with the run's project and repo as its whole intent (never a worker's `scope`
+ *   or `scope_prefix`), and releases only recalled memories in the run's own `memory.list`
+ *   ({@link releaseRecalled}): what launch recall could brief the run with. `memory.list`
  *   (crew#2130) is estate's admission without ranking, on the run's project and repo alone
  *   (nothing the worker sent reaches estate), and releases only what launch recall could brief the
  *   run with: approved learnings that apply to it ({@link releaseRunMemories}). `proposal.list` releases only the
@@ -119,6 +122,8 @@ export const ESTATE_VISIBLE_TOOLS: ReadonlySet<string> = new Set(['knowledge.rec
 
 /** The memory list (crew#2130): only the memories recall would admit for the run ({@link scopeEstateArgs}). */
 export const MEMORY_LIST_TOOL = 'memory.list';
+/** Memory recall (crew#2135): ranked, on the run's facets alone, and released only within {@link releaseRecalled}'s set. */
+export const MEMORY_RECALL_TOOL = 'memory.recall';
 
 /** The proposal list (crew#2130): only this run's own proposals leave ({@link releaseOwnProposals}). */
 export const PROPOSAL_LIST_TOOL = 'proposal.list';
@@ -128,7 +133,7 @@ export const PROPOSAL_LIST_TOOL = 'proposal.list';
 export const ESTATE_READ_TOOLS: ReadonlySet<string> = new Set([
   ...ESTATE_GRAPH_TOOLS,
   RULES_RECALL_TOOL,
-  'memory.recall',
+  MEMORY_RECALL_TOOL,
   MEMORY_LIST_TOOL,
   PROPOSAL_LIST_TOOL,
   ...ESTATE_VISIBLE_TOOLS,
@@ -284,8 +289,12 @@ export function scopeEstateArgs(tool: string, args: Record<string, unknown>, sco
   const out = clampArgs(args);
   // crew's set, never the worker's (an absent set is estate's empty one: dep-free knowledge only).
   if (ESTATE_VISIBLE_TOOLS.has(tool)) out['visible'] = [...visible];
-  if (tool === 'memory.recall') {
-    out['intent'] = scopeFacets(out['intent'], scope);
+  if (tool === MEMORY_RECALL_TOOL) {
+    // crew#2135: what to recall is the worker's (query, seeds, a capped token_budget); whose memories is the run's alone.
+    // A worker's scope or scope_prefix ("" = every scope) and any intent axis of its own never reach estate.
+    const recall: Record<string, unknown> = { intent: runFacets(scope) };
+    for (const key of ['query', 'seeds', 'token_budget']) if (out[key] !== undefined) recall[key] = out[key];
+    return recall;
   } else if (tool === MEMORY_LIST_TOOL) {
     // crew#2130: the list is recall's admission without ranking, built from the run alone: its project and repo, and
     // nothing the worker sent (no scope, no other axis, no scope_prefix or retired flag). The whole-store inventory is
@@ -652,6 +661,57 @@ export function releaseRunMemories(result: Record<string, unknown>, scope: Estat
     checked.push({ type: 'text', text: JSON.stringify({ items: kept }) });
   }
   if (checked.length === 0) return { ok: false, reason: 'mcp:estate/memory.list answered nothing the relay can check, so the answer is withheld' };
+  return { ok: true, result: { content: checked, isError: false }, dropped, withheld };
+}
+
+/**
+ * The id estate's `memory.recall` gives a memory: its graph node id, `mem synthetic <memory_id>:`, where `memory.list`
+ * answers the bare `memory_id` (estate 0.39.2 on the wire; tests/estate-relay-real-binary.test.ts pins it). Only these
+ * exact forms of an allowed id match, so a form estate changes releases nothing rather than something unchecked.
+ */
+const recallNodeId = (memoryId: string): string => `mem synthetic ${memoryId}:`;
+
+/**
+ * (crew#2135) `memory.recall` releases only memories launch recall could brief the run with. Estate's recall items carry
+ * no facets, so the check is made against the run's own `memory.list` (`listed`, the answer to {@link scopeEstateArgs}'s
+ * run-only `admit_for`), passed through {@link releaseRunMemories}: a recalled item leaves only when its `memory_id` is in
+ * that set (as the bare id or its recall node id), so it is approved and applies to the run whatever estate's recall admitted (an estate that ignores `intent`
+ * included). No list (`null`: it failed or answered an error), a list the relay cannot check, a recall block that is not
+ * JSON `{items: [...]}`, or nothing checkable: withheld (fail closed). A recall tool error passes as it is.
+ */
+export function releaseRecalled(result: Record<string, unknown>, listed: Record<string, unknown> | null, scope: EstateUnitScope): VisibleRelease {
+  if (result['isError'] === true) return { ok: true, result, dropped: 0, withheld: 0 };
+  const content = result['content'];
+  if (!Array.isArray(content)) return { ok: false, reason: 'mcp:estate/memory.recall answered no content the relay can check' };
+  if (listed === null || listed['isError'] === true) return { ok: false, reason: "mcp:estate/memory.recall cannot be checked: the run's memory list did not answer, so the answer is withheld" };
+  const mine = releaseRunMemories(listed, scope);
+  if (!mine.ok) return { ok: false, reason: `mcp:estate/memory.recall cannot be checked: ${mine.reason}` };
+  const allowed = new Set<string>();
+  for (const block of mine.result['content'] as unknown[]) {
+    const payload = jsonBlock(block);
+    const items = isRecord(payload) && Array.isArray(payload['items']) ? payload['items'] : [];
+    for (const m of items) {
+      if (!isRecord(m) || typeof m['memory_id'] !== 'string') continue;
+      allowed.add(m['memory_id']);
+      allowed.add(recallNodeId(m['memory_id']));
+    }
+  }
+  let dropped = 0;
+  let withheld = 0;
+  const checked: unknown[] = [];
+  for (const block of content) {
+    const payload = jsonBlock(block);
+    const items = isRecord(payload) && Array.isArray(payload['items']) ? payload['items'] : null;
+    if (items === null) {
+      dropped += 1;
+      continue;
+    }
+    const kept = items.filter((m) => isRecord(m) && typeof m['memory_id'] === 'string' && allowed.has(m['memory_id']));
+    dropped += items.length - kept.length;
+    withheld += items.length - kept.length;
+    checked.push({ type: 'text', text: JSON.stringify({ items: kept }) });
+  }
+  if (checked.length === 0) return { ok: false, reason: 'mcp:estate/memory.recall answered nothing the relay can check, so the answer is withheld' };
   return { ok: true, result: { content: checked, isError: false }, dropped, withheld };
 }
 

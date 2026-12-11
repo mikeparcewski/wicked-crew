@@ -59,9 +59,10 @@ function envelope(payload: unknown, diagnostics?: string): Record<string, unknow
 }
 
 describe('scopeEstateArgs: the run decides project and repo, never the worker', () => {
-  it("sets a recall's intent to the run's project and repo, over what the worker asked for", () => {
-    const out = scopeEstateArgs('memory.recall', { query: 'q', intent: { project: 'someone-else', cli: 'pi' } }, SCOPED);
-    expect(out['intent']).toEqual({ project: 'proj_abc', repo: 'repo-core', cli: 'pi' });
+  it("crew#2135: a recall's intent is the run's project and repo alone, and a worker's scope and scope_prefix never reach estate", () => {
+    const out = scopeEstateArgs('memory.recall', { query: 'q', seeds: ['s'], token_budget: 1e9, scope: 'org:acme', scope_prefix: '', intent: { project: 'someone-else', cli: 'pi' } }, SCOPED);
+    // scope_prefix "" is estate's root subtree (every scope); the worker's own axis (cli) would widen what estate admits.
+    expect(out).toEqual({ intent: { project: 'proj_abc', repo: 'repo-core' }, query: 'q', seeds: ['s'], token_budget: 16_000 });
   });
 
   it('removes a project or repo axis the run has none for, so no other project is reachable', () => {
@@ -445,6 +446,53 @@ describe('the broker relays mcp:estate/<tool>', () => {
     expect(bad.body.remedy).toMatch(/memory\.recall/);
   });
 
+  it("crew#2135: memory.recall releases only memories in the run's own list (approved, applying to the run), whatever estate recalled", async () => {
+    // Estate's recall items carry no facets (estate tools/memory.rs dispatch_recall), so the relay checks them against
+    // the run's memory.list. Here estate recalls across scopes and projects, as a seat's scope_prefix "" or an estate
+    // that ignores intent would.
+    const recalled = (memory_id: string) => ({ memory_id, scope: 'project:x', content: `recalled ${memory_id}`, tier: 'semantic', score: 1, kind: 'fact', created_at: 1 });
+    const listed = (memory_id: string, facets: unknown) => ({ memory_id, scope: 'project:x', content: `listed ${memory_id}`, tier: 'semantic', facets, created_at: 1 });
+    const store = [
+      listed('proposal:p-mine', { project: 'proj_abc', repo: 'repo-core' }),
+      listed('proposal:p-general', {}),
+      listed('proposal:p-other-project', { project: 'proj_other' }),
+      listed('m-unapproved', { repo: 'repo-core' }),
+    ];
+    // Recall names a memory by its graph node id (`mem synthetic <memory_id>:`, the estate 0.39.2 wire); the bare id and
+    // that form both match, and nothing else does (a near miss of the form included).
+    const ids = ['mem synthetic proposal:p-mine:', 'proposal:p-other-project', 'mem synthetic m-unapproved:', 'proposal:p-general', 'proposal:p-not-listed', 'mem synthetic proposal:p-mine:x'];
+    let list: () => Promise<EstateRelayAnswer> = async () => ({ result: envelope({ items: store }) });
+    answer = async (c) => (c.tool === 'memory.list' ? list() : { result: envelope({ items: ids.map(recalled) }, 'a diagnostics line') });
+    await boot();
+    const r = await call('mcp:estate/memory.recall', { query: 'q', scope_prefix: '', scope: 'org:acme', intent: { cli: 'pi' } });
+    expect(r.body.outcome).toBe('ok');
+    expect(invocations.map((i) => [i.tool, i.args])).toEqual([
+      ['memory.recall', { intent: { project: 'proj_abc', repo: 'repo-core' }, query: 'q' }],
+      ['memory.list', { admit_for: { intent: { project: 'proj_abc', repo: 'repo-core' } } }],
+    ]);
+    // Ranked as estate recalled them, with only the run's approved learnings left.
+    expect(r.body.result).toEqual({ content: [{ type: 'text', text: JSON.stringify({ items: [recalled('mem synthetic proposal:p-mine:'), recalled('proposal:p-general')] }) }], isError: false });
+
+    // No list to check against (an RPC error, a list the relay cannot read, a transport failure): withheld, never passed.
+    for (const broken of [
+      async () => ({ rpcError: { code: -32603, message: 'store unavailable' } }),
+      async () => ({ result: { content: [{ type: 'text', text: 'not json' }], isError: false } }),
+      async () => {
+        throw new Error('wicked-estate-mcp exited');
+      },
+    ] as Array<() => Promise<EstateRelayAnswer>>) {
+      list = broken;
+      const bad = await call('mcp:estate/memory.recall', { query: 'q' });
+      expect(bad.body.outcome).toBe('withheld');
+      expect(bad.body.ruleIds).toEqual(['estate:run-memories']);
+      expect(JSON.stringify(bad.body)).not.toContain('recalled proposal:');
+    }
+    // A recall answer the relay cannot read is withheld too.
+    list = async () => ({ result: envelope({ items: store }) });
+    answer = async (c) => (c.tool === 'memory.list' ? list() : { result: envelope({ memories: ids.map(recalled) }) });
+    expect((await call('mcp:estate/memory.recall', { query: 'q' })).body.outcome).toBe('withheld');
+  });
+
   it('lands a proposal under the run, scoped, and hands it to the audit hook', async () => {
     answer = async () => ({ result: envelope({ id: 'prop-123' }) });
     await boot();
@@ -660,13 +708,14 @@ describe('the broker relays mcp:estate/<tool>', () => {
   it("spends the unit's call budget", async () => {
     await boot(2);
     // A knowledge read answers its items list (the release check withholds any other shape).
-    answer = async (c) => ({ result: envelope(c.tool === 'knowledge.recall' ? { items: [] } : { dependents: ['a', 'b'] }) });
+    answer = async (c) => ({ result: envelope(c.tool === 'knowledge.recall' || c.tool.startsWith('memory.') ? { items: [] } : { dependents: ['a', 'b'] }) });
     expect((await call('mcp:estate/memory.recall', { query: 'a' })).status).toBe(200);
     expect((await call('mcp:estate/knowledge.recall', { query: 'b' })).status).toBe(200);
     const third = await call('mcp:estate/memory.recall', { query: 'c' });
     expect(third.status).toBe(429);
     expect(third.body.outcome).toBe('budget_exhausted');
-    expect(invocations).toHaveLength(2);
+    // Two calls spent the budget; the recall also read the run's memory list to check its answer (crew#2135).
+    expect(invocations.map((i) => i.tool)).toEqual(['memory.recall', 'memory.list', 'knowledge.recall']);
   });
 });
 

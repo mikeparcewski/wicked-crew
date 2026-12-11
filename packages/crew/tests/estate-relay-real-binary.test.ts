@@ -227,6 +227,31 @@ describe.skipIf(!HAVE_BINARIES)('crew#2130: graph and list reads through the rel
     const text = JSON.stringify(r.body.result);
     for (const hidden of ['OTHER REPO', 'UNAPPROVED']) expect(text).not.toContain(hidden);
   });
+
+  it("(crew#2135) memory.recall releases only the run's approved learnings, whatever scope the seat asks for", async () => {
+    const filed = await call('mcp:estate/proposal.submit', { kind_type: 'memory', payload: { content: 'ZEBRA MINE: the zebra flag is read once at boot', tier: 'semantic' }, facets: { repo: 'repo' } });
+    expect(filed.body.outcome).toBe('ok');
+    const mineId = String(payloadOf(filed.body)['id']);
+    // On the host: an approved zebra learning for another repo, and zebra notes nobody approved, one in another scope.
+    const [otherRepo, hostNote, otherScope] = await operator([
+      ['proposal.submit', { kind_type: 'memory', payload: { content: 'ZEBRA OTHER REPO: approved for another repo', tier: 'semantic' }, facets: { repo: 'other-repo' } }],
+      ['memory.capture', { content: 'ZEBRA UNAPPROVED: a host zebra note on the run repo', tier: 'semantic', facets: { repo: 'repo' } }],
+      ['memory.capture', { content: 'ZEBRA UNAPPROVED: a zebra note in another scope', tier: 'semantic', scope: 'project:other' }],
+    ]);
+    for (const note of [hostNote, otherScope]) expect(String(note?.['memory_id'] ?? '')).toMatch(/\S/);
+    await operator([mineId, String(otherRepo?.['id'])].map((id) => ['proposal.approve', { id }]));
+
+    // The seat asks for every scope (scope_prefix "" is estate's root subtree), another scope and another repo.
+    const r = await call('mcp:estate/memory.recall', { query: 'zebra flag note', scope_prefix: '', scope: 'project:other', intent: { repo: 'other-repo' }, token_budget: 100_000 });
+    expect(r.body.outcome).toBe('ok');
+    expect((r.body.result as { isError?: boolean }).isError).not.toBe(true);
+    const items = payloadOf(r.body)['items'] as Array<{ memory_id: string; content: string }>;
+    // Recall names a memory by its graph node id (estate tools/memory.rs dispatch_recall `item.id`), not memory.list's id.
+    expect(items.map((m) => m.memory_id)).toEqual([`mem synthetic proposal:${mineId}:`]);
+    expect(items[0]?.content).toBe('ZEBRA MINE: the zebra flag is read once at boot');
+    const text = JSON.stringify(r.body.result);
+    for (const hidden of ['ZEBRA OTHER REPO', 'ZEBRA UNAPPROVED']) expect(text).not.toContain(hidden);
+  });
 });
 
 // Crew CI builds no estate, so there this names what was not run (E6 runs it on the batch's estate release).
