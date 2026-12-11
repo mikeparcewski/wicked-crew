@@ -10,6 +10,8 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+- Require wicked-ledger `^0.7.0` and wicked-vault `^0.9.0` so Crew's team authentication setting no longer blocks QE evidence writes or Vault record/verify checks. The libraries retain their existing evidence formats and storage.
+
 - Check Vault by recording and verifying disposable evidence. A version response alone no longer reports a working evidence store. Timed-out probes stop their process group on POSIX or process tree on Windows before removing temporary evidence; if shutdown cannot be confirmed, health reports down and keeps at most one evidence directory under the daemon's probe parent. Further probes report down until exit is confirmed, then reclaim that directory before starting again. Probe bus events are disabled.
 
 - Crew's team authentication no longer changes an Estate child's graph implicitly. Every Estate child receives an explicit graph; run lookups keep the engine-assigned graph, while memory, proposal and health calls use an empty graph with their separate store pins. Explicit Postgres run graphs keep their configured schema, or derive it from the repository's canonical remote using Estate's naming rule.

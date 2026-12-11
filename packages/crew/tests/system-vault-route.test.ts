@@ -112,11 +112,14 @@ describe.skipIf(process.platform === 'win32')('real /system Vault record/verify'
     }
   }, 30_000);
 
-  it('reports down for the shipped Vault whose real evidence commands reject the team profile', async () => {
-    // wicked-vault 0.8.0: bin/wicked-vault.mjs invokes its team guard after --version.
-    // No injected refusal: both the route and the package CLI are real.
+  it('records and verifies with the real shipped Vault in team mode, then removes the probe', async () => {
+    // Crew owns the auth profile; the installed Vault must still record and verify.
+    // Both the route and the package CLI are real.
     vi.stubEnv('WICKED_RUNTIME', 'team');
-    expect((await vaultRow()).state).toBe('down');
+    const row = await vaultRow();
+    expect(row.state).toBe('ok');
+    expect(row.reason).toMatch(/record.*verif/i);
+    expect(existsSync(join(scratch, 'state-home-system-probe'))).toBe(false);
     expect(readdirSync(join(scratch, 'tmp'))).toEqual([]);
   });
 
