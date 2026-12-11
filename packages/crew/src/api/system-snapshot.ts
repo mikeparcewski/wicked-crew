@@ -21,8 +21,8 @@ import { execFile, spawn as nodeSpawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { setImmediate as yieldNow } from 'node:timers/promises';
-import { lstat, readFile, statfs, stat } from 'node:fs/promises';
-import { cpus, homedir, loadavg } from 'node:os';
+import { lstat, readFile, statfs, stat, mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { cpus, homedir, loadavg, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
 import { HOST_FLOOR_UNKNOWN_COPY, hostFloorBenchCopy } from './seat-standing.js';
@@ -135,7 +135,7 @@ const iso = (ms: number): string => new Date(ms).toISOString();
 export type ExecLike = (
   file: string,
   args: string[],
-  opts: { timeout: number },
+  opts: { timeout: number; cwd?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal; killSignal?: NodeJS.Signals; maxBuffer?: number; waitForClose?: boolean },
 ) => Promise<{ stdout: string; stderr: string }>;
 
 const LABELS: Record<SystemInfraKey, string> = {
@@ -636,12 +636,72 @@ export async function probeVault(input: VaultProbeInput): Promise<SystemInfraRow
   if (v.bin === null) {
     return infraRow('vault', 'degraded', v.finding?.message ?? 'no wicked-vault CLI could be resolved', v.finding?.remedy ?? 'Reinstall wicked-crew.', started, { vault: v });
   }
-  const settled = await settleWithin(() => input.exec(v.bin as string, ['--version'], { timeout: timeoutMs }), timeoutMs);
-  if (settled.kind === 'timeout') return infraRow('vault', 'unknown', `wicked-vault did not answer within ${secondsWord(timeoutMs)}`, 'Re-check.', started, { vault: v }, timeoutMs);
-  if (settled.kind === 'error') {
-    return infraRow('vault', 'down', `wicked-vault cannot run: ${settled.error}`, 'Reinstall wicked-crew (it ships wicked-vault), then re-check.', started, { vault: v, error: settled.error }, timeoutMs);
+  const abort = new AbortController();
+  let timedOut = false;
+  let failed = false;
+  let cleanupFailed = false;
+  let root: string | undefined;
+  let stage = 'initialization';
+  const deadline = started + timeoutMs;
+  const timer = setTimeout(() => { timedOut = true; abort.abort(); }, Math.max(1, deadline - Date.now()));
+  try {
+    root = await mkdtemp(join(tmpdir(), 'wicked-vault-probe-'));
+    const cwd = root;
+    const env = { ...childEnvWithBootEstateDb(), WICKED_VAULT_NO_BUS: '1' };
+    const command = async (args: string[]) => {
+      abort.signal.throwIfAborted();
+      const remaining = Math.max(1, deadline - Date.now());
+      // One deadline owns cancellation. Allow a short drain after SIGKILL before removing cwd;
+      // the fallback bounds injected executors that never settle, while execCapped waits for close.
+      const result = await settleWithin(() => input.exec(v.bin as string, [...args, '--cwd', cwd], {
+        timeout: 0, cwd, env, signal: abort.signal, killSignal: 'SIGKILL', maxBuffer: 64 * 1024, waitForClose: true,
+      }), remaining + 250);
+      if (result.kind !== 'ok') {
+        if (result.kind === 'timeout') timedOut = true;
+        abort.abort();
+        throw new Error('probe command failed');
+      }
+      return result.value.stdout;
+    };
+    // Explicit init pins this disposable vault before record can search parent directories.
+    await command(['init']);
+    if (!(await lstat(join(root, '.wicked-vault'))).isDirectory()) {
+      throw new Error('temporary vault was not initialized');
+    }
+    const artifact = join(root, 'probe.txt');
+    await writeFile(artifact, 'wicked vault health probe\n');
+    stage = 'record';
+    // Parse the real CLI contract (wicked-vault bin/wicked-vault.mjs record/verify).
+    const recorded = JSON.parse(await command(['record', '--scope', 'health', '--phase', 'probe',
+      '--claim', 'roundtrip', '--kind', 'file', '--source', 'probe.txt', '--artifact', artifact,
+      '--criteria', 'contains the probe text', '--verifier', 'regex_match:^wicked vault health probe',
+      '--actor', 'crew-health-probe'])) as { id?: unknown; status_at_record?: unknown } | null;
+    if (typeof recorded?.id !== 'string' || recorded.id === '' || recorded.status_at_record !== 'pass') {
+      throw new Error('record did not pass');
+    }
+    stage = 'verify';
+    const verified = JSON.parse(await command(['verify', recorded.id])) as {
+      id?: unknown; hash_ok?: unknown; status?: unknown; rederived?: unknown;
+    } | null;
+    if (verified?.id !== recorded.id || verified.hash_ok !== true || verified.status !== 'pass' || verified.rederived !== true) {
+      throw new Error('verification did not pass');
+    }
+  } catch {
+    failed = true;
+  } finally {
+    clearTimeout(timer);
+    if (root !== undefined) {
+      try { await rm(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 25 }); }
+      catch { cleanupFailed = true; }
+    }
   }
-  return infraRow('vault', 'ok', `answers (${settled.value.stdout.split('\n', 1)[0]?.trim() || 'no version text'})`, null, started, { vault: v }, timeoutMs);
+  if (cleanupFailed) return infraRow('vault', 'down', 'wicked-vault temporary probe cleanup failed', 'Check temporary storage permissions and free space, then re-check.', started, { vault: v }, timeoutMs);
+  if (timedOut) return infraRow('vault', 'unknown', `wicked-vault did not answer within ${secondsWord(timeoutMs)}`, 'Re-check.', started, { vault: v }, timeoutMs);
+  if (failed) {
+    // A broken binary can echo credentials or store URLs; never surface its stdout/stderr.
+    return infraRow('vault', 'down', `wicked-vault ${stage} probe failed`, 'Upgrade or repair the configured wicked-vault, then re-check.', started, { vault: v }, timeoutMs);
+  }
+  return infraRow('vault', 'ok', 'record and verification passed in a temporary vault', null, started, { vault: v }, timeoutMs);
 }
 
 /** crew#1447: the Nerve Center's fix for a published generation built from a garden below the floor. */

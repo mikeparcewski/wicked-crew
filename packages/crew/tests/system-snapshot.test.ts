@@ -236,9 +236,9 @@ describe('estate, bus, vault probes', () => {
     expect((await probeBus({ ...none, dbPath: file, watchBus: 'down' })).state).toBe('degraded');
     expect((await probeBus({ ...none, dbPath: file, watchBus: 'up', tailLagMs: 20 })).state).toBe('ok');
   });
-  it('vault: answers → ok; cannot run → down; off → off; unresolvable → degraded', async () => {
+  it('vault: version alone or cannot run → down; off → off; unresolvable → degraded', async () => {
     const v = { bin: '/x/wicked-vault', source: 'shipped', finding: null };
-    expect((await probeVault({ vault: v, exec: async () => ({ stdout: '0.8.0\n', stderr: '' }) })).state).toBe('ok');
+    expect((await probeVault({ vault: v, exec: async () => ({ stdout: '0.8.0\n', stderr: '' }) })).state).toBe('down');
     expect((await probeVault({ vault: v, exec: async () => { throw new Error('EACCES'); } })).state).toBe('down');
     expect((await probeVault({ vault: v, exec: never, timeoutMs: 30 })).state).toBe('unknown');
     expect((await probeVault({ vault: { bin: null, source: 'off', finding: { message: 'off', remedy: 'r' } }, exec: never })).state).toBe('off');

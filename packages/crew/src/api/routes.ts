@@ -1601,8 +1601,8 @@ interface RuntimeServices {
   /** crew#2007: the watchdog's reading that a run's seat prints only reconnect lines; absent ⇒ never said. */
   runReconnecting?: (runId: string) => { since: number; line: string } | undefined;
   /** DES-SYSTEM-VIEW: the system snapshot's command runner (the gateway inspect, estate stats, the
-   *  vault version). Injectable for tests; production uses `execCapped`. */
-  systemExec?: (file: string, args: string[], opts: { timeout: number }) => Promise<{ stdout: string; stderr: string }>;
+   *  vault record/verify). Injectable for tests; production uses `execCapped`. */
+  systemExec?: SystemExecLike;
   /** Run→retry-lineage index (CREW-UX-3) — `createServer` hydrates one from the audit trail so
    *  a restarted daemon still echoes `retry_of`; a directly-driven route set gets a fresh one. */
   retryIndex?: RetryIndex;
@@ -2910,7 +2910,7 @@ export function registerRoutes(
   // The daemon's Kubernetes cluster (k8s runner): one bounded, single-flight read of the engine's
   // `cluster status --json`, shared by `/diagnostics.cluster` and the `/system` cluster + gateway rows.
   const clusterSystemExec: SystemExecLike =
-    runtime.systemExec ?? ((file, args, opts) => execCapped(file, args, { timeout: opts.timeout }));
+    runtime.systemExec ?? ((file, args, opts) => execCapped(file, args, opts));
   const clusterReader = new ClusterStatusReader(() => {
     const db = typeof adapter.dbPath === 'string' && adapter.dbPath !== '' && adapter.dbPath !== ':memory:' ? adapter.dbPath : null;
     return { exe: (process.env['WICKED_CORE_EXE'] ?? '').trim() || null, home: db !== null ? stateHomeOfDb(db) : null, exec: clusterSystemExec };
@@ -12997,7 +12997,7 @@ export function registerRoutes(
    *  the time a liveness verdict needs. */
   const EVIDENCE_TIMEOUT_MS = 1_000;
   const systemExec: SystemExecLike =
-    runtime.systemExec ?? ((file, args, opts) => execCapped(file, args, { timeout: opts.timeout }));
+    runtime.systemExec ?? ((file, args, opts) => execCapped(file, args, opts));
   app.get(
     `${V}/system`,
     { config: { manifest: { responseType: 'SystemSnapshot', statusCodes: [200] } } },

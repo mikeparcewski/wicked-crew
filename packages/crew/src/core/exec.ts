@@ -179,6 +179,8 @@ type ExecOpts = {
   /** Abort kills the child with `killSignal` and rejects, whatever it exits with (a deadline longer than a Node timer). */
   signal?: AbortSignal;
   killSignal?: NodeJS.Signals;
+  /** A caller deleting the working directory must wait for child/stdio close after abort. */
+  waitForClose?: boolean;
 };
 
 /** The cap that will actually apply. Exported so the rule can be tested directly: proving it
@@ -217,11 +219,15 @@ export async function execCapped(
     // uv's, the estate CLI's or a version probe's. An explicit `opts.env` is scrubbed the same way,
     // so a caller that spreads `process.env` is covered too. A git also loses the raw Azure DevOps credential and runs
     // with fsmonitor off (`gitChildEnv`, crew#1843).
-    return await execFileAsync(file, launch.args, {
-      ...opts,
+    const { waitForClose, ...execOpts } = opts;
+    const operation = execFileAsync(file, launch.args, {
+      ...execOpts,
       maxBuffer,
       env: launch.env,
     });
+    // Abort can reject the promise before the child and its stdio have closed.
+    const closed = waitForClose ? new Promise<void>((resolve) => operation.child.once('close', () => resolve())) : undefined;
+    try { return await operation; } finally { await closed; }
   } catch (err) {
     if (isMaxBufferError(err)) throw new ExecOutputTooLarge(file, maxBuffer);
     // Only on a failed spawn, so a healthy call pays nothing: ENOENT with a cwd that is not there
