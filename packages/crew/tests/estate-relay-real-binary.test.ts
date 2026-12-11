@@ -7,7 +7,9 @@
 //      reader;
 //   3. what reaches the seat is redacted: a credential-shaped value in the source is stored scrubbed (estate's
 //      store-time redaction, the layer that covers source text; the broker's scrub only adds token shapes);
-//   4. ContextBundle packs from the same graph: its seed is the indexed symbol and its signature is the stored one.
+//   4. ContextBundle packs from the same graph: its seed is the indexed symbol and its signature is the stored one;
+//   5. (D2) proposal.list releases only the run's own proposals, by the run_id estate stamped when it landed them;
+//   6. (D2) memory.list is answered for the admit_for crew forces, whatever the seat asked for.
 //
 // It needs real estate binaries, which crew CI does not build. Set WICKED_ESTATE_REAL_BIN_DIR to a directory holding
 // `wicked-estate` and `wicked-estate-mcp` (a release's out/ directory) to run it; without it the suite is skipped and
@@ -37,15 +39,15 @@ const FAKE_SECRET = 'abcdefghijklmnop0123'; // ggignore: made-up test value
 // The value sits in the signature (a default argument) so that ContextBundle, which renders signatures, carries it too.
 const SOURCE = [`def arm_worker(auth="Bearer ${FAKE_SECRET}"):`, '    return 7', ''].join('\n');
 
-describe.skipIf(!HAVE_BINARIES)('crew#2130: FetchContent and ContextBundle through the relay to a real wicked-estate-mcp', () => {
+describe.skipIf(!HAVE_BINARIES)('crew#2130: graph and list reads through the relay to a real wicked-estate-mcp', () => {
   let base: string;
   let repo: string;
   let db: string;
   let app: FastifyInstance;
   let symbol: string;
 
-  async function call(subject: string, args: Record<string, unknown>) {
-    const res = await app.inject({ method: 'POST', url: '/api/v1/mcp/call', payload: { token: 'wmt_good', subject, args } });
+  async function call(subject: string, args: Record<string, unknown>, token = 'wmt_good') {
+    const res = await app.inject({ method: 'POST', url: '/api/v1/mcp/call', payload: { token, subject, args } });
     return { status: res.statusCode, body: res.json() as McpCallResponse };
   }
 
@@ -72,10 +74,22 @@ describe.skipIf(!HAVE_BINARIES)('crew#2130: FetchContent and ContextBundle throu
     const rows = JSON.parse(execFileSync(join(BIN_DIR, 'wicked-estate'), ['query', 'arm_worker', '--json', '--db', db], { env, timeout: 30_000 }).toString()) as Array<{ symbol_id: string; name: string }>;
     symbol = rows.find((r) => r.name === 'arm_worker')?.symbol_id ?? '';
     expect(symbol).not.toBe('');
+    // A read-only server lands a proposal only in an existing memory store, so one writable start creates the scratch
+    // store first (as the operator's Steering does once on a daemon).
+    const rpc = (id: number, method: string, params: unknown): string => JSON.stringify({ jsonrpc: '2.0', id, method, params });
+    execFileSync(join(BIN_DIR, 'wicked-estate-mcp'), ['--db', db], {
+      env,
+      input: [rpc(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'crew-test', version: '0' } }), rpc(2, 'tools/call', { name: 'memory.coverage', arguments: {} }), ''].join('\n'),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: 30_000,
+    });
+    expect(existsSync(join(base, 'memory.db'))).toBe(true);
 
     const scope: EstateUnitScope = { unit: { runId: 'run-d1', ord: 1, attempt: 1, phase: 'unit-1', seat: 'pi' }, projectId: null, repoId: 'repo', codeGraphDb: db };
+    // (crew#2130 D2) A second run on the same repo, for the proposal list: its token resolves to its own unit.
+    const other: EstateUnitScope = { ...scope, unit: { ...scope.unit, runId: 'run-other' } };
     const relay = new EstateRelay({
-      resolver: () => async () => JSON.stringify(scope),
+      resolver: () => async (requestJson: string) => JSON.stringify((JSON.parse(requestJson) as { token: string }).token === 'wmt_other' ? other : scope),
       invoke: defaultEstateInvoker(),
       memoryDb: () => join(base, 'memory.db'),
       exists: () => true,
@@ -145,6 +159,27 @@ describe.skipIf(!HAVE_BINARIES)('crew#2130: FetchContent and ContextBundle throu
     expect(bundle.seed?.symbol).toBe(symbol);
     expect(bundle.rendered).toMatch(/arm_worker\(auth="(?:REDACTED)+[A-Z]*"\)/);
     expect(JSON.stringify(r.body.result)).not.toContain(FAKE_SECRET);
+  });
+
+  it("(crew#2130 D2) proposal.list releases only the run's own proposals, by the provenance estate stamped", async () => {
+    const filed = await call('mcp:estate/proposal.submit', { kind_type: 'memory', payload: { content: 'arm_worker returns 7', tier: 'semantic' }, facets: { repo: 'repo' } });
+    expect(filed.body.outcome).toBe('ok');
+    const mine = await call('mcp:estate/proposal.list', { state: 'pending' });
+    expect(mine.body.outcome).toBe('ok');
+    const own = payloadOf(mine.body)['proposals'] as Array<{ provenance: Record<string, string>; payload: { content: string } }>;
+    expect(own).toHaveLength(1);
+    expect(own[0]?.provenance['run_id']).toBe('run-d1');
+    expect(own[0]?.payload.content).toBe('arm_worker returns 7');
+    const theirs = await call('mcp:estate/proposal.list', { state: 'pending' }, 'wmt_other');
+    expect(theirs.body.outcome).toBe('ok');
+    expect(payloadOf(theirs.body)['proposals']).toEqual([]);
+  });
+
+  it("(crew#2130 D2) memory.list is answered as recall's admission: estate accepts the admit_for crew sends, whatever the seat asked", async () => {
+    const r = await call('mcp:estate/memory.list', { scope_prefix: '', retired: true });
+    expect(r.body.outcome).toBe('ok');
+    expect((r.body.result as { isError?: boolean }).isError).not.toBe(true);
+    expect(Array.isArray(payloadOf(r.body)['items'])).toBe(true);
   });
 });
 
