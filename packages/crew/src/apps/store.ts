@@ -47,6 +47,7 @@ import type {
 } from '../core/types.js';
 import { EMPTY_LOCK, LOCK_PATH, QUERIES_DIR, QUERY_EXT, SPEC_PATH, lockBytes, ownText, readAppTree, specBytes, stagedCheck, type AppFiles, type CheckOutcome, type AppSourceStage } from './check.js';
 import { AppGit, gitProblem, SHA_RE } from './git.js';
+import { AppGitIdentityError, ensureAppGitIdentity } from './git-identity.js';
 import { parseRecallQueryText } from './exec/texts.js';
 import { wickedHomeDir } from '../core/wicked-home.js';
 import type { ImageSources } from './publish/layout.js';
@@ -781,6 +782,14 @@ export class AppStore {
           a.turn = turn;
           a.turnLog = [...(a.turnLog ?? []), record].slice(-TURN_LOG_MAX);
         });
+        // (crew#2138) The seats' commits need a git identity in the app repo, or the turn runs to a review that cannot
+        // pass: crew sets a repo-local one where none resolves, or refuses here with the fix line.
+        try {
+          const made = await ensureAppGitIdentity(a.root);
+          if (made.set.length > 0) this.log(`[apps] ${slug}: no git identity resolved for its repository; set ${made.set.join(' and ')} repo-locally (${made.identity.name} <${made.identity.email}>)`);
+        } catch (err) {
+          throw new AppStoreError(409, 'git_identity', err instanceof AppGitIdentityError ? err.message : `crew could not give ${slug}'s repository a git identity (${err instanceof Error ? err.message : String(err)}), so the turn's commits would be refused`);
+        }
         const head = await this.files(a, this.head(a).tree);
         const recent = structuredClone((a.turnLog ?? []).filter((r) => r.runId !== runId).slice(-5));
         await turns.launch({ runId, app: slug, repoId: a.repoId, base: input.base, message: input.message, about: input.about, actor: input.actor, projectId: a.projectId, name: a.name, spec: head.spec, recent });
