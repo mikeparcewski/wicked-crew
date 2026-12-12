@@ -10,7 +10,8 @@
  * Threat model: the route sits behind the daemon's origin guard (crew#1048) and bearer auth in required mode, and is
  * open only while that seat's host sign-in terminal is. It reaches only a fixed loopback port and path from
  * {@link HOST_LOGIN_CALLBACKS} (no other host, port or path, so it cannot be used to reach anything else), sends one
- * GET that follows no redirect, and answers only the status. The code is bound to the CLI's own PKCE verifier and
+ * GET, and answers only the status. It follows no redirect, except one the table names: codex's own `/success` on the
+ * same loopback address and port, which finishes its login. It is a human actor's only (`HUMAN_ONLY_RULES`). The code is bound to the CLI's own PKCE verifier and
  * state. The address holds a one-time code, so it is never logged or repeated: every refusal is a fixed text.
  */
 import { request as httpRequest } from 'node:http';

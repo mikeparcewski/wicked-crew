@@ -7,14 +7,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
 import { GateCache } from '../src/api/gate-cache.js';
-import { humanOnlyReason } from '../src/api/auth.js';
+import { humanOnlyReason, registerAuthHooks } from '../src/api/auth.js';
 import { refuseRequest } from '../src/api/origin-guard.js';
 import type { RosterWithStanding } from '../src/api/roster-standing.js';
 import { registerRoutes } from '../src/api/routes.js';
 import { SeatContainerStatus, type ExecLike } from '../src/api/seat-container-login.js';
 import { SeatHealthTracker } from '../src/api/seat-health.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
-import type { CoreEvent, RosterSeat } from '../src/core/types.js';
+import type { Actor, CoreEvent, RosterSeat } from '../src/core/types.js';
 
 const deliver = vi.hoisted(() => vi.fn());
 vi.mock('../src/api/seat-login-callback.js', async (importOriginal) => {
@@ -192,7 +192,7 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
-function build() {
+function build(auth = false) {
   const listeners = new Set<(event: CoreEvent) => void>();
   const emit = (id: string) => { for (const listener of [...listeners]) listener({ type: 'terminalExited', id } as CoreEvent); };
   const exec = vi.fn<ExecLike>(async (_file, args) => ({
@@ -209,12 +209,20 @@ function build() {
   } as unknown as CoreAdapter;
   const logs: string[] = [];
   const app = Fastify({ logger: { level: 'trace', stream: { write: (line: string) => { logs.push(line); } } } });
+  if (auth) registerAuthHooks(app, { mode: 'required', verifiers: [{ name: 'test', verify: async (t) => ACTORS[t] ?? null }], allowedOrigins: null });
   registerRoutes(app, adapter, new GateCache(), new ElicitationCache(), undefined, undefined, {
     seatHealth: new SeatHealthTracker(), signedIn: () => null, rosterWithStanding: roster, seatLoginExec: exec,
   });
   apps.push(app);
   return { app, emit, logs };
 }
+
+const ACTORS: Record<string, Actor> = {
+  human: { id: 'priya', kind: 'human', trust: 'operator' },
+  agent: { id: 'seat-codex', kind: 'agent', trust: 'admin' },
+  plugin: { id: 'plugin:x@1.0.0', kind: 'plugin', trust: 'admin' },
+  system: { id: 'ci', kind: 'system', trust: 'admin' },
+};
 
 const paste = (app: FastifyInstance, cli: string, url: unknown) =>
   app.inject({ method: 'POST', url: `/api/v1/seats/${cli}/login-callback`, payload: { url } });
@@ -284,6 +292,24 @@ describe('POST /seats/:cli/login-callback', () => {
     expect(humanOnlyReason('/api/v1/seats/:cli/login-callback', '/api/v1/seats/codex/login-callback')).toMatch(/human operator's only/);
     expect(humanOnlyReason(undefined, '/api/v1/seats/codex/login-callback')).toMatch(/human operator's only/);
     expect(humanOnlyReason('/api/v1/seats/:cli/container-login', '/api/v1/seats/codex/container-login')).toBeNull();
+  });
+
+  // codex r2: through the real auth hook, an agent, plugin or system bearer is refused before anything is sent; a person
+  // reaches the replay.
+  it('answers 403 human_only to a non-human bearer through the auth hook, and replays for a person', async () => {
+    const { app } = build(true);
+    const as = (who: string) => ({ authorization: `Bearer ${who}` });
+    expect((await app.inject({ method: 'POST', url: '/api/v1/seats/codex/container-login', headers: as('human') })).statusCode).toBe(201);
+    for (const who of ['agent', 'plugin', 'system']) {
+      const res = await app.inject({ method: 'POST', url: '/api/v1/seats/codex/login-callback', headers: as(who), payload: { url: landed('localhost', 1455, '/auth/callback') } });
+      expect([res.statusCode, res.json().code], who).toEqual([403, 'human_only']);
+      expect(res.body).not.toContain(CODE);
+    }
+    expect(deliver).not.toHaveBeenCalled();
+    deliver.mockResolvedValueOnce({ delivered: true, status: 200 });
+    const ok = await app.inject({ method: 'POST', url: '/api/v1/seats/codex/login-callback', headers: as('human'), payload: { url: landed('localhost', 1455, '/auth/callback') } });
+    expect([ok.statusCode, ok.json()]).toEqual([200, { delivered: true, status: 200 }]);
+    expect(deliver).toHaveBeenCalledTimes(1);
   });
 
   it('sits behind the daemon origin guard: a foreign page cannot paste into a sign-in', () => {

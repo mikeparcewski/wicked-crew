@@ -7651,13 +7651,16 @@ export interface SeatContainerLoginOutcome {
  * ended on (codex, pi, opencode: `http://localhost:1455/auth/callback?code=…`), pasted back when that page could not
  * load because studio runs on another machine than the daemon. Crew replays it once to the CLI's own loopback
  * listener on the daemon host. Only a listed port and path on localhost/127.0.0.1/[::1] is accepted (400 otherwise);
- * 404 for a seat without a host sign-in; 409 unless its sign-in terminal is open; 502 when nothing answered.
+ * a human actor's only (403 `human_only`); 404 for a seat without a host sign-in; 409 unless its sign-in terminal is
+ * open; 502 when nothing answered.
  */
 export interface SeatLoginCallbackBody {
   url: string;
 }
 
-/** The answer to {@link SeatLoginCallbackBody}: the listener's HTTP status (a redirect is not followed). */
+/** The answer to {@link SeatLoginCallbackBody}: the listener's HTTP status. No redirect is followed, except codex's
+ *  redirect to its own `/success` on the same loopback port (its login finishes only when that page is read); then
+ *  `status` is that page's. */
 export interface SeatLoginCallbackResponse {
   delivered: true;
   status: number;
