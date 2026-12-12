@@ -12,6 +12,7 @@ import { CONTEXT_NOTE, clusterInstallCommand, engineCommand, publicText, type En
 import { canonicalize } from '../projects/state-home-preflight.js';
 import { crewStateHome, stateHomeOfDb } from '../projects/state-home.js';
 import { homeless } from './seat-standing.js';
+import { deliverLoginCallback, parseLoginCallback, undeliveredReason } from './seat-login-callback.js';
 
 export type SeatLoginVerb = 'argv' | 'ingest' | 'status' | 'sign-out' | 'abandon';
 export type ExecLike = (
@@ -568,6 +569,40 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
       const outcome = containerSeat(cli) ? containerLoginOutcomes.get(cli) : undefined;
       if (outcome === undefined) return reply.code(404).send({ error: `no container login outcome for seat: ${cli}` });
       return reply.send(outcome);
+    },
+  );
+
+  /** (core#2202 PR2) The address a host sign-in's browser page ended on, pasted back when that page could not load
+   *  (studio on another machine than the daemon): replayed once to the CLI's own loopback listener on this host.
+   *  Only while that seat's host sign-in terminal is open; the address is never logged or echoed. */
+  app.post(
+    `${V}/seats/:cli/login-callback`,
+    {
+      bodyLimit: 16 * 1024,
+      config: { manifest: { requestType: 'SeatLoginCallbackBody', responseType: 'SeatLoginCallbackResponse', statusCodes: [200, 400, 404, 409, 502] } },
+      // A body that does not parse is refused by a fixed text: a parser's message could quote what was pasted.
+      errorHandler: (error, _req, reply) => {
+        const status = error.statusCode !== undefined && error.statusCode >= 400 && error.statusCode < 500 ? error.statusCode : 500;
+        return reply.code(status).send({ error: status === 500 ? 'The pasted address could not be sent' : 'Invalid request body' });
+      },
+    },
+    async (req, reply) => {
+      const { cli } = req.params as { cli: string };
+      if (!containerSeat(cli) || containerSignInOn(cli) !== 'host') return reply.code(404).send({ error: `no host sign-in for seat: ${cli}` });
+      const open = openLogins.get(cli);
+      if (open === undefined || open.terminalId === null || open.exited || loginGeneration.get(cli) !== open.generation
+        || Date.now() - open.openedAt >= SIGNIN_MAX_AGE_MS) {
+        return reply.code(409).send({ error: `${cli}'s sign-in is not open. Start it again, then paste the address.` });
+      }
+      const parsed = parseLoginCallback(cli, (req.body as { url?: unknown } | null | undefined)?.url);
+      if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+      const result = await deliverLoginCallback(parsed.port, parsed.target, parsed.host);
+      if (!result.delivered) {
+        app.log.warn(`[seat-login] ${cli}: a pasted sign-in address did not reach port ${parsed.port} (${result.reason})`);
+        return reply.code(502).send({ error: undeliveredReason(cli, parsed.port, result.reason) });
+      }
+      app.log.info(`[seat-login] ${cli}: a pasted sign-in address reached port ${parsed.port} (HTTP ${result.status})`);
+      return reply.send({ delivered: true, status: result.status });
     },
   );
 

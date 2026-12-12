@@ -3057,6 +3057,19 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/seats/:cli/login-callback",
+      "requestType": "SeatLoginCallbackBody",
+      "responseType": "SeatLoginCallbackResponse",
+      "statusCodes": [
+        200,
+        400,
+        404,
+        409,
+        502
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/seats/:cli/logout",
       "requestType": "SeatSessionBody",
       "responseType": "SeatSessionResponse",

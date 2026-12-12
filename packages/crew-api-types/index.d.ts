@@ -7646,6 +7646,23 @@ export interface SeatContainerLoginOutcome {
   at: string;
 }
 
+/**
+ * (api-types next, wicked-core#2202) `POST /seats/:cli/login-callback`: the address a HOST sign-in's browser page
+ * ended on (codex, pi, opencode: `http://localhost:1455/auth/callback?code=…`), pasted back when that page could not
+ * load because studio runs on another machine than the daemon. Crew replays it once to the CLI's own loopback
+ * listener on the daemon host. Only a listed port and path on localhost/127.0.0.1/[::1] is accepted (400 otherwise);
+ * 404 for a seat without a host sign-in; 409 unless its sign-in terminal is open; 502 when nothing answered.
+ */
+export interface SeatLoginCallbackBody {
+  url: string;
+}
+
+/** The answer to {@link SeatLoginCallbackBody}: the listener's HTTP status (a redirect is not followed). */
+export interface SeatLoginCallbackResponse {
+  delivered: true;
+  status: number;
+}
+
 export interface SeatContainerLogoutResponse {
   cli: string;
   action: 'sign_out';
