@@ -16,7 +16,8 @@
  * placed by a rename that replaces the entry (never written through a link, whenever one is swapped in).
  *
  * Known limit: git resolves the identity here in the app repo's checkout, and the engine in the run's worktree. They
- * share the repo config; only an `includeIf "onbranch:…"` or a worktree-only config can make them differ.
+ * share the repo config; only a conditional include that depends on the branch or the git directory
+ * (`includeIf "onbranch:…"`, `"gitdir:…"`, `"gitdir/i:…"`) or a worktree-only config can make them differ.
  */
 
 import { execCapped } from '../core/exec.js';
@@ -43,14 +44,22 @@ function chosen(env: NodeJS.ProcessEnv, key: 'WICKED_CREW_APPS_GIT_NAME' | 'WICK
   return v === '' || CTL.test(v) ? fallback : v;
 }
 
-/** Whether git resolves `key` from `root` with `env` (every config file it reads there). A failure to ask is "no". */
-async function resolves(root: string, key: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+/**
+ * What git has for `key` from `root` with `env` (every config file `git var` reads there): `null` when it is not set
+ * (or git could not be asked). `GIT_CONFIG` is dropped: it redirects `git config` only, never `git var` (review r2).
+ */
+async function configValue(root: string, key: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+  const probeEnv: NodeJS.ProcessEnv = { ...env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
+  delete probeEnv['GIT_CONFIG'];
   try {
-    const { stdout } = await execCapped('git', ['config', '--get', key], { cwd: root, env: { ...env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' }, timeout: 10_000, windowsHide: true });
-    return stdout.trim() !== '';
+    return (await execCapped('git', ['config', '--get', key], { cwd: root, env: probeEnv, timeout: 10_000, windowsHide: true })).stdout.replace(/\r?\n$/u, '');
   } catch {
-    return false;
+    return null;
   }
+}
+
+async function resolves(root: string, key: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  return ((await configValue(root, key, env)) ?? '').trim() !== '';
 }
 
 /**
@@ -74,14 +83,16 @@ export async function ensureAppGitIdentity(root: string, env: NodeJS.ProcessEnv 
   const after = await gitCommitIdents({ cwd: root, env });
   if (after !== null && !(usableGitIdent(after.author) && usableGitIdent(after.committer))) {
     const roles = [usableGitIdent(after.author) ? null : 'author', usableGitIdent(after.committer) ? null : 'committer'].filter((r) => r !== null);
-    // (review r1) What git takes OVER `user.*` (role variables, role config) cannot be fixed by setting `user.*`: name it.
+    // (review r1, r2) What git takes OVER `user.*` (role variables and role config, set even if blank) cannot be fixed
+    // by setting `user.*`: name it. Otherwise the value git uses is an unusable `user.*` (crew never overwrites a set
+    // key): the repo's own setting wins over every other file, so that is the fix that works.
     const overriding = [
-      ...ROLE_VARIABLES.filter((k) => (env[k] ?? '') !== ''),
-      ...(await Promise.all(ROLE_KEYS.map(async (k) => ((await resolves(root, k, env)) ? k : null)))).filter((k) => k !== null),
+      ...ROLE_VARIABLES.filter((k) => env[k] !== undefined),
+      ...(await Promise.all(ROLE_KEYS.map(async (k) => ((await configValue(root, k, env)) !== null ? k : null)))).filter((k) => k !== null),
     ];
     const fix = overriding.length > 0
       ? `correct or remove ${overriding.join(', ')}, which git uses over user.name and user.email (restart the daemon after changing its environment)`
-      : GIT_IDENTITY_FIX;
+      : `set a usable name and email in this app's repository, which git uses over every other setting: git -C ${JSON.stringify(root)} config user.name "Your Name" && git -C ${JSON.stringify(root)} config user.email you@example.com`;
     throw new AppGitIdentityError(`no usable git ${roles.join(' or ')} identity resolves for this app's repository, so the turn's commits would be refused; fix: ${fix}`);
   }
   return { set, identity };

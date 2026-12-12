@@ -271,16 +271,34 @@ export class AppGit {
    * an agent planted must neither be written through nor have its target copied into the repo); git edits a private
    * copy outside the repo; the result is placed by a temp file renamed over `.git/config`, which replaces whatever entry
    * is there (a link swapped in meanwhile is replaced, never followed). A missing config is started empty.
+   * Residuals, as for every crew write here (refs, objects): `.git` itself is checked once, not held open, and the
+   * edit does not take git's `config.lock`; both need a live writer racing crew inside one turn start.
    */
   async setConfig(values: ReadonlyArray<readonly [string, string]>): Promise<void> {
     await this.ensureDirs([this.gitDir], { create: false });
     const file = join(this.gitDir, 'config');
+    const cap = 1024 * 1024;
     let current: Buffer = Buffer.alloc(0);
+    let mode = 0o644;
     let handle: Awaited<ReturnType<typeof open>> | null = null;
     try {
-      handle = await open(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-      if (!(await handle.stat()).isFile()) throw new AppGitError(`${file} is not a regular file`, 'corrupt');
-      current = await handle.readFile();
+      // (review r2) Non-blocking, so a FIFO put there cannot hold the open; the type and size are read off the
+      // descriptor, and at most one byte past the cap is read whatever the file does meanwhile.
+      handle = await open(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+      const st = await handle.stat();
+      if (!st.isFile()) throw new AppGitError(`${file} is not a regular file`, 'corrupt');
+      if (st.size > cap) throw new AppGitError(`${file} is larger than 1 MiB`, 'too_large');
+      const buf = Buffer.alloc(cap + 1);
+      let got = 0;
+      for (;;) {
+        const { bytesRead } = await handle.read(buf, got, buf.length - got, got);
+        if (bytesRead === 0) break;
+        got += bytesRead;
+        if (got > cap) throw new AppGitError(`${file} is larger than 1 MiB`, 'too_large');
+      }
+      current = buf.subarray(0, got);
+      // The file keeps its own permissions (a 0600 config stays owner-only).
+      mode = st.mode & 0o777;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ELOOP' || code === 'EMLINK') throw new AppGitError(`${file} is a link; crew writes only the repo's own config file`, 'corrupt');
@@ -288,13 +306,12 @@ export class AppGit {
     } finally {
       await handle?.close();
     }
-    if (current.length > 1024 * 1024) throw new AppGitError(`${file} is larger than 1 MiB`, 'too_large');
     const scratch = await mkdtemp(join(tmpdir(), 'crew-app-config-'));
     try {
       const copy = join(scratch, 'config');
       await writeFile(copy, current, { flag: 'wx', mode: 0o600 });
       for (const [key, value] of values) await runGit(this.gitDir, ['config', '--file', copy, key, value]);
-      await this.place(this.gitDir, 'config', await readFile(copy), 0o644);
+      await this.place(this.gitDir, 'config', await readFile(copy), mode);
     } finally {
       await rm(scratch, { recursive: true, force: true });
     }

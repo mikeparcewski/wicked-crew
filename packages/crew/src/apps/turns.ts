@@ -689,13 +689,18 @@ export function reasonNamingRules(reason: string, rules: readonly AppTurnRule[],
  * it says so, core's sentence that no git identity is configured (the seats' commits are refused until one is, so a
  * review of HEAD cannot pass). Empty when there is no prompt.
  */
-export function engineGateWords(prompt: string | null | undefined): string {
+export function engineGateWords(prompt: string | null | undefined, opts: { firstLine?: boolean } = {}): string {
   if (typeof prompt !== 'string' || prompt.trim() === '') return '';
-  const first = oneLine(prompt.split(/\r?\n/u)[0] ?? '', 200).replace(/[\s.]+$/u, '');
-  const identity = (/No git [a-z ]+? identity is configured[\s\S]*?user\.email\)/u.exec(prompt) ?? /No git [a-z ]+? identity is configured[^.]*/u.exec(prompt))?.[0];
+  const first = opts.firstLine === false ? '' : oneLine(prompt.split(/\r?\n/u)[0] ?? '', 200).replace(/[\s.]+$/u, '');
+  const identity = identitySentence(prompt);
   const words = [first !== '' ? `The engine said: ${first}.` : ''];
-  if (identity !== undefined && !first.includes(identity)) words.push(`${oneLine(identity, 450).replace(/[\s.]+$/u, '')}.`);
+  if (identity !== null && !first.includes(identity)) words.push(`${oneLine(identity, 450).replace(/[\s.]+$/u, '')}.`);
   return words.filter((w) => w !== '').join(' ');
+}
+
+/** Core's "No git … identity is configured …: <remedy>" sentence in a gate prompt, or `null`. */
+function identitySentence(prompt: string): string | null {
+  return (/No git [a-z ]+? identity is configured[\s\S]*?user\.email\)/u.exec(prompt) ?? /No git [a-z ]+? identity is configured[^.]*/u.exec(prompt))?.[0] ?? null;
 }
 
 export function parkedRefusal(v: SessionView, events: ReadonlyArray<Record<string, unknown>> | null = null): { phase: string; code: string; reason: string } | null {
@@ -709,10 +714,16 @@ export function parkedRefusal(v: SessionView, events: ReadonlyArray<Record<strin
   // (F22) A step held on steering rules is waiting for the person (re-check, or confirm or skip with a reason), not
   // refused: it is no refusal while parked, and a Stop on it ends the turn as stopped. Any other rejected step is.
   const heldOrd = rulesHeldOrd(v, events);
-  const refusal = (phase: string, detailText: string, prompt: string | null = null): { phase: string; code: string; reason: string } => {
+  const refusal = (phase: string, detailText: string, prompt: string | null = null, promptIsDetail = false): { phase: string; code: string; reason: string } => {
     const code = phase === 'review' ? 'review_refused' : phase === 'check' ? 'check_failed' : 'step_failed';
     const what = phase === 'review' ? 'The reviewer refused the change' : phase === 'check' ? 'crew\'s check refused the change' : `${phase === 'build' ? 'The build' : 'A step'} did not pass`;
-    const engine = engineGateWords(prompt);
+    // (review r2) A prompt that is also the detail (no denial on the unit) gives only its identity sentence here, and
+    // the detail drops it, so the sentence is budgeted like any engine words and never cut with a long prompt.
+    const engine = engineGateWords(prompt, { firstLine: !promptIsDetail });
+    if (promptIsDetail && prompt !== null) {
+      const identity = identitySentence(prompt);
+      if (identity !== null) detailText = detailText.replace(identity, '');
+    }
     // Its own closing stop is dropped: crew's sentence ends it. (review r1) With the engine's words, the reviewer's are
     // shortened so the whole reason fits the room `reasonNamingRules` leaves beside rule names: the cause and its remedy
     // are never the part cut.
@@ -738,7 +749,8 @@ export function parkedRefusal(v: SessionView, events: ReadonlyArray<Record<strin
       const u = v.units.find((x) => x.ord === open!['ord']);
       const phase = u === undefined ? 'step' : u.id.slice(runId.length + 1) || 'step';
       const prompt = typeof open['prompt'] === 'string' ? open['prompt'] : null;
-      return refusal(phase, u?.denial_reason ?? prompt ?? '', u?.denial_reason != null ? prompt : null);
+      const denial = u?.denial_reason ?? null;
+      return denial !== null ? refusal(phase, denial, prompt) : refusal(phase, prompt ?? '', prompt, true);
     }
   }
   return null;

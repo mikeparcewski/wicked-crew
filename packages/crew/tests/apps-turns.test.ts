@@ -1536,6 +1536,81 @@ describe('apps turns: a git identity for the seats\' commits (crew#2138)', () =>
     expect(reason).toMatch(/Nothing landed\.$/);
   });
 
+  it.skipIf(process.platform === 'win32')('a FIFO put at .git/config after the probes refuses the turn at once, never holding the app (review r2)', async () => {
+    const home = bareMachine();
+    const s = setup();
+    await s.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' });
+    const cfg = join(s.dir, 'apps', 'escalations', '.git', 'config');
+    // A git that, once crew's last key probe has read the config, swaps it for a FIFO (a live seat would).
+    const realGit = execFileSync('sh', ['-c', 'command -v git']).toString().trim();
+    const bin = join(home, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\n${JSON.stringify(realGit)} "$@"; rc=$?\ncase "$*" in *"config --get user.email"*) rm -f ${JSON.stringify(cfg)}; mkfifo ${JSON.stringify(cfg)} ;; esac\nexit $rc\n`, { mode: 0o755 });
+    vi.stubEnv('PATH', `${bin}:${process.env['PATH'] ?? ''}`);
+    const t0 = Date.now();
+    const res = await s.call('POST', '/apps/escalations/turns', { base: 1, message: 'add a chart' });
+    expect(Date.now() - t0).toBeLessThan(10_000);
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('git_identity');
+    expect(String(res.body['error'])).toContain('not a regular file');
+    expect(s.launched).toHaveLength(0);
+    rmSync(cfg);
+  });
+
+  it.skipIf(process.platform === 'win32')('an owner-only config stays owner-only when crew adds the identity (review r2)', async () => {
+    bareMachine();
+    const s = setup();
+    await s.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' });
+    const cfg = join(s.dir, 'apps', 'escalations', '.git', 'config');
+    execFileSync('chmod', ['600', cfg]);
+    expect((await s.call('POST', '/apps/escalations/turns', { base: 1, message: 'add a chart' })).status).toBe(202);
+    expect(statSync(cfg).mode & 0o777).toBe(0o600);
+    expect(repoConfig(s, 'user.email')).toBe(APPS_GIT_IDENTITY.email);
+  });
+
+  it.skipIf(process.platform === 'win32')('GIT_CONFIG (which git var ignores) does not hide a global name: only the missing email is set (review r2)', async () => {
+    const home = bareMachine();
+    writeFileSync(join(home, '.gitconfig'), '[user]\n\tname = Priya Person\n');
+    writeFileSync(join(home, 'empty.gitconfig'), '');
+    vi.stubEnv('GIT_CONFIG', join(home, 'empty.gitconfig'));
+    const s = setup();
+    await startTurn(s);
+    expect(repoConfig(s, 'user.name')).toBeNull();
+    expect(repoConfig(s, 'user.email')).toBe(APPS_GIT_IDENTITY.email);
+  });
+
+  it.skipIf(process.platform === 'win32')('a blank exported role variable is named in the fix, and a bad repo-local name gets the repo-local fix (review r2)', async () => {
+    const home = bareMachine();
+    writeFileSync(join(home, '.gitconfig'), '[user]\n\tname = Priya Person\n\temail = priya@example.com\n');
+    vi.stubEnv('GIT_AUTHOR_NAME', '');
+    const s = setup();
+    await s.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' });
+    const blank = await s.call('POST', '/apps/escalations/turns', { base: 1, message: 'x' });
+    expect(blank.status).toBe(409);
+    expect(String(blank.body['error'])).toContain('correct or remove GIT_AUTHOR_NAME');
+    delete process.env['GIT_AUTHOR_NAME'];
+    // A repo-local name with a control character: crew never overwrites a set key, and the global fix would lose to it.
+    execFileSync('git', ['config', '--file', join(s.dir, 'apps', 'escalations', '.git', 'config'), 'user.name', 'Pri\u0001ya']);
+    const bad = await s.call('POST', '/apps/escalations/turns', { base: 1, message: 'x' });
+    expect(bad.status).toBe(409);
+    expect(String(bad.body['error'])).toContain('config user.name "Your Name"');
+    expect(String(bad.body['error'])).toContain(join(s.dir, 'apps', 'escalations'));
+    expect(String(bad.body['error'])).not.toContain('--global');
+    expect(s.launched).toHaveLength(0);
+  });
+
+  it('a frame-only refusal (no denial on the unit) keeps the identity sentence whole under a long prompt (review r2)', () => {
+    const identity = 'No git author or committer identity is configured for this run\'s repository, so the seats\' commits are refused until one is: configure a git identity: git config --global user.name "Your Name" and git config --global user.email you@example.com (or this repository\'s own user.name and user.email)';
+    const prompt = `the review did not pass: ${'the chart is missing; '.repeat(90)}. ${identity} [engine gate]`;
+    const v = { session: { id: 'r1', status: 'awaiting_human' }, units: [{ id: 'r1:review', session_id: 'r1', ord: 3, status: 'distributed', denial_reason: null }] } as unknown as SessionView;
+    const got = parkedRefusal(v, [{ type: 'awaitingHuman', session: 'r1', ord: 3, gateKind: 'escalation', prompt }])!;
+    expect(got.code).toBe('review_refused');
+    expect(got.reason).toContain('the chart is missing');
+    expect(got.reason).toContain(`${identity}.`);
+    expect(got.reason.split('No git author').length).toBe(2);
+    expect(reasonNamingRules(got.reason, Array.from({ length: 30 }, (_, i) => ({ id: `rule-${i}-${'x'.repeat(20)}`, reason: '' })))).toContain('own user.name and user.email).');
+  });
+
   it('engineGateWords: nothing without a prompt; the first line alone when the prompt names no identity', () => {
     expect(engineGateWords(null)).toBe('');
     expect(engineGateWords('  ')).toBe('');
