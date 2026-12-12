@@ -42,7 +42,12 @@ host, port, database and `sslmode` as `WICKED_STORE_URL`), Crew gives the
 Estate child that store's password as `PGPASSWORD`, unless another Postgres URL
 in the child's environment (a domain store pin, for example) names a different
 store. In every other case Crew adds no password. A `PGPASSWORD` already set in
-the daemon's own environment is still inherited by its children.
+the daemon's own environment (for a `WICKED_STORE_URL` that carries no password)
+reaches an Estate child only while every Postgres URL in that child's `WICKED_*`
+variables is on the daemon's team store; a child that names another store gets
+no `PGPASSWORD` at all, and the daemon logs that once, by variable name. Give
+such a store its own credential. A local (SQLite) graph, and a daemon without a
+team store, keep the inherited value.
 Registering a repository hands the engine its canonical remote so the engine can
 name its team graph. Whether a team graph is built is the engine's answer
 (`repoGraphIndexed`), not a file check; a local graph keeps the file check.

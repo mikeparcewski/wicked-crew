@@ -516,7 +516,9 @@ export function teamGraphPassword(spec: string, env: NodeJS.ProcessEnv): string 
 /** Crew's auth runtime is not an Estate store selector. The caller owns the graph explicitly;
  * no-repo callers use :memory:, and domain store pins keep their independent resolutions.
  * (core#2173) A repo graph on this daemon's team store also gets `PGPASSWORD` ({@link teamGraphPassword}): core
- * hands the graph credential-free, and estate reads the password from there. */
+ * hands the graph credential-free, and estate reads the password from there.
+ * (crew#2132) On a team daemon, a child with any `WICKED_*` Postgres URL off that store gets no `PGPASSWORD` at all:
+ * neither the derived one nor one crew inherited, which would otherwise be offered to the foreign host. */
 export function estateChildEnv(env: NodeJS.ProcessEnv, graph = ':memory:', repoKey?: string | null): NodeJS.ProcessEnv {
   const out = childEnvWithBootEstateDb(env);
   for (const key of Object.keys(out)) {
@@ -533,23 +535,55 @@ export function estateChildEnv(env: NodeJS.ProcessEnv, graph = ':memory:', repoK
   // The identical legacy DB env selects PG (or its explicit refusal), never an empty graph.
   // Remove the legacy PG pin once Estate's independent STORE_URL selector is available.
   if (isPostgresStore(spec)) out['WICKED_STORE_URL'] = spec;
+  const team = teamStoreOf(env['WICKED_STORE_URL']);
+  if (team === null) return out;
+  const foreign = postgresUrlsOffStore(out, team.shownBase);
+  if (foreign.length > 0) {
+    const inherited = Object.keys(out).filter((key) => key.toUpperCase() === 'PGPASSWORD');
+    for (const key of inherited) delete out[key];
+    if (inherited.length > 0) noteInheritedPasswordWithheld(foreign);
+    return out;
+  }
   const password = teamGraphPassword(spec, env);
-  if (password !== null && everyPostgresUrlOnStore(out, spec, teamStoreOf(env['WICKED_STORE_URL'])!.shownBase)) out['PGPASSWORD'] = password;
+  if (password !== null) out['PGPASSWORD'] = password;
   return out;
+}
+
+let inheritedPasswordNoted = false;
+
+/** Said once per process, by variable name only (crew#2132): the pins come from the daemon's environment, which does
+ * not change, and estate children start on every graph read. */
+function noteInheritedPasswordWithheld(foreign: readonly string[]): void {
+  if (inheritedPasswordNoted) return;
+  inheritedPasswordNoted = true;
+  console.warn(
+    `[crew] PGPASSWORD is not passed to estate children whose ${foreign.join(', ')} names a Postgres store other than this daemon's team store (WICKED_STORE_URL); give that store its own credential`,
+  );
+}
+
+/** Test seam: the once-per-process note above. */
+export function resetInheritedPasswordNoteForTest(): void {
+  inheritedPasswordNoted = false;
 }
 
 /**
  * `PGPASSWORD` is a process-wide default: every Postgres connection the child opens without its own password uses it,
- * so it is handed over only when EVERY Postgres URL in a `WICKED_*` variable of the child (the graph, any domain store
- * pin: the stores estate opens) is on this daemon's own team store (xreview r1). A pin on another store, or one that
- * does not parse, keeps it out. Other programs' variables (`DATABASE_URL`) are not estate's and do not count. The
- * graph `spec` itself was already matched by {@link teamGraphPassword}.
+ * so a child keeps one only when EVERY Postgres URL in a `WICKED_*` variable of the child (the graph, any domain store
+ * pin: the stores estate opens) is on this daemon's own team store (xreview r1, crew#2132). The names of the others: a
+ * pin on another store, or one that does not parse. A repo graph counts as on the store when it is one of that store's
+ * repo graph handles as core writes them. Other programs' variables (`DATABASE_URL`) are not estate's and do not count.
  */
-function everyPostgresUrlOnStore(out: NodeJS.ProcessEnv, spec: string, shownBase: string): boolean {
-  return Object.entries(out).every(([key, value]) => {
-    if (value === undefined || !key.toUpperCase().startsWith('WICKED_') || !/^\s*postgres(?:ql)?:/i.test(value)) return true;
-    return value === spec || teamStoreOf(value.trim())?.shownBase === shownBase;
-  });
+function postgresUrlsOffStore(out: NodeJS.ProcessEnv, shownBase: string): string[] {
+  const graphPrefix = `${shownBase}${shownBase.includes('?') ? '&' : '?'}schema=`;
+  return Object.entries(out)
+    .filter(([key, value]) => {
+      if (value === undefined || !key.toUpperCase().startsWith('WICKED_') || !/^\s*postgres(?:ql)?:/i.test(value)) return false;
+      const url = value.trim();
+      const onStore = teamStoreOf(url)?.shownBase === shownBase || (url.startsWith(graphPrefix) && REPO_GRAPH_SCHEMA.test(url.slice(graphPrefix.length)));
+      return !onStore;
+    })
+    .map(([key]) => key)
+    .sort();
 }
 
 /**

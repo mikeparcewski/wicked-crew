@@ -1,0 +1,158 @@
+// crew#2132: an inherited PGPASSWORD never reaches an estate child that names a foreign Postgres store.
+//
+// `PGPASSWORD` is a process-wide default for every Postgres connection the child opens without its own password. On a
+// team daemon, a child with any `WICKED_*` Postgres URL off the daemon's store (`WICKED_STORE_URL`) gets none, whatever
+// its source. The supported setup keeps working: a daemon URL without a password, with the operator's `PGPASSWORD`
+// for that same store, still reaches its own-store children. A local (file) graph is unchanged.
+//
+// Stub `wicked-estate` / `wicked-estate-mcp` children report only whether they got the operator's password
+// (`pw-match`), another value (`pw-other`) or none (`pw-unset`). Both passwords are made up.
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { callEstateTool } from '../src/core/estate-mcp-client.js';
+import { execCapped } from '../src/core/exec.js';
+import { resetInheritedPasswordNoteForTest } from '../src/core/governance-store.js';
+import type { RepoEntry } from '../src/core/types.js';
+import { removeScratch } from './setup/scratch.js';
+
+const OPERATOR_PW = 'm4de-up-operator-pw'; // ggignore: made-up test value
+const TEAM_PW = 'm4de-up-team-pw'; // ggignore: made-up test value
+const STORE_NO_PW = 'postgres://wicked@db.example:5432/wicked';
+const STORE_WITH_PW = `postgres://wicked:${TEAM_PW}@db.example:5432/wicked`;
+const SCHEMA = 'estate_graph__github_com_o_r_1a2b3c4d';
+const SPEC = `postgres://wicked@db.example:5432/wicked?schema=${SCHEMA}`;
+const FOREIGN_PIN = 'postgres://reader@db-b.example:5432/k?schema=estate_knowledge';
+const OWN_PIN = 'postgres://wicked@db.example:5432/wicked?schema=estate_knowledge';
+const PW_STATUS = `if [ "$PGPASSWORD" = "${OPERATOR_PW}" ]; then echo pw-match; elif [ -n "$PGPASSWORD" ]; then echo pw-other; else echo pw-unset; fi`;
+
+let dir: string;
+let warn: ReturnType<typeof vi.spyOn>;
+
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), 'pgpassword-inherited-'));
+  const estate = join(dir, 'wicked-estate');
+  writeFileSync(estate, ['#!/bin/sh', PW_STATUS, ''].join('\n'));
+  chmodSync(estate, 0o755);
+  const mcp = join(dir, 'wicked-estate-mcp');
+  writeFileSync(
+    mcp,
+    `#!/usr/bin/env node
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin });
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+const pw = process.env.PGPASSWORD;
+const status = pw === ${JSON.stringify(OPERATOR_PW)} ? 'pw-match' : pw ? 'pw-other' : 'pw-unset';
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') return send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'wicked-estate' } } });
+  if (msg.method !== 'tools/call') return;
+  send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ status }) }], isError: false } });
+});
+`,
+  );
+  chmodSync(mcp, 0o755);
+  mkdirSync(join(dir, 'state'));
+});
+
+afterAll(() => {
+  if (dir) removeScratch(dir);
+});
+
+beforeEach(() => {
+  vi.stubEnv('WICKED_ESTATE_BIN', join(dir, 'wicked-estate'));
+  vi.stubEnv('WICKED_ESTATE_MCP_EXE', join(dir, 'wicked-estate-mcp'));
+  vi.stubEnv('WICKED_CREW_STATE_HOME', join(dir, 'state'));
+  for (const key of ['WICKED_STORE_URL', 'WICKED_KNOWLEDGE_DB', 'WICKED_MEMORY_DB', 'WICKED_XEDGE_DB']) {
+    vi.stubEnv(key, '');
+    delete process.env[key];
+  }
+  // The operator exported it for the daemon's store.
+  vi.stubEnv('PGPASSWORD', OPERATOR_PW);
+  resetInheritedPasswordNoteForTest();
+  warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+});
+
+afterEach(() => {
+  warn.mockRestore();
+  vi.unstubAllEnvs();
+});
+
+async function estateCli(graph: string): Promise<string> {
+  const { stdout } = await execCapped(join(dir, 'wicked-estate'), ['query', 'Ticket', '--json', '--db', graph], { timeout: 10_000 });
+  return stdout.trim();
+}
+
+function repo(code_graph_db: string): RepoEntry {
+  return { id: 'r', name: 'r', root_path: dir, default_branch: 'main', registered_at: 0, code_graph_db, git_url: 'https://github.com/o/r.git', findings: [] } as RepoEntry;
+}
+
+async function estateMcp(graph: string): Promise<string> {
+  const got = (await callEstateTool('RetrieveEntity', { symbol: 's' }, { repo: repo(graph), readonly: true, timeoutMs: 10_000 })) as { status: string };
+  return got.status;
+}
+
+describe.skipIf(process.platform === 'win32')('an inherited PGPASSWORD and a foreign Postgres store (crew#2132)', () => {
+  it('a domain store pin on another host: the estate CLI child gets none, for a team or a file graph', async () => {
+    vi.stubEnv('WICKED_STORE_URL', STORE_NO_PW);
+    vi.stubEnv('WICKED_KNOWLEDGE_DB', FOREIGN_PIN);
+    expect(await estateCli(SPEC)).toBe('pw-unset');
+    expect(await estateCli(join(dir, 'g.db'))).toBe('pw-unset');
+  });
+
+  it('the estate MCP child (the knowledge map, the relay) gets none either', async () => {
+    vi.stubEnv('WICKED_STORE_URL', STORE_NO_PW);
+    vi.stubEnv('WICKED_KNOWLEDGE_DB', FOREIGN_PIN);
+    expect(await estateMcp(SPEC)).toBe('pw-unset');
+  });
+
+  it('a daemon URL that carries its own password: neither the derived nor the inherited one goes to the child', async () => {
+    vi.stubEnv('WICKED_STORE_URL', STORE_WITH_PW);
+    vi.stubEnv('WICKED_KNOWLEDGE_DB', FOREIGN_PIN);
+    expect(await estateCli(SPEC)).toBe('pw-unset');
+  });
+
+  it('a graph spec on another host gets none', async () => {
+    vi.stubEnv('WICKED_STORE_URL', STORE_NO_PW);
+    expect(await estateCli(`postgres://wicked@db-b.example:5432/wicked?schema=${SCHEMA}`)).toBe('pw-unset');
+  });
+
+  it('says so once, by variable name only, never the password', async () => {
+    vi.stubEnv('WICKED_STORE_URL', STORE_NO_PW);
+    vi.stubEnv('WICKED_KNOWLEDGE_DB', FOREIGN_PIN);
+    await estateCli(SPEC);
+    await estateCli(SPEC);
+    expect(warn).toHaveBeenCalledTimes(1);
+    const line = String(warn.mock.calls[0]![0]);
+    expect(line).toContain('PGPASSWORD');
+    expect(line).toContain('WICKED_KNOWLEDGE_DB');
+    expect(line).not.toContain(OPERATOR_PW);
+    expect(line).not.toContain('db-b.example');
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('the supported setup is unchanged (crew#2132)', () => {
+  it('own store, inherited: a daemon URL without a password keeps the operator\'s PGPASSWORD for its own-store children', async () => {
+    vi.stubEnv('WICKED_STORE_URL', STORE_NO_PW);
+    vi.stubEnv('WICKED_KNOWLEDGE_DB', OWN_PIN);
+    expect(await estateCli(SPEC)).toBe('pw-match');
+    expect(await estateMcp(SPEC)).toBe('pw-match');
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('a local (file) graph keeps it, on a team daemon and in local mode', async () => {
+    vi.stubEnv('WICKED_STORE_URL', STORE_NO_PW);
+    expect(await estateCli(join(dir, 'g.db'))).toBe('pw-match');
+    vi.stubEnv('WICKED_STORE_URL', '');
+    delete process.env['WICKED_STORE_URL'];
+    expect(await estateCli(join(dir, 'g.db'))).toBe('pw-match');
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('the derived team password still replaces the inherited one for an own-store graph', async () => {
+    vi.stubEnv('WICKED_STORE_URL', STORE_WITH_PW);
+    expect(await estateCli(SPEC)).toBe('pw-other');
+  });
+});
