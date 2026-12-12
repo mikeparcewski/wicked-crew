@@ -6,7 +6,7 @@ import { ElicitationCache } from '../src/api/elicitation-cache.js';
 import { GateCache } from '../src/api/gate-cache.js';
 import type { RosterWithStanding } from '../src/api/roster-standing.js';
 import { registerRoutes } from '../src/api/routes.js';
-import { SeatContainerStatus, type ExecLike } from '../src/api/seat-container-login.js';
+import { SeatContainerStatus, SIGNIN_SILENT_MS, silentSignIn, type ExecLike } from '../src/api/seat-container-login.js';
 import { SeatHealthTracker } from '../src/api/seat-health.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import type { CoreEvent, RosterSeat } from '../src/core/types.js';
@@ -369,6 +369,115 @@ describe('container seat login routes', () => {
       expect(closeTerminal).toHaveBeenCalledWith('term-1');
       await new Promise((r) => setTimeout(r, 20));
       expect(ingests(exec)).toHaveLength(0);
+    });
+  });
+
+  // wicked-core#2202: a sign-in terminal that never shows anything ends visibly, within a bound, and names why.
+  describe('a sign-in terminal that shows nothing', () => {
+    // The argv `wicked-core seat-login argv claude` prints on the cluster (wicked-core src/k8s/login.rs
+    // `login_exec_argv`), captured from a real run with its paths and names replaced by fixtures.
+    const K8S_ARGV = ['/usr/bin/env', '-u', 'KUBECONFIG', '/fixture/kubectl', '--kubeconfig', '/fixture/state/k8s/kubeconfig',
+      '--context', 'wicked', '--namespace', 'wicked-sys-w0123456789ab', 'exec', '-it',
+      'wicked-agw-0123456789ab-login-claude-0a1b2c3d', '-c', 'login', '--', 'sh', '-c', 'claude setup-token', 'wicked-login'];
+    const CLAUDE = '/api/v1/seats/claude/container-login';
+    const output = (listeners: Set<(event: CoreEvent) => void>, id: string) => {
+      for (const listener of [...listeners]) listener({ type: 'terminalOutput', id, seq: 0, bytesB64: 'aGk=' } as CoreEvent);
+    };
+    const verbs = (exec: ReturnType<typeof build>['exec']) => exec.mock.calls.map(([, args]) => args[1]);
+    beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    function claude() {
+      const b = build();
+      b.exec.mockImplementation(async (_file, args) => ({
+        stdout: args[1] === 'argv' ? JSON.stringify(K8S_ARGV) : JSON.stringify({ cli: 'claude', files: ['claude.setup-token'], expires_at: null }),
+        stderr: '',
+      }));
+      return b;
+    }
+
+    it('is closed at the bound, ends the login without an ingest, and the outcome names the step', async () => {
+      const { app, exec, openTerminal, closeTerminal, listeners } = claude();
+      expect((await app.inject({ method: 'POST', url: CLAUDE })).statusCode).toBe(201);
+      expect(openTerminal).toHaveBeenCalledWith(homedir(), K8S_ARGV, 100, 30, true);
+      await vi.advanceTimersByTimeAsync(SIGNIN_SILENT_MS - 1);
+      expect(closeTerminal).not.toHaveBeenCalled();
+      expect((await app.inject({ method: 'GET', url: CLAUDE })).statusCode).toBe(404);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(closeTerminal).toHaveBeenCalledWith('term-1');
+      await vi.waitFor(async () => expect((await app.inject({ method: 'GET', url: CLAUDE })).statusCode).toBe(200));
+      const outcome = (await app.inject({ method: 'GET', url: CLAUDE })).json() as { ok: boolean; error: string };
+      expect(outcome.ok).toBe(false);
+      expect(outcome.error).toBe(silentSignIn('claude'));
+      expect(outcome.error).toContain('showed nothing within 45 s');
+      expect(outcome.error).toContain('kubectl exec into the login pod never connected');
+      expect(verbs(exec)).toEqual(['argv', 'abandon']);
+      expect(listeners.size).toBe(0);
+      // The seat is free again: a new sign-in opens.
+      expect((await app.inject({ method: 'POST', url: CLAUDE })).statusCode).toBe(201);
+    });
+
+    // codex r1: the outcome is visible at the bound, while closing the terminal and the engine cleanup still run.
+    it('records the outcome at the bound, before a slow close and cleanup finish', async () => {
+      const { app, exec, closeTerminal } = claude();
+      let releaseClose!: () => void;
+      let releaseAbandon: (() => void) | undefined;
+      closeTerminal.mockImplementationOnce(() => new Promise<void>((r) => { releaseClose = r; }));
+      exec.mockImplementation(async (_file, args) => {
+        if (args[1] === 'abandon' && releaseAbandon === undefined) await new Promise<void>((r) => { releaseAbandon = r; });
+        return { stdout: args[1] === 'argv' ? JSON.stringify(K8S_ARGV) : '{}', stderr: '' };
+      });
+      await app.inject({ method: 'POST', url: CLAUDE });
+      await vi.advanceTimersByTimeAsync(SIGNIN_SILENT_MS);
+      const early = await app.inject({ method: 'GET', url: CLAUDE });
+      expect(early.statusCode).toBe(200);
+      expect((early.json() as { error: string }).error).toBe(silentSignIn('claude'));
+      // The seat stays reserved while the close and the cleanup run.
+      expect((await app.inject({ method: 'POST', url: CLAUDE })).statusCode).toBe(409);
+      releaseClose();
+      await vi.waitFor(() => expect(verbs(exec)).toContain('abandon'));
+      releaseAbandon?.();
+      await vi.waitFor(async () => expect((await app.inject({ method: 'POST', url: CLAUDE })).statusCode).toBe(201));
+      expect(verbs(exec).filter((v) => v === 'ingest')).toHaveLength(0);
+    });
+
+    it('a terminal that shows output is never closed by the bound', async () => {
+      const { app, closeTerminal, listeners } = claude();
+      await app.inject({ method: 'POST', url: CLAUDE });
+      await vi.advanceTimersByTimeAsync(5_000);
+      output(listeners, 'other-terminal');
+      await vi.advanceTimersByTimeAsync(1_000);
+      output(listeners, 'term-1');
+      await vi.advanceTimersByTimeAsync(10 * SIGNIN_SILENT_MS);
+      expect(closeTerminal).not.toHaveBeenCalled();
+      expect((await app.inject({ method: 'GET', url: CLAUDE })).statusCode).toBe(404);
+    });
+
+    it('output that arrives before openTerminal returns counts', async () => {
+      const { app, openTerminal, closeTerminal, listeners } = claude();
+      openTerminal.mockImplementationOnce(async () => { output(listeners, 'term-1'); return 'term-1'; });
+      await app.inject({ method: 'POST', url: CLAUDE });
+      await vi.advanceTimersByTimeAsync(2 * SIGNIN_SILENT_MS);
+      expect(closeTerminal).not.toHaveBeenCalled();
+    });
+
+    it('a terminal that exits before the bound is ingested as before, and the bound never fires after it', async () => {
+      const { app, exec, closeTerminal, emit } = claude();
+      await app.inject({ method: 'POST', url: CLAUDE });
+      emit('term-1');
+      await vi.waitFor(() => expect(verbs(exec)).toContain('ingest'));
+      await vi.advanceTimersByTimeAsync(2 * SIGNIN_SILENT_MS);
+      expect(closeTerminal).not.toHaveBeenCalled();
+      expect(((await app.inject({ method: 'GET', url: CLAUDE })).json() as { ok: boolean }).ok).toBe(true);
+    });
+
+    it('a sign-in cancelled before the bound is not reported silent', async () => {
+      const { app, exec } = claude();
+      await app.inject({ method: 'POST', url: CLAUDE });
+      expect((await app.inject({ method: 'DELETE', url: CLAUDE })).json()).toEqual({ closed: true });
+      await vi.advanceTimersByTimeAsync(2 * SIGNIN_SILENT_MS);
+      expect((await app.inject({ method: 'GET', url: CLAUDE })).statusCode).toBe(404);
+      expect(verbs(exec)).toEqual(['argv', 'abandon']);
     });
   });
 });
