@@ -454,6 +454,12 @@ const SSL_MODES = new Set(['disable', 'allow', 'prefer', 'require', 'verify-ca',
  * literal canonical), the port as a number and the user decoded, so equivalent spellings of one store compare equal. `password` is decoded and never shown.
  */
 export function teamStoreOf(raw: string | undefined): { shownBase: string; identity: string; password: string | null } | null {
+  // Core's `TeamStore::parse` requires the port, so a daemon URL's effective port is always the one it spells.
+  return parseStoreUrl(raw, null);
+}
+
+/** {@link teamStoreOf}'s parse. `omittedPort` is the port a URL without one connects to; `null` refuses such a URL. */
+function parseStoreUrl(raw: string | undefined, omittedPort: number | null): { shownBase: string; identity: string; password: string | null } | null {
   if (raw === undefined) return null;
   const at = raw.indexOf('://');
   const scheme = at < 0 ? '' : raw.slice(0, at);
@@ -480,10 +486,10 @@ export function teamStoreOf(raw: string | undefined): { shownBase: string; ident
   if (slash < 0) return null;
   const authority = hostPath.slice(0, slash);
   const db = hostPath.slice(slash + 1);
-  const portAt = authority.lastIndexOf(':');
-  if (portAt < 0) return null;
-  const host = authority.slice(0, portAt);
-  const port = authority.slice(portAt + 1);
+  const portAt = authority.endsWith(']') ? -1 : authority.lastIndexOf(':');
+  if (portAt < 0 && omittedPort === null) return null;
+  const host = portAt < 0 ? authority : authority.slice(0, portAt);
+  const port = portAt < 0 ? String(omittedPort) : authority.slice(portAt + 1);
   const ipv6 = /^\[[0-9A-Fa-f:.]+\]$/.test(host);
   if (!ipv6 && !/^[A-Za-z0-9.-]+$/.test(host)) return null;
   if (!/^[0-9]{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) return null;
@@ -562,13 +568,32 @@ export function estateChildEnv(env: NodeJS.ProcessEnv, graph = ':memory:', repoK
   return out;
 }
 
-/** The daemon's `WICKED_STORE_URL` in `env`. On Windows the variable is found in any case, as the OS and core find it:
- * a copied environment is a plain object whose keys keep their own spelling (crew#2132 review). */
+/** The daemon's `WICKED_STORE_URL` in `env`. */
 function daemonStoreUrl(env: NodeJS.ProcessEnv): string | undefined {
-  const exact = env['WICKED_STORE_URL'];
+  return envValue(env, 'WICKED_STORE_URL');
+}
+
+/** A variable in `env`. On Windows it is found in any case, as the OS, core and estate find it: a copied environment
+ * is a plain object whose keys keep their own spelling (crew#2132 review). */
+function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const exact = env[name];
   if (exact !== undefined || process.platform !== 'win32') return exact;
-  const key = Object.keys(env).find((k) => k.toUpperCase() === 'WICKED_STORE_URL');
+  const key = Object.keys(env).find((k) => k.toUpperCase() === name);
   return key === undefined ? undefined : env[key];
+}
+
+/**
+ * The port a Postgres URL without one connects to in the child (crew#2137 R-B r1): the child's `PGPORT` when it is a
+ * port number, else 5432. Estate connects through SQLx, and sqlx-postgres 0.8.6 starts every URL from
+ * `PgConnectOptions::new_without_pgpass()` (`src/options/mod.rs:56-60`: `var("PGPORT")`, parsed as `u16`, else 5432)
+ * and overrides the port only when the URL has one (`src/options/parse.rs:9,20-22`), as libpq does.
+ */
+function omittedPortIn(env: NodeJS.ProcessEnv): number {
+  const pgport = envValue(env, 'PGPORT');
+  // Rust's `u16::from_str`: ASCII digits with an optional leading `+`, at most 65535.
+  if (pgport === undefined || !/^\+?[0-9]+$/.test(pgport)) return 5432;
+  const port = Number(pgport);
+  return port <= 65535 ? port : 5432;
 }
 
 let inheritedPasswordNoted = false;
@@ -593,16 +618,17 @@ export function resetInheritedPasswordNoteForTest(): void {
  * so a child keeps one only when EVERY Postgres URL in a `WICKED_*` variable of the child (the graph, any domain store
  * pin: the stores estate opens) is on this daemon's own team store (xreview r1, crew#2132). The names of the others: a
  * pin on another store, or one that does not parse. A pin is on the store when it connects to the same place (the
- * same `identity`: an equivalent spelling counts). A repo graph counts when it is one of that store's repo graph
+ * same `identity`: an equivalent spelling counts, and a pin without a port connects to {@link omittedPortIn}). A repo graph counts when it is one of that store's repo graph
  * handles as core writes them. Other programs' variables (`DATABASE_URL`) are not estate's and do not count.
  */
 function postgresUrlsOffStore(out: NodeJS.ProcessEnv, team: { shownBase: string; identity: string }): string[] {
   const graphPrefix = `${team.shownBase}${team.shownBase.includes('?') ? '&' : '?'}schema=`;
+  const omittedPort = omittedPortIn(out);
   return Object.entries(out)
     .filter(([key, value]) => {
       if (value === undefined || !key.toUpperCase().startsWith('WICKED_') || !/^\s*postgres(?:ql)?:/i.test(value)) return false;
       const url = value.trim();
-      const onStore = teamStoreOf(url)?.identity === team.identity || (url.startsWith(graphPrefix) && REPO_GRAPH_SCHEMA.test(url.slice(graphPrefix.length)));
+      const onStore = parseStoreUrl(url, omittedPort)?.identity === team.identity || (url.startsWith(graphPrefix) && REPO_GRAPH_SCHEMA.test(url.slice(graphPrefix.length)));
       return !onStore;
     })
     .map(([key]) => key)

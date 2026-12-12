@@ -188,6 +188,29 @@ describe('estateChildEnv: which stores count as the daemon\'s own (crew#2132 rev
     expect(estateChildEnv(copied({ WICKED_KNOWLEDGE_DB: pin }), SPEC)['PGPASSWORD']).toBeUndefined();
   });
 
+  // Estate's SQLx takes an omitted port from PGPORT, else 5432 (sqlx-postgres 0.8.6 options/mod.rs:56-60) (R-B r1).
+  it('an own-store pin with its port omitted keeps it when PGPORT is unset (5432)', () => {
+    expect(estateChildEnv(copied({ WICKED_KNOWLEDGE_DB: 'postgres://wicked@db.example/wicked?schema=estate_knowledge' }), SPEC)['PGPASSWORD']).toBe(OPERATOR_PW);
+  });
+
+  it('an omitted port with PGPORT=5433 is foreign to a daemon on :5432', () => {
+    const out = estateChildEnv(copied({ PGPORT: '5433', WICKED_KNOWLEDGE_DB: 'postgres://wicked@db.example/wicked?schema=estate_knowledge' }), SPEC);
+    expect(out['PGPASSWORD']).toBeUndefined();
+  });
+
+  it('an explicit :5432 against an omitted port is the same store', () => {
+    const out = estateChildEnv(
+      { WICKED_STORE_URL: STORE_NO_PW, PGPASSWORD: OPERATOR_PW, WICKED_KNOWLEDGE_DB: 'postgres://wicked@db.example/wicked?schema=estate_knowledge', WICKED_MEMORY_DB: 'postgres://wicked@db.example:5432/wicked?schema=estate_memory' },
+      SPEC,
+    );
+    expect(out['PGPASSWORD']).toBe(OPERATOR_PW);
+  });
+
+  it('an IPv6 pin with its port omitted is the store on :5432', () => {
+    const out = estateChildEnv({ WICKED_STORE_URL: 'postgres://wicked@[::1]:5432/wicked', PGPASSWORD: OPERATOR_PW, WICKED_KNOWLEDGE_DB: 'postgres://wicked@[::1]/wicked?schema=estate_knowledge' });
+    expect(out['PGPASSWORD']).toBe(OPERATOR_PW);
+  });
+
   it('a password key in another case is dropped too', () => {
     const out = estateChildEnv({ WICKED_STORE_URL: STORE_NO_PW, PgPassword: OPERATOR_PW, WICKED_KNOWLEDGE_DB: FOREIGN_PIN }, SPEC);
     expect(Object.keys(out).filter((k) => k.toUpperCase() === 'PGPASSWORD')).toEqual([]);

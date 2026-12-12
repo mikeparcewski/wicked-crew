@@ -50,8 +50,9 @@ daemon logs that once, by variable name. Give such a store its own credential.
 A child with no foreign Postgres URL keeps the inherited value, and so does
 every child of a daemon without a team store. A store counts as the daemon's
 own when it connects to the same place: either scheme, the host in any case
-(an IPv6 address in any spelling), the port zero-padded or not and the user
-percent-encoded or not.
+(an IPv6 address in any spelling), the port zero-padded or not (an omitted
+port is the child's `PGPORT`, else 5432, as Estate's driver reads it) and the
+user percent-encoded or not.
 Registering a repository hands the engine its canonical remote so the engine can
 name its team graph. Whether a team graph is built is the engine's answer
 (`repoGraphIndexed`), not a file check; a local graph keeps the file check.
