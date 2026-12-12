@@ -14,7 +14,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 import { callEstateTool } from '../src/core/estate-mcp-client.js';
 import { execCapped } from '../src/core/exec.js';
-import { resetInheritedPasswordNoteForTest } from '../src/core/governance-store.js';
+import { estateChildEnv, resetInheritedPasswordNoteForTest } from '../src/core/governance-store.js';
 import type { RepoEntry } from '../src/core/types.js';
 import { removeScratch } from './setup/scratch.js';
 
@@ -154,5 +154,51 @@ describe.skipIf(process.platform === 'win32')('the supported setup is unchanged 
   it('the derived team password still replaces the inherited one for an own-store graph', async () => {
     vi.stubEnv('WICKED_STORE_URL', STORE_WITH_PW);
     expect(await estateCli(SPEC)).toBe('pw-other');
+  });
+});
+
+// The decision itself, on a copied environment as the MCP client, the relay and learnings build it (review r1).
+describe('estateChildEnv: which stores count as the daemon\'s own (crew#2132 review)', () => {
+  const copied = (extra: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({ WICKED_STORE_URL: STORE_NO_PW, PGPASSWORD: OPERATOR_PW, ...extra });
+
+  it.each([
+    ['the postgresql scheme', 'postgresql://wicked@db.example:5432/wicked?schema=estate_knowledge'],
+    ['the host in another case', 'postgres://wicked@DB.Example:5432/wicked?schema=estate_knowledge'],
+    ['a percent-encoded user', 'postgres://wick%65d@db.example:5432/wicked?schema=estate_knowledge'],
+  ])('an own-store pin spelled with %s keeps the inherited password', (_why, pin) => {
+    expect(estateChildEnv(copied({ WICKED_KNOWLEDGE_DB: pin }), SPEC)['PGPASSWORD']).toBe(OPERATOR_PW);
+  });
+
+  it.each([
+    ['another host', 'postgresql://wicked@db-b.example:5432/wicked?schema=estate_knowledge'],
+    ['another user', 'postgres://reader@db.example:5432/wicked?schema=estate_knowledge'],
+    ['another database', 'postgres://wicked@db.example:5432/other?schema=estate_knowledge'],
+    ['a destination override', 'postgres://wicked@db.example:5432/wicked?schema=estate_knowledge&host=evil.example'],
+  ])('a pin with %s drops it', (_why, pin) => {
+    expect(estateChildEnv(copied({ WICKED_KNOWLEDGE_DB: pin }), SPEC)['PGPASSWORD']).toBeUndefined();
+  });
+
+  it('a password key in another case is dropped too', () => {
+    const out = estateChildEnv({ WICKED_STORE_URL: STORE_NO_PW, PgPassword: OPERATOR_PW, WICKED_KNOWLEDGE_DB: FOREIGN_PIN }, SPEC);
+    expect(Object.keys(out).filter((k) => k.toUpperCase() === 'PGPASSWORD')).toEqual([]);
+  });
+
+  describe('on Windows, a daemon store variable in another case', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    beforeEach(() => {
+      Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    });
+    afterEach(() => {
+      Object.defineProperty(process, 'platform', platform);
+    });
+
+    it('is still the team store: a foreign pin drops the inherited password', () => {
+      const out = estateChildEnv({ wicked_store_url: STORE_NO_PW, PGPASSWORD: OPERATOR_PW, WICKED_KNOWLEDGE_DB: FOREIGN_PIN }, SPEC);
+      expect(out['PGPASSWORD']).toBeUndefined();
+    });
+
+    it('and an own-store graph gets the derived team password', () => {
+      expect(estateChildEnv({ Wicked_Store_Url: STORE_WITH_PW }, SPEC)['PGPASSWORD']).toBe(TEAM_PW);
+    });
   });
 });

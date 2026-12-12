@@ -450,9 +450,10 @@ const SSL_MODES = new Set(['disable', 'allow', 'prefer', 'require', 'verify-ca',
  * (wicked-apps-core): `postgres://USER[:PASSWORD]@HOST:PORT/DB[?schema=…][&sslmode=…]`. `null` in local mode and
  * for any other Postgres URL (core refuses those whole, and then hands no team graph either). `shownBase` is the URL
  * without its password and without the daemon's own `schema`: the prefix of every repo graph spec core hands out.
- * `password` is decoded and never shown.
+ * `identity` is where it connects, spelled one way (crew#2132 review): either scheme, the host in lower case and the
+ * user decoded, so equivalent spellings of one store compare equal. `password` is decoded and never shown.
  */
-export function teamStoreOf(raw: string | undefined): { shownBase: string; password: string | null } | null {
+export function teamStoreOf(raw: string | undefined): { shownBase: string; identity: string; password: string | null } | null {
   if (raw === undefined) return null;
   const at = raw.indexOf('://');
   const scheme = at < 0 ? '' : raw.slice(0, at);
@@ -498,7 +499,8 @@ export function teamStoreOf(raw: string | undefined): { shownBase: string; passw
     else return null;
   }
   if (schema !== null && schema.startsWith('estate_graph__')) return null;
-  return { shownBase: `${scheme}://${user}@${authority}/${db}${sslmode === null ? '' : `?sslmode=${sslmode}`}`, password };
+  const tail = `/${db}${sslmode === null ? '' : `?sslmode=${sslmode}`}`;
+  return { shownBase: `${scheme}://${user}@${authority}${tail}`, identity: `${percentDecoded(user)!}@${authority.toLowerCase()}${tail}`, password };
 }
 
 /**
@@ -507,7 +509,7 @@ export function teamStoreOf(raw: string | undefined): { shownBase: string; passw
  * URL, then `schema=estate_graph__…`), so a stale, foreign or edited spec never receives it. `null` otherwise.
  */
 export function teamGraphPassword(spec: string, env: NodeJS.ProcessEnv): string | null {
-  const team = teamStoreOf(env['WICKED_STORE_URL']);
+  const team = teamStoreOf(daemonStoreUrl(env));
   if (team === null || team.password === null) return null;
   const prefix = `${team.shownBase}${team.shownBase.includes('?') ? '&' : '?'}schema=`;
   return spec.startsWith(prefix) && REPO_GRAPH_SCHEMA.test(spec.slice(prefix.length)) ? team.password : null;
@@ -535,9 +537,9 @@ export function estateChildEnv(env: NodeJS.ProcessEnv, graph = ':memory:', repoK
   // The identical legacy DB env selects PG (or its explicit refusal), never an empty graph.
   // Remove the legacy PG pin once Estate's independent STORE_URL selector is available.
   if (isPostgresStore(spec)) out['WICKED_STORE_URL'] = spec;
-  const team = teamStoreOf(env['WICKED_STORE_URL']);
+  const team = teamStoreOf(daemonStoreUrl(env));
   if (team === null) return out;
-  const foreign = postgresUrlsOffStore(out, team.shownBase);
+  const foreign = postgresUrlsOffStore(out, team);
   if (foreign.length > 0) {
     const inherited = Object.keys(out).filter((key) => key.toUpperCase() === 'PGPASSWORD');
     for (const key of inherited) delete out[key];
@@ -547,6 +549,15 @@ export function estateChildEnv(env: NodeJS.ProcessEnv, graph = ':memory:', repoK
   const password = teamGraphPassword(spec, env);
   if (password !== null) out['PGPASSWORD'] = password;
   return out;
+}
+
+/** The daemon's `WICKED_STORE_URL` in `env`. On Windows the variable is found in any case, as the OS and core find it:
+ * a copied environment is a plain object whose keys keep their own spelling (crew#2132 review). */
+function daemonStoreUrl(env: NodeJS.ProcessEnv): string | undefined {
+  const exact = env['WICKED_STORE_URL'];
+  if (exact !== undefined || process.platform !== 'win32') return exact;
+  const key = Object.keys(env).find((k) => k.toUpperCase() === 'WICKED_STORE_URL');
+  return key === undefined ? undefined : env[key];
 }
 
 let inheritedPasswordNoted = false;
@@ -570,16 +581,17 @@ export function resetInheritedPasswordNoteForTest(): void {
  * `PGPASSWORD` is a process-wide default: every Postgres connection the child opens without its own password uses it,
  * so a child keeps one only when EVERY Postgres URL in a `WICKED_*` variable of the child (the graph, any domain store
  * pin: the stores estate opens) is on this daemon's own team store (xreview r1, crew#2132). The names of the others: a
- * pin on another store, or one that does not parse. A repo graph counts as on the store when it is one of that store's
- * repo graph handles as core writes them. Other programs' variables (`DATABASE_URL`) are not estate's and do not count.
+ * pin on another store, or one that does not parse. A pin is on the store when it connects to the same place (the
+ * same `identity`: an equivalent spelling counts). A repo graph counts when it is one of that store's repo graph
+ * handles as core writes them. Other programs' variables (`DATABASE_URL`) are not estate's and do not count.
  */
-function postgresUrlsOffStore(out: NodeJS.ProcessEnv, shownBase: string): string[] {
-  const graphPrefix = `${shownBase}${shownBase.includes('?') ? '&' : '?'}schema=`;
+function postgresUrlsOffStore(out: NodeJS.ProcessEnv, team: { shownBase: string; identity: string }): string[] {
+  const graphPrefix = `${team.shownBase}${team.shownBase.includes('?') ? '&' : '?'}schema=`;
   return Object.entries(out)
     .filter(([key, value]) => {
       if (value === undefined || !key.toUpperCase().startsWith('WICKED_') || !/^\s*postgres(?:ql)?:/i.test(value)) return false;
       const url = value.trim();
-      const onStore = teamStoreOf(url)?.shownBase === shownBase || (url.startsWith(graphPrefix) && REPO_GRAPH_SCHEMA.test(url.slice(graphPrefix.length)));
+      const onStore = teamStoreOf(url)?.identity === team.identity || (url.startsWith(graphPrefix) && REPO_GRAPH_SCHEMA.test(url.slice(graphPrefix.length)));
       return !onStore;
     })
     .map(([key]) => key)
