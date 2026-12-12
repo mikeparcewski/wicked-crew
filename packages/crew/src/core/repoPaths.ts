@@ -108,6 +108,21 @@ export class TeamGraphProbeTimeoutError extends Error {
 }
 
 /**
+ * A team (Postgres) repo's requirements graph is not read yet (codex R-B r3 on crew#2131, W12 descoped). The engine's
+ * requirements reader makes many queries, each bounded per statement but not per call, and a caller's timer cannot
+ * cancel native work, so crew does not start it on a team store until core bounds the whole read
+ * (wicked-core#2201). "Not available yet", never "no requirements".
+ */
+export class TeamRequirementsUnavailableError extends Error {
+  constructor(readonly repoId: string) {
+    super(
+      `the requirements graph of team repo '${repoId}' is not available on a team (Postgres) store yet: the engine's requirements reader is bounded per statement, not per call, so crew does not start it (wicked-core#2201)`,
+    );
+    this.name = 'TeamRequirementsUnavailableError';
+  }
+}
+
+/**
  * One engine call about a team graph, raced against a timer of at most {@link TEAM_PROBE_TIMING} (R-B r1, r2): past
  * it the caller gets {@link TeamGraphProbeTimeoutError} naming `what`, and a late answer or rejection is dropped. It
  * bounds the caller, not the engine: the native worker runs on until the engine returns (module limits).
@@ -154,7 +169,10 @@ export async function codeGraphBuilt(
  * (`/repos/:id/{graph,graph/blast-radius,domain-graph,requirements…}`) and nowhere else.
  */
 export function codeGraphErrorStatus(err: unknown): number | null {
-  return err instanceof CodeGraphRootUnresolvableError ? 503 : null;
+  if (err instanceof CodeGraphRootUnresolvableError) return 503;
+  // Not available on this store kind yet (crew#2131 R-B r3): an engine capability crew does not use, as the other 501s.
+  if (err instanceof TeamRequirementsUnavailableError) return 501;
+  return null;
 }
 
 /**

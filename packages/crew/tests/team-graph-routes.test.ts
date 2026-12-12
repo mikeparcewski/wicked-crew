@@ -17,9 +17,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { registerRoutes } from '../src/api/routes.js';
 import { GateCache } from '../src/api/gate-cache.js';
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
-import { forgetRequirementsReads, readRequirementsGraph, retireRequirement, type EstateRequirementsRead, type RequirementsGraphReader } from '../src/api/requirements.js';
+import { forgetRequirementsReads, readRequirementsGraph, retireRequirement, type RequirementsGraphReader } from '../src/api/requirements.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
-import { TEAM_PROBE_TIMING } from '../src/core/repoPaths.js';
+import { TEAM_PROBE_TIMING, TeamRequirementsUnavailableError } from '../src/core/repoPaths.js';
 import type { RepoEntry } from '../src/core/types.js';
 import { removeScratch } from './setup/scratch.js';
 
@@ -143,38 +143,40 @@ describe.skipIf(process.platform === 'win32')('team repo surfaces ask the engine
       const cov = await app.inject({ method: 'GET', url: '/api/v1/governance/coverage?repo=team' });
       expect(cov.statusCode).toBe(500);
       await app.close();
-      const reader = { repoGraphIndexed: never, getRequirementsGraphForRepo: vi.fn() } as unknown as RequirementsGraphReader;
-      await expect(readRequirementsGraph(teamRepo(), reader)).rejects.toThrow(/did not answer within/);
+      // A team repo's requirements are not read at all (R-B r3), so no probe or read is started for them.
+      const reader = { repoGraphIndexed: vi.fn(never), getRequirementsGraphForRepo: vi.fn() } as unknown as RequirementsGraphReader;
+      await expect(readRequirementsGraph(teamRepo(), reader)).rejects.toBeInstanceOf(TeamRequirementsUnavailableError);
+      expect(reader.repoGraphIndexed).not.toHaveBeenCalled();
+      expect(reader.getRequirementsGraphForRepo).not.toHaveBeenCalled();
     } finally {
       TEAM_PROBE_TIMING.callMs = saved;
     }
   });
 
-  it('a requirements read the engine never answers, after the probe said built: "cannot tell" within the deadline, not cached, never graph: null (R-B r2)', async () => {
-    const saved = TEAM_PROBE_TIMING.callMs;
-    TEAM_PROBE_TIMING.callMs = 40;
-    try {
-      const never = vi.fn(() => new Promise<never>(() => undefined));
-      const reader = { repoGraphIndexed: async () => true, getRequirementsGraphForRepo: never } as unknown as RequirementsGraphReader;
-      forgetRequirementsReads();
-      await expect(readRequirementsGraph(teamRepo(), reader)).rejects.toThrow(/cannot tell its requirements graph for repo 'team': the engine did not answer within/);
-      // The timed-out read is not kept: the next read asks the engine again.
-      await expect(readRequirementsGraph(teamRepo(), reader)).rejects.toThrow(/did not answer within/);
-      expect(never).toHaveBeenCalledTimes(2);
-
-      // Through the domain-graph route, which reads requirements after the probe: a 500 naming it, within the deadline.
-      forgetRequirementsReads();
-      const app = await build([teamRepo()], { repoGraphIndexed: async () => true, getRequirementsGraphForRepo: never });
-      const started = Date.now();
-      const res = await app.inject({ method: 'GET', url: '/api/v1/repos/team/domain-graph' });
-      expect(res.statusCode).toBe(500);
-      expect((res.json() as { error: string }).error).toMatch(/cannot tell its requirements graph .*did not answer within/);
-      expect(Date.now() - started).toBeLessThan(5_000);
-      await app.close();
-    } finally {
-      TEAM_PROBE_TIMING.callMs = saved;
-      forgetRequirementsReads();
+  it('(R-B r3) a team repo\'s requirements graph is never read natively: "not available on a team store yet", never graph: null', async () => {
+    // The engine's requirements reader is bounded per statement, not per call (wicked-core#2201), and a caller's timer
+    // cannot cancel native work, so crew must not start it on a team store at all.
+    const reader = {
+      repoGraphIndexed: vi.fn<Indexed>().mockResolvedValue(true),
+      getRequirementsGraphForRepo: vi.fn().mockResolvedValue({ graph: { stub: 'requirements' }, coverage: null }),
+    } as unknown as RequirementsGraphReader;
+    forgetRequirementsReads();
+    for (let i = 0; i < 3; i += 1) {
+      const err = await readRequirementsGraph(teamRepo(), reader).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(TeamRequirementsUnavailableError);
+      expect(String((err as Error).message)).toMatch(/requirements graph of team repo 'team' is not available on a team \(Postgres\) store yet.*wicked-core#2201/);
     }
+    expect(reader.getRequirementsGraphForRepo).not.toHaveBeenCalled();
+    expect(reader.repoGraphIndexed).not.toHaveBeenCalled();
+
+    // Through the domain-graph route: 501 with the reason, and the engine's requirements reader is never invoked.
+    const getRequirementsGraphForRepo = vi.fn().mockResolvedValue({ graph: { stub: 'requirements' }, coverage: null });
+    const app = await build([teamRepo()], { repoGraphIndexed: vi.fn<Indexed>().mockResolvedValue(true), getRequirementsGraphForRepo });
+    const res = await app.inject({ method: 'GET', url: '/api/v1/repos/team/domain-graph' });
+    await app.close();
+    expect(res.statusCode, res.body).toBe(501);
+    expect((res.json() as { error: string }).error).toMatch(/not available on a team \(Postgres\) store yet/);
+    expect(getRequirementsGraphForRepo).not.toHaveBeenCalled();
   });
 
   it('an engine without repoGraphIndexed is named, never read as "not built"', async () => {
@@ -193,25 +195,6 @@ describe.skipIf(process.platform === 'win32')('team repo surfaces ask the engine
     expect(res.body).toContain('stub estate blast-radius pg-ok');
   });
 
-  it('reads of one team repo within the TTL share one engine check and one read (review r1)', async () => {
-    const reader = {
-      repoGraphIndexed: vi.fn<Indexed>().mockResolvedValue(true),
-      getRequirementsGraphForRepo: vi.fn().mockResolvedValue({ graph: { stub: 'requirements' }, coverage: null }),
-    } as unknown as RequirementsGraphReader;
-    await readRequirementsGraph(teamRepo(), reader);
-    await readRequirementsGraph(teamRepo(), reader);
-    expect(reader.repoGraphIndexed).toHaveBeenCalledTimes(1);
-    expect(reader.getRequirementsGraphForRepo).toHaveBeenCalledTimes(1);
-  });
-
-  it('GET /repos/:id/domain-graph reads coverage and the requirements graph of an indexed team graph', async () => {
-    const app = await build([teamRepo()], { repoGraphIndexed: vi.fn<Indexed>().mockResolvedValue(true) });
-    const res = await app.inject({ method: 'GET', url: '/api/v1/repos/team/domain-graph' });
-    await app.close();
-    expect(res.statusCode, res.body).toBe(200);
-    expect(res.json()).toEqual({ graph: { stub: 'requirements' }, coverage: { stub: 'coverage' } });
-  });
-
   it('a team repo the engine says was never indexed is 404 not_indexed on a repo read, not a 500', async () => {
     const app = await build([teamRepo()], {
       repoGraphIndexed: vi.fn<Indexed>().mockResolvedValue(false),
@@ -223,28 +206,16 @@ describe.skipIf(process.platform === 'win32')('team repo surfaces ask the engine
     expect(res.json()).toMatchObject({ code: 'not_indexed' });
   });
 
-  it('retireRequirement reads a team repo\'s requirements and sends --db <spec> to the engine', async () => {
-    const graph = { metadata: {}, domains: { src: { requirements: { 'REQ-003': { title: 'sum', status: 'active', business_rules: [] } } } } };
-    let retired = false;
-    const reader: RequirementsGraphReader & { repoGraphIndexed: Indexed } = {
-      repoGraphIndexed: async () => true,
-      async getRequirementsGraphForRepo() {
-        return {
-          graph: retired ? { ...graph, domains: { src: { requirements: {} } } } : graph,
-          coverage: null,
-          rows: { src: { 'REQ-003': { real: false, uncounted: 'unindexed', code_mismatch: null } } },
-        } as unknown as EstateRequirementsRead;
-      },
-    };
+  it('(R-B r3) retireRequirement on a team repo is refused before reading its requirements or running the engine', async () => {
+    const reader = { repoGraphIndexed: vi.fn<Indexed>().mockResolvedValue(true), getRequirementsGraphForRepo: vi.fn() } as unknown as RequirementsGraphReader;
     const calls: string[][] = [];
     const run = async (args: string[]) => {
       calls.push(args);
-      if (args.includes('--help')) return 'wicked-core domain-graph [--db <path>] --retire <domain>::<REQ-NNN>';
-      retired = true;
       return '';
     };
-    expect(await retireRequirement(teamRepo(), 'src::REQ-003', reader, run)).toBe('retired');
-    expect(calls).toContainEqual(['domain-graph', '--db', SPEC, '--retire', 'src::REQ-003']);
+    await expect(retireRequirement(teamRepo(), 'src::REQ-003', reader, run)).rejects.toBeInstanceOf(TeamRequirementsUnavailableError);
+    expect(reader.getRequirementsGraphForRepo).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
   });
 });
 

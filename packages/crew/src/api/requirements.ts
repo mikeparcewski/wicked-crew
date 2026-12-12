@@ -38,7 +38,7 @@ import { dirname } from 'node:path';
 import { WICKED_CORE_EXE_NAME } from '../core/adapter.js';
 import { execCapped } from '../core/exec.js';
 import { isPostgresStore } from '../core/governance-store.js';
-import { codeGraphBuilt, codeGraphDb, requirementsOverrides, withTeamDeadline, type TeamGraphProbe } from '../core/repoPaths.js';
+import { codeGraphBuilt, codeGraphDb, requirementsOverrides, TeamRequirementsUnavailableError, type TeamGraphProbe } from '../core/repoPaths.js';
 import type { RepoEntry } from '../core/types.js';
 import { domainModelOf } from './domain-model.js';
 import type {
@@ -161,34 +161,28 @@ export function forgetRequirementsReads(repo?: RepoEntry): void {
 /** The repository's requirements graph from estate. Reads of one repository within
  * {@link REQUIREMENTS_READ_TTL_MS} — concurrent or not — share one engine call; a failed read is
  * never kept. A repo whose daemon resolved no graph root throws `CodeGraphRootUnresolvableError`
- * (the routes' 503); a repo not indexed yet has nothing to read (`graph: null`, the 404). A file graph
- * is checked on disk at no engine call; a team graph (core#2173) by the engine, and a team graph it
- * cannot read rejects (never `graph: null`). */
+ * (the routes' 503); a repo not indexed yet has nothing to read (`graph: null`, the 404), checked on disk at
+ * no engine call. A team graph (a Postgres spec) throws `TeamRequirementsUnavailableError` (the routes' 501)
+ * before any engine call: not read yet (crew#2131 R-B r3, wicked-core#2201), never `graph: null`. */
 export async function readRequirementsGraph(
   repo: RepoEntry,
   reader: RequirementsGraphReader,
 ): Promise<EstateRequirementsRead> {
   const key = repoKey(repo);
   const db = codeGraphDb(repo);
-  const cached = (): Promise<EstateRequirementsRead> | null => {
-    const hit = reads.get(key);
-    return hit !== undefined && Date.now() - hit.at < REQUIREMENTS_READ_TTL_MS ? hit.read : null;
-  };
-  // A team graph's read is cached only after the engine said it is built, so within the TTL it is reused without
-  // asking the engine again (one engine call per repo per TTL, as for a file graph's read; review r1).
-  const team = isPostgresStore(db) ? cached() : null;
-  if (team !== null) return team;
+  // (R-B r3, W12 descoped) A team graph's requirements are not read: the engine's reader is bounded per statement, not
+  // per call, and an abandoned native read keeps its worker. Refused before any engine call, never `graph: null`.
+  if (isPostgresStore(db)) {
+    forgetRequirementsReads(repo);
+    throw new TeamRequirementsUnavailableError(repo.id);
+  }
   if (!(await codeGraphBuilt(repo, db, reader))) {
     forgetRequirementsReads(repo);
     return { graph: null, coverage: null };
   }
-  // Looked up after the check: a read started by a concurrent call meanwhile is shared, not repeated.
-  const hit = cached();
-  if (hit !== null) return hit;
-  // (R-B r2) A team graph's read is a native engine call on the team store: it gets the probe's deadline, and past it
-  // the caller gets "cannot tell" (TeamGraphProbeTimeoutError), never `graph: null`; the rejection is not kept below.
-  const raw = reader.getRequirementsGraphForRepo(repo.id);
-  const read = isPostgresStore(db) ? withTeamDeadline(repo.id, raw, 'its requirements graph') : raw;
+  const hit = reads.get(key);
+  if (hit !== undefined && Date.now() - hit.at < REQUIREMENTS_READ_TTL_MS) return hit.read;
+  const read = reader.getRequirementsGraphForRepo(repo.id);
   reads.set(key, { at: Date.now(), read });
   read.catch(() => {
     if (reads.get(key)?.read === read) reads.delete(key);
