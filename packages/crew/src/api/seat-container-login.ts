@@ -185,8 +185,8 @@ export const SIGNIN_SILENT_MS = 45_000;
 
 /** The outcome of a sign-in whose terminal showed nothing within {@link SIGNIN_SILENT_MS}. */
 export function silentSignIn(cli: string): string {
-  return `The ${cli} sign-in showed nothing within ${SIGNIN_SILENT_MS / 1000} s: its terminal never attached to the login ` +
-    `(${containerSignInOn(cli) === 'host' ? `the host's ${cli} did not start` : 'kubectl exec into the login pod did not connect'}). ` +
+  return `The ${cli} sign-in showed nothing within ${SIGNIN_SILENT_MS / 1000} s, so it was closed: ` +
+    `${containerSignInOn(cli) === 'host' ? `the host's ${cli} never started or printed nothing` : `kubectl exec into the login pod never connected, or ${cli} printed nothing`}. ` +
     'Sign in again; if it repeats, run `wicked-core cluster status` on the daemon host.';
 }
 
@@ -489,13 +489,10 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
         // A newer sign-in or a sign-out superseded this terminal: nothing to ingest or record.
         if (loginGeneration.get(cli) !== generation) return;
         if (silent) {
-          // Nothing was ever shown, so nothing was typed: no ingest, the remote half ends, the reason is the outcome.
+          // Nothing was ever shown, so nothing was typed: no ingest; the remote half ends (the outcome was recorded
+          // at the bound, before this cleanup, so a slow cleanup never delays it).
           containerStatus.invalidate(cli);
           await endSignIn(cli, seatLoginDeps, (line) => app.log.info(line));
-          app.log.warn(`[seat-login] ${cli}: sign-in terminal showed nothing within ${SIGNIN_SILENT_MS / 1000} s; closed`);
-          if (loginGeneration.get(cli) === generation) {
-            containerLoginOutcomes.set(cli, { cli, ok: false, at: new Date().toISOString(), error: silentSignIn(cli) });
-          }
           return;
         }
         // Refusals the OLD credential earned up to now are superseded by this sign-in (codex
@@ -603,6 +600,9 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
         silence = setTimeout(() => {
           if (shown || completed || loginGeneration.get(cli) !== generation) return;
           silent = true;
+          // The failure is visible at the bound (codex r1): recorded now, before the close and the engine cleanup.
+          containerLoginOutcomes.set(cli, { cli, ok: false, at: new Date().toISOString(), error: silentSignIn(cli) });
+          app.log.warn(`[seat-login] ${cli}: sign-in terminal showed nothing within ${SIGNIN_SILENT_MS / 1000} s; closing it`);
           // Closing ends the terminal; its exit runs the one `done` (an adapter that emits no exit still ends it).
           void adapter.closeTerminal(id).catch(() => undefined).finally(done);
         }, SIGNIN_SILENT_MS);

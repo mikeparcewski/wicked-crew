@@ -410,11 +410,35 @@ describe('container seat login routes', () => {
       expect(outcome.ok).toBe(false);
       expect(outcome.error).toBe(silentSignIn('claude'));
       expect(outcome.error).toContain('showed nothing within 45 s');
-      expect(outcome.error).toContain('kubectl exec into the login pod did not connect');
+      expect(outcome.error).toContain('kubectl exec into the login pod never connected');
       expect(verbs(exec)).toEqual(['argv', 'abandon']);
       expect(listeners.size).toBe(0);
       // The seat is free again: a new sign-in opens.
       expect((await app.inject({ method: 'POST', url: CLAUDE })).statusCode).toBe(201);
+    });
+
+    // codex r1: the outcome is visible at the bound, while closing the terminal and the engine cleanup still run.
+    it('records the outcome at the bound, before a slow close and cleanup finish', async () => {
+      const { app, exec, closeTerminal } = claude();
+      let releaseClose!: () => void;
+      let releaseAbandon: (() => void) | undefined;
+      closeTerminal.mockImplementationOnce(() => new Promise<void>((r) => { releaseClose = r; }));
+      exec.mockImplementation(async (_file, args) => {
+        if (args[1] === 'abandon' && releaseAbandon === undefined) await new Promise<void>((r) => { releaseAbandon = r; });
+        return { stdout: args[1] === 'argv' ? JSON.stringify(K8S_ARGV) : '{}', stderr: '' };
+      });
+      await app.inject({ method: 'POST', url: CLAUDE });
+      await vi.advanceTimersByTimeAsync(SIGNIN_SILENT_MS);
+      const early = await app.inject({ method: 'GET', url: CLAUDE });
+      expect(early.statusCode).toBe(200);
+      expect((early.json() as { error: string }).error).toBe(silentSignIn('claude'));
+      // The seat stays reserved while the close and the cleanup run.
+      expect((await app.inject({ method: 'POST', url: CLAUDE })).statusCode).toBe(409);
+      releaseClose();
+      await vi.waitFor(() => expect(verbs(exec)).toContain('abandon'));
+      releaseAbandon?.();
+      await vi.waitFor(async () => expect((await app.inject({ method: 'POST', url: CLAUDE })).statusCode).toBe(201));
+      expect(verbs(exec).filter((v) => v === 'ingest')).toHaveLength(0);
     });
 
     it('a terminal that shows output is never closed by the bound', async () => {
