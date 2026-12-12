@@ -3074,9 +3074,12 @@ export interface CoreEvent {
    * A monotonic counter — but of WHAT depends on where the event came from, and the two never
    * appear together, so there is exactly one right reading per event:
    *
-   * - **live `/ws` frame** — `terminalOutput` only, and it counts within that one terminal
+   * - **live engine frame** — `terminalOutput` only, and it counts within that one terminal
    *   (`actor.rs` `TerminalState::next_seq`). Two terminals both start at 0; comparing their `seq`
-   *   values means nothing.
+   *   values means nothing. (api-types next, crew#2144) Crew never puts `terminalOutput` on `/ws`: a
+   *   terminal's bytes go only to the socket attached on `/ws/terminals/:id` (human-only), as raw
+   *   binary frames, so no `/ws` client sees this reading. `terminalOpened` and `terminalExited`
+   *   (no bytes) are still on `/ws`.
    * - **entry from `runEvents`** — the durable log's own envelope counter, process-wide and stamped
    *   at emit (`event_log.rs` `SEQ`), which is what `read_run` sorts on. It totals-orders a run,
    *   which `ts` alone cannot: a burst from one actor turn shares a millisecond.
@@ -3097,7 +3100,8 @@ export interface CoreEvent {
    *  never on a browser's arrival time. Absent on a replayed entry, which has `ts` (the engine's
    *  capture time for the same frame, a few ms before the relay). */
   relayAt?: number;
-  /** `terminalOutput`: raw PTY bytes, base64-encoded (decode → send to the owning socket). */
+  /** `terminalOutput`: raw PTY bytes, base64-encoded (decode → send to the owning socket). (api-types next, crew#2144)
+   *  An engine-side field only: crew decodes it for `/ws/terminals/:id` and never sends it on `/ws`. */
   bytesB64?: string;
   /** `terminalOpened`: the working directory the PTY was opened in. */
   cwd?: string;

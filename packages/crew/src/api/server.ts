@@ -2382,7 +2382,12 @@ export async function createServer(
     skillsRuntime?.observe(event);
     const session = typeof event.session === 'string' ? event.session : undefined;
     const projectId = session !== undefined ? membershipIndex.projectOf(session) : undefined;
-    broadcast(projectId !== undefined ? ({ ...rewritten, project_id: projectId } as CoreEvent) : rewritten);
+    // crew#2144: a terminal's bytes (a sign-in link or token among them) go only to the socket attached to that
+    // terminal, through the hub above (`/ws/terminals/:id`, human-only). `/ws` admits every authenticated actor, agent
+    // tokens included, so they are never broadcast; `terminalOpened`/`terminalExited` carry no bytes and still are.
+    if (rewritten.type !== 'terminalOutput') {
+      broadcast(projectId !== undefined ? ({ ...rewritten, project_id: projectId } as CoreEvent) : rewritten);
+    }
     // crew#561: the citations in that reply, checked against the chat's read roots — AFTER the
     // broadcast (the answer is never delayed by verification) and never awaited on this path.
     if (!citationsDisabled && rewritten.type === 'chatReply') void verifyReplyCitations(rewritten, projectId);
