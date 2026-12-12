@@ -503,8 +503,14 @@ describe('the broker relays mcp:estate/<tool>', () => {
     relayTimeoutMs = 200;
     const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
     const item = { memory_id: 'proposal:p1', content: 'c', facets: {} };
+    // How long the recall really took, read the way the broker reads its deadline (Date.now). A 120 ms timer can end
+    // after 119 ms of Date.now (CI read 81 against `<= 200 - 120`), so the bound is the measured time,
+    // not the timer's nominal length.
+    let recallTook = 0;
     answer = async (c) => {
+      const start = Date.now();
       await sleep(c.tool === 'memory.recall' ? 120 : 1_000);
+      if (c.tool === 'memory.recall') recallTook = Date.now() - start;
       return { result: envelope({ items: [item] }) };
     };
     await boot();
@@ -515,7 +521,10 @@ describe('the broker relays mcp:estate/<tool>', () => {
     // It answers at the deadline, not when the slow list would have (120 + 1000 ms).
     expect(Date.now() - t0).toBeLessThan(800);
     expect(invocations[1]?.tool).toBe('memory.list');
-    expect(invocations[1]?.timeoutMs).toBeLessThanOrEqual(200 - 120);
+    // The broker started its clock before the recall began and read it after the recall ended, so the list's budget is
+    // at most the deadline less what the recall measurably took (and the recall took most of it).
+    expect(recallTook).toBeGreaterThanOrEqual(100);
+    expect(invocations[1]?.timeoutMs).toBeLessThanOrEqual(200 - recallTook);
     // The same two reads inside the deadline answer.
     answer = async () => {
       await sleep(10);
