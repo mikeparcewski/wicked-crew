@@ -20,7 +20,7 @@ import { McpBroker, type McpBrokerDeps } from '../src/mcp/broker.js';
 import type { McpCallResponse } from '../src/core/types.js';
 import { registerAppRoutes } from '../src/apps/routes.js';
 import { AppStore, type AppRepoRegistry } from '../src/apps/store.js';
-import { APPS_SELF_CHECK_COMMAND, AppTurnService, PackageKnowledge, SPEC_SHAPE_GUIDE, appsUnitResolver, brokenRulesOf, builderLines, changeLine, engineGateWords, lastParagraph, packageJson, reasonNamingRules, refusalWords, turnProblem, type KnowledgePackage, type TurnEngine } from '../src/apps/turns.js';
+import { APPS_SELF_CHECK_COMMAND, AppTurnService, PackageKnowledge, SPEC_SHAPE_GUIDE, appsUnitResolver, brokenRulesOf, builderLines, changeLine, engineGateWords, parkedRefusal, lastParagraph, packageJson, reasonNamingRules, refusalWords, turnProblem, type KnowledgePackage, type TurnEngine } from '../src/apps/turns.js';
 import { APPS_GIT_IDENTITY } from '../src/apps/git-identity.js';
 import { readRules } from '../src/sources/policy/rules.js';
 import { builderCatalog } from './fixtures/apps-sources/builder-catalog.js';
@@ -1453,11 +1453,54 @@ describe('apps turns: a git identity for the seats\' commits (crew#2138)', () =>
     const res = await s.call('POST', '/apps/escalations/turns', { base: 1, message: 'add a chart' });
     expect(res.status).toBe(409);
     expect(res.body.code).toBe('git_identity');
-    expect(String(res.body['error'] ?? res.body['message'] ?? JSON.stringify(res.body))).toContain('git config --global user.name');
+    // (review r1) The fix names what git uses over user.*, since setting user.* cannot help here.
+    const said = String(res.body['error'] ?? res.body['message'] ?? JSON.stringify(res.body));
+    expect(said).toContain('correct or remove GIT_AUTHOR_NAME');
+    expect(said).toContain('restart the daemon');
+    expect(said).not.toContain('git config --global user.name');
     expect(s.launched).toHaveLength(0);
     const d = (await s.call('GET', '/apps/escalations')).body.app;
     expect(d.turn).toBeNull();
-    expect(d.turns![0]).toMatchObject({ state: 'refused', code: 'git_identity', reason: expect.stringContaining('git config --global user.email') });
+    expect(d.turns![0]).toMatchObject({ state: 'refused', code: 'git_identity', reason: expect.stringContaining('correct or remove GIT_AUTHOR_NAME') });
+    // Following the fix lets the next turn start.
+    vi.stubEnv('GIT_AUTHOR_NAME', '');
+    delete process.env['GIT_AUTHOR_NAME'];
+    expect((await s.call('POST', '/apps/escalations/turns', { base: 1, message: 'add a chart' })).status).toBe(202);
+    expect(s.launched).toHaveLength(1);
+  });
+
+  it.skipIf(process.platform === 'win32')('a config swapped for a link after crew read it is replaced, never written through (review r1)', async () => {
+    const home = bareMachine();
+    const s = setup();
+    await s.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' });
+    const cfg = join(s.dir, 'apps', 'escalations', '.git', 'config');
+    const target = join(home, 'outside.gitconfig');
+    writeFileSync(target, '[core]\n\tbare = false\n');
+    // A git that swaps .git/config for a link to the outside file at the moment crew's edit runs (a live seat would).
+    const realGit = execFileSync('sh', ['-c', 'command -v git']).toString().trim();
+    const bin = join(home, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase "$*" in *"config --file"*) ln -sfn ${JSON.stringify(target)} ${JSON.stringify(cfg)} ;; esac\nexec ${JSON.stringify(realGit)} "$@"\n`, { mode: 0o755 });
+    vi.stubEnv('PATH', `${bin}:${process.env['PATH'] ?? ''}`);
+    const res = await s.call('POST', '/apps/escalations/turns', { base: 1, message: 'add a chart' });
+    expect(res.status, JSON.stringify(res.body)).toBe(202);
+    expect(readFileSync(target, 'utf8')).toBe('[core]\n\tbare = false\n');
+    expect(lstatSync(cfg).isSymbolicLink()).toBe(false);
+    // Read directly: the swapping git is still first on PATH.
+    expect(readFileSync(cfg, 'utf8')).toContain(`email = ${APPS_GIT_IDENTITY.email}`);
+  });
+
+  it('a long refusal keeps the engine\'s identity sentence and its remedy whole, with or without rule names (review r1)', () => {
+    const prompt = 'unit 3 (review) is denied. No git author or committer identity is configured for this run\'s repository, so the seats\' commits are refused until one is: configure a git identity: git config --global user.name "Your Name" and git config --global user.email you@example.com (or this repository\'s own user.name and user.email)';
+    const v = { session: { id: 'r1', status: 'awaiting_human' }, units: [{ id: 'r1:review', session_id: 'r1', ord: 3, status: 'rejected', denial_reason: `FAIL: ${'missing chart '.repeat(140)}` }] } as unknown as SessionView;
+    const got = parkedRefusal(v, [{ type: 'awaitingHuman', session: 'r1', ord: 3, gateKind: 'escalation', prompt }])!;
+    expect(got.reason.length).toBeLessThanOrEqual(2000);
+    expect(got.reason).toContain('own user.name and user.email).');
+    expect(got.reason).toMatch(/Nothing landed\.$/);
+    const named = reasonNamingRules(got.reason, Array.from({ length: 30 }, (_, i) => ({ id: `rule-${i}-${'x'.repeat(20)}`, reason: '' })));
+    expect(named.length).toBeLessThanOrEqual(2000);
+    expect(named).toContain('own user.name and user.email).');
+    expect(named).toMatch(/Nothing landed\.$/);
   });
 
   it.skipIf(process.platform === 'win32')('a symlinked .git/config is never written through: the turn is refused and the file it points at is untouched', async () => {

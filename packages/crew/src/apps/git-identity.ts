@@ -11,18 +11,17 @@
  * overwritten. If the identity still does not resolve (a blank or control-character name set elsewhere), the turn is
  * refused before it runs, with the exact fix line.
  *
- * The app repo's `.git` is writable by agent seats (git.ts module doc), so the write goes through crew's hardened git
- * (`runGit`: no global or system config, no hooks) to an explicit file, and only after `.git` is checked to be a plain
- * directory with no `commondir` and `.git/config` a regular file: a symlinked config must never make crew write the
- * file it points at. No seat runs between the check and the write: a turn starts only when none is in flight.
+ * The app repo's `.git` is writable by agent seats (git.ts module doc), and another run on the repo may be live, so
+ * the write is {@link AppGit.setConfig}: the current file read without following a link, edited in a private copy, and
+ * placed by a rename that replaces the entry (never written through a link, whenever one is swapped in).
+ *
+ * Known limit: git resolves the identity here in the app repo's checkout, and the engine in the run's worktree. They
+ * share the repo config; only an `includeIf "onbranch:…"` or a worktree-only config can make them differ.
  */
-
-import { lstat } from 'node:fs/promises';
-import { join } from 'node:path';
 
 import { execCapped } from '../core/exec.js';
 import { gitCommitIdents, usableGitIdent } from '../setup/known.js';
-import { runGit } from './git.js';
+import { AppGit } from './git.js';
 
 /** The identity crew sets in an app repo where none resolves (a documented default; `.invalid` never routes mail). */
 export const APPS_GIT_IDENTITY = { name: 'wicked apps', email: 'apps@wicked.invalid' } as const;
@@ -33,6 +32,10 @@ export const GIT_IDENTITY_FIX =
 
 export class AppGitIdentityError extends Error {}
 
+/** What git uses over `user.*` for a commit's author or committer. */
+const ROLE_VARIABLES = ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL'] as const;
+const ROLE_KEYS = ['author.name', 'author.email', 'committer.name', 'committer.email'] as const;
+
 const CTL = /[\u0000-\u001f\u007f-\u009f]/u;
 
 function chosen(env: NodeJS.ProcessEnv, key: 'WICKED_CREW_APPS_GIT_NAME' | 'WICKED_CREW_APPS_GIT_EMAIL', fallback: string): string {
@@ -41,35 +44,13 @@ function chosen(env: NodeJS.ProcessEnv, key: 'WICKED_CREW_APPS_GIT_NAME' | 'WICK
 }
 
 /** Whether git resolves `key` from `root` with `env` (every config file it reads there). A failure to ask is "no". */
-async function resolves(root: string, key: 'user.name' | 'user.email', env: NodeJS.ProcessEnv): Promise<boolean> {
+async function resolves(root: string, key: string, env: NodeJS.ProcessEnv): Promise<boolean> {
   try {
     const { stdout } = await execCapped('git', ['config', '--get', key], { cwd: root, env: { ...env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' }, timeout: 10_000, windowsHide: true });
     return stdout.trim() !== '';
   } catch {
     return false;
   }
-}
-
-async function assertOwnConfigFile(root: string): Promise<string> {
-  const gitDir = join(root, '.git');
-  const dir = await lstat(gitDir);
-  if (dir.isSymbolicLink() || !dir.isDirectory()) throw new AppGitIdentityError(`${gitDir} is not a plain directory`);
-  try {
-    await lstat(join(gitDir, 'commondir'));
-    throw new AppGitIdentityError(`${gitDir} names another repository (commondir)`);
-  } catch (err) {
-    if (err instanceof AppGitIdentityError) throw err;
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  }
-  const file = join(gitDir, 'config');
-  try {
-    const st = await lstat(file);
-    if (st.isSymbolicLink() || !st.isFile()) throw new AppGitIdentityError(`${file} is not a regular file`);
-  } catch (err) {
-    if (err instanceof AppGitIdentityError) throw err;
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  }
-  return file;
 }
 
 /**
@@ -82,16 +63,26 @@ export async function ensureAppGitIdentity(root: string, env: NodeJS.ProcessEnv 
   const before = await gitCommitIdents({ cwd: root, env });
   if (before === null || (usableGitIdent(before.author) && usableGitIdent(before.committer))) return { set: [], identity };
   const set: Array<'user.name' | 'user.email'> = [];
-  for (const key of ['user.name', 'user.email'] as const) {
-    if (await resolves(root, key, env)) continue;
-    const file = await assertOwnConfigFile(root);
-    await runGit(join(root, '.git'), ['config', '--file', file, key, key === 'user.name' ? identity.name : identity.email]);
-    set.push(key);
+  for (const key of ['user.name', 'user.email'] as const) if (!(await resolves(root, key, env))) set.push(key);
+  if (set.length > 0) {
+    try {
+      await new AppGit(root).setConfig(set.map((key) => [key, key === 'user.name' ? identity.name : identity.email] as const));
+    } catch (err) {
+      throw new AppGitIdentityError(`crew could not set a git identity in this app's repository (${err instanceof Error ? err.message : String(err)}), so the turn's commits would be refused; fix: ${GIT_IDENTITY_FIX}`);
+    }
   }
   const after = await gitCommitIdents({ cwd: root, env });
   if (after !== null && !(usableGitIdent(after.author) && usableGitIdent(after.committer))) {
     const roles = [usableGitIdent(after.author) ? null : 'author', usableGitIdent(after.committer) ? null : 'committer'].filter((r) => r !== null);
-    throw new AppGitIdentityError(`no usable git ${roles.join(' or ')} identity resolves for this app's repository, so the turn's commits would be refused; fix: ${GIT_IDENTITY_FIX}`);
+    // (review r1) What git takes OVER `user.*` (role variables, role config) cannot be fixed by setting `user.*`: name it.
+    const overriding = [
+      ...ROLE_VARIABLES.filter((k) => (env[k] ?? '') !== ''),
+      ...(await Promise.all(ROLE_KEYS.map(async (k) => ((await resolves(root, k, env)) ? k : null)))).filter((k) => k !== null),
+    ];
+    const fix = overriding.length > 0
+      ? `correct or remove ${overriding.join(', ')}, which git uses over user.name and user.email (restart the daemon after changing its environment)`
+      : GIT_IDENTITY_FIX;
+    throw new AppGitIdentityError(`no usable git ${roles.join(' or ')} identity resolves for this app's repository, so the turn's commits would be refused; fix: ${fix}`);
   }
   return { set, identity };
 }

@@ -26,8 +26,9 @@
 
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { lstat, mkdir, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
-import { devNull } from 'node:os';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { devNull, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 
@@ -261,6 +262,41 @@ export class AppGit {
         if (st !== null && st.isFile() && !st.isSymbolicLink()) return;
       }
       throw err;
+    }
+  }
+
+  /**
+   * (crew#2138) Set `values` (`section.key` -> value) in the repo's own `.git/config`, the way crew writes refs: never
+   * THROUGH the existing file. The current file is opened without following a link and must be a regular file (a link
+   * an agent planted must neither be written through nor have its target copied into the repo); git edits a private
+   * copy outside the repo; the result is placed by a temp file renamed over `.git/config`, which replaces whatever entry
+   * is there (a link swapped in meanwhile is replaced, never followed). A missing config is started empty.
+   */
+  async setConfig(values: ReadonlyArray<readonly [string, string]>): Promise<void> {
+    await this.ensureDirs([this.gitDir], { create: false });
+    const file = join(this.gitDir, 'config');
+    let current: Buffer = Buffer.alloc(0);
+    let handle: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      handle = await open(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      if (!(await handle.stat()).isFile()) throw new AppGitError(`${file} is not a regular file`, 'corrupt');
+      current = await handle.readFile();
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ELOOP' || code === 'EMLINK') throw new AppGitError(`${file} is a link; crew writes only the repo's own config file`, 'corrupt');
+      if (code !== 'ENOENT') throw err;
+    } finally {
+      await handle?.close();
+    }
+    if (current.length > 1024 * 1024) throw new AppGitError(`${file} is larger than 1 MiB`, 'too_large');
+    const scratch = await mkdtemp(join(tmpdir(), 'crew-app-config-'));
+    try {
+      const copy = join(scratch, 'config');
+      await writeFile(copy, current, { flag: 'wx', mode: 0o600 });
+      for (const [key, value] of values) await runGit(this.gitDir, ['config', '--file', copy, key, value]);
+      await this.place(this.gitDir, 'config', await readFile(copy), 0o644);
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
     }
   }
 

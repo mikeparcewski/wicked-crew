@@ -652,6 +652,8 @@ function namesId(text: string, id: string): boolean {
 
 /** At most this much of a refusal's reason names its rules; the rest of the ids are counted (all ride `rules`). */
 const RULE_NAMES_MAX = 800;
+/** The reason's room when rule names are added at the turn's 2000-character cap ({@link reasonNamingRules}). */
+const REASON_ROOM_BESIDE_RULES = 2000 - RULE_NAMES_MAX - ' Nothing landed.'.length;
 
 /**
  * (crew#1379) A refusal's reason that names every broken rule its words do not, within the turn record's 2000
@@ -689,10 +691,10 @@ export function reasonNamingRules(reason: string, rules: readonly AppTurnRule[],
  */
 export function engineGateWords(prompt: string | null | undefined): string {
   if (typeof prompt !== 'string' || prompt.trim() === '') return '';
-  const first = oneLine(prompt.split(/\r?\n/u)[0] ?? '', 300).replace(/[\s.]+$/u, '');
+  const first = oneLine(prompt.split(/\r?\n/u)[0] ?? '', 200).replace(/[\s.]+$/u, '');
   const identity = (/No git [a-z ]+? identity is configured[\s\S]*?user\.email\)/u.exec(prompt) ?? /No git [a-z ]+? identity is configured[^.]*/u.exec(prompt))?.[0];
   const words = [first !== '' ? `The engine said: ${first}.` : ''];
-  if (identity !== undefined && !first.includes(identity)) words.push(`${oneLine(identity, 600).replace(/[\s.]+$/u, '')}.`);
+  if (identity !== undefined && !first.includes(identity)) words.push(`${oneLine(identity, 450).replace(/[\s.]+$/u, '')}.`);
   return words.filter((w) => w !== '').join(' ');
 }
 
@@ -710,9 +712,12 @@ export function parkedRefusal(v: SessionView, events: ReadonlyArray<Record<strin
   const refusal = (phase: string, detailText: string, prompt: string | null = null): { phase: string; code: string; reason: string } => {
     const code = phase === 'review' ? 'review_refused' : phase === 'check' ? 'check_failed' : 'step_failed';
     const what = phase === 'review' ? 'The reviewer refused the change' : phase === 'check' ? 'crew\'s check refused the change' : `${phase === 'build' ? 'The build' : 'A step'} did not pass`;
-    // Its own closing stop is dropped: crew's sentence ends it.
-    const detail = oneLine(refusalWords(detailText), 1500).replace(/[\s.]+$/, '');
     const engine = engineGateWords(prompt);
+    // Its own closing stop is dropped: crew's sentence ends it. (review r1) With the engine's words, the reviewer's are
+    // shortened so the whole reason fits the room `reasonNamingRules` leaves beside rule names: the cause and its remedy
+    // are never the part cut.
+    const room = engine === '' ? 1500 : Math.max(200, REASON_ROOM_BESIDE_RULES - what.length - engine.length - ' Nothing landed.'.length - 4);
+    const detail = oneLine(refusalWords(detailText), room).replace(/[\s.]+$/, '');
     return { phase, code, reason: `${what}${detail !== '' ? `: ${detail}` : ''}. ${engine !== '' ? `${engine} ` : ''}Nothing landed.` };
   };
   for (const phase of ['check', 'review', 'build']) {
