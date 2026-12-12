@@ -178,6 +178,19 @@ export function closedBeforeSignIn(cli: string): string {
   return `Nothing was saved: ${name} was closed before its sign-in finished. Sign in again; ${finish}.`;
 }
 
+/** (wicked-core#2202) How long a sign-in terminal may stay silent after it opens. Every login prints at once (a
+ *  host login its banner, a login pod the engine's first line, then the CLI's own screen through `kubectl exec`),
+ *  so a terminal with no output by then is closed and the sign-in fails with {@link silentSignIn} (its exec never
+ *  connected, or its CLI printed nothing), never a blank terminal and a 404 poll forever. */
+export const SIGNIN_SILENT_MS = 45_000;
+
+/** The outcome of a sign-in whose terminal showed nothing within {@link SIGNIN_SILENT_MS}. */
+export function silentSignIn(cli: string): string {
+  return `The ${cli} sign-in showed nothing within ${SIGNIN_SILENT_MS / 1000} s, so it was closed: ` +
+    `${containerSignInOn(cli) === 'host' ? `the host's ${cli} never started or printed nothing` : `kubectl exec into the login pod never connected, or ${cli} printed nothing`}. ` +
+    'Sign in again; if it repeats, run `wicked-core cluster status` on the daemon host.';
+}
+
 /** Fifteen minutes allows browser/device approval but bounds an abandoned dialog's reservation. */
 export const SIGNIN_MAX_AGE_MS = 15 * 60_000;
 /** (crew#1523, wicked-core#1673) End the sign-in the engine's last `argv` opened for `cli`: the engine stops its
@@ -468,9 +481,21 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
       // The person closed an open host sign-in (its ingest reads what the CLI saved before it was closed).
       let closedEarly = false;
       let ingesting: Promise<void> | null = null;
+      // (wicked-core#2202) Whether the terminal has shown any output, and whether the silence bound closed it.
+      let shown = false;
+      let silent = false;
+      let silence: ReturnType<typeof setTimeout> | undefined;
+      const shownEarly = new Set<string>();
       const ingest = (): Promise<void> => serial(cli, async () => {
         // A newer sign-in or a sign-out superseded this terminal: nothing to ingest or record.
         if (loginGeneration.get(cli) !== generation) return;
+        if (silent) {
+          // Nothing was ever shown, so nothing was typed: no ingest; the remote half ends (the outcome was recorded
+          // at the bound, before this cleanup, so a slow cleanup never delays it).
+          containerStatus.invalidate(cli);
+          await endSignIn(cli, seatLoginDeps, (line) => app.log.info(line));
+          return;
+        }
         // Refusals the OLD credential earned up to now are superseded by this sign-in (codex
         // crew-r2: a 401 during the interactive login must not outlive it).
         const cutoff = Date.now();
@@ -516,11 +541,24 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
         ingesting = ingest();
       };
       // Subscribe before spawn: an immediate exit still needs exactly one ingest.
-      const stop = adapter.onEvent((event) => {
-        if (event.type !== 'terminalExited' || typeof event.id !== 'string') return;
+      const unsubscribe = adapter.onEvent((event) => {
+        if (typeof event.id !== 'string') return;
+        if (event.type === 'terminalOutput') {
+          if (termId === null) shownEarly.add(event.id);
+          else if (event.id === termId && !shown) {
+            shown = true;
+            clearTimeout(silence);
+          }
+          return;
+        }
+        if (event.type !== 'terminalExited') return;
         if (termId === null) exitedEarly.add(event.id);
         else if (event.id === termId) done();
       });
+      const stop = (): void => {
+        clearTimeout(silence);
+        unsubscribe();
+      };
       session.stop = stop;
       try {
         termId = await adapter.openTerminal(homedir(), argv, parsed.data.cols ?? 100, parsed.data.rows ?? 30, true);
@@ -556,7 +594,21 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
         release(cli, generation);
         return reply.code(409).send(signInFailure('sign-in was superseded', cli));
       }
+      if (shownEarly.has(termId)) shown = true;
       if (exitedEarly.has(termId)) done();
+      else if (!shown) {
+        const id = termId;
+        silence = setTimeout(() => {
+          if (shown || completed || loginGeneration.get(cli) !== generation) return;
+          silent = true;
+          // The failure is visible at the bound (codex r1): recorded now, before the close and the engine cleanup.
+          containerLoginOutcomes.set(cli, { cli, ok: false, at: new Date().toISOString(), error: silentSignIn(cli) });
+          app.log.warn(`[seat-login] ${cli}: sign-in terminal showed nothing within ${SIGNIN_SILENT_MS / 1000} s; closing it`);
+          // Closing ends the terminal; its exit runs the one `done` (an adapter that emits no exit still ends it).
+          void adapter.closeTerminal(id).catch(() => undefined).finally(done);
+        }, SIGNIN_SILENT_MS);
+        silence.unref?.();
+      }
       return reply.code(201).send({ terminalId: termId, cli, action: 'sign_in' });
     },
   );
