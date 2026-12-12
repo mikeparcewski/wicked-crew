@@ -370,7 +370,7 @@ function queueEstate(tables: string[]) {
 
 describe('describes: exact-name code search', () => {
   it('searches repos with a built graph, class-like kinds only, exact names, and names what it did not search', async () => {
-    const repos = searchableRepos(
+    const repos = await searchableRepos(
       [
         { id: 'b', code_graph_db: '/g/b.db' },
         { id: 'a', code_graph_db: '/g/a.db' },
@@ -658,7 +658,7 @@ describe('review r1 folds', () => {
   it('code search: a deadline mid-repo stops it (repo not searched), CLI kinds like TypeAlias count, stale-graph output parses, capped repos are named', async () => {
     expect(cliRows('STALENESS: 3 commits since the index\n[{"symbol_id":"x","name":"T","kind":"TypeAlias","file":"a.ts"}]\n')).toEqual([{ symbol_id: 'x', name: 'T', kind: 'TypeAlias', file: 'a.ts' }]);
     const many = Array.from({ length: 10 }, (_, i) => ({ id: `r${i}`, code_graph_db: `/g/${i}.db` }));
-    const target = searchableRepos(many, () => true);
+    const target = await searchableRepos(many, () => true);
     expect(target.capped).toEqual(['r8', 'r9']);
     let calls = 0;
     let clock = 0;

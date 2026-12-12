@@ -38,6 +38,8 @@ export interface ShapeRouteDeps {
   /** Estate, the operator client (write mode, this daemon's stores). */
   estate: EstateCall;
   repos: () => Promise<RepoEntry[]>;
+  /** (core#2173) Whether a repo's TEAM graph is indexed (core-ts `repoGraphIndexed`); a file graph is checked on disk. */
+  repoGraphIndexed?: (repoId: string) => Promise<boolean>;
   audit: { record(action: string, actor: Actor, fields?: { runId?: string; detail?: Record<string, unknown> }): unknown };
   actorOf: (req: FastifyRequest) => Actor;
   dial?: DialOptions;
@@ -237,7 +239,7 @@ export function registerShapeRoutes(app: FastifyInstance, deps: ShapeRouteDeps):
         } catch {
           // No repository list: nothing is searched, and the answer says so (codeSearch is empty).
         }
-        const code = await searchEntities(names, searchableRepos(repos), deps.lookup);
+        const code = await searchEntities(names, await searchableRepos(repos, undefined, deps), deps.lookup);
         // The source must still be the one profiled (same id, descriptor, on, views) before anything is filed.
         if (!(await unchanged())) {
           return reply.code(409).send({ error: `${name} was switched off, removed or saved again while it was profiled: nothing was filed; profile it again`, code: 'source_changed' });

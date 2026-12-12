@@ -32,13 +32,13 @@
  * operator's risk note to the wrong requirement.
  */
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { readFile, writeFile, rename, mkdir, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 import { WICKED_CORE_EXE_NAME } from '../core/adapter.js';
 import { execCapped } from '../core/exec.js';
-import { codeGraphDb, requirementsOverrides } from '../core/repoPaths.js';
+import { isPostgresStore } from '../core/governance-store.js';
+import { codeGraphBuilt, codeGraphDb, requirementsOverrides, TeamRequirementsUnavailableError, type TeamGraphProbe } from '../core/repoPaths.js';
 import type { RepoEntry } from '../core/types.js';
 import { domainModelOf } from './domain-model.js';
 import type {
@@ -130,7 +130,7 @@ export interface EstateRequirementsRead {
 }
 
 /** The one read this module needs from the engine — `CoreAdapter.getRequirementsGraphForRepo`. */
-export interface RequirementsGraphReader {
+export interface RequirementsGraphReader extends TeamGraphProbe {
   getRequirementsGraphForRepo(repoRef: string): Promise<EstateRequirementsRead>;
 }
 
@@ -161,19 +161,27 @@ export function forgetRequirementsReads(repo?: RepoEntry): void {
 /** The repository's requirements graph from estate. Reads of one repository within
  * {@link REQUIREMENTS_READ_TTL_MS} — concurrent or not — share one engine call; a failed read is
  * never kept. A repo whose daemon resolved no graph root throws `CodeGraphRootUnresolvableError`
- * (the routes' 503); a repo not indexed yet has nothing to read (`graph: null`, the 404) and costs
- * no engine call. */
+ * (the routes' 503); a repo not indexed yet has nothing to read (`graph: null`, the 404), checked on disk at
+ * no engine call. A team graph (a Postgres spec) throws `TeamRequirementsUnavailableError` (the routes' 501)
+ * before any engine call: not read yet (crew#2131 R-B r3, wicked-core#2201), never `graph: null`. */
 export async function readRequirementsGraph(
   repo: RepoEntry,
   reader: RequirementsGraphReader,
 ): Promise<EstateRequirementsRead> {
   const key = repoKey(repo);
-  if (!existsSync(codeGraphDb(repo))) {
+  const db = codeGraphDb(repo);
+  // (R-B r3, W12 descoped) A team graph's requirements are not read: the engine's reader is bounded per statement, not
+  // per call, and an abandoned native read keeps its worker. Refused before any engine call, never `graph: null`.
+  if (isPostgresStore(db)) {
+    forgetRequirementsReads(repo);
+    throw new TeamRequirementsUnavailableError(repo.id);
+  }
+  if (!(await codeGraphBuilt(repo, db, reader))) {
     forgetRequirementsReads(repo);
     return { graph: null, coverage: null };
   }
   const hit = reads.get(key);
-  if (hit && Date.now() - hit.at < REQUIREMENTS_READ_TTL_MS) return hit.read;
+  if (hit !== undefined && Date.now() - hit.at < REQUIREMENTS_READ_TTL_MS) return hit.read;
   const read = reader.getRequirementsGraphForRepo(repo.id);
   reads.set(key, { at: Date.now(), read });
   read.catch(() => {

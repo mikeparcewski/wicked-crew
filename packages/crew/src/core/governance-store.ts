@@ -419,8 +419,104 @@ export function estateGraphSpec(spec: string, repoKey?: string | null): string {
   return `${spec}${spec.includes('?') ? '&' : '?'}schema=${schema}`;
 }
 
+/** A URL user (core's `is_url_part(user, "-._~")`): 1+ of these bytes or well-formed `%XX` escapes. */
+const URL_USER = /^(?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})+$/;
+/** A URL password (core's `is_url_part(p, "-._~!$&'()*+,;=")`). */
+const URL_PASSWORD = /^(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})+$/;
+
+/** A part {@link URL_USER} or {@link URL_PASSWORD} accepted, its `%XX` escapes decoded; null when that is not UTF-8 or holds a NUL. */
+function percentDecoded(s: string): string | null {
+  const bytes: number[] = [];
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] === '%') {
+      bytes.push(Number.parseInt(s.slice(i + 1, i + 3), 16));
+      i += 2;
+    } else bytes.push(s.charCodeAt(i));
+  }
+  try {
+    const out = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(bytes));
+    return out.includes('\0') ? null : out;
+  } catch {
+    return null;
+  }
+}
+
+/** The schemas estate names repo code graphs (`PgSchema::for_store(Graph, repo)`). */
+const REPO_GRAPH_SCHEMA = /^estate_graph__[a-z0-9_]+$/;
+const SSL_MODES = new Set(['disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full']);
+
+/**
+ * (core#2173) This daemon's team store, read from `WICKED_STORE_URL` exactly as core's `TeamStore::parse` reads it
+ * (wicked-apps-core): `postgres://USER[:PASSWORD]@HOST:PORT/DB[?schema=…][&sslmode=…]`. `null` in local mode and
+ * for any other Postgres URL (core refuses those whole, and then hands no team graph either). `shownBase` is the URL
+ * without its password and without the daemon's own `schema`: the prefix of every repo graph spec core hands out.
+ * `password` is decoded and never shown.
+ */
+export function teamStoreOf(raw: string | undefined): { shownBase: string; password: string | null } | null {
+  if (raw === undefined) return null;
+  const at = raw.indexOf('://');
+  const scheme = at < 0 ? '' : raw.slice(0, at);
+  if (scheme !== 'postgres' && scheme !== 'postgresql') return null;
+  const rest = raw.slice(at + 3);
+  const q = rest.indexOf('?');
+  const head = q < 0 ? rest : rest.slice(0, q);
+  const query = q < 0 ? null : rest.slice(q + 1);
+  const userAt = head.indexOf('@');
+  if (userAt < 0) return null;
+  const userinfo = head.slice(0, userAt);
+  const hostPath = head.slice(userAt + 1);
+  const colon = userinfo.indexOf(':');
+  const user = colon < 0 ? userinfo : userinfo.slice(0, colon);
+  const rawPassword = colon < 0 ? null : userinfo.slice(colon + 1);
+  if (!URL_USER.test(user) || percentDecoded(user) === null) return null;
+  let password: string | null = null;
+  if (rawPassword !== null) {
+    if (!URL_PASSWORD.test(rawPassword)) return null;
+    password = percentDecoded(rawPassword);
+    if (password === null) return null;
+  }
+  const slash = hostPath.indexOf('/');
+  if (slash < 0) return null;
+  const authority = hostPath.slice(0, slash);
+  const db = hostPath.slice(slash + 1);
+  const portAt = authority.lastIndexOf(':');
+  if (portAt < 0) return null;
+  const host = authority.slice(0, portAt);
+  const port = authority.slice(portAt + 1);
+  const ipv6 = /^\[[0-9A-Fa-f:.]+\]$/.test(host);
+  if (!ipv6 && !/^[A-Za-z0-9.-]+$/.test(host)) return null;
+  if (!/^[0-9]{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) return null;
+  if (!/^[A-Za-z0-9._-]+$/.test(db)) return null;
+  let schema: string | null = null;
+  let sslmode: string | null = null;
+  for (const param of query === null ? [] : query.split('&')) {
+    const eq = param.indexOf('=');
+    const key = eq < 0 ? param : param.slice(0, eq);
+    const value = eq < 0 ? '' : param.slice(eq + 1);
+    if (key === 'schema' && /^[a-z0-9_]+$/.test(value) && schema === null) schema = value;
+    else if (key === 'sslmode' && SSL_MODES.has(value) && sslmode === null) sslmode = value;
+    else return null;
+  }
+  if (schema !== null && schema.startsWith('estate_graph__')) return null;
+  return { shownBase: `${scheme}://${user}@${authority}/${db}${sslmode === null ? '' : `?sslmode=${sslmode}`}`, password };
+}
+
+/**
+ * (core#2173, D5) The password for an estate child handed the repo graph `spec`: this daemon's team store password,
+ * and only when `spec` is one of that store's repo graph handles exactly as core writes them (its credential-free
+ * URL, then `schema=estate_graph__…`), so a stale, foreign or edited spec never receives it. `null` otherwise.
+ */
+export function teamGraphPassword(spec: string, env: NodeJS.ProcessEnv): string | null {
+  const team = teamStoreOf(env['WICKED_STORE_URL']);
+  if (team === null || team.password === null) return null;
+  const prefix = `${team.shownBase}${team.shownBase.includes('?') ? '&' : '?'}schema=`;
+  return spec.startsWith(prefix) && REPO_GRAPH_SCHEMA.test(spec.slice(prefix.length)) ? team.password : null;
+}
+
 /** Crew's auth runtime is not an Estate store selector. The caller owns the graph explicitly;
- * no-repo callers use :memory:, and domain store pins keep their independent resolutions. */
+ * no-repo callers use :memory:, and domain store pins keep their independent resolutions.
+ * (core#2173) A repo graph on this daemon's team store also gets `PGPASSWORD` ({@link teamGraphPassword}): core
+ * hands the graph credential-free, and estate reads the password from there. */
 export function estateChildEnv(env: NodeJS.ProcessEnv, graph = ':memory:', repoKey?: string | null): NodeJS.ProcessEnv {
   const out = childEnvWithBootEstateDb(env);
   for (const key of Object.keys(out)) {
@@ -437,7 +533,23 @@ export function estateChildEnv(env: NodeJS.ProcessEnv, graph = ':memory:', repoK
   // The identical legacy DB env selects PG (or its explicit refusal), never an empty graph.
   // Remove the legacy PG pin once Estate's independent STORE_URL selector is available.
   if (isPostgresStore(spec)) out['WICKED_STORE_URL'] = spec;
+  const password = teamGraphPassword(spec, env);
+  if (password !== null && everyPostgresUrlOnStore(out, spec, teamStoreOf(env['WICKED_STORE_URL'])!.shownBase)) out['PGPASSWORD'] = password;
   return out;
+}
+
+/**
+ * `PGPASSWORD` is a process-wide default: every Postgres connection the child opens without its own password uses it,
+ * so it is handed over only when EVERY Postgres URL in a `WICKED_*` variable of the child (the graph, any domain store
+ * pin: the stores estate opens) is on this daemon's own team store (xreview r1). A pin on another store, or one that
+ * does not parse, keeps it out. Other programs' variables (`DATABASE_URL`) are not estate's and do not count. The
+ * graph `spec` itself was already matched by {@link teamGraphPassword}.
+ */
+function everyPostgresUrlOnStore(out: NodeJS.ProcessEnv, spec: string, shownBase: string): boolean {
+  return Object.entries(out).every(([key, value]) => {
+    if (value === undefined || !key.toUpperCase().startsWith('WICKED_') || !/^\s*postgres(?:ql)?:/i.test(value)) return true;
+    return value === spec || teamStoreOf(value.trim())?.shownBase === shownBase;
+  });
 }
 
 /**

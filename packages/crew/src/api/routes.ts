@@ -31,7 +31,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { fileURLToPath } from 'node:url';
 import { videoPalette } from '../appearance/video-palette.js';
 import { CampaignsUnsupportedError, ChatUnsupportedError, CoreAdapter, DomainRulingUnsupportedError, MaintenanceDrainError, RepoSeatBaseUnsupportedError, RepoUnregisterUnsupportedError, TERMINAL_RUN_STATUSES, ElicitationUnsupportedError, GovernanceReplayUnsupportedError, PlanGateNoteUnsupportedError, PlanLaunchUnsupportedError, SteeringUnsupportedError, addonSupportsDomainScope, addonSupportsQeOverride, addonSupportsReducedAssurance, humanGatePhaseIds, readNewWorkSeats, settingsFilePath, type RunViewsSnapshot } from '../core/adapter.js';
-import { codeGraphDb, codeGraphErrorStatus, repoFolderMissing, repoFolderMissingBody } from '../core/repoPaths.js';
+import { codeGraphBuilt, codeGraphDb, codeGraphErrorStatus, repoFolderMissing, repoFolderMissingBody, TeamGraphUnsupportedError, type TeamGraphProbe } from '../core/repoPaths.js';
 import type {
   ConformanceRule,
   CodeGraphData,
@@ -177,7 +177,8 @@ import {
 import { DocRunIndex } from '../interactive/doc-run-index.js';
 import { listInteractiveDocs } from '../interactive/docs-index.js';
 import { SearchService, registerSearchRoutes } from './search-routes.js';
-import { RepoOrigins, originOf } from './repo-origins.js';
+import { RepoOrigins } from './repo-origins.js';
+import { originOf } from '../core/repo-origin.js';
 import type { FreshenCheckout } from './chat-freshness.js';
 import { TestSetIndex } from '../qe/test-sets.js';
 import { estateExe, parseEstateTotals, projectGraphRefreshDiagnostics, readBlastRadiusPages, resolveProjectGraphBinding } from '../projects/graph.js';
@@ -418,7 +419,7 @@ import { CLUSTER_TIMEOUT_MS, ClusterStatusReader, clusterDiagnostics, clusterRow
 import { deliveryRow, readDeliveryReadiness } from '../setup/delivery-readiness.js';
 import { idleClis, probeSeatImages, SeatImageRebuilder, seatImageStatusVia, type SeatImageStatus } from './seat-images.js';
 import { RunCostCache } from './needs.js';
-import { governanceStoreFix, legacyHomeOutboxPath } from '../core/governance-store.js';
+import { governanceStoreFix, isPostgresStore, legacyHomeOutboxPath } from '../core/governance-store.js';
 import { UsageError, replayOutboxInto } from '../cli/governance.js';
 import { DEFAULT_DAEMON_PORT } from '../cli/port.js';
 import type { ServicePlatform } from '../cli/service.js';
@@ -558,6 +559,22 @@ export interface RepoGraphReply {
 // a circular import (routes.ts → chat-scope.ts). Re-exported here for backward compat
 // (tests import it from routes.js; see top-of-file import for local use).
 export { parseEstateTotals };
+
+/**
+ * (core#2173) Whether the repo's graph at `dbPath` is built ({@link codeGraphBuilt}: a file on disk, a team graph by
+ * the engine), or `null` after answering **500** with the reason when the engine cannot tell (**501**
+ * `team_graph_unsupported` on an engine without the call, as the other engine-capability refusals). A team graph the
+ * engine cannot read is never "not built".
+ */
+async function codeGraphBuiltOr500(repo: RepoEntry, dbPath: string, probe: TeamGraphProbe, reply: FastifyReply): Promise<boolean | null> {
+  try {
+    return await codeGraphBuilt(repo, dbPath, probe);
+  } catch (err) {
+    if (err instanceof TeamGraphUnsupportedError) void reply.code(501).send({ code: 'team_graph_unsupported', error: message(err) });
+    else void reply.code(500).send({ error: message(err) });
+    return null;
+  }
+}
 
 function codeGraphDbOr503(repo: RepoEntry, reply: FastifyReply): string | null {
   try {
@@ -10065,11 +10082,18 @@ export function registerRoutes(
   // crew#1359: a registered repo with no code graph yet is "not indexed", a 404 with a code, never a 500. Only a
   // CONFIRMED missing graph file says so (the engine resolves the path, `code_graph_db`); any other open failure (a
   // permissions problem, a path that is a directory) stays a server error, its detail in the log (xreview r1/r2).
-  const repoNotIndexed = async (repo: string): Promise<boolean> => {
+  // studio#1402 (codex r1): for a file graph, "not indexed" needs BOTH the engine's own open failure (it reads `open
+  // graph <db>: open estate store read-only at "<db>": storage error: unable to open database file: <db>`) and a
+  // confirmed missing graph file. (core#2173) A team graph is never a file: the engine itself says whether it was
+  // indexed, and one it cannot read is not "not indexed". Any other failure on such a repo (a binding drift, a bad
+  // answer) stays a server error, never "not indexed".
+  const repoNotIndexed = async (repo: string, msg: string): Promise<boolean> => {
     try {
       const entry = (await adapter.listRepos()).find((r) => r.id === repo || r.name === repo);
       const db = entry?.code_graph_db;
-      if (typeof db !== 'string' || db === '') return false;
+      if (entry === undefined || typeof db !== 'string' || db === '') return false;
+      if (isPostgresStore(db)) return !(await codeGraphBuilt(entry, db, adapter));
+      if (!/unable to open database file/i.test(msg)) return false;
       // (xreview r2) Only ENOENT means "absent": existsSync is also false when a parent cannot be searched (EACCES).
       await fsp.stat(db);
       return false;
@@ -10078,11 +10102,8 @@ export function registerRoutes(
     }
   };
   const NOT_INDEXED = { error: 'this repository has no code graph yet: index it first', code: 'not_indexed' } as const;
-  // studio#1402 (codex r1): "not indexed" needs BOTH the engine's own open failure (it reads `open graph <db>: open
-  // estate store read-only at "<db>": storage error: unable to open database file: <db>`) and a confirmed missing graph
-  // file. Any other failure on such a repo (a binding drift, a bad answer) stays a server error, never "not indexed".
   const notIndexedFailure = async (repo: string, msg: string): Promise<boolean> =>
-    repoReadStatus(msg) === 500 && /unable to open database file/i.test(msg) && (await repoNotIndexed(repo));
+    repoReadStatus(msg) === 500 && (await repoNotIndexed(repo, msg));
   const repoReadFailure = async (reply: FastifyReply, repo: string, err: unknown) => {
     const msg = message(err);
     if (await notIndexedFailure(repo, msg)) return reply.code(404).send(NOT_INDEXED);
@@ -10526,10 +10547,12 @@ export function registerRoutes(
 
     const dbPath = codeGraphDbOr503(repo, reply);
     if (dbPath === null) return reply;
+    const built = await codeGraphBuiltOr500(repo, dbPath, adapter, reply);
+    if (built === null) return reply;
 
     // Coverage from the live estate store — computed by wicked-core governance layer.
     let coverage: unknown = null;
-    if (existsSync(dbPath)) {
+    if (built) {
       try {
         const { stdout } = await execCapped(
           process.env['WICKED_CORE_EXE'] ?? 'wicked-core',
@@ -10786,7 +10809,9 @@ export function registerRoutes(
 
     const dbPath = codeGraphDbOr503(repo, reply);
     if (dbPath === null) return reply;
-    if (!existsSync(dbPath)) {
+    const built = await codeGraphBuiltOr500(repo, dbPath, adapter, reply);
+    if (built === null) return reply;
+    if (!built) {
       // `graph: null` alone cannot tell "not indexed" from "empty" (F-2R2-005): say WHY, with the
       // same finding text the repos wire carries when the engine has one.
       const finding = (repo.findings ?? []).find(
@@ -10871,7 +10896,9 @@ export function registerRoutes(
     if (refusedMissingFolder(repo, reply)) return reply;
     const dbPath = codeGraphDbOr503(repo, reply);
     if (dbPath === null) return reply;
-    if (!existsSync(dbPath)) {
+    const built = await codeGraphBuiltOr500(repo, dbPath, adapter, reply);
+    if (built === null) return reply;
+    if (!built) {
       return reply.code(404).send({ error: 'Code graph not built for this repo yet' });
     }
     try {
@@ -12856,6 +12883,7 @@ export function registerRoutes(
     ...(runtime.dataGate !== undefined ? { gate: runtime.dataGate } : {}),
     estate: estateTool,
     repos: () => adapter.listRepos(),
+    repoGraphIndexed: (repoId) => adapter.repoGraphIndexed(repoId),
     audit,
     actorOf,
     ...(runtime.dataGate !== undefined

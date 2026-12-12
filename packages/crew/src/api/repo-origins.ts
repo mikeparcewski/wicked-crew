@@ -8,19 +8,9 @@
  * search document), so they share the reads and the cache.
  */
 
-import { execCapped } from '../core/exec.js';
+import { originOf } from '../core/repo-origin.js';
 import type { RepoEntry } from '../core/types.js';
 import { shownGitUrl } from './proposal-onboard.js';
-
-/** The checkout's `origin` address as git prints it, or null (no checkout, no origin, git failed). */
-export async function originOf(rootPath: string): Promise<string | null> {
-  try {
-    const out = await execCapped('git', ['-C', rootPath, 'remote', 'get-url', 'origin'], { timeout: 5_000 });
-    return out.stdout.trim() || null;
-  } catch {
-    return null;
-  }
-}
 
 const HOLD_MS = 60_000;
 const MAX_READS = 8;

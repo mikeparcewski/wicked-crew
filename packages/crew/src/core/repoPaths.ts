@@ -15,8 +15,11 @@
  * field. One producer, one consumer, nothing to keep in step.
  */
 
+import { existsSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
+
+import { isPostgresStore } from './governance-store.js';
 
 import type { RepoEntry, RepoFinding } from './types.js';
 
@@ -31,7 +34,9 @@ import type { RepoEntry, RepoFinding } from './types.js';
  *   (no `WICKED_ESTATE_REPO_GRAPH_ROOT`, no state home, no `HOME`/`USERPROFILE`), so it published an
  *   EMPTY `code_graph_db` together with a `code_graph_root_unresolvable` finding (wicked-core#406).
  *   The remedy is the daemon's environment; the finding's message says so. Callers that classify
- *   "engine too old" must let this one through (`projects/graph.ts assertEngineFresh`).
+ *   "engine too old" must let this one through (`projects/graph.ts assertEngineFresh`). In team mode
+ *   (core#2173) the same class carries `team_graph_no_remote` (register the repo again from a checkout
+ *   with its remote) or `team_store_unusable` (the daemon's `WICKED_STORE_URL`), each with its remedy.
  * - a plain `Error` naming wicked-core#170: the field is ABSENT (or empty with no such finding),
  *   which means the running `wicked-core` addon predates it. The remedy is a rebuild/reinstall.
  *
@@ -40,9 +45,9 @@ import type { RepoEntry, RepoFinding } from './types.js';
 export function codeGraphDb(repo: RepoEntry): string {
   const db = repo.code_graph_db;
   if (typeof db !== 'string' || db === '') {
-    const unresolvable = repo.findings?.find((f) => f.code === CODE_GRAPH_ROOT_UNRESOLVABLE);
-    if (unresolvable !== undefined) {
-      throw new CodeGraphRootUnresolvableError(repo.id, unresolvable);
+    const noGraph = repo.findings?.find((f) => NO_GRAPH_FINDINGS.has(f.code));
+    if (noGraph !== undefined) {
+      throw new CodeGraphRootUnresolvableError(repo.id, noGraph);
     }
     throw new Error(
       `repo ${repo.id} carries no code_graph_db — the wicked-core addon in use predates the field ` +
@@ -56,6 +61,106 @@ export function codeGraphDb(repo: RepoEntry): string {
 export const CODE_GRAPH_ROOT_UNRESOLVABLE = 'code_graph_root_unresolvable';
 
 /**
+ * (core#2173) A CURRENT engine in team mode publishes an empty `code_graph_db` with one of these: the repo was
+ * registered without a remote (its graph is named from the remote), or the daemon's `WICKED_STORE_URL` is a Postgres
+ * URL core refuses. Like {@link CODE_GRAPH_ROOT_UNRESOLVABLE}, the finding's own message names the remedy.
+ */
+export const TEAM_GRAPH_NO_REMOTE = 'team_graph_no_remote';
+export const TEAM_STORE_UNUSABLE = 'team_store_unusable';
+
+/** Every finding with which a current engine says a repo has no graph handle (the {@link CodeGraphRootUnresolvableError} cases). */
+const NO_GRAPH_FINDINGS: ReadonlySet<string> = new Set([CODE_GRAPH_ROOT_UNRESOLVABLE, TEAM_GRAPH_NO_REMOTE, TEAM_STORE_UNUSABLE]);
+
+/** The engine call that answers whether a repo's TEAM graph is built (core-ts `repoGraphIndexed`, wicked-core#2185). */
+export interface TeamGraphProbe {
+  repoGraphIndexed?(repoId: string): Promise<boolean>;
+}
+
+/** The loaded engine has no `repoGraphIndexed`, so it cannot say whether a team graph is built. */
+export class TeamGraphUnsupportedError extends Error {
+  constructor() {
+    super('a team (Postgres) code graph needs an engine with repoGraphIndexed; upgrade wicked-core-ts');
+    this.name = 'TeamGraphUnsupportedError';
+  }
+}
+
+/**
+ * How long a caller that checks many repos keeps asking the engine about team graphs, one at a time (xreview r1). Past
+ * this budget the remaining team graphs are not asked and count as "cannot tell", so an outage never queues one probe
+ * per repo. Each probe also has its own deadline ({@link TEAM_PROBE_TIMING}).
+ */
+export const TEAM_PROBE_BUDGET_MS = 10_000;
+
+/**
+ * The longest any caller waits for ONE engine answer about a team graph (R-B r1). The engine's open of an unreachable
+ * or refusing store waits up to the pinned estate pool's 30 s acquire timeout, holding a libuv worker meanwhile; the
+ * caller stops waiting after `callMs` and treats it as "cannot tell" ({@link TeamGraphProbeTimeoutError}). The worker
+ * stays busy until the engine gives up: this bounds the request, not the engine. Mutable only so tests can shorten it.
+ */
+export const TEAM_PROBE_TIMING = { callMs: 10_000 };
+
+/** The engine did not answer in time about a team graph: "cannot tell", never "not built" or an empty read. */
+export class TeamGraphProbeTimeoutError extends Error {
+  constructor(repoId: string, ms: number, what = 'whether it has a built team code graph') {
+    super(`cannot tell ${what} for repo '${repoId}': the engine did not answer within ${Math.round(ms / 1000)} s (is the team store reachable?)`);
+    this.name = 'TeamGraphProbeTimeoutError';
+  }
+}
+
+/**
+ * A team (Postgres) repo's requirements graph is not read yet (codex R-B r3 on crew#2131, W12 descoped). The engine's
+ * requirements reader makes many queries, each bounded per statement but not per call, and a caller's timer cannot
+ * cancel native work, so crew does not start it on a team store until core bounds the whole read
+ * (wicked-core#2201). "Not available yet", never "no requirements".
+ */
+export class TeamRequirementsUnavailableError extends Error {
+  constructor(readonly repoId: string) {
+    super(
+      `the requirements graph of team repo '${repoId}' is not available on a team (Postgres) store yet: the engine's requirements reader is bounded per statement, not per call, so crew does not start it (wicked-core#2201)`,
+    );
+    this.name = 'TeamRequirementsUnavailableError';
+  }
+}
+
+/**
+ * One engine call about a team graph, raced against a timer of at most {@link TEAM_PROBE_TIMING} (R-B r1, r2): past
+ * it the caller gets {@link TeamGraphProbeTimeoutError} naming `what`, and a late answer or rejection is dropped. It
+ * bounds the caller, not the engine: the native worker runs on until the engine returns (module limits).
+ */
+export async function withTeamDeadline<T>(repoId: string, call: Promise<T>, what?: string, deadlineMs: number = TEAM_PROBE_TIMING.callMs): Promise<T> {
+  const ms = Math.max(0, Math.min(deadlineMs, TEAM_PROBE_TIMING.callMs));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new TeamGraphProbeTimeoutError(repoId, ms, what)), ms);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([call, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Whether a repo's code graph is built. A FILE graph by `existsSync`, as always (`exists`, for the sites that test it
+ * their own way). A TEAM graph (a Postgres spec, core#2173) is never a file, so the engine answers
+ * (`repoGraphIndexed`, by its own `existing_graph` rule). Rejects, never answers `false`, when the engine cannot tell
+ * (it cannot read the team graph), does not answer within `deadlineMs` ({@link TeamGraphProbeTimeoutError}; at most
+ * {@link TEAM_PROBE_TIMING}), or has no such call ({@link TeamGraphUnsupportedError}).
+ */
+export async function codeGraphBuilt(
+  repo: Pick<RepoEntry, 'id'>,
+  db: string,
+  probe: TeamGraphProbe,
+  exists: (p: string) => boolean = existsSync,
+  deadlineMs: number = TEAM_PROBE_TIMING.callMs,
+): Promise<boolean> {
+  if (!isPostgresStore(db)) return exists(db);
+  if (typeof probe.repoGraphIndexed !== 'function') throw new TeamGraphUnsupportedError();
+  return withTeamDeadline(repo.id, probe.repoGraphIndexed(repo.id), undefined, deadlineMs);
+}
+
+/**
  * The ONE HTTP mapping every code-graph consumer shares for a `codeGraphDb()` failure this daemon
  * can classify: **503** for {@link CodeGraphRootUnresolvableError} — a CURRENT engine resolved no
  * repo-graph root, a daemon-environment fault (neither a bad request nor Fastify's generic 500) —
@@ -64,7 +169,10 @@ export const CODE_GRAPH_ROOT_UNRESOLVABLE = 'code_graph_root_unresolvable';
  * (`/repos/:id/{graph,graph/blast-radius,domain-graph,requirements…}`) and nowhere else.
  */
 export function codeGraphErrorStatus(err: unknown): number | null {
-  return err instanceof CodeGraphRootUnresolvableError ? 503 : null;
+  if (err instanceof CodeGraphRootUnresolvableError) return 503;
+  // Not available on this store kind yet (crew#2131 R-B r3): an engine capability crew does not use, as the other 501s.
+  if (err instanceof TeamRequirementsUnavailableError) return 501;
+  return null;
 }
 
 /**

@@ -30,8 +30,22 @@ Postgres graph is passed as the child's `WICKED_STORE_URL`. Its `schema`
 query parameter is preserved; if absent, Crew uses Estate's per-repository
 naming rule on the engine's recorded repository remote (`RepoEntry.git_url`).
 It uses Crew's repository identity rules: known forge paths are case-insensitive;
-generic SSH accounts and relative paths remain distinct. The checkout's mutable
-`origin` is never used. A missing remote requires an explicit schema.
+generic SSH accounts and relative paths remain distinct. The recorded remote is
+the clone URL when Crew cloned the repository, otherwise the checkout's `origin`
+read once at registration, and only when the registered folder is the top of its
+work tree. A later change to `origin` does not move the graph. A missing remote
+requires an explicit schema.
+
+A team repository's graph spec carries no credential. When the spec names a
+graph schema (`estate_graph__…`) on the daemon's own team store (the same user,
+host, port, database and `sslmode` as `WICKED_STORE_URL`), Crew gives the
+Estate child that store's password as `PGPASSWORD`, unless another Postgres URL
+in the child's environment (a domain store pin, for example) names a different
+store. In every other case Crew adds no password. A `PGPASSWORD` already set in
+the daemon's own environment is still inherited by its children.
+Registering a repository hands the engine its canonical remote so the engine can
+name its team graph. Whether a team graph is built is the engine's answer
+(`repoGraphIndexed`), not a file check; a local graph keeps the file check.
 
 The operator memory/proposal client, learning submissions, scheduled knowledge
 indexing and `/system` probes have no repository graph: they pass `--db :memory:`. Explicit

@@ -87,7 +87,9 @@ export interface IndexBudget {
 export const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set(['completed', 'cancelled', 'failed']);
 const ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set(['planning', 'distributing', 'executing']);
 import { resolveProjectGraphBinding, type ProjectGraphBinding } from '../projects/graph.js';
-import { applyGovernanceStoreEnv, isStoreSpec, type GovernanceStoreLocation } from './governance-store.js';
+import { applyGovernanceStoreEnv, estateRepoKey, isStoreSpec, type GovernanceStoreLocation } from './governance-store.js';
+import { checkoutRemote } from './repo-origin.js';
+import { TeamGraphUnsupportedError } from './repoPaths.js';
 import { isCouncilSize, isCouncilStaggerMs } from './council-settings.js';
 import { ADVANCED_ENV_KEYS, applyEnvSettings, envSettingProblem } from './env-settings.js';
 import { QE_OFF_REASON, launchRequiresQe, qeAcceptanceMode, qeSettingSkipReason } from './qe-acceptance-setting.js';
@@ -95,6 +97,15 @@ import { applyVaultBinEnv, BOOT_VAULT_BIN, resolveShippedVaultBin, type VaultBin
 import { withFolderFindings } from './repoPaths.js';
 import { NEW_WORK_SEATS_FIX, NewWorkSeatsRefusal, isSeatKeyList } from './job-seats.js';
 import { isSettingConsent } from './stand-in.js';
+
+/** (core#2173) Core's refusals of the remote a registration hands it (`register_repo`, which never repeats the value):
+ *  a remote shape it does not keep (`git_url …` / `repo_key …`), or a new remote while runs on the repo are not over.
+ *  The repo is registered again without a new remote, and keeps the one it had. */
+const REMOTE_REFUSAL = /^(?:(?:git_url|repo_key) |this repo's remote cannot change while runs on it are not over)/;
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 /**
  * Parse a JSON string a napi binding returned. The bindings type their return loosely (`unknown`
@@ -671,6 +682,12 @@ type CoreHandleFull = CoreHandle &
   TeamMethods &
   CampaignMethods & {
     unregisterRepo?: (repoId: string) => Promise<string>;
+    /** (core#2173) The repo's remote and its canonical key, which names its graph on a team store. The published
+     *  0.18.9 takes two arguments; core main takes the third (an older addon ignores it). */
+    registerRepo(name: string, rootPath: string, remote?: { gitUrl: string; repoKey: string } | null): Promise<string>;
+    /** (core#2173, wicked-core#2185) Whether a repo's code graph is indexed, by the engine's own rule: the JSON
+     *  `true` / `false`; rejects when it cannot tell. Absent on an older addon. */
+    repoGraphIndexed?: (repoRef: string) => Promise<string>;
     /** wicked-core#2023 (core#1043 part 3): a repo's own seat base image; `null` clears it. */
     setRepoSeatBaseImage?: (repoId: string, image?: string | null) => Promise<string>;
     /** wicked-core#2101: stop the engine and wait (at most 4 s) until its held output is on disk; absent on an older
@@ -3710,9 +3727,37 @@ export class CoreAdapter {
    * (or anything under macOS's `/tmp`, itself a symlink) was accepted and then failed every codex
    * unit. A path that does not resolve is handed on as typed, so the engine's own refusal names it.
    */
-  async registerRepo(name: string, rootPath: string): Promise<RepoEntry> {
+  async registerRepo(name: string, rootPath: string, opts: { gitUrl?: string } = {}): Promise<RepoEntry> {
     const real = await realpath(rootPath).catch(() => rootPath);
-    return JSON.parse(await this.core.registerRepo(name, real)) as RepoEntry;
+    // (core#2173) The repo's remote and its key: the clone URL when crew cloned it, else the checkout's `origin`, read
+    // once here (the operator's registration). Only a remote crew can key is passed; in team mode a repo without one
+    // has no graph, and the engine says so with its `team_graph_no_remote` finding.
+    const gitUrl = opts.gitUrl ?? (await checkoutRemote(real));
+    const repoKey = estateRepoKey(gitUrl);
+    if (gitUrl === null || repoKey === null) return JSON.parse(await this.core.registerRepo(name, real)) as RepoEntry;
+    try {
+      return JSON.parse(await this.core.registerRepo(name, real, { gitUrl, repoKey })) as RepoEntry;
+    } catch (err) {
+      // Core keeps fewer remote shapes than crew keys (an ssh login it cannot keep as given is refused whole, never
+      // altered), and holds a repo's remote while its runs are not over: the repo registers without a new remote and
+      // keeps the one it had (none for a first registration). Any other refusal is the registration's own and stands.
+      if (!REMOTE_REFUSAL.test(errorText(err))) throw err;
+      console.warn(`[crew] repo '${name}': the engine refused its remote, so it is registered without a new one (${errorText(err).split(';')[0]})`);
+      return JSON.parse(await this.core.registerRepo(name, real)) as RepoEntry;
+    }
+  }
+
+  /**
+   * (core#2173) Whether a repo's code graph is indexed, by the engine's own rule (core-ts `repoGraphIndexed`). Asked
+   * for a TEAM graph (a Postgres spec), which is never a file; a file graph is checked on disk
+   * (`repoPaths.codeGraphBuilt`). Rejects when the engine cannot tell, and with {@link TeamGraphUnsupportedError} on
+   * an engine without the call.
+   */
+  async repoGraphIndexed(repoId: string): Promise<boolean> {
+    if (typeof this.core.repoGraphIndexed !== 'function') throw new TeamGraphUnsupportedError();
+    const indexed = parseEngineJson<unknown>(await this.core.repoGraphIndexed(repoId), 'repoGraphIndexed');
+    if (typeof indexed !== 'boolean') throw new Error(`repoGraphIndexed: expected true or false from the engine, got ${JSON.stringify(indexed)}`);
+    return indexed;
   }
 
   /** Remove only the engine registration; the checkout and graph stay on disk. */
@@ -3800,7 +3845,9 @@ export class CoreAdapter {
       }
     }
 
-    return this.registerRepo(name, cloneDir);
+    // A checkout that was already there is registered with its OWN origin: the requested URL is only known to be
+    // what is on disk when this call cloned it (xreview r1), so a reused directory never takes another repo's graph.
+    return this.registerRepo(name, cloneDir, needsClone ? { gitUrl } : {});
   }
 
   /**
