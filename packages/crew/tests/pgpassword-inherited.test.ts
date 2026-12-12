@@ -165,14 +165,24 @@ describe('estateChildEnv: which stores count as the daemon\'s own (crew#2132 rev
     ['the postgresql scheme', 'postgresql://wicked@db.example:5432/wicked?schema=estate_knowledge'],
     ['the host in another case', 'postgres://wicked@DB.Example:5432/wicked?schema=estate_knowledge'],
     ['a percent-encoded user', 'postgres://wick%65d@db.example:5432/wicked?schema=estate_knowledge'],
+    ['a zero-padded port', 'postgres://wicked@db.example:05432/wicked?schema=estate_knowledge'],
   ])('an own-store pin spelled with %s keeps the inherited password', (_why, pin) => {
     expect(estateChildEnv(copied({ WICKED_KNOWLEDGE_DB: pin }), SPEC)['PGPASSWORD']).toBe(OPERATOR_PW);
+  });
+
+  it('an IPv6 store: an expanded spelling of the same address keeps it, another address or port drops it (review r2)', () => {
+    const v6 = (pin: string): NodeJS.ProcessEnv => ({ WICKED_STORE_URL: 'postgres://wicked@[::1]:5432/wicked', PGPASSWORD: OPERATOR_PW, WICKED_KNOWLEDGE_DB: pin });
+    expect(estateChildEnv(v6('postgres://wicked@[0:0:0:0:0:0:0:1]:5432/wicked?schema=estate_knowledge'))['PGPASSWORD']).toBe(OPERATOR_PW);
+    expect(estateChildEnv(v6('postgres://wicked@[::2]:5432/wicked?schema=estate_knowledge'))['PGPASSWORD']).toBeUndefined();
+    expect(estateChildEnv(v6('postgres://wicked@[::1]:5433/wicked?schema=estate_knowledge'))['PGPASSWORD']).toBeUndefined();
+    expect(estateChildEnv(v6('postgres://wicked@[:::]:5432/wicked?schema=estate_knowledge'))['PGPASSWORD']).toBeUndefined();
   });
 
   it.each([
     ['another host', 'postgresql://wicked@db-b.example:5432/wicked?schema=estate_knowledge'],
     ['another user', 'postgres://reader@db.example:5432/wicked?schema=estate_knowledge'],
     ['another database', 'postgres://wicked@db.example:5432/other?schema=estate_knowledge'],
+    ['another port', 'postgres://wicked@db.example:5433/wicked?schema=estate_knowledge'],
     ['a destination override', 'postgres://wicked@db.example:5432/wicked?schema=estate_knowledge&host=evil.example'],
   ])('a pin with %s drops it', (_why, pin) => {
     expect(estateChildEnv(copied({ WICKED_KNOWLEDGE_DB: pin }), SPEC)['PGPASSWORD']).toBeUndefined();

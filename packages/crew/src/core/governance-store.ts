@@ -450,8 +450,8 @@ const SSL_MODES = new Set(['disable', 'allow', 'prefer', 'require', 'verify-ca',
  * (wicked-apps-core): `postgres://USER[:PASSWORD]@HOST:PORT/DB[?schema=…][&sslmode=…]`. `null` in local mode and
  * for any other Postgres URL (core refuses those whole, and then hands no team graph either). `shownBase` is the URL
  * without its password and without the daemon's own `schema`: the prefix of every repo graph spec core hands out.
- * `identity` is where it connects, spelled one way (crew#2132 review): either scheme, the host in lower case and the
- * user decoded, so equivalent spellings of one store compare equal. `password` is decoded and never shown.
+ * `identity` is where it connects, spelled one way (crew#2132 review): either scheme, the host in lower case (an IPv6
+ * literal canonical), the port as a number and the user decoded, so equivalent spellings of one store compare equal. `password` is decoded and never shown.
  */
 export function teamStoreOf(raw: string | undefined): { shownBase: string; identity: string; password: string | null } | null {
   if (raw === undefined) return null;
@@ -500,7 +500,18 @@ export function teamStoreOf(raw: string | undefined): { shownBase: string; ident
   }
   if (schema !== null && schema.startsWith('estate_graph__')) return null;
   const tail = `/${db}${sslmode === null ? '' : `?sslmode=${sslmode}`}`;
-  return { shownBase: `${scheme}://${user}@${authority}${tail}`, identity: `${percentDecoded(user)!}@${authority.toLowerCase()}${tail}`, password };
+  // An IPv6 literal in its canonical form (WHATWG URL compresses it), the port as a number: one spelling per place.
+  const where = `${ipv6 ? canonicalIpv6(host) : host.toLowerCase()}:${Number(port)}`;
+  return { shownBase: `${scheme}://${user}@${authority}${tail}`, identity: `${percentDecoded(user)!}@${where}${tail}`, password };
+}
+
+/** `[0:0:0:0:0:0:0:1]` and `[::1]` are one address; a literal URL cannot parse keeps its own (lower-case) text. */
+function canonicalIpv6(host: string): string {
+  try {
+    return new URL(`http://${host}`).hostname;
+  } catch {
+    return host.toLowerCase();
+  }
 }
 
 /**
