@@ -18,16 +18,21 @@ import { request as httpRequest } from 'node:http';
 export interface LoginCallback {
   port: number;
   path: string;
+  /** The CLI's own success page on the same listener, which its callback redirects to and which finishes its login
+   *  (codex's `/success`): the one redirect the replay follows. */
+  then?: string;
 }
 
 /** The loopback listeners each host sign-in's browser login calls back on, read from the CLIs the seats run:
- *  - codex 0.175: "Starting local login server on http://localhost:1455", `/auth/callback`;
+ *  - codex 0.175: binds 127.0.0.1:1455, or 1457 when 1455 stays taken (login/src/server.rs DEFAULT_PORT, FALLBACK_PORT),
+ *    `/auth/callback`; it answers the callback with a 302 to its own `/success`, and its login finishes only when that
+ *    page is read, so the replay reads it too;
  *  - opencode 2.0.25 (OpenAI "Codex browser (legacy)"): `listen(1455, "localhost")`, or 1457 when 1455 is taken;
  *  - pi 1.1.0: OpenAI `http://localhost:1455/auth/callback` and Anthropic `http://localhost:53692/callback`. When
  *    53692 is taken pi listens on a random port: that address is refused here, and pi takes it in its own prompt.
  *  claude, copilot and agy sign in inside a login container with no browser callback. */
 export const HOST_LOGIN_CALLBACKS: Readonly<Record<string, readonly LoginCallback[]>> = {
-  codex: [{ port: 1455, path: '/auth/callback' }],
+  codex: [{ port: 1455, path: '/auth/callback', then: '/success' }, { port: 1457, path: '/auth/callback', then: '/success' }],
   opencode: [{ port: 1455, path: '/auth/callback' }, { port: 1457, path: '/auth/callback' }],
   pi: [{ port: 1455, path: '/auth/callback' }, { port: 53692, path: '/callback' }],
 };
@@ -39,7 +44,7 @@ const MAX_URL_CHARS = 4096;
 const LOOPBACK_NAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 export type ParsedLoginCallback =
-  | { ok: true; port: number; target: string; host: string }
+  | { ok: true; port: number; target: string; host: string; then?: string }
   | { ok: false; error: string };
 
 function accepted(cli: string): string {
@@ -64,9 +69,10 @@ export function parseLoginCallback(cli: string, raw: unknown): ParsedLoginCallba
   if (url.username !== '' || url.password !== '') return refuse('it names a user');
   if (!LOOPBACK_NAMES.has(url.hostname)) return refuse('it must be on localhost');
   const port = Number(url.port);
-  if (url.port === '' || !entries.some((e) => e.port === port && e.path === url.pathname)) return refuse('its port or path is not one the sign-in listens on');
+  const entry = url.port === '' ? undefined : entries.find((e) => e.port === port && e.path === url.pathname);
+  if (entry === undefined) return refuse('its port or path is not one the sign-in listens on');
   if (url.search.length <= 1) return refuse('it carries no sign-in answer');
-  return { ok: true, port, target: `${url.pathname}${url.search}`, host: `${url.hostname}:${port}` };
+  return { ok: true, port, target: `${url.pathname}${url.search}`, host: `${url.hostname}:${port}`, ...(entry.then !== undefined ? { then: entry.then } : {}) };
 }
 
 export type LoginCallbackDelivery =
@@ -74,27 +80,47 @@ export type LoginCallbackDelivery =
   | { delivered: false; reason: 'refused' | 'timeout' | 'failed' };
 
 /** Send the callback once to the listener on this host: 127.0.0.1 first, then ::1 only when 127.0.0.1 refused the
- *  connection (nothing was sent, and a CLI listening on "localhost" may hold the IPv6 address). One GET, no redirect
- *  followed, the body read and dropped, all within `timeoutMs`. */
+ *  connection (nothing was sent, and a CLI listening on "localhost" may hold the IPv6 address). One GET, the body read
+ *  and dropped, all within `timeoutMs`. No redirect is followed, except, when the seat's table names `then`, a redirect
+ *  to exactly that path on the same listener (codex's `/success`, which finishes its login). */
 export async function deliverLoginCallback(
   port: number,
   target: string,
   host: string,
-  opts: { timeoutMs?: number } = {},
+  opts: { timeoutMs?: number; then?: string } = {},
 ): Promise<LoginCallbackDelivery> {
   const deadline = Date.now() + (opts.timeoutMs ?? LOGIN_CALLBACK_TIMEOUT_MS);
   for (const address of ['127.0.0.1', '::1']) {
     const result = await once(address, port, target, host, deadline - Date.now());
-    if (result.delivered || result.reason !== 'refused') return result;
+    if (!result.delivered) {
+      if (result.reason === 'refused') continue;
+      return result;
+    }
+    const next = opts.then === undefined ? null : ownSuccessPage(result.location, port, opts.then);
+    if (next === null) return { delivered: true, status: result.status };
+    // The callback was delivered; the success page only finishes the CLI's login, so its status is the one answered.
+    const done = await once(address, port, next, host, deadline - Date.now());
+    return done.delivered ? { delivered: true, status: done.status } : done;
   }
   return { delivered: false, reason: 'refused' };
 }
 
-function once(address: string, port: number, target: string, host: string, ms: number): Promise<LoginCallbackDelivery> {
+/** The path and query of a redirect to exactly `then` on the same loopback listener, else `null`. */
+function ownSuccessPage(location: string | undefined, port: number, then: string): string | null {
+  if (location === undefined) return null;
+  let url: URL;
+  try { url = new URL(location, `http://127.0.0.1:${port}`); } catch { return null; }
+  if (url.protocol !== 'http:' || !LOOPBACK_NAMES.has(url.hostname) || Number(url.port) !== port || url.pathname !== then) return null;
+  return `${url.pathname}${url.search}`;
+}
+
+type Once = { delivered: true; status: number; location?: string } | { delivered: false; reason: 'refused' | 'timeout' | 'failed' };
+
+function once(address: string, port: number, target: string, host: string, ms: number): Promise<Once> {
   if (ms <= 0) return Promise.resolve({ delivered: false, reason: 'timeout' });
   return new Promise((resolve) => {
     let settled = false;
-    const settle = (r: LoginCallbackDelivery): void => {
+    const settle = (r: Once): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -103,9 +129,11 @@ function once(address: string, port: number, target: string, host: string, ms: n
     };
     const req = httpRequest({ host: address, port, path: target, method: 'GET', agent: false, headers: { host, connection: 'close' } }, (res) => {
       const status = res.statusCode ?? 0;
-      res.on('error', () => settle({ delivered: true, status }));
-      res.on('end', () => settle({ delivered: true, status }));
-      res.on('close', () => settle({ delivered: true, status }));
+      const location = status >= 300 && status < 400 && typeof res.headers.location === 'string' ? res.headers.location : undefined;
+      const answer: Once = location !== undefined ? { delivered: true, status, location } : { delivered: true, status };
+      res.on('error', () => settle(answer));
+      res.on('end', () => settle(answer));
+      res.on('close', () => settle(answer));
       res.resume();
     });
     const timer = setTimeout(() => settle({ delivered: false, reason: 'timeout' }), ms);

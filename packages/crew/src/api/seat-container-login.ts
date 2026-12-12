@@ -596,7 +596,7 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
       }
       const parsed = parseLoginCallback(cli, (req.body as { url?: unknown } | null | undefined)?.url);
       if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
-      const result = await deliverLoginCallback(parsed.port, parsed.target, parsed.host);
+      const result = await deliverLoginCallback(parsed.port, parsed.target, parsed.host, parsed.then !== undefined ? { then: parsed.then } : {});
       if (!result.delivered) {
         app.log.warn(`[seat-login] ${cli}: a pasted sign-in address did not reach port ${parsed.port} (${result.reason})`);
         return reply.code(502).send({ error: undeliveredReason(cli, parsed.port, result.reason) });

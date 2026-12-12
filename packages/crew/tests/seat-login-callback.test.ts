@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
 import { GateCache } from '../src/api/gate-cache.js';
+import { humanOnlyReason } from '../src/api/auth.js';
 import { refuseRequest } from '../src/api/origin-guard.js';
 import type { RosterWithStanding } from '../src/api/roster-standing.js';
 import { registerRoutes } from '../src/api/routes.js';
@@ -33,7 +34,7 @@ const landed = (host: string, port: number, path: string): string =>
 describe('the fixed callback table and the pasted address', () => {
   it('names exactly the listeners the host sign-ins use, and none for a login container', () => {
     expect(HOST_LOGIN_CALLBACKS).toEqual({
-      codex: [{ port: 1455, path: '/auth/callback' }],
+      codex: [{ port: 1455, path: '/auth/callback', then: '/success' }, { port: 1457, path: '/auth/callback', then: '/success' }],
       opencode: [{ port: 1455, path: '/auth/callback' }, { port: 1457, path: '/auth/callback' }],
       pi: [{ port: 1455, path: '/auth/callback' }, { port: 53692, path: '/callback' }],
     });
@@ -41,10 +42,10 @@ describe('the fixed callback table and the pasted address', () => {
 
   it('accepts each listed listener under every loopback spelling and keeps only its path and query', () => {
     for (const [cli, entries] of Object.entries(HOST_LOGIN_CALLBACKS)) {
-      for (const { port, path } of entries) {
+      for (const { port, path, then } of entries) {
         for (const host of ['localhost', '127.0.0.1', '[::1]', 'LOCALHOST']) {
           const parsed = parseLoginCallback(cli, `${landed(host, port, path)}#frag`);
-          expect(parsed).toEqual({ ok: true, port, target: `${path}?code=${CODE}&scope=openid+profile+email+offline_access&state=st_0123456789abcdef`, host: `${host.toLowerCase()}:${port}` });
+          expect(parsed).toEqual({ ok: true, port, target: `${path}?code=${CODE}&scope=openid+profile+email+offline_access&state=st_0123456789abcdef`, host: `${host.toLowerCase()}:${port}`, ...(then !== undefined ? { then } : {}) });
         }
       }
     }
@@ -60,8 +61,8 @@ describe('the fixed callback table and the pasted address', () => {
       ['codex', landed('localhost.', 1455, '/auth/callback')],
       ['codex', `http://user:pw@localhost:1455/auth/callback?code=${CODE}`],
       ['codex', landed('localhost', 1456, '/auth/callback')],
-      ['codex', landed('localhost', 1457, '/auth/callback')],
       ['codex', landed('localhost', 1455, '/callback')],
+      ['codex', landed('localhost', 1455, '/success')],
       ['codex', landed('localhost', 1455, '/auth/callback/x')],
       ['codex', landed('localhost', 1455, '/auth%2Fcallback')],
       ['codex', `http://localhost/auth/callback?code=${CODE}`],
@@ -99,8 +100,12 @@ describe('the replay to the loopback listener', () => {
   const listen = async (handler: (req: IncomingMessage, res: import('node:http').ServerResponse) => void, host = '127.0.0.1'): Promise<{ port: number; seen: IncomingMessage[] }> => {
     const seen: IncomingMessage[] = [];
     const server = createServer((req, res) => { seen.push(req); handler(req, res); });
+    // A bind that fails (no usable ::1) rejects, so a caller can skip (codex r1).
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, host, () => { server.off('error', reject); resolve(); });
+    });
     servers.push(server);
-    await new Promise<void>((r) => server.listen(0, host, r));
     return { port: (server.address() as AddressInfo).port, seen };
   };
 
@@ -122,6 +127,30 @@ describe('the replay to the loopback listener', () => {
     expect(await deliverLoginCallback(port, '/auth/callback?code=c&state=s', `localhost:${port}`)).toEqual({ delivered: true, status: 302 });
     await new Promise((r) => setTimeout(r, 50));
     expect(seen.map((r) => r.url)).toEqual(['/auth/callback?code=c&state=s']);
+  });
+
+  // codex 0.175 (login/src/server.rs): the callback answers 302 to its own /success, and the login finishes only when
+  // that page is read.
+  it('follows the one redirect to the seat\'s own success page on the same listener, and no other', async () => {
+    const handshake = (location: (port: number) => string) => async () => listen((req, res) => {
+      const port = req.socket.localPort!;
+      if (req.url?.startsWith('/auth/callback')) { res.writeHead(302, { location: location(port) }); res.end(); return; }
+      if (req.url?.startsWith('/success')) { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<p>Signed in to Codex</p>'); return; }
+      res.writeHead(200); res.end('elsewhere');
+    });
+    const own = await handshake((port) => `http://localhost:${port}/success?needs_setup=false&org_id=org-FAKE`)();
+    expect(await deliverLoginCallback(own.port, '/auth/callback?code=c&state=s', `localhost:${own.port}`, { then: '/success' })).toEqual({ delivered: true, status: 200 });
+    expect(own.seen.map((r) => r.url)).toEqual(['/auth/callback?code=c&state=s', '/success?needs_setup=false&org_id=org-FAKE']);
+    // Relative Location too.
+    const relative = await handshake(() => '/success?x=1')();
+    expect(await deliverLoginCallback(relative.port, '/auth/callback?code=c&state=s', `localhost:${relative.port}`, { then: '/success' })).toEqual({ delivered: true, status: 200 });
+    expect(relative.seen.map((r) => r.url)).toEqual(['/auth/callback?code=c&state=s', '/success?x=1']);
+    // Another path, another port, another host: answered as the redirect, never followed.
+    for (const elsewhere of [(port: number) => `http://localhost:${port}/elsewhere`, (port: number) => `http://localhost:${port + 1}/success`, () => 'http://evil.example/success', (port: number) => `https://localhost:${port}/success`]) {
+      const other = await handshake(elsewhere)();
+      expect(await deliverLoginCallback(other.port, '/auth/callback?code=c&state=s', `localhost:${other.port}`, { then: '/success' })).toEqual({ delivered: true, status: 302 });
+      expect(other.seen.map((r) => r.url)).toEqual(['/auth/callback?code=c&state=s']);
+    }
   });
 
   it('gives up at its bound when the listener never answers', async () => {
@@ -199,7 +228,7 @@ describe('POST /seats/:cli/login-callback', () => {
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ delivered: true, status: 302 });
     expect(deliver).toHaveBeenCalledTimes(1);
-    expect(deliver).toHaveBeenCalledWith(1455, `/auth/callback?code=${CODE}&scope=openid+profile+email+offline_access&state=st_0123456789abcdef`, 'localhost:1455');
+    expect(deliver).toHaveBeenCalledWith(1455, `/auth/callback?code=${CODE}&scope=openid+profile+email+offline_access&state=st_0123456789abcdef`, 'localhost:1455', { then: '/success' });
     expect(logs.join('\n')).not.toContain(CODE);
     expect(logs.join('\n')).not.toContain('st_0123456789abcdef');
     expect(logs.join('\n')).toContain('pasted sign-in address');
@@ -248,6 +277,13 @@ describe('POST /seats/:cli/login-callback', () => {
     expect(silent.statusCode).toBe(502);
     expect(silent.json().error).toMatch(/did not answer within 10 s/);
     expect(logs.join('\n')).not.toContain(CODE);
+  });
+
+  // codex r1: an agent that saw the authorize URL (terminal bytes reach /ws) could sign the seat in to its own account.
+  it('is a human actor\'s only', () => {
+    expect(humanOnlyReason('/api/v1/seats/:cli/login-callback', '/api/v1/seats/codex/login-callback')).toMatch(/human operator's only/);
+    expect(humanOnlyReason(undefined, '/api/v1/seats/codex/login-callback')).toMatch(/human operator's only/);
+    expect(humanOnlyReason('/api/v1/seats/:cli/container-login', '/api/v1/seats/codex/container-login')).toBeNull();
   });
 
   it('sits behind the daemon origin guard: a foreign page cannot paste into a sign-in', () => {
