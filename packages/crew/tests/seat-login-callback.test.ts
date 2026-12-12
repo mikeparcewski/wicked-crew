@@ -287,7 +287,8 @@ describe('POST /seats/:cli/login-callback', () => {
     expect(logs.join('\n')).not.toContain(CODE);
   });
 
-  // codex r1: an agent that saw the authorize URL (terminal bytes reach /ws) could sign the seat in to its own account.
+  // codex r1: an agent that saw the authorize URL could sign the seat in to its own account (terminal bytes reached /ws
+  // until crew#2144; the route stays human-only either way).
   it('is a human actor\'s only', () => {
     expect(humanOnlyReason('/api/v1/seats/:cli/login-callback', '/api/v1/seats/codex/login-callback')).toMatch(/human operator's only/);
     expect(humanOnlyReason(undefined, '/api/v1/seats/codex/login-callback')).toMatch(/human operator's only/);
