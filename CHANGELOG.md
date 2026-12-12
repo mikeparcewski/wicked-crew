@@ -10,6 +10,12 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+## [0.28.0-rc.1] — 2026-12-12
+
+Release candidate for 0.28.0, published on the npm dist-tag `next`; `latest` stays at 0.27.2. Requires wicked-core-ts 0.19.0-rc.1 exactly (also on `next`), which is built against wicked-estate 0.40.0-rc.2. Install it with `npm install wicked-crew@next` or the exact version.
+
+- **Known limit:** the studio paste box for host sign-in callbacks (studio#1563) arrives with the next studio release; the crew route is present. This candidate bundles wicked-studio 0.23.0 from npm.
+
 - **Security:** a terminal's output no longer reaches the general `/ws` stream (crew#2144). The relay broadcast every engine frame, `terminalOutput` included, to every `/ws` client, and `/ws` admits every authenticated actor, agent tokens included: a container sign-in's link, or a token it prints, reached them. A terminal's bytes now go only to the socket attached on `/ws/terminals/:id` (human-only), which already received them as raw binary frames; output written before that socket attaches is held for it as before. `terminalOpened` and `terminalExited` (ids and the working directory, no bytes) stay on `/ws`. A tool that read `terminalOutput` from `/ws` gets nothing now (studio reads `/ws/terminals/:id`).
 
 - A host sign-in (codex, pi, opencode) can finish when studio runs on another computer than the daemon (Refs wicked-core#2202). Their browser login ends on a `localhost` address that only loads on the daemon's own computer. The new `POST /api/v1/seats/:cli/login-callback {url}` takes that address, pasted back, and sends it once to the CLI's listener on the daemon host. It accepts only a fixed table of ports and paths (codex `1455` or `1457 /auth/callback`; opencode `1455` or `1457 /auth/callback`; pi `1455 /auth/callback` and `53692 /callback`) on `localhost`, `127.0.0.1` or `[::1]`, only from a human actor, and only while that seat's sign-in terminal is open (409 otherwise). The replay is one GET to 127.0.0.1 (then `::1` only when the connection was refused), follows no redirect except codex's own `/success` page on the same port (its login finishes only when that page is read), is bounded at 10 s, and answers `{delivered, status}`. The address holds a one-time code, so it is never logged or repeated; every refusal is a fixed text. The route sits behind the daemon's origin guard. Contract: `SeatLoginCallbackBody` and `SeatLoginCallbackResponse` (api-types next).
