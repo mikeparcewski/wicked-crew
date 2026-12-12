@@ -259,8 +259,18 @@ export function memoryStoreIsolationNotice(env: NodeJS.ProcessEnv = process.env)
  *  Paths are for the local operator; nothing writes them to GitHub-visible text. */
 export function memoryStoreInfo(env: NodeJS.ProcessEnv = process.env): { path: string; source: MemoryDbSource; notice: string | null } {
   const { path, source } = resolveMemoryDb(env);
-  return { path, source, notice: memoryStoreIsolationNotice(env) };
+  const notice = memoryStoreIsolationNotice(env);
+  // crew#2153: a Postgres URL carries a password; the wire gets the label, never the URL. Callers that need the
+  // real spec (spawning estate) use resolveMemoryDbPath / estateStoresEnv, not this display shape.
+  return {
+    path: classifyEstateStore(path).postgres ? MEMORY_STORE_POSTGRES_LABEL : path,
+    source,
+    notice: notice === null ? null : redactPostgresUrls(notice, env),
+  };
 }
+
+/** What a Postgres memory store is called on the wire and in the UI (same text as the system snapshot). */
+export const MEMORY_STORE_POSTGRES_LABEL = 'Postgres (WICKED_MEMORY_DB)';
 
 export function resolveMemoryDbPath(env: NodeJS.ProcessEnv = process.env): string {
   return resolveMemoryDb(env).path;

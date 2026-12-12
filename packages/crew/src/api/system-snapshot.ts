@@ -52,7 +52,7 @@ import type {
 import { cliKeyOf, distinctJudgePair, needsLevel } from './needs.js';
 import { storesWords, type DiskStore } from './disk-stores.js';
 import { plainRuntimeCause, scrubHomePaths } from './ui-text.js';
-import { callEstateToolRaw, estateErrorSummary, estateRefusalDetail, estateMcpExe, ESTATE_INSTALL_HINT, ESTATE_SPAWN_FAILED_PREFIX } from '../core/estate-mcp-client.js';
+import { callEstateToolRaw, estateErrorSummary, estateRefusalDetail, estateMcpExe, ESTATE_INSTALL_HINT, ESTATE_SPAWN_FAILED_PREFIX, MEMORY_STORE_POSTGRES_LABEL } from '../core/estate-mcp-client.js';
 import { childEnvWithBootEstateDb, classifyEstateStore, estateChildEnv } from '../core/governance-store.js';
 import { runTouchesWindow } from './seat-record.js';
 import { GARDEN_INSTALL_COMMAND, GARDEN_NOT_PUBLISHED, GARDEN_UPDATE_COMMAND } from '../skills/plugin-source.js';
@@ -518,15 +518,17 @@ export async function probeEstate(input: EstateProbeInput): Promise<SystemInfraR
   const timeoutMs = input.timeoutMs ?? PROBE_TIMEOUT_MS;
   // Display even a rejected uppercase scheme without exposing its credentials.
   const selected = classifyEstateStore(input.memoryStore.path);
+  const masked = input.memoryStore.path === MEMORY_STORE_POSTGRES_LABEL;
+  const postgres = selected.postgres || masked;
   const memoryStore = selected.postgres
-    ? { ...input.memoryStore, path: 'Postgres (WICKED_MEMORY_DB)', notice: null } : input.memoryStore;
+    ? { ...input.memoryStore, path: MEMORY_STORE_POSTGRES_LABEL, notice: null } : input.memoryStore;
   const details: Record<string, unknown> = { memoryStore, call: 'memory.coverage (--readonly)' };
   const exists = input.exists ?? (async (p: string): Promise<boolean> => (await stat(p)).isFile());
   // No binary is the first thing to say: a missing store is only "nothing remembered yet" when estate is there.
   if (!(input.resolvable ?? estateMcpResolvable)()) {
     return infraRow('estate', 'down', "wicked-estate isn't installed: repositories need it to build their code map", `${ESTATE_INSTALL_HINT} Then re-check.`, started, details);
   }
-  if (selected.spec !== ':memory:' && !selected.postgres) {
+  if (selected.spec !== ':memory:' && !postgres) {
     const present = await settleWithin(() => exists(selected.spec), timeoutMs);
     if (present.kind === 'timeout') {
       return infraRow('estate', 'unknown', `the memory store did not answer a stat within ${secondsWord(timeoutMs)}`, 'Re-check.', started, details, timeoutMs);
