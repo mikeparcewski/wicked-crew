@@ -686,6 +686,13 @@ const HUMAN_ONLY_RULES = [
     path: new RegExp(`^(?:${API_PREFIX}/terminals|/ws/terminals)(?:/|$)`),
     reason: "a terminal runs programs on the daemon host: a human operator's only",
   },
+  {
+    // (core#2202 PR2, codex r1) A pasted sign-in address completes a host sign-in with whatever account authorized it:
+    // a person's step, never an agent's (an agent that saw the authorize URL could sign the seat in to its own account).
+    routes: new Set([`${API_PREFIX}/seats/:cli/login-callback`]),
+    path: new RegExp(`^${API_PREFIX}/seats/[^/]+/login-callback$`),
+    reason: "a pasted sign-in address completes a seat's sign-in: a human operator's only",
+  },
 ];
 
 /**
