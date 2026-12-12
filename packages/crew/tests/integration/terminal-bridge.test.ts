@@ -182,6 +182,10 @@ describe('terminal web bridge over core-ts (real PTY)', () => {
 
   it('output a terminal writes before its socket attaches is replayed on attach (wicked-core C6)', async () => {
     // A login container prints its sign-in link the moment it starts; the browser attaches later.
+    const wrote = new Set<string>();
+    const stopWrote = adapter.onEvent((e) => {
+      if (e.type === 'terminalOutput' && typeof e.id === 'string') wrote.add(e.id);
+    });
     const res = await fetch(`${baseUrl}/api/v1/terminals`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -189,8 +193,18 @@ describe('terminal web bridge over core-ts (real PTY)', () => {
     });
     expect(res.status).toBe(201);
     const { id } = (await res.json()) as { id: string };
-    // A loaded host (the full suite) delays the first frame well past the 15 s default.
-    await waitForFrame((f) => f.type === 'terminalOutput' && f.id === id, 'early terminalOutput', 60000);
+    // The terminal has written before its socket attaches. crew#2144: its bytes never reach `/ws`, so the sync point is
+    // the engine's own frame stream (what the hub routes from), subscribed before the POST so an early frame is never
+    // missed. A loaded host (the full suite) delays the first frame well past the 15 s default.
+    try {
+      const deadline0 = Date.now() + 60000;
+      while (!wrote.has(id)) {
+        if (Date.now() > deadline0) throw new Error('timed out (60000ms) waiting for: early terminalOutput from the engine');
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    } finally {
+      stopWrote();
+    }
     const late = new WebSocket(`ws://127.0.0.1:${port}/ws/terminals/${encodeURIComponent(id)}`);
     late.binaryType = 'nodebuffer';
     const got: Buffer[] = [];
@@ -207,6 +221,10 @@ describe('terminal web bridge over core-ts (real PTY)', () => {
     const closed = new Promise<void>((resolve) => late.on('close', () => resolve()));
     await fetch(`${baseUrl}/api/v1/terminals/${encodeURIComponent(id)}/close`, { method: 'POST' });
     await closed;
+    // crew#2144: the general /ws stream carried this terminal's lifecycle, never its bytes.
+    await waitForFrame((f) => f.type === 'terminalExited' && f.id === id, 'terminalExited');
+    expect(has((f) => f.type === 'terminalOutput')).toBe(false);
+    expect(JSON.stringify(frames)).not.toContain('early-link-FAKE');
   }, 90000);
 
   it('a socket for a terminal the engine does not hold is closed after the grace, never left open (wicked-core C6)', async () => {
