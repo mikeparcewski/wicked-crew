@@ -21,12 +21,14 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DiagnosticsResponse } from 'wicked-crew-api-types';
 
-import { legacyHomeOutboxPath } from '../src/core/governance-store.js';
+import { emitOrigin, legacyHomeOutboxPath } from '../src/core/governance-store.js';
 import { removeScratch } from './setup/scratch.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI = resolve(HERE, '..', 'dist', 'cli', 'index.js');
 const BOOT_TIMEOUT_MS = 90_000;
+/** The origin a dead-letter entry carries (emitOrigin). The version may be a prerelease (an RC). */
+const ORIGIN_STAMP = /^wicked-crew@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)? serve pid=\d+ port=\d+ db=/;
 
 interface Daemon {
   proc: ChildProcess;
@@ -133,6 +135,14 @@ afterEach(async () => {
   scratch = undefined;
 });
 
+describe('the origin stamp pattern', () => {
+  it('matches what emitOrigin writes for a release and for a prerelease version', () => {
+    for (const version of ['0.28.0', '0.28.0-rc.1']) {
+      expect(emitOrigin({ version, pid: 4242, port: 7700, coreDbPath: join('state', 'core.db') })).toMatch(ORIGIN_STAMP);
+    }
+  });
+});
+
 describe.runIf(existsSync(CLI))('governance store on a fresh --db daemon (crew#495)', () => {
   it('C. a `postgres://` governance store is REFUSED at boot — the emit seam is SQLite-only — exit 1 before anything starts, and the credential is never echoed', async () => {
     scratch = mkdtempSync(join(tmpdir(), 'crew-gov-e2e-c-'));
@@ -227,7 +237,7 @@ describe.runIf(existsSync(CLI))('governance store on a fresh --db daemon (crew#4
     for (const e of stamped) {
       expect(e['ts'] as number).toBeGreaterThan(1_700_000_000_000);
       expect(e['pid']).toBe(daemon.proc.pid);
-      expect(String(e['origin'])).toMatch(/^wicked-crew@\d+\.\d+\.\d+ serve pid=\d+ port=\d+ db=/);
+      expect(String(e['origin'])).toMatch(ORIGIN_STAMP);
     }
 
     const body = await diagnostics(daemon.port);
