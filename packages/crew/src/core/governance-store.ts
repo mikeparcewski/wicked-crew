@@ -450,9 +450,16 @@ const SSL_MODES = new Set(['disable', 'allow', 'prefer', 'require', 'verify-ca',
  * (wicked-apps-core): `postgres://USER[:PASSWORD]@HOST:PORT/DB[?schema=…][&sslmode=…]`. `null` in local mode and
  * for any other Postgres URL (core refuses those whole, and then hands no team graph either). `shownBase` is the URL
  * without its password and without the daemon's own `schema`: the prefix of every repo graph spec core hands out.
- * `password` is decoded and never shown.
+ * `identity` is where it connects, spelled one way (crew#2132 review): either scheme, the host in lower case (an IPv6
+ * literal canonical), the port as a number and the user decoded, so equivalent spellings of one store compare equal. `password` is decoded and never shown.
  */
-export function teamStoreOf(raw: string | undefined): { shownBase: string; password: string | null } | null {
+export function teamStoreOf(raw: string | undefined): { shownBase: string; identity: string; password: string | null } | null {
+  // Core's `TeamStore::parse` requires the port, so a daemon URL's effective port is always the one it spells.
+  return parseStoreUrl(raw, null);
+}
+
+/** {@link teamStoreOf}'s parse. `omittedPort` is the port a URL without one connects to; `null` refuses such a URL. */
+function parseStoreUrl(raw: string | undefined, omittedPort: number | null): { shownBase: string; identity: string; password: string | null } | null {
   if (raw === undefined) return null;
   const at = raw.indexOf('://');
   const scheme = at < 0 ? '' : raw.slice(0, at);
@@ -479,10 +486,10 @@ export function teamStoreOf(raw: string | undefined): { shownBase: string; passw
   if (slash < 0) return null;
   const authority = hostPath.slice(0, slash);
   const db = hostPath.slice(slash + 1);
-  const portAt = authority.lastIndexOf(':');
-  if (portAt < 0) return null;
-  const host = authority.slice(0, portAt);
-  const port = authority.slice(portAt + 1);
+  const portAt = authority.endsWith(']') ? -1 : authority.lastIndexOf(':');
+  if (portAt < 0 && omittedPort === null) return null;
+  const host = portAt < 0 ? authority : authority.slice(0, portAt);
+  const port = portAt < 0 ? String(omittedPort) : authority.slice(portAt + 1);
   const ipv6 = /^\[[0-9A-Fa-f:.]+\]$/.test(host);
   if (!ipv6 && !/^[A-Za-z0-9.-]+$/.test(host)) return null;
   if (!/^[0-9]{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) return null;
@@ -498,7 +505,19 @@ export function teamStoreOf(raw: string | undefined): { shownBase: string; passw
     else return null;
   }
   if (schema !== null && schema.startsWith('estate_graph__')) return null;
-  return { shownBase: `${scheme}://${user}@${authority}/${db}${sslmode === null ? '' : `?sslmode=${sslmode}`}`, password };
+  const tail = `/${db}${sslmode === null ? '' : `?sslmode=${sslmode}`}`;
+  // An IPv6 literal in its canonical form (WHATWG URL compresses it), the port as a number: one spelling per place.
+  const where = `${ipv6 ? canonicalIpv6(host) : host.toLowerCase()}:${Number(port)}`;
+  return { shownBase: `${scheme}://${user}@${authority}${tail}`, identity: `${percentDecoded(user)!}@${where}${tail}`, password };
+}
+
+/** `[0:0:0:0:0:0:0:1]` and `[::1]` are one address; a literal URL cannot parse keeps its own (lower-case) text. */
+function canonicalIpv6(host: string): string {
+  try {
+    return new URL(`http://${host}`).hostname;
+  } catch {
+    return host.toLowerCase();
+  }
 }
 
 /**
@@ -507,7 +526,7 @@ export function teamStoreOf(raw: string | undefined): { shownBase: string; passw
  * URL, then `schema=estate_graph__…`), so a stale, foreign or edited spec never receives it. `null` otherwise.
  */
 export function teamGraphPassword(spec: string, env: NodeJS.ProcessEnv): string | null {
-  const team = teamStoreOf(env['WICKED_STORE_URL']);
+  const team = teamStoreOf(daemonStoreUrl(env));
   if (team === null || team.password === null) return null;
   const prefix = `${team.shownBase}${team.shownBase.includes('?') ? '&' : '?'}schema=`;
   return spec.startsWith(prefix) && REPO_GRAPH_SCHEMA.test(spec.slice(prefix.length)) ? team.password : null;
@@ -516,7 +535,9 @@ export function teamGraphPassword(spec: string, env: NodeJS.ProcessEnv): string 
 /** Crew's auth runtime is not an Estate store selector. The caller owns the graph explicitly;
  * no-repo callers use :memory:, and domain store pins keep their independent resolutions.
  * (core#2173) A repo graph on this daemon's team store also gets `PGPASSWORD` ({@link teamGraphPassword}): core
- * hands the graph credential-free, and estate reads the password from there. */
+ * hands the graph credential-free, and estate reads the password from there.
+ * (crew#2132) On a team daemon, a child with any `WICKED_*` Postgres URL off that store gets no `PGPASSWORD` at all:
+ * neither the derived one nor one crew inherited, which would otherwise be offered to the foreign host. */
 export function estateChildEnv(env: NodeJS.ProcessEnv, graph = ':memory:', repoKey?: string | null): NodeJS.ProcessEnv {
   const out = childEnvWithBootEstateDb(env);
   for (const key of Object.keys(out)) {
@@ -533,23 +554,85 @@ export function estateChildEnv(env: NodeJS.ProcessEnv, graph = ':memory:', repoK
   // The identical legacy DB env selects PG (or its explicit refusal), never an empty graph.
   // Remove the legacy PG pin once Estate's independent STORE_URL selector is available.
   if (isPostgresStore(spec)) out['WICKED_STORE_URL'] = spec;
+  const team = teamStoreOf(daemonStoreUrl(env));
+  if (team === null) return out;
+  const foreign = postgresUrlsOffStore(out, team);
+  if (foreign.length > 0) {
+    const inherited = Object.keys(out).filter((key) => key.toUpperCase() === 'PGPASSWORD');
+    for (const key of inherited) delete out[key];
+    if (inherited.length > 0) noteInheritedPasswordWithheld(foreign);
+    return out;
+  }
   const password = teamGraphPassword(spec, env);
-  if (password !== null && everyPostgresUrlOnStore(out, spec, teamStoreOf(env['WICKED_STORE_URL'])!.shownBase)) out['PGPASSWORD'] = password;
+  if (password !== null) out['PGPASSWORD'] = password;
   return out;
+}
+
+/** The daemon's `WICKED_STORE_URL` in `env`. */
+function daemonStoreUrl(env: NodeJS.ProcessEnv): string | undefined {
+  return envValue(env, 'WICKED_STORE_URL');
+}
+
+/** A variable in `env`. On Windows it is found in any case, as the OS, core and estate find it: a copied environment
+ * is a plain object whose keys keep their own spelling (crew#2132 review). */
+function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const exact = env[name];
+  if (exact !== undefined || process.platform !== 'win32') return exact;
+  const key = Object.keys(env).find((k) => k.toUpperCase() === name);
+  return key === undefined ? undefined : env[key];
+}
+
+/**
+ * The port a Postgres URL without one connects to in the child (crew#2137 R-B r1): the child's `PGPORT` when it is a
+ * port number, else 5432. Estate connects through SQLx, and sqlx-postgres 0.8.6 starts every URL from
+ * `PgConnectOptions::new_without_pgpass()` (`src/options/mod.rs:56-60`: `var("PGPORT")`, parsed as `u16`, else 5432)
+ * and overrides the port only when the URL has one (`src/options/parse.rs:9,20-22`), as libpq does.
+ */
+function omittedPortIn(env: NodeJS.ProcessEnv): number {
+  const pgport = envValue(env, 'PGPORT');
+  // Rust's `u16::from_str`: ASCII digits with an optional leading `+`, at most 65535.
+  if (pgport === undefined || !/^\+?[0-9]+$/.test(pgport)) return 5432;
+  const port = Number(pgport);
+  return port <= 65535 ? port : 5432;
+}
+
+let inheritedPasswordNoted = false;
+
+/** Said once per process, by variable name only (crew#2132): the pins come from the daemon's environment, which does
+ * not change, and estate children start on every graph read. */
+function noteInheritedPasswordWithheld(foreign: readonly string[]): void {
+  if (inheritedPasswordNoted) return;
+  inheritedPasswordNoted = true;
+  console.warn(
+    `[crew] PGPASSWORD is not passed to estate children whose ${foreign.join(', ')} names a Postgres store other than this daemon's team store (WICKED_STORE_URL); give that store its own credential`,
+  );
+}
+
+/** Test seam: the once-per-process note above. */
+export function resetInheritedPasswordNoteForTest(): void {
+  inheritedPasswordNoted = false;
 }
 
 /**
  * `PGPASSWORD` is a process-wide default: every Postgres connection the child opens without its own password uses it,
- * so it is handed over only when EVERY Postgres URL in a `WICKED_*` variable of the child (the graph, any domain store
- * pin: the stores estate opens) is on this daemon's own team store (xreview r1). A pin on another store, or one that
- * does not parse, keeps it out. Other programs' variables (`DATABASE_URL`) are not estate's and do not count. The
- * graph `spec` itself was already matched by {@link teamGraphPassword}.
+ * so a child keeps one only when EVERY Postgres URL in a `WICKED_*` variable of the child (the graph, any domain store
+ * pin: the stores estate opens) is on this daemon's own team store (xreview r1, crew#2132). The names of the others: a
+ * pin on another store, or one that does not parse. A pin is on the store when it connects to the same place (the
+ * same `identity`: an equivalent spelling counts, and a pin without a port connects to {@link omittedPortIn}). A repo graph counts when it is one of that store's repo graph
+ * handles as core writes them. Other programs' variables (`DATABASE_URL`) are not estate's and do not count.
  */
-function everyPostgresUrlOnStore(out: NodeJS.ProcessEnv, spec: string, shownBase: string): boolean {
-  return Object.entries(out).every(([key, value]) => {
-    if (value === undefined || !key.toUpperCase().startsWith('WICKED_') || !/^\s*postgres(?:ql)?:/i.test(value)) return true;
-    return value === spec || teamStoreOf(value.trim())?.shownBase === shownBase;
-  });
+function postgresUrlsOffStore(out: NodeJS.ProcessEnv, team: { shownBase: string; identity: string }): string[] {
+  const graphPrefix = `${team.shownBase}${team.shownBase.includes('?') ? '&' : '?'}schema=`;
+  const omittedPort = omittedPortIn(out);
+  return Object.entries(out)
+    .filter(([key, value]) => {
+      if (value === undefined || !key.toUpperCase().startsWith('WICKED_') || !/^\s*postgres(?:ql)?:/i.test(value)) return false;
+      const url = value.trim();
+      const onStore = parseStoreUrl(url, omittedPort)?.identity === team.identity || (url.startsWith(graphPrefix) && REPO_GRAPH_SCHEMA.test(url.slice(graphPrefix.length)));
+      return !onStore;
+    })
+    .map(([key]) => key)
+    .sort();
 }
 
 /**
