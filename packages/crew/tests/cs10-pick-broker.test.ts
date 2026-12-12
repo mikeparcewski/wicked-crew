@@ -64,7 +64,8 @@ function fixture(picks: SourcePicks | undefined, fence?: RunFence) {
     },
     evaluateOutput: async () => JSON.stringify({ decision: 'allow', ruleIds: [] }),
   };
-  const relayed = vi.fn(async () => ({ result: { content: [] } }));
+  // A memory read answers an items list (crew#2135: a recall is released only within the run's memory list).
+  const relayed = vi.fn(async (c: { tool: string }) => ({ result: { content: c.tool.startsWith('memory.') ? [{ type: 'text', text: '{"items":[]}' }] : [] } }));
   // `rules.recall` is answered from the rules in force (ctx-pull), never the estate spawn.
   const ruled = vi.fn(async () => ({ rules: [], setAside: [], source: 'considerRules' as const }));
   const estate = new EstateRelay({
@@ -209,7 +210,8 @@ describe('CS10: picked sources in the broker and unit tool list', () => {
     for (const tool of ['BlastRadius', 'rules.recall', 'memory.recall']) {
       const f = fixture(picks);
       expect(await f.call(`mcp:estate/${tool}`)).toMatchObject({ status: 200, body: { outcome: 'ok' } });
-      expect(tool === 'rules.recall' ? f.ruled : f.relayed).toHaveBeenCalledTimes(1);
+      // A recall also reads the run's memory list, to check what it may release (crew#2135).
+      expect(tool === 'rules.recall' ? f.ruled : f.relayed).toHaveBeenCalledTimes(tool === 'memory.recall' ? 2 : 1);
       expect(f.gate.unitCall).not.toHaveBeenCalled();
     }
   });

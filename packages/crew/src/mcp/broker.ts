@@ -70,6 +70,12 @@ import {
   RULES_RECALL_TOOL,
   proposalIdOf,
   releaseVisible,
+  releaseOwnProposals,
+  releaseRunMemories,
+  MEMORY_LIST_TOOL,
+  MEMORY_RECALL_TOOL,
+  releaseRecalled,
+  PROPOSAL_LIST_TOOL,
   rpcErrorEnvelope,
   scopeEstateArgs,
   type EstateRelay,
@@ -465,6 +471,7 @@ export class McpBroker {
     }
     const args = scopeEstateArgs(tool, body.args ?? {}, scope, visible);
     let result: Record<string, unknown>;
+    const started = Date.now();
     try {
       const answer = await relay.run({ tool, args, scope, timeoutMs: relay.timeoutMs });
       result = 'rpcError' in answer ? rpcErrorEnvelope(answer.rpcError) : answer.result;
@@ -472,6 +479,39 @@ export class McpBroker {
       const failure = classifyUpstreamError(err);
       const timedOut = /did not answer .* within/.test(failure.message);
       return this.refuse(span, 'upstream_error', 'allow', 'broker:estate', [], `mcp:estate/${tool} failed: ${failure.message}`, write ? 'keep the proposal in your output; it may or may not have landed' : 'continue without it, or try again later', timedOut ? 'timeout' : failure.errorClass, null);
+    }
+    if (tool === PROPOSAL_LIST_TOOL) {
+      // crew#2130: only this run's own proposals leave; anything the relay cannot check is withheld.
+      const own = releaseOwnProposals(result, scope.unit.runId);
+      if (!own.ok) return this.refuse(span, 'withheld', 'deny', 'broker:estate-proposals', ['estate:own-proposals'], own.reason, 'continue without the list; the operator reviews proposals in Steering', null, null);
+      result = own.result;
+    }
+    if (tool === MEMORY_LIST_TOOL) {
+      // crew#2130: only what launch recall could brief the run with leaves (approved, and applying to the run), so
+      // neither an estate that ignores admit_for nor a host memory nobody approved reaches the seat.
+      const mine = releaseRunMemories(result, scope);
+      if (!mine.ok) return this.refuse(span, 'withheld', 'deny', 'broker:estate-memories', ['estate:run-memories'], mine.reason, 'continue without the list, or recall what you need with memory.recall', null, null);
+      result = mine.result;
+    }
+    if (tool === MEMORY_RECALL_TOOL) {
+      // crew#2135: recall items carry no facets, so what may leave is checked against the run's own memory list, read
+      // now (approved learnings that apply to the run). No list, no release. Both reads share the one relay deadline, so
+      // a recall answers within the time a single call has (garden's broker client waits only a little longer).
+      let listed: Record<string, unknown> | null = null;
+      const remaining = relay.timeoutMs - (Date.now() - started);
+      if (remaining > 0) {
+        try {
+          const read = relay.run({ tool: MEMORY_LIST_TOOL, args: scopeEstateArgs(MEMORY_LIST_TOOL, {}, scope), scope, timeoutMs: remaining });
+          const answer = await withinMs(read, remaining);
+          if (answer === null) this.deps.log?.(`[mcp] ${body.subject}: the run's memory list did not answer within the recall's deadline`);
+          else listed = 'rpcError' in answer ? null : answer.result;
+        } catch (err) {
+          this.deps.log?.(`[mcp] ${body.subject}: the run's memory list could not be read to check the recall: ${message(err)}`);
+        }
+      }
+      const mine = releaseRecalled(result, listed, scope);
+      if (!mine.ok) return this.refuse(span, 'withheld', 'deny', 'broker:estate-memories', ['estate:run-memories'], mine.reason, "continue without recalled memories; the run's brief already carries the approved learnings that apply", null, null);
+      result = mine.result;
     }
     if (gated) {
       // The release re-check, against a FRESH read: a switch turned off while estate answered holds now.
@@ -774,6 +814,11 @@ function estateBoundRemedy(tool: string): string {
   if (tool === RULES_RECALL_TOOL) return 'pull fewer rules at once: name them in "ids", or page with "limit" and "offset"';
   // FetchContent takes only a symbol (crew#2130): the one way to ask for less is a smaller symbol.
   if (tool === 'FetchContent') return 'fetch a smaller symbol (a function or method rather than its file, module or class)';
+  // memory.list takes nothing from the worker (crew#2130): ask by query instead, under memory.recall's own size control
+  // (estate takes token_budget there; it has no top_k).
+  if (tool === MEMORY_LIST_TOOL) return 'recall what you need with memory.recall (a query and a lower token_budget)';
+  if (tool === PROPOSAL_LIST_TOOL) return 'narrow the list with kind_type or state';
+  if (tool === MEMORY_RECALL_TOOL) return 'recall with a narrower query or a lower token_budget';
   return 'narrow the call (a lower limit or depth, a narrower query), or page it with cursor';
 }
 
@@ -784,6 +829,19 @@ const RESAVE_REMEDY =
   'the operator re-saves the server in studio → MCP tools (preview it, then save), re-granting any write tools; the first call then asks again. ' +
   'If the preview says the host is a loopback or private address, a human operator previews it again with address.allow naming a range that covers it (and address.plaintext for plain http on a private range); ' +
   "if the save answers egress_unconfirmed (a base URL the spec's servers don't name), a human operator saves it through POST /api/v1/mcp/servers with allowOrigin set to the preview's egress.origin";
+
+/** `work`'s answer, or null once `ms` have passed (the work is left to its own deadline). */
+async function withinMs<T>(work: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), ms);
+  });
+  try {
+    return await Promise.race([work, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);

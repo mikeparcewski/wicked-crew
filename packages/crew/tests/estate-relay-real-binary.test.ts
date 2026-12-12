@@ -7,7 +7,9 @@
 //      reader;
 //   3. what reaches the seat is redacted: a credential-shaped value in the source is stored scrubbed (estate's
 //      store-time redaction, the layer that covers source text; the broker's scrub only adds token shapes);
-//   4. ContextBundle packs from the same graph: its seed is the indexed symbol and its signature is the stored one.
+//   4. ContextBundle packs from the same graph: its seed is the indexed symbol and its signature is the stored one;
+//   5. (D2) proposal.list releases only the run's own proposals, by the run_id estate stamped when it landed them;
+//   6. (D2) memory.list is answered for the admit_for crew forces, whatever the seat asked for.
 //
 // It needs real estate binaries, which crew CI does not build. Set WICKED_ESTATE_REAL_BIN_DIR to a directory holding
 // `wicked-estate` and `wicked-estate-mcp` (a release's out/ directory) to run it; without it the suite is skipped and
@@ -37,16 +39,42 @@ const FAKE_SECRET = 'abcdefghijklmnop0123'; // ggignore: made-up test value
 // The value sits in the signature (a default argument) so that ContextBundle, which renders signatures, carries it too.
 const SOURCE = [`def arm_worker(auth="Bearer ${FAKE_SECRET}"):`, '    return 7', ''].join('\n');
 
-describe.skipIf(!HAVE_BINARIES)('crew#2130: FetchContent and ContextBundle through the relay to a real wicked-estate-mcp', () => {
+describe.skipIf(!HAVE_BINARIES)('crew#2130: graph and list reads through the relay to a real wicked-estate-mcp', () => {
   let base: string;
   let repo: string;
   let db: string;
   let app: FastifyInstance;
   let symbol: string;
 
-  async function call(subject: string, args: Record<string, unknown>) {
-    const res = await app.inject({ method: 'POST', url: '/api/v1/mcp/call', payload: { token: 'wmt_good', subject, args } });
+  async function call(subject: string, args: Record<string, unknown>, token = 'wmt_good') {
+    const res = await app.inject({ method: 'POST', url: '/api/v1/mcp/call', payload: { token, subject, args } });
     return { status: res.statusCode, body: res.json() as McpCallResponse };
+  }
+
+  /**
+   * The operator's side, on the host: one writable wicked-estate-mcp session over the scratch stores (no run unit, so
+   * nothing is stamped as a run's). Answers each call's parsed payload, in order.
+   */
+  async function operator(calls: Array<[string, Record<string, unknown>]>): Promise<Array<Record<string, unknown>>> {
+    const rpc = (id: number, method: string, params: unknown): string => JSON.stringify({ jsonrpc: '2.0', id, method, params });
+    const lines = [rpc(0, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'crew-test', version: '0' } })];
+    calls.forEach(([name, args], i) => lines.push(rpc(i + 1, 'tools/call', { name, arguments: args })));
+    const out = execFileSync(join(BIN_DIR, 'wicked-estate-mcp'), ['--db', db], { env: { ...process.env }, input: `${lines.join('\n')}\n`, stdio: ['pipe', 'pipe', 'pipe'], timeout: 30_000 }).toString();
+    const byId = new Map<number, Record<string, unknown>>();
+    for (const line of out.split('\n')) {
+      if (line.trim() === '') continue;
+      const msg = JSON.parse(line) as { id?: number; error?: unknown; result?: { content?: Array<{ text: string }>; isError?: boolean } };
+      if (typeof msg.id !== 'number' || msg.id === 0) continue;
+      // A seed that failed (a JSON-RPC error or a tool error) fails here, so no assertion below rests on a missing seed.
+      expect(msg.error, `operator call ${calls[msg.id - 1]?.[0]}: ${line}`).toBeUndefined();
+      expect(msg.result?.isError, `operator call ${calls[msg.id - 1]?.[0]}: ${line}`).not.toBe(true);
+      byId.set(msg.id, JSON.parse(msg.result?.content?.[0]?.text ?? '{}') as Record<string, unknown>);
+    }
+    return calls.map(([name], i) => {
+      const answer = byId.get(i + 1);
+      expect(answer, `operator call ${name} got no answer`).toBeDefined();
+      return answer ?? {};
+    });
   }
 
   beforeAll(async () => {
@@ -72,10 +100,16 @@ describe.skipIf(!HAVE_BINARIES)('crew#2130: FetchContent and ContextBundle throu
     const rows = JSON.parse(execFileSync(join(BIN_DIR, 'wicked-estate'), ['query', 'arm_worker', '--json', '--db', db], { env, timeout: 30_000 }).toString()) as Array<{ symbol_id: string; name: string }>;
     symbol = rows.find((r) => r.name === 'arm_worker')?.symbol_id ?? '';
     expect(symbol).not.toBe('');
+    // A read-only server lands a proposal only in an existing memory store, so one writable start creates the scratch
+    // store first (as the operator's Steering does once on a daemon).
+    await operator([['memory.coverage', {}]]);
+    expect(existsSync(join(base, 'memory.db'))).toBe(true);
 
     const scope: EstateUnitScope = { unit: { runId: 'run-d1', ord: 1, attempt: 1, phase: 'unit-1', seat: 'pi' }, projectId: null, repoId: 'repo', codeGraphDb: db };
+    // (crew#2130 D2) A second run on the same repo, for the proposal list: its token resolves to its own unit.
+    const other: EstateUnitScope = { ...scope, unit: { ...scope.unit, runId: 'run-other' } };
     const relay = new EstateRelay({
-      resolver: () => async () => JSON.stringify(scope),
+      resolver: () => async (requestJson: string) => JSON.stringify((JSON.parse(requestJson) as { token: string }).token === 'wmt_other' ? other : scope),
       invoke: defaultEstateInvoker(),
       memoryDb: () => join(base, 'memory.db'),
       exists: () => true,
@@ -145,6 +179,78 @@ describe.skipIf(!HAVE_BINARIES)('crew#2130: FetchContent and ContextBundle throu
     expect(bundle.seed?.symbol).toBe(symbol);
     expect(bundle.rendered).toMatch(/arm_worker\(auth="(?:REDACTED)+[A-Z]*"\)/);
     expect(JSON.stringify(r.body.result)).not.toContain(FAKE_SECRET);
+  });
+
+  it("(crew#2130 D2) proposal.list releases only the run's own proposals, by the provenance estate stamped", async () => {
+    const filed = await call('mcp:estate/proposal.submit', { kind_type: 'memory', payload: { content: 'arm_worker returns 7', tier: 'semantic' }, facets: { repo: 'repo' } });
+    expect(filed.body.outcome).toBe('ok');
+    const mine = await call('mcp:estate/proposal.list', { state: 'pending' });
+    expect(mine.body.outcome).toBe('ok');
+    const own = payloadOf(mine.body)['proposals'] as Array<{ provenance: Record<string, string>; payload: { content: string } }>;
+    expect(own).toHaveLength(1);
+    expect(own[0]?.provenance['run_id']).toBe('run-d1');
+    expect(own[0]?.payload.content).toBe('arm_worker returns 7');
+    const theirs = await call('mcp:estate/proposal.list', { state: 'pending' }, 'wmt_other');
+    expect(theirs.body.outcome).toBe('ok');
+    expect(payloadOf(theirs.body)['proposals']).toEqual([]);
+  });
+
+  it("(crew#2130 D2) memory.list releases exactly the approved learnings that apply to the run, whatever the seat asked", async () => {
+    // The run's own learning, filed by its seat and approved by the operator (estate writes it as memory proposal:<id>).
+    const filed = await call('mcp:estate/proposal.submit', { kind_type: 'memory', payload: { content: 'MINE: arm_worker returns 7', tier: 'semantic' }, facets: { repo: 'repo' } });
+    expect(filed.body.outcome).toBe('ok');
+    const mineId = String(payloadOf(filed.body)['id']);
+    // Beside it, on the host: an approved learning for every run (no facets), one for another repo, and two memories
+    // nobody approved (one faceted to the run's repo, which estate's admission alone would let through).
+    const [general, otherRepo, hostNote, nobodyNote] = await operator([
+      ['proposal.submit', { kind_type: 'memory', payload: { content: 'GENERAL: approved for every run', tier: 'semantic' }, facets: {} }],
+      ['proposal.submit', { kind_type: 'memory', payload: { content: 'OTHER REPO: approved for another repo', tier: 'semantic' }, facets: { repo: 'other-repo' } }],
+      ['memory.capture', { content: 'UNAPPROVED: a host note on the run repo', tier: 'semantic', facets: { repo: 'repo' } }],
+      ['memory.capture', { content: 'UNAPPROVED: a host note for nobody', tier: 'semantic' }],
+    ]);
+    // Both unapproved memories landed, so their absence below is the release check, not a missing seed.
+    for (const note of [hostNote, nobodyNote]) expect(String(note?.['memory_id'] ?? '')).toMatch(/\S/);
+    const generalId = String(general?.['id']);
+    const otherId = String(otherRepo?.['id']);
+    await operator([mineId, generalId, otherId].map((id) => ['proposal.approve', { id }]));
+
+    // The seat asks for the whole inventory and for retired memories; crew sends neither.
+    const r = await call('mcp:estate/memory.list', { scope_prefix: '', retired: true, admit_for: { scope: '', intent: { repo: 'other-repo' } } });
+    expect(r.body.outcome).toBe('ok');
+    expect((r.body.result as { isError?: boolean }).isError).not.toBe(true);
+    const items = payloadOf(r.body)['items'] as Array<{ memory_id: string; content: string; facets: Record<string, unknown> }>;
+    const byId = Object.fromEntries(items.map((m) => [m.memory_id, m]));
+    expect(Object.keys(byId).sort()).toEqual([`proposal:${generalId}`, `proposal:${mineId}`].sort());
+    expect(byId[`proposal:${mineId}`]?.content).toBe('MINE: arm_worker returns 7');
+    expect(byId[`proposal:${mineId}`]?.facets).toEqual({ repo: 'repo' });
+    expect(byId[`proposal:${generalId}`]?.content).toBe('GENERAL: approved for every run');
+    const text = JSON.stringify(r.body.result);
+    for (const hidden of ['OTHER REPO', 'UNAPPROVED']) expect(text).not.toContain(hidden);
+  });
+
+  it("(crew#2135) memory.recall releases only the run's approved learnings, whatever scope the seat asks for", async () => {
+    const filed = await call('mcp:estate/proposal.submit', { kind_type: 'memory', payload: { content: 'ZEBRA MINE: the zebra flag is read once at boot', tier: 'semantic' }, facets: { repo: 'repo' } });
+    expect(filed.body.outcome).toBe('ok');
+    const mineId = String(payloadOf(filed.body)['id']);
+    // On the host: an approved zebra learning for another repo, and zebra notes nobody approved, one in another scope.
+    const [otherRepo, hostNote, otherScope] = await operator([
+      ['proposal.submit', { kind_type: 'memory', payload: { content: 'ZEBRA OTHER REPO: approved for another repo', tier: 'semantic' }, facets: { repo: 'other-repo' } }],
+      ['memory.capture', { content: 'ZEBRA UNAPPROVED: a host zebra note on the run repo', tier: 'semantic', facets: { repo: 'repo' } }],
+      ['memory.capture', { content: 'ZEBRA UNAPPROVED: a zebra note in another scope', tier: 'semantic', scope: 'project:other' }],
+    ]);
+    for (const note of [hostNote, otherScope]) expect(String(note?.['memory_id'] ?? '')).toMatch(/\S/);
+    await operator([mineId, String(otherRepo?.['id'])].map((id) => ['proposal.approve', { id }]));
+
+    // The seat asks for every scope (scope_prefix "" is estate's root subtree), another scope and another repo.
+    const r = await call('mcp:estate/memory.recall', { query: 'zebra flag note', scope_prefix: '', scope: 'project:other', intent: { repo: 'other-repo' }, token_budget: 100_000 });
+    expect(r.body.outcome).toBe('ok');
+    expect((r.body.result as { isError?: boolean }).isError).not.toBe(true);
+    const items = payloadOf(r.body)['items'] as Array<{ memory_id: string; content: string }>;
+    // Recall names a memory by its graph node id (estate tools/memory.rs dispatch_recall `item.id`), not memory.list's id.
+    expect(items.map((m) => m.memory_id)).toEqual([`mem synthetic proposal:${mineId}:`]);
+    expect(items[0]?.content).toBe('ZEBRA MINE: the zebra flag is read once at boot');
+    const text = JSON.stringify(r.body.result);
+    for (const hidden of ['ZEBRA OTHER REPO', 'ZEBRA UNAPPROVED']) expect(text).not.toContain(hidden);
   });
 });
 
