@@ -178,9 +178,9 @@ export function closedBeforeSignIn(cli: string): string {
 }
 
 /** (wicked-core#2202) How long a sign-in terminal may stay silent after it opens. Every login prints at once (a
- *  host login its banner, a login pod the CLI's own screen through `kubectl exec`), so a terminal that has shown
- *  nothing by then never attached: it is closed and the sign-in fails with {@link SILENT_SIGNIN}, never a blank
- *  terminal and a 404 poll forever. */
+ *  host login its banner, a login pod the engine's first line, then the CLI's own screen through `kubectl exec`),
+ *  so a terminal with no output by then is closed and the sign-in fails with {@link silentSignIn} (its exec never
+ *  connected, or its CLI printed nothing), never a blank terminal and a 404 poll forever. */
 export const SIGNIN_SILENT_MS = 45_000;
 
 /** The outcome of a sign-in whose terminal showed nothing within {@link SIGNIN_SILENT_MS}. */
