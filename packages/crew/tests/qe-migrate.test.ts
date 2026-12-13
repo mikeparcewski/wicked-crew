@@ -2,7 +2,7 @@
 // engine binding is stubbed (the published addon predates it); the engine side has its own Rust tests (idempotent,
 // read-only, link-safe, against a real Postgres in CI).
 
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -45,6 +45,30 @@ describe('qe migrate --to-team', () => {
       expect(qeLedgerRoots(root)).toEqual([{ runId: 'run-a', dir: a }]);
     } finally {
       rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('an unreadable run directory fails the whole run (exit 2), never "no ledger" with exit 0', async () => {
+    ledger('run-a');
+    const locked = join(root, 'run-locked');
+    mkdirSync(locked);
+    chmodSync(locked, 0o000);
+    try {
+      if (process.getuid?.() === 0) return; // root reads anything: nothing to prove
+      expect(() => qeLedgerRoots(root)).toThrow(/cannot read the QE ledger of run run-locked/);
+      const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      process.env['WICKED_RUNTIME'] = 'team';
+      process.env['WICKED_STORE_URL'] = TEAM_URL;
+      try {
+        expect(await runQe(['migrate', '--to-team', '--root', root])).toBe(2);
+        expect(err.mock.calls.flat().join('\n')).toMatch(/nothing was moved/);
+      } finally {
+        delete process.env['WICKED_RUNTIME'];
+        delete process.env['WICKED_STORE_URL'];
+      }
+    } finally {
+      chmodSync(locked, 0o755);
     }
   });
 

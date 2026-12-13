@@ -12366,6 +12366,8 @@ export type DiagnosticsCluster =
       gateway: 'serving' | 'starting' | 'stopped' | 'absent' | null;
       runNamespaces: number | null;
       pendingPods: number | null;
+      /** This daemon's own namespace (made once by `cluster install`); `null` when the engine did not say. Optional: older daemons omit it. */
+      daemonNamespace?: 'present' | 'missing' | null;
       detail: string | null;
     }
   | { read: 'timeout' | 'error'; detail: string };
@@ -16217,6 +16219,75 @@ export interface PutMcpSecretBody {
 export interface McpSecretResponse {
   ref: string;
   set: true;
+}
+
+// ── Local models (core#2204 follow-up) ────────────────────────────────────────────────────────────
+
+/** A CLI a local backend may be enabled for. The engine admits each only with its own live proof. */
+export type LocalModelSeat = 'opencode' | 'pi';
+
+/** One declared local model server. A key is a REFERENCE, never a value. */
+export interface LocalModelBackend {
+  /** 1-31 of a-z 0-9 -, starting with a letter or digit; the CLIs see it as `local-<name>`. */
+  name: string;
+  /** `http://<host>:<port>/v1`: 127.0.0.1, localhost or a host alias (a port on the daemon's host), or `<service>.<namespace>.svc[.cluster.local]` (in-cluster). */
+  baseUrl: string;
+  models: string[];
+  /** `env:<NAME>` or this backend's own keychain entry. On a response `set` says whether it resolves now. */
+  key?: { ref: string; set?: boolean };
+  seats: LocalModelSeat[];
+  wires: 'chat'[];
+}
+
+/** `PUT /local-models`: replaces the whole declaration. A body that carries a key inline is refused whole (400 `inline_key`). */
+export interface PutLocalModelsBody {
+  backends: Array<Omit<LocalModelBackend, 'key' | 'seats' | 'wires'> & { key?: { ref: string }; seats?: LocalModelSeat[]; wires?: 'chat'[] }>;
+  /** `<cli>` -> `<backend>/<model>`: the model a unit of that CLI runs when it names none. */
+  defaults?: Partial<Record<LocalModelSeat, string>>;
+}
+
+/** `GET`/`PUT /local-models`, `DELETE /local-models/:name`. Human operator only to write (403 `local_models_human_only`). */
+export interface LocalModelsResponse {
+  backends: LocalModelBackend[];
+  defaults: Partial<Record<LocalModelSeat, string>>;
+  /** What a backend may name. */
+  seats: LocalModelSeat[];
+  wires: 'chat'[];
+  /** The host environment already sets `WICKED_LOCAL_MODELS_FILE`: it wins, and writes answer 409 `pinned`. */
+  pinned: { env: string; value: string } | null;
+  /** `false` = no OS secret store (name a key as `env:<NAME>`). */
+  secretStore: boolean;
+}
+
+/** `PUT /local-models/:name/secret`: one line, 8-8192 characters. */
+export interface PutLocalModelSecretBody {
+  value: string;
+}
+
+/** The value is never echoed. 501 = no OS secret store. */
+export interface LocalModelSecretResponse {
+  ref: string;
+  set: true;
+}
+
+/** `POST /local-models/test`: probe a saved backend (`name`, with its own key) or a bare `baseUrl`, from the daemon host. */
+export interface TestLocalModelBody {
+  name?: string;
+  baseUrl?: string;
+}
+
+export interface TestLocalModelResponse {
+  ok: boolean;
+  /** `untestable` = an in-cluster service the daemon host cannot dial (the gateway reaches it). */
+  reach: 'reached' | 'unreachable' | 'untestable';
+  status: number | null;
+  latencyMs: number | null;
+  /** The ids the server lists, at most 200. */
+  models: string[];
+  /** The wires it answers (an empty-body POST that is 400/422 = present). */
+  wires: Array<'chat' | 'responses' | 'messages'>;
+  /** A fixed sentence; a server's own body is never echoed. */
+  error: string | null;
 }
 
 // ── Sign in to a remote MCP server (api-types 0.240.0, DES-MCP-OAUTH) ─────────────────────────────

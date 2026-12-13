@@ -333,7 +333,7 @@ describe.runIf(existsSync(CLI))('wicked-crew governance (dist CLI)', () => {
   it('prints usage and exits 2 without a subcommand; `replay --dry-run` prints the fold as JSON', () => {
     const bad = spawnSync(process.execPath, [CLI, 'governance'], { encoding: 'utf8', timeout: 20_000 });
     expect(bad.status).toBe(2);
-    expect(bad.stderr).toContain('Usage: wicked-crew governance replay');
+    expect(bad.stderr).toContain('wicked-crew governance replay <outbox');
     expect(GOVERNANCE_USAGE).toContain('--dry-run');
 
     const { outbox, coreDb } = fixture();
