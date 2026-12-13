@@ -730,7 +730,7 @@ export function buildNeeds(input: NeedsInput): Needs {
         reason: `${row.reason}${held.length > 0 ? `; it ${kind === 'slows' ? 'slows the next step of' : 'holds'} ${plural(held.length, 'job')}${row.key === 'load' ? ' and every new one' : ''}` : ''}`,
         remedy: row.remedy ?? 'Re-check.',
         target: cli !== undefined ? { kind: 'cli', cli } : { kind: 'infra', key: row.key },
-        action: cli !== undefined ? { kind: 'sign_in', label: 'Sign in' } : seatImagesRebuildFixes(row) ? { kind: 'rebuild_seat_images', label: 'Rebuild seat images' } : { kind: 'recheck', label: 'Re-check' },
+        action: cli !== undefined ? { kind: 'sign_in', label: 'Sign in' } : seatImagesRebuildFixes(row) ? { kind: 'rebuild_seat_images', label: 'Rebuild seat images' } : clusterInstallFixes(row) ? { kind: 'install_cluster', label: 'Install cluster' } : { kind: 'recheck', label: 'Re-check' },
       },
     );
   }
@@ -872,6 +872,13 @@ export class RunCostCache {
  *  and holds them). Not while a rebuild runs, not with the VM disk past the warning line (a rebuild
  *  writes gigabytes; the disk comes first), and not when a missing image cannot be built (an operator
  *  base with no recipe, an operator's own image). */
+/** The cluster row is down only because this daemon's cluster install is missing, and none is running. */
+export function clusterInstallFixes(row: SystemInfraRow): boolean {
+  if (row.key !== 'cluster' || row.state !== 'down') return false;
+  const d = row.details as { installable?: unknown; install?: { running?: unknown } | null };
+  return d.installable === true && d.install?.running !== true;
+}
+
 export function seatImagesRebuildFixes(row: SystemInfraRow): boolean {
   if (row.key !== 'seat_images' || (row.state !== 'down' && row.state !== 'degraded')) return false;
   const d = row.details as {
