@@ -113,7 +113,7 @@ import type { AuditLog } from './audit.js';
 import { trustAtLeast, viewOf } from './auth.js';
 
 const V = API_PREFIX;
-const serverName = z.string().regex(MCP_SERVER_NAME_RE, 'a server name is 1-63 of a-z 0-9 _ -, starting with a letter or digit');
+const serverName = z.string().regex(MCP_SERVER_NAME_RE, 'a server name is 1-63 of a-z 0-9 _ -, starting with a letter or digit, and not starting with localmodel- (reserved for local model keys)');
 const toolClass = z.enum(['read', 'write', 'destructive']);
 /** (DES-KNOWLEDGE-DATA-001 §7.1) What a tool's answer discloses. */
 const disclosureClass = z.enum(['none', 'structure', 'rows']);
