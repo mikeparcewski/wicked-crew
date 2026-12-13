@@ -1123,6 +1123,37 @@ describe('the run\'s assurance labels (crew#1186)', () => {
     expect(body).not.toContain('project lane');
   });
 
+  it('keeps prose between an unrelated absolute path and a repo-relative evidence citation', () => {
+    const comparison = 'Compared /srv/logs with project/.wicked-qe/evidence/rec.';
+    const report = 'wrote /tmp/out.txt and evidence at repo/.wicked-qe/evidence/x';
+    const facts = factsFromRun(withAssurance({
+      mode: 'full',
+      required: ['qe_acceptance'],
+      qe: { status: 'skipped', reason: `judged by operator (local): ${comparison}` },
+    }), null, {
+      reports: [{ role: 'evaluator', phase: 'qe', seat: null, report }],
+    });
+
+    const { body } = composeDeliverText(facts);
+
+    expect(body).toContain(comparison);
+    expect(body).toContain('wrote <tmp>/out.txt and evidence at repo/.wicked-qe/evidence/x');
+  });
+
+  it.each([
+    ["evidence:/srv/Pat's-project(v2)/.wicked-testing/evidence/rec", 'evidence:QE evidence record rec'],
+    ['See file:///C:/Project Lane/.WICKED-QE/evidence/rec.v2/manifest.json.', 'See QE evidence record rec.v2.'],
+    ['See /srv/checkout/.wicked-qe/evidence/rec/manifest.json!?', 'See QE evidence record rec!?'],
+  ])('redacts evidence citations with explicit path boundaries (%s)', (input, expected) => {
+    expect(redactHostPaths(input, '/Users/Test Operator')).toBe(expected);
+  });
+
+  it('redacts a spaced home root and spaced worktree component together', () => {
+    const home = '/Users/Test Operator';
+    expect(redactHostPaths(`evidence:${home}/project lane/worktree/.wicked-qe/evidence/rec.`, home))
+      .toBe('evidence:QE evidence record rec.');
+  });
+
   // program DES-POWER-MODE: a power run's delivery says who built it and how rigor moved, row by row.
   it('says power mode, the planned and delivered rigor, every flip and the rigor history', () => {
     const v = withAssurance({ mode: 'full', required: ['qe_acceptance'] });

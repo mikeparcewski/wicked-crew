@@ -31,6 +31,7 @@
 
 import { homedir, tmpdir } from 'node:os';
 import { crewStateHome } from '../projects/state-home.js';
+import { DEFAULT_QE_LEDGER_DIRNAME, LEGACY_QE_LEDGER_DIRNAME } from '../qe/ledger.js';
 
 import type { GateSpec, PhaseDef, SessionView, WorkUnit } from './types.js';
 import { stripLinkedIssues } from './linked-issues.js';
@@ -1245,9 +1246,26 @@ const TEMP_PATH_PATTERNS: ReadonlyArray<RegExp> = [
   /(?:(?<![\w./\\-])|(?<=file:\/\/))(?:\/private)?\/tmp(?![\w-])(?!\.[\w-])/g,
 ];
 
-// QE reasons and seat reports can quote the ledger's local evidence directory. Keep its record ID
-// while removing the worktree path, including directory names containing spaces.
-const QE_EVIDENCE_PATH = /(?<![\w.:/\\-])(?:file:\/\/)?(?:~[\\/]|[A-Za-z]:[\\/]|\/)(?:[^/\\\s'"`()\[\]{}<>:,;]+(?: +[^/\\\s'"`()\[\]{}<>:,;]+)*[\\/])*\.wicked-qe[\\/]evidence[\\/]([\w-]+(?:\.[\w-]+)*)(?:[\\/][^\s'"`()\[\]{}<>:,;]*)?/gu;
+function escapeRegex(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const QE_LEDGER_DIR = [DEFAULT_QE_LEDGER_DIRNAME, LEGACY_QE_LEDGER_DIRNAME].map(escapeRegex).join('|');
+const PATH_SEPARATOR = String.raw`[/\\]`;
+const PATH_SEGMENT = String.raw`[^/\\\s"\x60\[\]{}<>:,;]+`;
+
+function redactQeEvidencePaths(text: string, aliases: ReadonlyArray<ChatRepoRoot>): string {
+  if (!new RegExp(QE_LEDGER_DIR, 'i').test(text)) return text;
+  // Allow spaces after an explicit root. Shared temp roots such as /tmp have the same ambiguity
+  // as a bare slash: `/tmp/out.txt and evidence at repo/...` is prose between two paths.
+  const roots = ['~', '[a-z]:', ...aliases.filter((root) => root.name !== '<tmp>').map((root) => escapeRegex(root.absRoot))];
+  const rooted = String.raw`(?:${roots.join('|')})${PATH_SEPARATOR}(?:${PATH_SEGMENT}(?: +${PATH_SEGMENT})*${PATH_SEPARATOR})*`;
+  const token = String.raw`/(?:${PATH_SEGMENT}${PATH_SEPARATOR})*`;
+  const record = String.raw`(?:${QE_LEDGER_DIR})${PATH_SEPARATOR}evidence${PATH_SEPARATOR}([\w-]+(?:\.[\w-]+)*)`;
+  const tail = String.raw`(?:${PATH_SEPARATOR}[^\s'"\x60()\[\]{}<>:,;]*(?<![.!?]))?`;
+  const path = new RegExp(String.raw`(?<![\w./\\-])(?:file://(?:/(?=[a-z]:))?)?(?:${rooted}|${token})${record}${tail}`, 'giu');
+  return text.replace(path, 'QE evidence record $1');
+}
 
 function redactWith(text: string, aliases: ReadonlyArray<ChatRepoRoot>): string {
   // What leaves the machine is stricter than a chat citation (crew#887: compact JSON `"<home>","next"`
@@ -1255,10 +1273,10 @@ function redactWith(text: string, aliases: ReadonlyArray<ChatRepoRoot>): string 
   // character (a longer sibling such as `<home>-old` stays). Not `rewriteHostPaths`: its prefix swap
   // has no left boundary, so a `/tmp` root would clip `/srv/tmp/x` (crew#1499). Longest root first,
   // so a state home under home is `<state-home>`.
-  let out = text.replace(QE_EVIDENCE_PATH, 'QE evidence record $1');
+  let out = redactQeEvidencePaths(text, aliases);
   for (const { absRoot, name } of [...aliases].sort((x, y) => y.absRoot.length - x.absRoot.length)) {
     if (!out.includes(absRoot)) continue;
-    const escaped = absRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escaped = escapeRegex(absRoot);
     out = out.replace(new RegExp(`(?:(?<![\\w./\\\\-])|(?<=file://))${escaped}(?![\\w-])(?!\\.[\\w-])`, 'g'), () => name);
   }
   for (const pattern of TEMP_PATH_PATTERNS) out = out.replace(pattern, '<tmp>');
