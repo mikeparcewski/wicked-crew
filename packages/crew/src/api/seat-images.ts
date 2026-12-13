@@ -18,6 +18,7 @@ import { basename } from 'node:path';
 import { execCapped } from '../core/exec.js';
 import { childEnvWithBootEstateDb } from '../core/governance-store.js';
 import type { SystemInfraRow } from '../core/types.js';
+import { OutputScrubber } from './output-scrub.js';
 import { loginDetail } from './seat-container-login.js';
 import { homeless } from './seat-standing.js';
 import { infraRow, PROBE_TIMEOUT_MS, settleWithin } from './system-snapshot.js';
@@ -514,11 +515,14 @@ export class SeatImageRebuilder {
     const state: RebuildState = { running: true, startedAt: this.now().toISOString(), finishedAt: null, rc: null, tail: [], error: null, clis: wanted };
     // Taken before the spawn settles: a second press in that moment is refused, never a second run.
     this.state = state;
+    const scrub = new OutputScrubber();
     const onLine = (raw: string): void => {
       const line = raw.trim();
       // Buildkit's step frames are noise for a person; the engine's own lines are kept.
       if (line === '' || /^#\d+ /.test(line) || /^=>/.test(line)) return;
-      const l = homeless(line);
+      // Scrubbed as the install's output is: credentials and PEM blocks never reach the row.
+      const l = scrub.line(line);
+      if (l === null) return;
       const kept = l.length > LINE_MAX ? `${l.slice(0, LINE_MAX - 1)}…` : l;
       state.tail.push(kept);
       if (state.tail.length > TAIL_LINES) state.tail.splice(0, state.tail.length - TAIL_LINES);
