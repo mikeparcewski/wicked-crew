@@ -179,8 +179,10 @@ describe('governanceHealth (the findings)', () => {
       writeFileSync(join(dir, 'emit-queue.ndjson'), '{"ts":2000,"type":"a"}\n{"ts":3000,"type":"b"}\n');
       writeFileSync(join(dir, 'emit-queue.ndjson.draining.abc'), '{"ts":1000,"type":"c"}');
       writeFileSync(join(dir, 'unrelated.ndjson'), '{"ts":1}\n');
+      // An archive an interrupted replay left is a local copy waiting too.
+      writeFileSync(join(dir, 'emit-outbox.ndjson.replayed-2026-12-13T00-00-00-000Z-1-abc'), '{"ts":4000}\n');
       const q = await probeQueue(outbox);
-      expect(q.entries).toBe(3);
+      expect(q.entries).toBe(4);
       expect(q.oldestTs).toBe(1000);
       expect(q.bytes).toBeGreaterThan(0);
     } finally {

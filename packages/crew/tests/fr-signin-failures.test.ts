@@ -3,10 +3,30 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { engineSpotOf, signInFailure } from '../src/api/seat-container-login.js';
+import { sanitizeServerErrorBody } from '../src/api/server-error-body.js';
 
 let home: string;
 beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'fr-signin-')); vi.stubEnv('HOME', home); });
 afterEach(() => { vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); });
+
+describe('a fresh state home: the daemon namespace is not installed (the known first-run gap)', () => {
+  // kubectl's own words, as the engine's seat-login passes them through
+  const MISSING = 'wicked-core seat-login: Error from server (NotFound): namespaces "wicked-sys-w1ece3474c38c" not found';
+  it('says what is missing and names the install command with a placeholder folder (the 502 body has every path taken out)', () => {
+    const f = signInFailure(MISSING, 'claude', { exe: '/opt/core/wicked-core', home: '/srv/state' });
+    expect(f.code).toBe('no_cluster');
+    expect(f.error).toContain("own Kubernetes namespace isn't set up yet");
+    expect(f.error).toContain("wicked-core cluster install --admin-context rancher-desktop --home <this daemon's state home>");
+    expect(f.error).not.toContain('/srv/state');
+    // What the wire does to a 5xx body (server-error-body.ts) leaves the sentence whole.
+    const wire = sanitizeServerErrorBody(502, JSON.stringify({ error: f.error }), 'req-1');
+    expect(wire === null ? f.error : (JSON.parse(wire.body) as { error: string }).error).toBe(f.error);
+  });
+  it('another namespace missing, or an unrelated refusal, is not this message', () => {
+    expect(signInFailure('namespaces "other" not found', 'claude').code).toBe('signin_failed');
+    expect(signInFailure('boom', 'claude').code).toBe('signin_failed');
+  });
+});
 
 describe('signInFailure', () => {
   it('replaces the runtime diagnostic with the one runtime repair', () => {
@@ -15,6 +35,12 @@ describe('signInFailure', () => {
       error: "Docker isn't running, so the sign-in container can't start. Start Rancher Desktop, then try again.",
     });
     expect(signInFailure('seat-login: container_runtime_down: runtime unavailable', 'claude').error).not.toMatch(/Docker Desktop/);
+  });
+  it('names Antigravity, not the seat key, in an agy sign-in refusal (core#1103)', () => {
+    const said = (kind: string) => `wicked-core seat-login: ${kind}: the reason`;
+    expect(signInFailure(said('cluster_unreachable'), 'agy').error).toContain('the Antigravity sign-in');
+    expect(signInFailure(said('image_unavailable'), 'agy').error).toContain('`wicked-core seat-image build agy`');
+    expect(signInFailure('agy is not installed on this host', 'agy').code).toBe('cli_not_installed');
   });
   it('maps every k8s runner refusal kind to its own code and one repair (wicked-core FloorUnarmed)', () => {
     const said = (kind: string, why = 'the reason') => `wicked-core seat-login: ${kind}: ${why}`;

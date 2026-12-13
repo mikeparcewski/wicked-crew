@@ -274,7 +274,7 @@ describe('installService / uninstallService', () => {
   });
 
   it('crew#2155 argCarriesCredential: a password in userinfo or a password parameter is a credential; a user name alone, or no URL, is not', () => {
-    for (const yes of ['postgres://u:pw@h:5432/d', '--governance-db=postgres://u:pw@h/d', 'postgres://u@h/d?schema=a&password=x', 'postgres://u@h/d?sslpassword=x', 'postgres://u:pa/ss@h/d', 'postgres://u:p@ss@h/d']) {
+    for (const yes of ['postgres://u:pw@h:5432/d', '--governance-db=postgres://u:pw@h/d', 'postgres://u@h/d?schema=a&password=x', 'postgres://u@h/d?sslpassword=x', 'postgres://u:pa/ss@h/d', 'postgres://u:p@ss@h/d', 'postgres://u:pa?ss@h:5432/d?schema=a', 'postgres://u:pa#ss@h/d']) {
       expect(argCarriesCredential(yes), yes).toBe(true);
     }
     for (const no of ['postgres://u@h:5432/d?schema=a', 'https://user@example.com/x', '--port', '7702', '/state/governance.db', ':memory:', 'postgres://h/d']) {

@@ -15,10 +15,15 @@
 
 import { existsSync, statSync } from 'node:fs';
 
+/** Text safe to log: any `scheme://...@` (a URL with userinfo) loses everything up to the last `@` of the run of non-space text. */
+export function redactText(text: string): string {
+  return text.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)\S*@/g, '$1***@');
+}
+
 export interface AutoDrainDeps {
   /** The files the engine buffers governance events in while the team store is out of reach: the
    *  dead-letter outbox and the emit queue (`emit-queue.ndjson`). Each is drained by the same replay. */
-  files: string[];
+  files: string[] | (() => string[]);
   /** Whether a drain can run at all (the engine carries `replayEmitOutbox`). */
   supported: () => boolean;
   /** One drain of one file: resolves the counts it landed, rejects when the store could not be reached. */
@@ -52,7 +57,7 @@ export function createGovernanceAutoDrain(deps: AutoDrainDeps): AutoDrain {
   let stopped = true;
 
   const withEntries = (): string[] =>
-    deps.files.filter((f) => {
+    (typeof deps.files === 'function' ? deps.files() : deps.files).filter((f) => {
       try {
         return existsSync(f) && statSync(f).size > 0;
       } catch {
@@ -88,7 +93,7 @@ export function createGovernanceAutoDrain(deps: AutoDrainDeps): AutoDrain {
       return 'drained';
     } catch (err) {
       delay = Math.min(delay * 2, max);
-      deps.onFailure?.(`the governance buffer could not be drained to the team store: ${err instanceof Error ? err.message : String(err)}`);
+      deps.onFailure?.(`the governance buffer could not be drained to the team store: ${redactText(err instanceof Error ? err.message : String(err))}`);
       return 'failed';
     } finally {
       deps.setBusy(false);

@@ -30,7 +30,7 @@
 
 import { createReadStream } from 'node:fs';
 import { promises as fsp } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 import {
@@ -495,9 +495,10 @@ export function governanceHealth(input: GovernanceHealthInputs): GovernanceHealt
 export async function probeQueue(outboxPath: string): Promise<GovernanceQueue> {
   const dir = dirname(outboxPath);
   const name = 'emit-queue.ndjson';
+  const outboxName = basename(outboxPath);
   let names: string[] = [];
   try {
-    names = (await fsp.readdir(dir)).filter((n) => n === name || n.startsWith(`${name}.draining.`));
+    names = (await fsp.readdir(dir)).filter((n) => n === name || n.startsWith(`${name}.draining.`) || n.startsWith(`${outboxName}.replayed-`));
   } catch {
     return { entries: 0, bytes: 0, oldestTs: null };
   }
@@ -512,14 +513,24 @@ export async function probeQueue(outboxPath: string): Promise<GovernanceQueue> {
       bytes += st.size;
       const handle = await fsp.open(file, 'r');
       try {
-        const buf = Buffer.alloc(Math.min(st.size, QUEUE_COUNT_MAX_BYTES));
-        const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+        // Counted in 64 KiB chunks up to a cap: never one allocation the size of the file.
+        const chunk = Buffer.alloc(64 * 1024);
+        let pos = 0;
         let lines = 0;
-        for (let i = 0; i < bytesRead; i++) if (buf[i] === 0x0a) lines++;
+        let last = 0x0a;
+        let firstChunk = Buffer.alloc(0);
+        while (pos < Math.min(st.size, QUEUE_COUNT_MAX_BYTES)) {
+          const { bytesRead } = await handle.read(chunk, 0, chunk.length, pos);
+          if (bytesRead === 0) break;
+          if (pos === 0) firstChunk = Buffer.from(chunk.subarray(0, bytesRead));
+          for (let i = 0; i < bytesRead; i++) if (chunk[i] === 0x0a) lines++;
+          last = chunk[bytesRead - 1] as number;
+          pos += bytesRead;
+        }
         // A final line without its newline is still a record.
-        if (bytesRead > 0 && buf[bytesRead - 1] !== 0x0a) lines++;
+        if (pos > 0 && last !== 0x0a) lines++;
         entries += lines;
-        const first = buf.subarray(0, Math.min(bytesRead, 64 * 1024)).toString('utf8').split('\n', 1)[0] ?? '';
+        const first = firstChunk.toString('utf8').split('\n', 1)[0] ?? '';
         const ts = (JSON.parse(first) as { ts?: unknown }).ts;
         if (typeof ts === 'number' && (oldestTs === null || ts < oldestTs)) oldestTs = ts;
       } catch {

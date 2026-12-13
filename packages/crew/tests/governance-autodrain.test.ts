@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createGovernanceAutoDrain } from '../src/api/governance-autodrain.js';
+import { createGovernanceAutoDrain, redactText } from '../src/api/governance-autodrain.js';
 
 let dir: string;
 let outbox: string;
@@ -113,5 +113,39 @@ describe('governance auto-drain', () => {
     t.d.stop();
     await vi.advanceTimersByTimeAsync(5_000);
     expect(t.drain).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('governance auto-drain: logging and file list', () => {
+  it('redactText removes URL userinfo (even with a ? or @ in the password) from anything it logs', () => {
+    expect(redactText('open failed: postgres://u:pa?ss@h:5432/d?schema=a refused')).not.toMatch(/pa\?ss/);
+    expect(redactText('x postgres://u:p@ss@h/d y')).toBe('x postgres://***@h/d y');
+    expect(redactText('nothing to hide')).toBe('nothing to hide');
+  });
+  it('takes the file list from a function at each tick (archives appear later)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'crew-autodrain-fn-'));
+    try {
+      const a = join(dir, 'emit-outbox.ndjson');
+      const archive = join(dir, 'emit-outbox.ndjson.replayed-x');
+      writeFileSync(archive, '{"type":"x"}\n');
+      const seen: string[] = [];
+      let busy = false;
+      const d = createGovernanceAutoDrain({
+        files: () => [a, archive],
+        supported: () => true,
+        drain: async (f) => {
+          seen.push(f);
+          return { read: 1, replayed: 1, failed: 0 };
+        },
+        busy: () => busy,
+        setBusy: (v) => {
+          busy = v;
+        },
+      });
+      expect(await d.tick()).toBe('drained');
+      expect(seen).toEqual([archive]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -167,6 +167,9 @@ describe('team profile governance store', () => {
     expect(redactStoreSpec('postgres://u:p@ss@h:5432/d')).toBe('postgres://***@h:5432/d');
     expect(redactStoreSpec('postgres://u:pa/ss@h/d')).toBe('postgres://***@h/d');
     expect(redactStoreSpec('postgres://h/d?schema=a')).toBe('postgres://h/d?schema=a');
+    // A `?` (or `#`) inside the password leaves no tail (crew#2163 review A1).
+    expect(redactStoreSpec('postgres://u:pa?ss@h:5432/d?schema=a')).toBe('postgres://***@h:5432/d?schema=a');
+    expect(redactStoreSpec('postgres://u:Tail?9Secret#x@h:5432/d?schema=a&password=Zq')).toBe('postgres://***@h:5432/d?schema=a&password=***');
   });
 
   it('an explicit spec uses the daemon\'s own credential or none (a separate one would reach every child through the exported variable); public and information_schema are refused', () => {

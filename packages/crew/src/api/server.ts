@@ -25,7 +25,8 @@ import { ErrorRing, teeStreamWithErrorRing } from './diagnostics.js';
 import { GateCache } from './gate-cache.js';
 import { ElicitationCache } from './elicitation-cache.js';
 import { AskServer } from '../mcp/ask-server.js';
-import { registerAuthHooks, resolveAuth, type AuthOptions } from './auth.js';
+import { registerAuthHooks, resolveAuth, selectWsProtocol, type AuthOptions } from './auth.js';
+import { InstallConsent, installUnitResolver } from './install-consent.js';
 import { corsAllowed, refuseRequest } from './origin-guard.js';
 import { guardUpgrades, registerFrameGuard } from './frame-guard.js';
 import { registerServerErrorBody } from './server-error-body.js';
@@ -125,6 +126,7 @@ import { SourceReadLog } from '../knowledge/gate/record.js';
 import { ToolboxBinary, toolboxRunRoot } from '../knowledge/adapters/toolbox/binary.js';
 import { ToolboxSupervisor } from '../knowledge/adapters/toolbox/supervisor.js';
 import { platformSecretStore } from '../mcp/secrets.js';
+import { LocalModelsStore } from '../local-models/store.js';
 import { startProjectBus, MEMBERSHIP_ATTACHED, membershipAttachedKey } from '../projects/events.js';
 import { startInteractiveWsRelay, registerInteractiveEventRoutes } from '../interactive/ws-relay.js';
 import { startTeamWsRelay } from '../team/ws-relay.js';
@@ -718,6 +720,9 @@ export async function createServer(
   // The Advanced settings (crew#2013) — council size and stagger included: the same boot + on-change
   // env seam. A variable the host environment set is left alone (core/env-settings.ts).
   applyEnvSettings(bootSettings);
+  // Local model backends (core#2204 follow-up): the saved declaration's TOML and key variables are exported BEFORE the
+  // daemon takes a launch, so the first gateway provision already serves them. A failure is a warning, never a boot error.
+  await new LocalModelsStore(platformSecretStore()).apply().catch((e: unknown) => app.log.warn(`local models: not exported at boot (${e instanceof Error && e.name === 'Error' ? e.message.slice(0, 120) : 'see the declaration file'})`));
 
   // The skills seam (skills keystone): boot-time only — there is NO skills setting to re-apply on
   // PUT /settings (codex round 5: `skills_root` and its env override are retired). The store hangs
@@ -2681,6 +2686,8 @@ export async function createServer(
       reply.header('Vary', 'Origin');
       reply.header('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
       reply.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      // A cross-origin studio (split-host) can only read the Bearer challenge if it is exposed.
+      reply.header('Access-Control-Expose-Headers', 'WWW-Authenticate');
     }
     if (req.method === 'OPTIONS') {
       await reply.code(204).send();
@@ -2707,7 +2714,7 @@ export async function createServer(
     }
   });
 
-  await app.register(fastifyWebsocket);
+  await app.register(fastifyWebsocket, { options: { handleProtocols: selectWsProtocol } });
   // A successful upgrade's 101 is written by `ws` itself, past both frame-guard hooks.
   guardUpgrades(app.websocketServer, frameDirective);
 
@@ -2737,7 +2744,7 @@ export async function createServer(
     await reply.code(403).send({ code: 'origin_refused', error: refused });
     return reply;
   });
-  registerAuthHooks(app, auth);
+  registerAuthHooks(app, auth, new InstallConsent({ resolveUnit: installUnitResolver(CoreAdapter.estateScopeResolver()), runView: (id) => adapter.runView(id), log: (m) => app.log.info(m) }));
 
   app.get('/ws', { websocket: true }, (socket) => {
     // Late-join gets no replay; the studio reconciles with a one-shot GET /runs.

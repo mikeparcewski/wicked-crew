@@ -25,7 +25,7 @@ import { DOMAIN_EXTRACTION_WORKFLOW, domainScopeJsonOf, domainScopeOfWords, ruli
 import { scopeCardFor } from './domain-scope.js';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
-import { readFileSync, existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { promises as fsp } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -220,6 +220,9 @@ import type { SkillUsageRecorder } from '../skills/usage.js';
 import { registerSourceRoutes } from '../sources/routes.js';
 import { seatTurn } from '../standing-orders/parse.js';
 import { registerMcpRoutes } from './mcp.js';
+import { registerLocalModelsRoutes } from './local-models.js';
+import { LocalModelsStore } from '../local-models/store.js';
+import { platformSecretStore } from '../mcp/secrets.js';
 import { chatKnowledgeFor, chatMcpToolsFor } from './chat-mcp.js';
 import type { AskServer } from '../mcp/ask-server.js';
 import type { McpBroker } from '../mcp/broker.js';
@@ -10016,13 +10019,28 @@ export function registerRoutes(
   const teamStore = adapter.governanceStore ?? null;
   if (teamStore !== null && isUrlSpec(teamStore.dbPath)) {
     const drain = createGovernanceAutoDrain({
-      files: [teamStore.outboxPath, join(dirname(teamStore.outboxPath), 'emit-queue.ndjson')],
+      // ONLY the outbox and the archives of an earlier replay that did not finish: the engine owns the emit queue (it takes the
+      // queue's lock for every append and rename), so crew never renames it under a live writer.
+      files: () => {
+        const dir = dirname(teamStore.outboxPath);
+        const base = basename(teamStore.outboxPath);
+        let archives: string[] = [];
+        try {
+          archives = readdirSync(dir).filter((n) => n.startsWith(`${base}.replayed-`)).sort().map((n) => join(dir, n));
+        } catch {
+          /* no directory yet */
+        }
+        return [teamStore.outboxPath, ...archives];
+      },
       supported: () => CoreAdapter.replayEmitOutboxSupported(),
       drain: async (file) => {
         const { outcome } = await replayOutboxInto(file, teamStore, { dryRun: false });
         // Everything landed on the team store: the archive the replay keeps as a recovery copy is a second
         // copy of shared facts on this machine, so it goes (a failed or partial drain keeps it).
-        if (outcome.failed === 0 && typeof outcome.archive === 'string') rmSync(outcome.archive, { force: true });
+        // Only when EVERY record replayed (landed or already there): a failed or skipped record keeps the archive as the recovery copy.
+        if (outcome.read > 0 && outcome.failed === 0 && outcome.replayed + (outcome.alreadyPresent ?? 0) === outcome.read && typeof outcome.archive === 'string') {
+          rmSync(outcome.archive, { force: true });
+        }
         return { read: outcome.read, replayed: outcome.replayed, failed: outcome.failed };
       },
       busy: () => deadletterReplayInFlight,
@@ -12844,6 +12862,11 @@ export function registerRoutes(
     audit,
     actorOf,
   });
+  // Local model backends (core#2204 follow-up): declared in Settings, rendered to the TOML core reads and exported as
+  // WICKED_LOCAL_MODELS_FILE on every change; the boot export is awaited in server.ts (a host-set variable wins and pins the setting).
+  const localModelsSecrets = platformSecretStore();
+  const localModels = new LocalModelsStore(localModelsSecrets);
+  registerLocalModelsRoutes(app, { store: localModels, secrets: localModelsSecrets, audit, actorOf });
   // Apps data sources (DES-APPS-001 §5): the source sheet's routes over the same registry. "Ask a
   // question of this data" drafts through the standing-order parse's one-shot seat turn (one seat, one
   // `understand` step, never the warm chat pool).
