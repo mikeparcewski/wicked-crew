@@ -946,6 +946,10 @@ export interface GovernanceCopyReport {
   read: number;
   already_present: number;
   copied: number;
+  /** Events whose id the team store held for a different event (two pre-tag stores collided on it): copied under a derived id. Absent on an older engine. */
+  renamed?: number;
+  /** A dry run found no complete store at the target (nothing created yet, or a store missing a table): the counts treat it as empty. */
+  target_missing?: boolean;
   dry_run: boolean;
   /** `event_type` -> [read, copied (or would copy on a dry run)]. */
   by_type: Record<string, [number, number]>;
@@ -1909,6 +1913,8 @@ export class CoreAdapter {
       read: parsed.read,
       already_present: parsed.already_present,
       copied: parsed.copied,
+      ...(typeof parsed.renamed === 'number' ? { renamed: parsed.renamed } : {}),
+      ...(parsed.target_missing === true ? { target_missing: true } : {}),
       dry_run: parsed.dry_run === true,
       by_type: parsed.by_type ?? {},
       failed: parsed.failed,

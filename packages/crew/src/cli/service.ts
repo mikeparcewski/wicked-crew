@@ -342,6 +342,16 @@ export async function installService(input: InstallInput, deps: ServiceDeps): Pr
     );
     return 1;
   }
+  // (crew#2155) A serve option that carries a credential (`--governance-db postgres://user:password@host/...`) would be
+  // written into the unit file's arguments and printed with them. Refused before anything is written or logged; the
+  // credential belongs in the environment (WICKED_STORE_URL), which the team profile derives the store from.
+  if (input.serveArgs.some((a) => /^(?:--[a-z-]+=)?[A-Za-z][A-Za-z0-9+.-]+:\/\/[^/@\s]*@/.test(a))) {
+    deps.log(
+      'wicked-crew: refusing to install a login service whose serve options carry a credential (a URL with a user and password). ' +
+        'Set the team store in the environment instead (WICKED_RUNTIME=team, WICKED_STORE_URL), which the governance store is derived from.',
+    );
+    return 1;
+  }
   const { env, omitted } = captureServiceEnv(input.env);
   const nodePath = stableNodePath(input.nodePath, env['PATH']);
   const logPath = join(input.stateHome, 'daemon-stdout.log');

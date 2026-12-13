@@ -458,6 +458,10 @@ export interface GovernanceMigrateOutcome {
   read: number;
   alreadyPresent: number;
   copied: number;
+  /** Records kept under a derived id because the team store held that id for a different event. */
+  renamed: number;
+  /** A dry run found no complete store at the target (the counts treat it as empty). */
+  targetMissing: boolean;
   failed: number;
   byType: Record<string, [number, number]>;
   note: string | null;
@@ -484,7 +488,7 @@ export async function migrateGovernance(
   const local = governanceSidecarDb(target.coreDbPath);
   if (!existsSync(local)) {
     return {
-      outcome: { from: local, to: target.displayPath, dryRun, read: 0, alreadyPresent: 0, copied: 0, failed: 0, byType: {}, note: 'there is no local governance store: nothing to move' },
+      outcome: { from: local, to: target.displayPath, dryRun, read: 0, alreadyPresent: 0, copied: 0, renamed: 0, targetMissing: false, failed: 0, byType: {}, note: 'there is no local governance store: nothing to move' },
       exitCode: 0,
     };
   }
@@ -497,9 +501,11 @@ export async function migrateGovernance(
       read: report.read,
       alreadyPresent: report.already_present,
       copied: report.copied,
+      renamed: report.renamed ?? 0,
+      targetMissing: report.target_missing === true,
       failed: report.failed.length,
       byType: report.by_type,
-      note: report.failed.length > 0 ? `${report.failed.length} record(s) did not land (run it again to retry only those)` : dryRun ? 'dry run: nothing was written' : 'the local store is unchanged; remove it once the counts match',
+      note: report.failed.length > 0 ? `${report.failed.length} record(s) did not land (run it again to retry only those)` : dryRun ? (report.target_missing === true ? 'dry run: nothing was written; the team store has no complete store yet (or is missing a table), so every record counts as new' : 'dry run: nothing was written') : 'the local store is unchanged; remove it once the counts match',
     },
     exitCode: report.failed.length > 0 ? 1 : 0,
   };

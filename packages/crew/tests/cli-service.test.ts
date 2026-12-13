@@ -256,6 +256,22 @@ describe('installService / uninstallService', () => {
     }
   });
 
+  it('crew#2155 refuses a serve option that carries a credential: nothing is written, nothing is printed with it', async () => {
+    for (const platform of ['darwin', 'linux'] as const) {
+      for (const arg of ['--governance-db', '--governance-db=']) {
+        const home = tmpHome();
+        const { deps, calls, lines } = fakeDeps(platform, home);
+        const url = 'postgres://wicked_app:Zx9Qv7Lm2Rt@db.internal:5432/wicked?schema=team_governance';
+        const serveArgs = arg.endsWith('=') ? ['--port', '7702', `${arg}${url}`] : ['--port', '7702', arg, url];
+        expect(await installService({ ...INPUT(home), serveArgs }, deps)).toBe(1);
+        expect(existsSync(serviceUnitPath(platform, home, 7702)!)).toBe(false);
+        expect(calls).toEqual([]);
+        expect(lines.join('\n')).toMatch(/carry a credential/);
+        expect(lines.join('\n')).not.toContain('Zx9Qv7Lm2Rt');
+      }
+    }
+  });
+
   it('macOS: writes a 0600 LaunchAgent and bootstraps it; the token is named, not written', async () => {
     const home = tmpHome();
     const { deps, calls, lines } = fakeDeps('darwin', home);
