@@ -41,6 +41,7 @@ import { signedInHeuristic } from './seat-signin.js';
 import { SeatProbe, type SeatProbeReading } from './seat-probe.js';
 import { SeatContainerStatus, containerSignInOn, isContainerLoginCli, isContainerSeatFloor, isHostSeatFloor, type BrokerReading } from './seat-container-login.js';
 import { seatGovernanceModes, type GovernanceScopeKind, type SeatGovernanceMode } from './seat-governance.js';
+import { localModelsServing } from '../local-models/store.js';
 import { HOST_FLOOR_UNKNOWN_COPY, recentBenchReason, seatStanding, chatSeatAdmission, type StandingSeat, type SeatStanding } from './seat-standing.js';
 import { seatVersion, seatVersions, type SeatVersionCache } from './seat-version.js';
 import { SeatImageReading, seatImageStatusVia, type UnbuildableSeatImage } from './seat-images.js';
@@ -65,6 +66,9 @@ function nativeQeAdmissionBatch(core: QeAddon = Core): RosterStandingDeps['qeAdm
     return new Map(rows.map(({ key, admitted }) => [key, admitted]));
   };
 }
+
+/** (crew#2165) What a seat with no sign-in but a local model backend reads: ready, on a local model, with reduced assurance. */
+export const LOCAL_ONLY_NOTE = 'Ready on a local model (no sign-in): a local model is usually less capable than an online one, and the receipt says so';
 
 const ANSWER_WINDOW_MIN = SEAT_ANSWER_WINDOW_MS / 60_000;
 
@@ -373,10 +377,20 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
       // own check rather than waiting forever on a broker reading it can never get).
       const containerSeat = container && isContainerLoginCli(key);
       const broker = containerSeat && !runtimeDown ? containerStatus.read(key) : undefined;
+      // (crew#2165) A seat that a declared local model backend serves (opencode, pi) runs on it with NO sign-in:
+      // wicked-core's roster names its `local_models` (an engine that carries core#2215), else this daemon's own
+      // declaration says so. Such a seat is ready, said plainly, and a signed-in one keeps its sign-in reading.
+      const engineLocal = (seat as { local_models?: unknown }).local_models;
+      const localIds = containerSeat && !runtimeDown
+        ? Array.isArray(engineLocal) && engineLocal.length > 0 ? engineLocal.filter((m): m is string => typeof m === 'string') : localModelsServing(key.split('#', 1)[0] ?? key)
+        : [];
+      const localOnly = localIds.length > 0 && broker !== undefined && broker.signed_in !== true;
       const probed = runtimeDown ? undefined : containerSeat
         ? broker === undefined
           ? undefined
-          : containerLoginReading(broker, seatHealth.lastAnswerFor(key))
+          : localOnly
+            ? ({ signedIn: true, check: 'status', probedAt: broker.probedAt, detail: LOCAL_ONLY_NOTE, via: 'broker' } as SeatProbeReading)
+            : containerLoginReading(broker, seatHealth.lastAnswerFor(key))
         : probe?.read(key, root, opts?.launch === true);
       // A seat's own "no credential" report that its LIVE sign-in check answered AFTER is stale: the
       // operator signed in since (codex r1 on #996 — it otherwise outranked the fresh probe for 30 min).
@@ -397,7 +411,7 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
       const heuristic = containerSeat || runtimeDown ? null : signedIn(key, root);
       const signed =
         runtimeDown ? null : containerSeat
-          ? broker?.signed_in ?? null
+          ? localOnly ? true : broker?.signed_in ?? null
           : probed !== undefined && probed.signedIn !== null
             ? probed.signedIn
             : probe?.probes(key) === true && heuristic === true
@@ -503,6 +517,7 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
         ...(imageReason !== null ? { seat_image_unavailable: imageReason } : {}),
         ...(versionPin !== undefined ? { version_pin: versionPin } : {}),
         ...standing,
+        ...(localIds.length > 0 ? { local_models: localIds, ...(localOnly ? { local_only: true, login_note: LOCAL_ONLY_NOTE } : {}) } : {}),
         // ASK-C2: the admission an ASK applies (every chat is a path after ASK-C1): `unscoped` =
         // standing only; `scoped` = the wider-scope rule (several repos / a project); `scoped_bound` =
         // a single-repo ask (bound run — standing only). The picker offers from these.

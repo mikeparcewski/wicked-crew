@@ -1,0 +1,112 @@
+// crew#2165: a seat whose ONLY route is a declared local model backend (opencode, pi) is ready, not signed out: it can
+// lead and take work, a launch naming it is accepted, and the roster says it plainly. A signed-in seat is unchanged.
+
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { LOCAL_ONLY_NOTE, rosterWithStandingFactory } from '../src/api/roster-standing.js';
+import { primaryRefusal } from '../src/api/routes.js';
+import { SeatContainerStatus, type ExecLike } from '../src/api/seat-container-login.js';
+import { SeatHealthTracker } from '../src/api/seat-health.js';
+import { forgetLocalModels, LocalModelsStore, parseDeclaration } from '../src/local-models/store.js';
+import type { SecretStore } from '../src/mcp/secrets.js';
+import { toEngineSeat } from '../src/core/engine-roster.js';
+
+const noSecrets: SecretStore = { available: false, get: async () => null, has: async () => false, set: async () => undefined, delete: async () => undefined };
+
+let home: string;
+const close: Array<() => void> = [];
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), 'local-only-seat-'));
+  vi.stubEnv('HOME', home);
+  vi.stubEnv('WICKED_CORE_EXE', '/fixture/core');
+  forgetLocalModels();
+});
+afterEach(() => {
+  for (const fn of close.splice(0)) fn();
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  forgetLocalModels();
+  rmSync(home, { recursive: true, force: true });
+});
+
+/** claude is signed in at the broker; opencode and pi are signed out (the fresh-home case of the issue). */
+async function roster(registry: Array<Record<string, unknown>> = [{ key: 'claude' }, { key: 'opencode' }, { key: 'pi' }]) {
+  const exec = vi.fn<ExecLike>(async (_file, args) => ({
+    stdout: args.some((a) => a === 'claude' || a.startsWith('claude')) ? '{"status":"signed_in","detail":{"expires_at":null}}' : '{"status":"signed_out","detail":{}}',
+    stderr: '',
+  }));
+  const containerStatus = new SeatContainerStatus({ exec, gatewayDir: join(home, 'gateway') });
+  const r = rosterWithStandingFactory({
+    registry: () => registry,
+    signedIn: () => false,
+    seatHealth: new SeatHealthTracker(),
+    env: { HOME: home, WICKED_SEAT_FLOOR: 'container' }, home, hostBoundary: () => null, containerStatus,
+    worktreeBench: () => new Map(), qeAdmitted: () => true,
+    seatImages: { unbuildable: () => null },
+  });
+  close.push(() => r.close?.());
+  for (const k of ['claude', 'opencode', 'pi']) await containerStatus.refresh(k);
+  return r;
+}
+
+async function declare(seats: string[]): Promise<void> {
+  const d = parseDeclaration({ backends: [{ name: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', models: ['qwen3-coder:30b'], seats }] });
+  if (!('declaration' in d)) throw new Error('valid');
+  const store = new LocalModelsStore(noSecrets, () => join(home, 'lm'), {});
+  await store.save(d.declaration);
+}
+
+const seatOf = (rows: ReturnType<Awaited<ReturnType<typeof roster>>>, key: string) => rows.find((s) => s.key === key)!;
+const launchJson = (rows: unknown): string => JSON.stringify(rows);
+
+describe('a seat with only a local backend', () => {
+  it('without a declaration: signed out, cannot take work, cannot lead (the old behaviour)', async () => {
+    const rows = (await roster())();
+    expect(seatOf(rows, 'opencode')).toMatchObject({ auth: 'signed_out', work_eligible: false });
+    expect(primaryRefusal('opencode', launchJson(rows))).toContain('cannot take work');
+  });
+
+  it('with a declared backend that serves it: ready, work-eligible, and a launch naming it is accepted', async () => {
+    await declare(['opencode', 'pi']);
+    const rows = (await roster())();
+    for (const key of ['opencode', 'pi']) {
+      const seat = seatOf(rows, key);
+      expect(seat).toMatchObject({ auth: 'signed_in', work_eligible: true, council_eligible: true, local_only: true, local_models: ['local-ollama/qwen3-coder:30b'], login_note: LOCAL_ONLY_NOTE });
+      expect((toEngineSeat(seat) as { health?: { usable?: unknown } }).health?.usable).not.toBe(false);
+    }
+    // The launch-side rule: preview eligible, the primary is accepted.
+    expect(primaryRefusal('opencode', launchJson(rows))).toBeNull();
+    expect(primaryRefusal('pi', launchJson(rows))).toBeNull();
+  });
+
+  it('only the seats the backend serves: pi alone leaves opencode signed out', async () => {
+    await declare(['pi']);
+    const rows = (await roster())();
+    expect(seatOf(rows, 'pi')).toMatchObject({ auth: 'signed_in', local_only: true });
+    expect(seatOf(rows, 'opencode')).toMatchObject({ auth: 'signed_out', work_eligible: false });
+    expect(seatOf(rows, 'opencode').local_models).toBeUndefined();
+  });
+
+  it('a signed-in seat keeps its own sign-in reading, with its local models listed beside it', async () => {
+    await declare(['opencode']);
+    const rows = (await roster([{ key: 'claude' }, { key: 'opencode' }]))();
+    expect(seatOf(rows, 'claude')).toMatchObject({ auth: 'signed_in', work_eligible: true });
+    expect(seatOf(rows, 'claude').local_only).toBeUndefined();
+  });
+
+  it("the engine's own roster naming local_models is enough, with no declaration of this daemon's", async () => {
+    const rows = (await roster([{ key: 'claude' }, { key: 'opencode', local_models: ['local-ollama/qwen3-coder:30b'] }]))();
+    expect(seatOf(rows, 'opencode')).toMatchObject({ auth: 'signed_in', work_eligible: true, local_only: true });
+  });
+
+  it('removing the declaration puts the seat back to signed out', async () => {
+    await declare(['opencode']);
+    const store = new LocalModelsStore(noSecrets, () => join(home, 'lm'), {});
+    await store.save({ backends: [], defaults: {} });
+    const rows = (await roster())();
+    expect(seatOf(rows, 'opencode')).toMatchObject({ auth: 'signed_out', work_eligible: false });
+  });
+});
