@@ -276,6 +276,25 @@ async function atomicWrite(path: string, text: string): Promise<void> {
 }
 
 /** The saved declaration cannot be read. The message is fixed: a file's own words can hold a pasted credential. */
+/**
+ * The local models each CLI is served, as the last read or published declaration says (a process-wide snapshot: one
+ * declaration per daemon). The roster reads it synchronously to give a seat standing without a sign-in (crew#2165).
+ */
+let servedBySeat: ReadonlyMap<string, string[]> = new Map();
+function remember(d: LocalModelsDeclaration): void {
+  const m = new Map<string, string[]>();
+  for (const b of d.backends) for (const seat of b.seats) m.set(seat, [...(m.get(seat) ?? []), ...b.models.map((x) => `local-${b.name}/${x}`)]);
+  servedBySeat = m;
+}
+/** `local-<backend>/<model>` ids a declared local backend serves to this CLI (empty = none). */
+export function localModelsServing(seat: string): string[] {
+  return servedBySeat.get(seat) ?? [];
+}
+/** Test seam: forget the snapshot. */
+export function forgetLocalModels(): void {
+  servedBySeat = new Map();
+}
+
 export class CorruptDeclarationError extends Error {
   constructor() {
     super('the saved local models declaration is not valid; fix or remove declaration.json');
@@ -295,7 +314,10 @@ export class LocalModelsStore {
     try {
       text = await readFile(join(this.dir(), 'declaration.json'), 'utf8');
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { backends: [], defaults: {} };
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+        remember({ backends: [], defaults: {} });
+        return { backends: [], defaults: {} };
+      }
       throw e;
     }
     let raw: unknown;
@@ -307,6 +329,7 @@ export class LocalModelsStore {
     }
     const parsed = parseDeclaration(raw);
     if ('problems' in parsed) throw new CorruptDeclarationError();
+    remember(parsed.declaration);
     return parsed.declaration;
   }
 
@@ -347,6 +370,7 @@ export class LocalModelsStore {
     const dir = this.dir();
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await atomicWrite(join(dir, 'declaration.json'), `${JSON.stringify(d, null, 2)}\n`);
+    remember(d);
     await this.applyLocked(d);
   }
 
