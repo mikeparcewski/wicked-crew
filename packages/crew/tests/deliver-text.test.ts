@@ -1104,6 +1104,25 @@ describe('the run\'s assurance labels (crew#1186)', () => {
     expect(body).not.toContain('QE acceptance skipped by operator');
   });
 
+  it('publishes QE evidence record IDs without the host paths in the reason or report', () => {
+    const reasonPath = '~/project lane/worktree/.wicked-qe/evidence/judgment-1';
+    const reportPath = `${homedir()}/project lane/worktree/.wicked-qe/evidence/review-2`;
+    const facts = factsFromRun(withAssurance({
+      mode: 'full',
+      required: ['qe_acceptance'],
+      qe: { status: 'skipped', reason: `judged by operator (local): no baseline; evidence at ${reasonPath}` },
+    }), null, {
+      reports: [{ role: 'evaluator', phase: 'qe', seat: null, report: `QE-EVIDENCE: \`${reportPath}\`` }],
+    });
+
+    const { body } = composeDeliverText(facts);
+
+    expect(body).toContain('QE acceptance judged by operator** (local): no baseline; evidence at QE evidence record judgment-1');
+    expect(body).toContain('QE-EVIDENCE: `QE evidence record review-2`');
+    expect(body).not.toContain('~/');
+    expect(body).not.toContain('project lane');
+  });
+
   // program DES-POWER-MODE: a power run's delivery says who built it and how rigor moved, row by row.
   it('says power mode, the planned and delivered rigor, every flip and the rigor history', () => {
     const v = withAssurance({ mode: 'full', required: ['qe_acceptance'] });

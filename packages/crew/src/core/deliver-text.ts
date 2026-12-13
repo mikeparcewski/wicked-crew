@@ -1245,13 +1245,17 @@ const TEMP_PATH_PATTERNS: ReadonlyArray<RegExp> = [
   /(?:(?<![\w./\\-])|(?<=file:\/\/))(?:\/private)?\/tmp(?![\w-])(?!\.[\w-])/g,
 ];
 
+// QE reasons and seat reports can quote the ledger's local evidence directory. Keep its record ID
+// while removing the worktree path, including directory names containing spaces.
+const QE_EVIDENCE_PATH = /(?<![\w.:/\\-])(?:file:\/\/)?(?:~[\\/]|[A-Za-z]:[\\/]|\/)(?:[^/\\\s'"`()\[\]{}<>:,;]+(?: +[^/\\\s'"`()\[\]{}<>:,;]+)*[\\/])*\.wicked-qe[\\/]evidence[\\/]([\w-]+(?:\.[\w-]+)*)(?:[\\/][^\s'"`()\[\]{}<>:,;]*)?/gu;
+
 function redactWith(text: string, aliases: ReadonlyArray<ChatRepoRoot>): string {
   // What leaves the machine is stricter than a chat citation (crew#887: compact JSON `"<home>","next"`
   // is a bare root too): a root goes wherever a path starts, followed by anything but a path
   // character (a longer sibling such as `<home>-old` stays). Not `rewriteHostPaths`: its prefix swap
   // has no left boundary, so a `/tmp` root would clip `/srv/tmp/x` (crew#1499). Longest root first,
   // so a state home under home is `<state-home>`.
-  let out = text;
+  let out = text.replace(QE_EVIDENCE_PATH, 'QE evidence record $1');
   for (const { absRoot, name } of [...aliases].sort((x, y) => y.absRoot.length - x.absRoot.length)) {
     if (!out.includes(absRoot)) continue;
     const escaped = absRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
