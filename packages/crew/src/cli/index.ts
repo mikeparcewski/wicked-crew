@@ -36,6 +36,7 @@ import {
 import { probeLegacyOutbox, replayCommand } from '../api/governance-health.js';
 import { crewPackageVersion, runGovernance } from './governance.js';
 import { runMcpServer } from './mcp.js';
+import { runToken } from './token.js';
 import { runAppsCheck } from './apps-check.js';
 import { runAppsProduce } from './apps-produce.js';
 import { runInsightsFacts } from './insights-facts.js';
@@ -776,6 +777,8 @@ async function main(): Promise<void> {
       process.exit(1);
     }
     await runMcpServer(port);
+  } else if (command === 'token') {
+    process.exitCode = await runToken(argv, { env: process.env, out: (l) => console.log(l), err: (l) => console.error(l) });
   } else if (command === 'governance') {
     process.exitCode = await runGovernance(argv);
   } else if (command === 'apps-check') {
@@ -788,7 +791,7 @@ async function main(): Promise<void> {
     process.exitCode = await runInsightsFacts({ env: process.env, out: (l) => process.stdout.write(l), err: (l) => console.error(l) });
   } else {
     console.error(`Unknown command: ${command ?? '(none)'}`);
-    console.error('Usage: wicked-crew serve|start|resume|gate|status|mcp|governance|apps-check|apps-produce|insights-facts|version');
+    console.error('Usage: wicked-crew serve|start|resume|gate|status|mcp|token|governance|apps-check|apps-produce|insights-facts|version');
     console.error(
       '  version | --version | -V   the versions of THIS install (wicked-crew, wicked-core-ts, bundled studio);\n' +
         '                             for the daemon running on a port, GET http://127.0.0.1:<port>/api/v1/diagnostics',

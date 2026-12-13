@@ -231,7 +231,27 @@ Static bearer tokens, mapped to actors in
 }
 ```
 
-Minting one:
+Minting one, without hashing by hand:
+
+- **API (a human admin only):** `POST /api/v1/auth/tokens {label, trust?, kind?, actor?}` answers the bearer ONCE (201,
+  `Cache-Control: no-store`); `GET /api/v1/auth/tokens` lists label, actor, created and last used (never a hash or bearer);
+  `DELETE /api/v1/auth/tokens/:id` revokes. The daemon writes `tokens.json` atomically at 0600 and picks any change up with
+  no restart (a hand edit too: an unreadable edit keeps the previous set and refuses API changes). The last admin token
+  cannot be revoked (409 `last_admin`). An agent token is never `admin`. At most 200 tokens and 10 mints a minute.
+- **CLI, the headless first token:** `TOKEN=$(wicked-crew token create --label "first admin")` prints the bearer alone on
+  stdout. A running team daemon accepts it on its next request.
+- **Revoking ends live sessions.** A revoked token (the API, or a hand edit the daemon reloads) closes every `/ws` and terminal
+  socket it opened (close code 1008, then the connection is destroyed at once, so a client that never answers the close cannot keep typing); another token cannot attach a terminal a token already holds. OIDC sessions are not covered.
+- **A hand edit takes effect at the next authenticated request** (there is no file watcher): a token removed by hand stays live, and its sockets stay open, until something next touches the daemon. Use `DELETE` for an immediate revoke.
+- **A broken file is visible, not silent.** If `tokens.json` cannot be re-read (malformed hand edit, bad permissions), the
+  daemon keeps the previous set in force, so a token you removed by that edit is STILL valid until the file is fixed.
+  `GET /auth/tokens` and `GET /diagnostics` (`authTokens.reload_error`) say why; the API refuses changes meanwhile.
+- **Rewrites:** the API rewrites the file formatted, keeps unknown top-level keys and per-entry fields, and refuses a symlinked
+  file. A hand-written entry can be revoked through the API (shown as `managedOutside`); config management that owns the file will
+  put it back. Run `wicked-crew token create` as the daemon's user (it refuses a file owned by another user).
+- **Local mode is untouched:** with auth off the daemon does not create or demand `tokens.json`, and no request needs a token, until you mint one. `GET /auth/tokens` and `GET /diagnostics` may READ an existing file (to list it, or to report `reload_error`); they never write it.
+
+By hand:
 
 ```bash
 TOKEN=$(openssl rand -hex 32)          # give this to the client
@@ -249,7 +269,7 @@ Rules the loader enforces:
 - Duplicate hashes are rejected (two actors behind one token is ambiguity).
 - The file should be `chmod 600`; the daemon warns when it is group/world
   accessible.
-- The file is read once at boot — restart the daemon after editing it.
+- No restart is needed after editing the file: the daemon re-reads it when it changes, and the next authenticated request picks the edit up (a malformed edit keeps the previous set, see above). A restart is only for what is read at boot: the bind, and the auth mode (`WICKED_RUNTIME`, `WICKED_CREW_AUTH`).
 
 ## The OIDC seam
 

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "apiTypesVersion": "0.242.0",
+  "apiTypesVersion": "0.243.0",
   "endpoints": [
     {
       "method": "GET",
@@ -343,6 +343,27 @@
         400,
         500
       ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/auth/tokens",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/auth/tokens",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": []
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/auth/tokens/:id",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": []
     },
     {
       "method": "GET",
