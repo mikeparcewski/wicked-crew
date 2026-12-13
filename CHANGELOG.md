@@ -10,6 +10,8 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+- Docs and a test: Antigravity (agy) is an official seat (Refs wicked-core#1103). `docs/seats.md` now gives its sign-in (a Gemini API key in the container login), its two floors and its pin, and a test holds that an agy sign-in refusal names Antigravity.
+
 - **Security:** `GET /api/v1/diagnostics` and `GET /api/v1/memory` no longer return a Postgres memory-store URL with its password (crew#2153). `memoryStoreInfo()` returned the `WICKED_MEMORY_DB` value as the store `path`; for a `postgres://` or `postgresql://` store it now returns `Postgres (WICKED_MEMORY_DB)`, the same label the system snapshot uses, and its notice is passed through the Postgres-URL redaction. The estate spawn still receives the real spec. Other store-URL variables were checked: the governance store already shows only a credential-free path, and estate errors already redact Postgres URLs.
 
 - **Security:** a terminal's output no longer reaches the general `/ws` stream (crew#2144). The relay broadcast every engine frame, `terminalOutput` included, to every `/ws` client, and `/ws` admits every authenticated actor, agent tokens included: a container sign-in's link, or a token it prints, reached them. A terminal's bytes now go only to the socket attached on `/ws/terminals/:id` (human-only), which already received them as raw binary frames; output written before that socket attaches is held for it as before. `terminalOpened` and `terminalExited` (ids and the working directory, no bytes) stay on `/ws`. A tool that read `terminalOutput` from `/ws` gets nothing now (studio reads `/ws/terminals/:id`).

@@ -37,9 +37,25 @@ The engine runs every seat under its own configuration home inside the worker ho
 | pi | `PI_CODING_AGENT_DIR=<worker home>/pi` | `auth.json` |
 | copilot | `COPILOT_HOME=<worker home>/copilot` | a token in the environment, or the OS keychain |
 | opencode | `XDG_DATA_HOME=<worker home>/opencode/data` | `opencode/auth.json` |
+| agy (Antigravity) | `HOME=<worker home>/agy` (agy has no configuration-home variable) | `.gemini/antigravity-cli/` under that home |
 
 Each seat's roster record carries `login_invocation`, the exact command that signs that seat in
 under its own home. Studio's Agents page shows it with a Copy button.
+
+### Antigravity (agy)
+
+Antigravity, Google's agy CLI, is an official seat: council-eligible and eligible for governed work
+(wicked-core#1103), on the OS-sandbox floor like codex and copilot. Governance names no model.
+
+- **Container floor (default):** sign in from studio, Agents, **Sign in** on Antigravity. The login
+  container has no network and asks you to paste a Gemini API key from Google AI Studio; agy itself
+  never runs there. The key goes to the broker and a governed agy seat gets only a placeholder, sent
+  through the gateway's Gemini route. The seat image pins agy 1.4.2 (`wicked-core seat-image build agy`).
+- **Interim host floor:** the daemon runs whatever `agy` is on `PATH` under `HOME=<worker home>/agy`.
+  agy has no status command, so a `.json` file under `~/.gemini/` only upgrades the roster's reading
+  to `signed_in` with `login_check: unverified`; the seat's own refusal is what catches a login that
+  no longer works. The host floor does not pin a version.
+- A signed-out agy is benched like any seat, so no unit or ballot routes to it.
 
 ### Claude: the keychain entry is keyed by the config dir
 
