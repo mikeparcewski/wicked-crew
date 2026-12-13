@@ -421,6 +421,7 @@ import { idleClis, probeSeatImages, SeatImageRebuilder, seatImageStatusVia, type
 import { RunCostCache } from './needs.js';
 import { governanceStoreFix, isPostgresStore, legacyHomeOutboxPath } from '../core/governance-store.js';
 import { UsageError, replayOutboxInto } from '../cli/governance.js';
+import { createGovernanceAutoDrain } from './governance-autodrain.js';
 import { DEFAULT_DAEMON_PORT } from '../cli/port.js';
 import type { ServicePlatform } from '../cli/service.js';
 import { startOnLoginStatus } from './start-on-login.js';
@@ -10009,6 +10010,28 @@ export function registerRoutes(
   // (`blocker`); a real replay drains exactly as the CLI does (archive first, entries that fail
   // go back onto the live outbox and stay dead letters). One replay at a time per daemon.
   let deadletterReplayInFlight = false;
+  // (crew#2155) In the team profile the outbox is the write buffer for the shared store: the daemon drains
+  // it itself (a boot drain, then a tick that backs off while the store is out of reach). Same replay as
+  // the route below, same one-at-a-time flag.
+  const teamStore = adapter.governanceStore ?? null;
+  if (teamStore !== null && teamStore.source === 'team-store') {
+    const drain = createGovernanceAutoDrain({
+      outbox: teamStore.outboxPath,
+      supported: () => CoreAdapter.replayEmitOutboxSupported(),
+      drain: async () => {
+        const { outcome } = await replayOutboxInto(teamStore.outboxPath, teamStore, { dryRun: false });
+        return { read: outcome.read, replayed: outcome.replayed, failed: outcome.failed };
+      },
+      busy: () => deadletterReplayInFlight,
+      setBusy: (v) => {
+        deadletterReplayInFlight = v;
+      },
+      onDrained: (c) => audit.record('governance.deadletters.drained', { id: 'daemon', kind: 'system', trust: 'admin' }, { detail: c }),
+      onFailure: (m) => console.warn(`[crew] ${m}`),
+    });
+    drain.start();
+    app.addHook('onClose', async () => drain.stop());
+  }
   app.post(
     `${V}/governance/deadletters/replay`,
     {
