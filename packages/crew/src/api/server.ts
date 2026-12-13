@@ -26,6 +26,7 @@ import { GateCache } from './gate-cache.js';
 import { ElicitationCache } from './elicitation-cache.js';
 import { AskServer } from '../mcp/ask-server.js';
 import { registerAuthHooks, resolveAuth, selectWsProtocol, type AuthOptions } from './auth.js';
+import { InstallConsent, installUnitResolver } from './install-consent.js';
 import { corsAllowed, refuseRequest } from './origin-guard.js';
 import { guardUpgrades, registerFrameGuard } from './frame-guard.js';
 import { registerServerErrorBody } from './server-error-body.js';
@@ -2743,7 +2744,7 @@ export async function createServer(
     await reply.code(403).send({ code: 'origin_refused', error: refused });
     return reply;
   });
-  registerAuthHooks(app, auth);
+  registerAuthHooks(app, auth, new InstallConsent({ resolveUnit: installUnitResolver(CoreAdapter.estateScopeResolver()), runView: (id) => adapter.runView(id), log: (m) => app.log.info(m) }));
 
   app.get('/ws', { websocket: true }, (socket) => {
     // Late-join gets no replay; the studio reconciles with a one-shot GET /runs.

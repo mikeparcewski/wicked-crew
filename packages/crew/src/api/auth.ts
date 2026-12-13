@@ -31,6 +31,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Actor, ActorKind, TrustLevel } from '../core/types.js';
 import { type AddressPolicy, dialFetch, type DialOptions, exactRangesFor, validateAllowRanges } from '../sources/dialer.js';
 import { API_PREFIX } from './api-prefix.js';
+import type { InstallConsent } from './install-consent.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -901,7 +902,7 @@ async function deny401(reply: FastifyReply, error: string): Promise<void> {
  * {@link isProtectedPath}; the SPA shell and its assets stay public so a hosted
  * skin can load and ASK for a token.
  */
-export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth): void {
+export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, consent?: InstallConsent): void {
   app.decorateRequest('actor', null as unknown as Actor);
 
   app.addHook('onRequest', async (req, reply) => {
@@ -916,6 +917,15 @@ export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth): voi
     }
     const token = extractToken(req, path);
     if (token === null) {
+      // crew#2169: a consented install step carries no bearer; the engine's record of the consent identifies it.
+      const verdict = consent === undefined ? null : await consent.identify(req, req.method, path);
+      if (verdict !== null) {
+        if ('actor' in verdict) {
+          req.actor = verdict.actor;
+          return;
+        }
+        return reply.code(403).send({ code: 'install_consent_refused', error: verdict.refused });
+      }
       return deny401(reply, 'Authentication required: send Authorization: Bearer <token>');
     }
     for (const verifier of auth.verifiers) {
