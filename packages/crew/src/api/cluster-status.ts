@@ -37,6 +37,8 @@ export interface ClusterStatus {
   gateway: ClusterGateway | null;
   runNamespaces: number | null;
   pendingPods: number | null;
+  /** This daemon's own namespace (created once by `cluster install`): `missing` on a fresh state home that booted "ok". `null` when the engine did not say (an older engine). */
+  daemonNamespace: 'present' | 'missing' | null;
   /** The engine's own words when a read failed part-way (home paths spelled `~`). */
   detail: string | null;
 }
@@ -90,6 +92,7 @@ export function parseClusterStatus(stdout: string): ClusterStatus | null {
     gateway: gw === 'serving' || gw === 'starting' || gw === 'stopped' || gw === 'absent' ? gw : null,
     runNamespaces: count(o['runNamespaces']),
     pendingPods: count(o['pendingPods']),
+    daemonNamespace: o['daemonNamespace'] === 'present' || o['daemonNamespace'] === 'missing' ? o['daemonNamespace'] : null,
     detail: words(o['detail']),
   };
 }
@@ -282,7 +285,7 @@ function detailsOf(s: ClusterStatus): Record<string, unknown> {
   return {
     configured: s.configured, reachable: s.reachable, kind: s.kind, context: s.context,
     controllerReady: s.controller?.ready ?? null, controllerVersion: s.controllerVersion,
-    gateway: s.gateway, runNamespaces: s.runNamespaces, pendingPods: s.pendingPods,
+    gateway: s.gateway, runNamespaces: s.runNamespaces, pendingPods: s.pendingPods, daemonNamespace: s.daemonNamespace,
   };
 }
 
@@ -337,6 +340,13 @@ export function clusterRows(read: Settled<ClusterStatus> | null, containerFloor:
       gateway: infraRow('gateway', 'unknown', "the cluster isn't answering, so the gateway could not be read", START, startedAt, d),
     };
   }
+  if (s.daemonNamespace === 'missing') {
+    // A fresh state home boots "ok" against a shared controller, but this daemon's own namespace is made only by `cluster install`.
+    return {
+      cluster: infraRow('cluster', 'down', `answers${ctx}, but this daemon's own namespace isn't installed yet, so no seat can start (a fresh install needs it once)`, INSTALL, startedAt, d),
+      gateway: infraRow('gateway', 'unknown', "this daemon's namespace isn't installed, so there is no gateway to read", INSTALL, startedAt, d),
+    };
+  }
   // Each row from its own evidence: a known controller failure is never hidden by an unread gateway,
   // nor a serving gateway by an unread controller.
   const counted = (n: number | null, one: string, many: string): string | null => (n === null ? null : `${n} ${n === 1 ? one : many}`);
@@ -363,7 +373,10 @@ export function clusterRows(read: Settled<ClusterStatus> | null, containerFloor:
           : 'starting: its pod is not serving yet', 'Re-check in a minute; a run waits for it.', startedAt, d)
       : s.gateway === 'stopped'
         ? infraRow('gateway', 'down', 'stopped: scaled to no replicas (a quarantine), so seats have no route to their models', 'The engine starts it again before the next seat runs; a run that cannot says why on its gate.', startedAt, d)
-        // Not a fault: the gateway is created on demand, so before the first seat run there is none to be unhealthy.
-        : infraRow('gateway', 'ok', 'idle: not started yet; the engine starts it before the first seat runs', null, startedAt, d);
+        // Not a fault while nothing runs: the gateway is created on demand, so before the first seat run there is none to be
+        // unhealthy. With a run namespace live (or an unread count) a missing gateway is a loss, not idleness.
+        : s.runNamespaces === 0
+          ? infraRow('gateway', 'ok', 'idle: not started yet; the engine starts it before the first seat runs', null, startedAt, d)
+          : infraRow('gateway', 'degraded', 'not started yet: the engine starts it before the first seat runs', 'Nothing to do unless a run is waiting on it; a run that cannot start its gateway says why on its gate.', startedAt, d);
   return { cluster, gateway };
 }

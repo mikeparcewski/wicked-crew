@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { engineSpotOf, signInFailure } from '../src/api/seat-container-login.js';
+import { sanitizeServerErrorBody } from '../src/api/server-error-body.js';
 
 let home: string;
 beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'fr-signin-')); vi.stubEnv('HOME', home); });
@@ -11,11 +12,15 @@ afterEach(() => { vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: tru
 describe('a fresh state home: the daemon namespace is not installed (the known first-run gap)', () => {
   // kubectl's own words, as the engine's seat-login passes them through
   const MISSING = 'wicked-core seat-login: Error from server (NotFound): namespaces "wicked-sys-w1ece3474c38c" not found';
-  it('says what is missing and names the one install command, filled in for this daemon', () => {
+  it('says what is missing and names the install command with a placeholder folder (the 502 body has every path taken out)', () => {
     const f = signInFailure(MISSING, 'claude', { exe: '/opt/core/wicked-core', home: '/srv/state' });
     expect(f.code).toBe('no_cluster');
     expect(f.error).toContain("own Kubernetes namespace isn't set up yet");
-    expect(f.error).toContain('/opt/core/wicked-core cluster install --admin-context rancher-desktop --home /srv/state');
+    expect(f.error).toContain("wicked-core cluster install --admin-context rancher-desktop --home <this daemon's state home>");
+    expect(f.error).not.toContain('/srv/state');
+    // What the wire does to a 5xx body (server-error-body.ts) leaves the sentence whole.
+    const wire = sanitizeServerErrorBody(502, JSON.stringify({ error: f.error }), 'req-1');
+    expect(wire === null ? f.error : (JSON.parse(wire.body) as { error: string }).error).toBe(f.error);
   });
   it('another namespace missing, or an unrelated refusal, is not this message', () => {
     expect(signInFailure('namespaces "other" not found', 'claude').code).toBe('signin_failed');
