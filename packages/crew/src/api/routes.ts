@@ -25,7 +25,7 @@ import { DOMAIN_EXTRACTION_WORKFLOW, domainScopeJsonOf, domainScopeOfWords, ruli
 import { scopeCardFor } from './domain-scope.js';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
-import { readFileSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { promises as fsp } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10016,10 +10016,13 @@ export function registerRoutes(
   const teamStore = adapter.governanceStore ?? null;
   if (teamStore !== null && teamStore.source === 'team-store') {
     const drain = createGovernanceAutoDrain({
-      outbox: teamStore.outboxPath,
+      files: [teamStore.outboxPath, join(dirname(teamStore.outboxPath), 'emit-queue.ndjson')],
       supported: () => CoreAdapter.replayEmitOutboxSupported(),
-      drain: async () => {
-        const { outcome } = await replayOutboxInto(teamStore.outboxPath, teamStore, { dryRun: false });
+      drain: async (file) => {
+        const { outcome } = await replayOutboxInto(file, teamStore, { dryRun: false });
+        // Everything landed on the team store: the archive the replay keeps as a recovery copy is a second
+        // copy of shared facts on this machine, so it goes (a failed or partial drain keeps it).
+        if (outcome.failed === 0 && typeof outcome.archive === 'string') rmSync(outcome.archive, { force: true });
         return { read: outcome.read, replayed: outcome.replayed, failed: outcome.failed };
       },
       busy: () => deadletterReplayInFlight,

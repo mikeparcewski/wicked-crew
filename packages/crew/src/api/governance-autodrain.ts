@@ -2,8 +2,8 @@
  * The team profile's write buffer, drained automatically (crew#2155).
  *
  * With the governance store on the team's Postgres database, the dead-letter outbox
- * (`<core db>.governance/emit-outbox.ndjson`) is what holds an event while the team store is out of
- * reach: the engine's emit seam spools there and keeps going. A buffer nobody empties is a fact that lives
+ * (`<core db>.governance/emit-outbox.ndjson`) and the engine's queue (`emit-queue.ndjson` beside it) hold an
+ * event while the team store is out of reach: the emit seam buffers there and keeps going. A buffer nobody empties is a fact that lives
  * on one machine, so the daemon drains it itself: a tick every minute, doubling after a failed drain up to
  * fifteen minutes, back to a minute on a drain that lands. The drain IS the existing replay
  * (`replayOutboxInto`: archive first by an atomic rename, replay by deterministic ids, whatever did not
@@ -16,12 +16,13 @@
 import { existsSync, statSync } from 'node:fs';
 
 export interface AutoDrainDeps {
-  /** The outbox this daemon's engine spools to. */
-  outbox: string;
+  /** The files the engine buffers governance events in while the team store is out of reach: the
+   *  dead-letter outbox and the emit queue (`emit-queue.ndjson`). Each is drained by the same replay. */
+  files: string[];
   /** Whether a drain can run at all (the engine carries `replayEmitOutbox`). */
   supported: () => boolean;
-  /** One drain: resolves the counts it landed, rejects when the store could not be reached. */
-  drain: () => Promise<{ read: number; replayed: number; failed: number }>;
+  /** One drain of one file: resolves the counts it landed, rejects when the store could not be reached. */
+  drain: (file: string) => Promise<{ read: number; replayed: number; failed: number }>;
   /** True while the replay route (or a previous tick) is mid-drain: the tick waits. */
   busy: () => boolean;
   /** Set and cleared around a drain, so the route's own replay refuses while one runs. */
@@ -50,16 +51,18 @@ export function createGovernanceAutoDrain(deps: AutoDrainDeps): AutoDrain {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopped = true;
 
-  const hasEntries = (): boolean => {
-    try {
-      return existsSync(deps.outbox) && statSync(deps.outbox).size > 0;
-    } catch {
-      return false;
-    }
-  };
+  const withEntries = (): string[] =>
+    deps.files.filter((f) => {
+      try {
+        return existsSync(f) && statSync(f).size > 0;
+      } catch {
+        return false;
+      }
+    });
 
   const tick: AutoDrain['tick'] = async () => {
-    if (!hasEntries()) {
+    const pending = withEntries();
+    if (pending.length === 0) {
       delay = base;
       return 'idle';
     }
@@ -67,19 +70,25 @@ export function createGovernanceAutoDrain(deps: AutoDrainDeps): AutoDrain {
     if (deps.busy()) return 'busy';
     deps.setBusy(true);
     try {
-      const counts = await deps.drain();
-      // Entries that failed to land went back onto the outbox: that is a failed drain, not a landed one.
-      if (counts.failed > 0 && counts.replayed === 0) {
+      const total = { read: 0, replayed: 0, failed: 0 };
+      for (const file of pending) {
+        const counts = await deps.drain(file);
+        total.read += counts.read;
+        total.replayed += counts.replayed;
+        total.failed += counts.failed;
+      }
+      // Entries that failed to land went back onto their file: that is a failed drain, not a landed one.
+      if (total.failed > 0 && total.replayed === 0) {
         delay = Math.min(delay * 2, max);
-        deps.onFailure?.(`${counts.failed} governance record(s) did not land on the team store; retrying`);
+        deps.onFailure?.(`${total.failed} governance record(s) did not land on the team store; retrying`);
         return 'failed';
       }
       delay = base;
-      if (counts.read > 0) deps.onDrained?.(counts);
+      if (total.read > 0) deps.onDrained?.(total);
       return 'drained';
     } catch (err) {
       delay = Math.min(delay * 2, max);
-      deps.onFailure?.(`the governance outbox could not be drained to the team store: ${err instanceof Error ? err.message : String(err)}`);
+      deps.onFailure?.(`the governance buffer could not be drained to the team store: ${err instanceof Error ? err.message : String(err)}`);
       return 'failed';
     } finally {
       deps.setBusy(false);

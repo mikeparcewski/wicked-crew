@@ -10,9 +10,11 @@ import { createGovernanceAutoDrain } from '../src/api/governance-autodrain.js';
 
 let dir: string;
 let outbox: string;
+let queue: string;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'crew-autodrain-'));
   outbox = join(dir, 'emit-outbox.ndjson');
+  queue = join(dir, 'emit-queue.ndjson');
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -21,11 +23,11 @@ afterEach(() => {
 
 function make(over: Partial<Parameters<typeof createGovernanceAutoDrain>[0]> = {}) {
   let busy = false;
-  const drain = vi.fn(async () => ({ read: 2, replayed: 2, failed: 0 }));
+  const drain = vi.fn<(file: string) => Promise<{ read: number; replayed: number; failed: number }>>(async () => ({ read: 2, replayed: 2, failed: 0 }));
   const onDrained = vi.fn();
   const onFailure = vi.fn();
   const d = createGovernanceAutoDrain({
-    outbox,
+    files: [outbox, queue],
     supported: () => true,
     drain,
     busy: () => busy,
@@ -48,12 +50,13 @@ describe('governance auto-drain', () => {
     expect(t.drain).not.toHaveBeenCalled();
   });
 
-  it('drains a non-empty outbox, reports counts only, and clears the busy flag', async () => {
+  it('drains a non-empty outbox and queue (each file once), reports summed counts only, and clears the busy flag', async () => {
     writeFileSync(outbox, '{"type":"x"}\n');
+    writeFileSync(queue, '{"type":"y"}\n');
     const t = make();
     expect(await t.d.tick()).toBe('drained');
-    expect(t.drain).toHaveBeenCalledTimes(1);
-    expect(t.onDrained).toHaveBeenCalledWith({ read: 2, replayed: 2, failed: 0 });
+    expect(t.drain.mock.calls.map((c) => c[0])).toEqual([outbox, queue]);
+    expect(t.onDrained).toHaveBeenCalledWith({ read: 4, replayed: 4, failed: 0 });
     expect(t.isBusy()).toBe(false);
     expect(t.d.nextDelayMs()).toBe(60_000);
   });
@@ -73,7 +76,7 @@ describe('governance auto-drain', () => {
     writeFileSync(outbox, '{"type":"x"}\n');
     let fail = true;
     const t = make({
-      drain: vi.fn(async () => {
+      drain: vi.fn<(file: string) => Promise<{ read: number; replayed: number; failed: number }>>(async () => {
         if (fail) throw new Error('replay failed and the outbox was restored (nothing is lost)');
         return { read: 1, replayed: 1, failed: 0 };
       }),
@@ -93,7 +96,7 @@ describe('governance auto-drain', () => {
 
   it('counts entries that went back onto the outbox as a failed drain, not a landed one', async () => {
     writeFileSync(outbox, '{"type":"x"}\n');
-    const t = make({ drain: vi.fn(async () => ({ read: 3, replayed: 0, failed: 3 })) });
+    const t = make({ drain: vi.fn<(file: string) => Promise<{ read: number; replayed: number; failed: number }>>(async () => ({ read: 3, replayed: 0, failed: 3 })) });
     expect(await t.d.tick()).toBe('failed');
     expect(t.onDrained).not.toHaveBeenCalled();
   });
