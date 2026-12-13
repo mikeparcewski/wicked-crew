@@ -1,0 +1,163 @@
+// crew#2169: under WICKED_CREW_AUTH=required a governed editor / MCP install step (a Tool unit behind a consent
+// gate, no bearer) must register with its own daemon as the consenting operator, minting no credential.
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import Fastify, { type FastifyInstance } from 'fastify';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { registerAuthHooks } from '../src/api/auth.js';
+import { InstallConsent } from '../src/api/install-consent.js';
+import { EditorRegistry, sha256Of } from '../src/editors/registry.js';
+import { registerEditorRoutes } from '../src/editors/routes.js';
+import { CONFORMANCE_CASES, type ConformanceRunner } from '../src/editors/pack-install.js';
+import type { EditorConformanceSummary, SessionView } from '../src/core/types.js';
+
+const scratches: string[] = [];
+const apps: FastifyInstance[] = [];
+afterEach(async () => {
+  for (const a of apps.splice(0)) await a.close();
+  for (const s of scratches.splice(0)) rmSync(s, { recursive: true, force: true });
+});
+
+const CHOICE = 'daemon_AbCdEfGhIjKlMnOpQrStU';
+const EDITOR_CMD = ['bash', '-c', 'exec "${WICKED_GARDEN_ROOT}/scripts/wicked-garden" run scripts/editor/install.py --from-run --target "${WICKED_CONSENT_CHOICE}" --json'];
+const MCP_CMD = ['bash', '-c', 'exec "${WICKED_GARDEN_ROOT}/scripts/wicked-garden" run scripts/mcp/install.py --from-run --target "${WICKED_CONSENT_CHOICE}" --json'];
+
+function view(over: { status?: string; unit?: string; cmd?: string[] | null; choice?: string | null } = {}): SessionView {
+  return {
+    session: { id: 'run-1', status: over.status ?? 'executing' },
+    units: [{ id: 'run-1:3', ord: 3, status: over.unit ?? 'distributed', tool_cmd: over.cmd === undefined ? EDITOR_CMD : over.cmd, consent_choice: over.choice === undefined ? CHOICE : over.choice }],
+  } as unknown as SessionView;
+}
+
+function pack(): string {
+  const root = mkdtempSync(join(tmpdir(), 'install-consent-pack-'));
+  scratches.push(root);
+  const html = '<!doctype html><html><body><script>parent.postMessage(1, "*")</script></body></html>';
+  mkdirSync(join(root, 'editors', 'e1'), { recursive: true });
+  writeFileSync(join(root, 'editors', 'e1', 'index.html'), html);
+  writeFileSync(join(root, 'wicked-pack.json'), JSON.stringify({ spec: 2, name: 'e1', vendor: 'v', version: '0.1.0', editors: [{ id: 'e1', title: 'E', version: '0.1.0', protocol: [1], kinds: ['document'], entry: 'editors/e1/index.html', sha256: sha256Of(Buffer.from(html)), sizes: ['inline', 'pane'], permissions: [{ id: 'artifact.read', why: 'r' }] }] }));
+  return root;
+}
+
+async function harness(current: { v: SessionView | undefined | 'throw' }) {
+  const home = mkdtempSync(join(tmpdir(), 'install-consent-home-'));
+  scratches.push(home);
+  const studio = mkdtempSync(join(tmpdir(), 'install-consent-studio-'));
+  scratches.push(studio);
+  const registry = new EditorRegistry({ stateHome: home, studioRoot: studio });
+  const conformance: ConformanceRunner = async (packRoot) => {
+    const m = JSON.parse(readFileSync(join(packRoot, 'wicked-pack.json'), 'utf8')) as { editors: Array<{ id: string; version: string; entry: string }> };
+    return {
+      ok: true,
+      at: '2026-10-10T00:00:00.000Z',
+      editors: m.editors.map((e) => ({ id: e.id, version: e.version, sha256: sha256Of(readFileSync(join(packRoot, e.entry))), ok: true, cases: Object.fromEntries(CONFORMANCE_CASES.map((c) => [c, { ok: true }])), gaps: [] })),
+    } as EditorConformanceSummary;
+  };
+  const logs: string[] = [];
+  const app = Fastify({ logger: false });
+  const consent = new InstallConsent({ runView: async () => { if (current.v === 'throw') throw new Error('engine down'); return current.v; }, log: (m) => logs.push(m) });
+  registerAuthHooks(app, { mode: 'required', verifiers: [], allowedOrigins: null }, consent);
+  registerEditorRoutes(app, { registry, adapter: {}, packCheck: async () => ({ ok: true, errors: [], warnings: [] }), conformance, log: (m) => logs.push(m) });
+  for (const [method, url] of [['GET', '/api/v1/mcp/servers'], ['POST', '/api/v1/mcp/servers/preview'], ['POST', '/api/v1/mcp/servers'], ['GET', '/api/v1/runs']] as const) {
+    app.route({ method, url, handler: async (req) => ({ actor: req.actor.id, kind: req.actor.kind }) });
+  }
+  await app.ready();
+  apps.push(app);
+  return { app, logs, registry };
+}
+
+const HDR = { 'x-wicked-run': 'run-1', 'x-wicked-unit': '3', 'x-wicked-consent': CHOICE };
+const install = (app: FastifyInstance, headers: Record<string, string> = HDR, remoteAddress?: string) =>
+  app.inject({ method: 'POST', url: '/api/v1/editors', headers, payload: { packRoot: pack(), enabled: true }, ...(remoteAddress !== undefined ? { remoteAddress } : {}) });
+
+describe('crew#2169: the consented install step under auth required', () => {
+  it('RED before the fix: no credential at all is 401; the consent headers make the install succeed', async () => {
+    const h = await harness({ v: view() });
+    const bare = await h.app.inject({ method: 'POST', url: '/api/v1/editors', payload: { packRoot: pack() } });
+    expect(bare.statusCode).toBe(401);
+    const res = await install(h.app);
+    expect(res.statusCode).toBe(200);
+    expect(h.registry.list()).toHaveLength(1);
+  });
+
+  it('without a recorded consent it is refused and nothing is installed', async () => {
+    for (const v of [
+      undefined,
+      view({ choice: null }),
+      view({ choice: 'daemon_ZZZZZZZZZZZZZZZZZZZZZ' }),
+      view({ status: 'awaiting_human' }),
+      view({ status: 'completed' }),
+      view({ unit: 'done' }),
+      view({ unit: 'rejected' }),
+      view({ cmd: null }),
+      view({ cmd: ['bash', '-c', 'echo hi'] }),
+      view({ cmd: MCP_CMD }), // the MCP installer's consent does not authorise an editor install
+    ]) {
+      const h = await harness({ v });
+      const res = await install(h.app);
+      expect(res.statusCode).toBe(403);
+      expect(res.json()).toMatchObject({ code: 'install_consent_refused' });
+      expect(h.registry.list()).toEqual([]);
+    }
+  });
+
+  it('an engine that cannot answer fails closed', async () => {
+    const h = await harness({ v: 'throw' });
+    expect((await install(h.app)).statusCode).toBe(403);
+    expect(h.registry.list()).toEqual([]);
+  });
+
+  it('a replay of the same consent is refused (the editor install is once per consent)', async () => {
+    const h = await harness({ v: view() });
+    expect((await install(h.app)).statusCode).toBe(200);
+    const again = await install(h.app);
+    expect(again.statusCode).toBe(403);
+    expect(again.json().error).toContain('already used');
+  });
+
+  it('a non-loopback peer, a partial header set and a route off the table are refused', async () => {
+    const h = await harness({ v: view() });
+    expect((await install(h.app, HDR, '10.1.2.3')).statusCode).toBe(403);
+    expect((await install(h.app, { ...HDR, 'x-forwarded-for': '203.0.113.9' })).statusCode).toBe(403);
+    expect((await install(h.app, { 'x-wicked-run': 'run-1' })).statusCode).toBe(403);
+    const other = await h.app.inject({ method: 'GET', url: '/api/v1/runs', headers: HDR });
+    expect(other.statusCode).toBe(403);
+    expect(h.registry.list()).toEqual([]);
+  });
+
+  it('a real bearer-less caller with no consent headers still gets the ordinary 401', async () => {
+    const h = await harness({ v: view() });
+    expect((await h.app.inject({ method: 'GET', url: '/api/v1/mcp/servers' })).statusCode).toBe(401);
+  });
+
+  it('the MCP server install shares it: registry read x2, preview x1, save x1, each once; the unit ending closes it', async () => {
+    const cur = { v: view({ cmd: MCP_CMD }) as SessionView | undefined };
+    const h = await harness(cur);
+    const call = (method: 'GET' | 'POST', url: string) => h.app.inject({ method, url, headers: HDR, ...(method === 'POST' ? { payload: {} } : {}) });
+    expect((await call('GET', '/api/v1/mcp/servers')).json()).toEqual({ actor: 'consent:run-1:3', kind: 'human' });
+    expect((await call('GET', '/api/v1/mcp/servers')).statusCode).toBe(200);
+    expect((await call('GET', '/api/v1/mcp/servers')).statusCode).toBe(403);
+    expect((await call('POST', '/api/v1/mcp/servers/preview')).statusCode).toBe(200);
+    expect((await call('POST', '/api/v1/mcp/servers/preview')).statusCode).toBe(403);
+    expect((await call('POST', '/api/v1/mcp/servers')).statusCode).toBe(200);
+    expect((await call('POST', '/api/v1/mcp/servers')).statusCode).toBe(403);
+    // and an editor install is not what an MCP consent covers
+    expect((await install(h.app)).statusCode).toBe(403);
+    cur.v = view({ cmd: MCP_CMD, unit: 'done' });
+    expect((await call('GET', '/api/v1/mcp/servers')).statusCode).toBe(403);
+  });
+
+  it('nothing is minted or logged: no Authorization header is involved and the log carries no header value', async () => {
+    const h = await harness({ v: view() });
+    const res = await install(h.app);
+    expect(res.statusCode).toBe(200);
+    const text = JSON.stringify([res.body, h.logs]);
+    expect(text).not.toContain(CHOICE);
+    expect(text.toLowerCase()).not.toContain('bearer');
+    expect(h.logs.some((l) => l.includes('[install-consent]'))).toBe(true);
+  });
+});
+void vi;
