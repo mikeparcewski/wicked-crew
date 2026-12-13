@@ -249,7 +249,7 @@ Minting one, without hashing by hand:
 - **Rewrites:** the API rewrites the file formatted, keeps unknown top-level keys and per-entry fields, and refuses a symlinked
   file. A hand-written entry can be revoked through the API (shown as `managedOutside`); config management that owns the file will
   put it back. Run `wicked-crew token create` as the daemon's user (it refuses a file owned by another user).
-- **Local mode is untouched:** with auth off nothing reads or creates `tokens.json` until you mint a token.
+- **Local mode is untouched:** with auth off the daemon does not create or demand `tokens.json`, and no request needs a token, until you mint one. `GET /auth/tokens` and `GET /diagnostics` may READ an existing file (to list it, or to report `reload_error`); they never write it.
 
 By hand:
 
@@ -269,7 +269,7 @@ Rules the loader enforces:
 - Duplicate hashes are rejected (two actors behind one token is ambiguity).
 - The file should be `chmod 600`; the daemon warns when it is group/world
   accessible.
-- The file is read once at boot — restart the daemon after editing it.
+- No restart is needed after editing the file: the daemon re-reads it when it changes, and the next authenticated request picks the edit up (a malformed edit keeps the previous set, see above). A restart is only for what is read at boot: the bind, and the auth mode (`WICKED_RUNTIME`, `WICKED_CREW_AUTH`).
 
 ## The OIDC seam
 
