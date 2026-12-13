@@ -8,7 +8,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { registerAuthHooks } from '../src/api/auth.js';
-import { InstallConsent } from '../src/api/install-consent.js';
+import { InstallConsent, installUnitResolver } from '../src/api/install-consent.js';
 import { EditorRegistry, sha256Of } from '../src/editors/registry.js';
 import { registerEditorRoutes } from '../src/editors/routes.js';
 import { CONFORMANCE_CASES, type ConformanceRunner } from '../src/editors/pack-install.js';
@@ -22,6 +22,7 @@ afterEach(async () => {
 });
 
 const CHOICE = 'daemon_AbCdEfGhIjKlMnOpQrStU';
+const TOK = 'wmt_0123456789abcdef0123456789abcdef';
 const EDITOR_CMD = ['bash', '-c', 'exec "${WICKED_GARDEN_ROOT}/scripts/wicked-garden" run scripts/editor/install.py --from-run --target "${WICKED_CONSENT_CHOICE}" --json'];
 const MCP_CMD = ['bash', '-c', 'exec "${WICKED_GARDEN_ROOT}/scripts/wicked-garden" run scripts/mcp/install.py --from-run --target "${WICKED_CONSENT_CHOICE}" --json'];
 
@@ -58,7 +59,7 @@ async function harness(current: { v: SessionView | undefined | 'throw' }) {
   };
   const logs: string[] = [];
   const app = Fastify({ logger: false });
-  const consent = new InstallConsent({ runView: async () => { if (current.v === 'throw') throw new Error('engine down'); return current.v; }, log: (m) => logs.push(m) });
+  const consent = new InstallConsent({ resolveUnit: async (t) => { if (t === 'engine-fault') throw new Error('engine down'); return t === TOK ? { runId: 'run-1', ord: 3 } : null; }, runView: async () => { if (current.v === 'throw') throw new Error('engine down'); return current.v; }, log: (m) => logs.push(m) });
   registerAuthHooks(app, { mode: 'required', verifiers: [], allowedOrigins: null }, consent);
   registerEditorRoutes(app, { registry, adapter: {}, packCheck: async () => ({ ok: true, errors: [], warnings: [] }), conformance, log: (m) => logs.push(m) });
   for (const [method, url] of [['GET', '/api/v1/mcp/servers'], ['POST', '/api/v1/mcp/servers/preview'], ['POST', '/api/v1/mcp/servers'], ['GET', '/api/v1/runs']] as const) {
@@ -69,7 +70,7 @@ async function harness(current: { v: SessionView | undefined | 'throw' }) {
   return { app, logs, registry };
 }
 
-const HDR = { 'x-wicked-run': 'run-1', 'x-wicked-unit': '3', 'x-wicked-consent': CHOICE };
+const HDR = { 'x-wicked-unit-token': TOK };
 const install = (app: FastifyInstance, headers: Record<string, string> = HDR, remoteAddress?: string) =>
   app.inject({ method: 'POST', url: '/api/v1/editors', headers, payload: { packRoot: pack(), enabled: true }, ...(remoteAddress !== undefined ? { remoteAddress } : {}) });
 
@@ -87,11 +88,9 @@ describe('crew#2169: the consented install step under auth required', () => {
     for (const v of [
       undefined,
       view({ choice: null }),
-      view({ choice: 'daemon_ZZZZZZZZZZZZZZZZZZZZZ' }),
       view({ status: 'awaiting_human' }),
       view({ status: 'completed' }),
       view({ unit: 'done' }),
-      view({ unit: 'rejected' }),
       view({ cmd: null }),
       view({ cmd: ['bash', '-c', 'echo hi'] }),
       view({ cmd: MCP_CMD }), // the MCP installer's consent does not authorise an editor install
@@ -118,11 +117,26 @@ describe('crew#2169: the consented install step under auth required', () => {
     expect(again.json().error).toContain('already used');
   });
 
+  it('a refused call of another family never resets the spent allowance', async () => {
+    const h = await harness({ v: view() });
+    expect((await install(h.app)).statusCode).toBe(200);
+    expect((await h.app.inject({ method: 'GET', url: '/api/v1/mcp/servers', headers: HDR })).statusCode).toBe(403);
+    expect((await install(h.app)).statusCode).toBe(403);
+  });
+
+  it('an approved retry of a unit the engine still records as rejected is served (its token is fresh per attempt)', async () => {
+    const h = await harness({ v: view({ unit: 'rejected' }) });
+    expect((await install(h.app)).statusCode).toBe(200);
+  });
+
   it('a non-loopback peer, a partial header set and a route off the table are refused', async () => {
     const h = await harness({ v: view() });
     expect((await install(h.app, HDR, '10.1.2.3')).statusCode).toBe(403);
-    expect((await install(h.app, { ...HDR, 'x-forwarded-for': '203.0.113.9' })).statusCode).toBe(403);
-    expect((await install(h.app, { 'x-wicked-run': 'run-1' })).statusCode).toBe(403);
+    // nothing a bystander can read names the unit: the run id, unit number and choice are not a credential
+    expect((await install(h.app, { 'x-wicked-run': 'run-1', 'x-wicked-unit': '3', 'x-wicked-consent': CHOICE })).statusCode).toBe(401);
+    expect((await install(h.app, { 'x-wicked-unit-token': 'wmt_revokedrevokedrevokedrevoked00' })).statusCode).toBe(403);
+    expect((await install(h.app, { 'x-wicked-unit-token': 'engine-fault' })).statusCode).toBe(403);
+    expect((await install(h.app, { 'x-wicked-unit-token': 'bad token!' })).statusCode).toBe(403);
     const other = await h.app.inject({ method: 'GET', url: '/api/v1/runs', headers: HDR });
     expect(other.statusCode).toBe(403);
     expect(h.registry.list()).toEqual([]);
@@ -150,14 +164,24 @@ describe('crew#2169: the consented install step under auth required', () => {
     expect((await call('GET', '/api/v1/mcp/servers')).statusCode).toBe(403);
   });
 
-  it('nothing is minted or logged: no Authorization header is involved and the log carries no header value', async () => {
+  it('nothing is minted or logged: no Authorization header is involved and the log never carries the capability', async () => {
     const h = await harness({ v: view() });
     const res = await install(h.app);
     expect(res.statusCode).toBe(200);
     const text = JSON.stringify([res.body, h.logs]);
-    expect(text).not.toContain(CHOICE);
+    expect(text).not.toContain(TOK);
     expect(text.toLowerCase()).not.toContain('bearer');
     expect(h.logs.some((l) => l.includes('[install-consent]'))).toBe(true);
+  });
+});
+describe('installUnitResolver reads the engine\'s resolveEstateScope answer (core lib.rs resolve_estate_scope)', () => {
+  const real = JSON.stringify({ unit: { runId: 'run-1', ord: 3, attempt: 0, phase: 'install', seat: 'tool' }, projectId: null, repoId: 'r', codeGraphDb: null });
+  it('names the unit; an invalid_token rejection names none; any other fault, or no engine, throws', async () => {
+    expect(await installUnitResolver(async () => real)(TOK)).toEqual({ runId: 'run-1', ord: 3 });
+    expect(await installUnitResolver(async () => { throw new Error('invalid_token: unknown'); })(TOK)).toBeNull();
+    expect(await installUnitResolver(async () => '{}')(TOK)).toBeNull();
+    await expect(installUnitResolver(async () => { throw new Error('guard_error: x'); })(TOK)).rejects.toThrow();
+    await expect(installUnitResolver(null)(TOK)).rejects.toThrow();
   });
 });
 void vi;
