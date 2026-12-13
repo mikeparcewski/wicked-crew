@@ -69,6 +69,8 @@ const isHumanAdmin = (r: Raw): boolean => r.actor.kind === 'human' && r.actor.tr
 /** A live WebSocket authenticated with a token: closed (1008) the moment that token leaves the set. */
 export interface BoundSocket {
   close(code?: number, reason?: string): void;
+  /** Destroys the connection at once: a polite close still lets a client that never answers it keep sending for up to 30 s. */
+  terminate(): void;
   once(event: 'close', cb: () => void): unknown;
 }
 
@@ -142,7 +144,7 @@ export class TokenStore {
   bind(hash: string, socket: BoundSocket): void {
     this.refresh();
     if (!this.entries.has(hash)) {
-      socket.close(1008, 'token revoked');
+      endSocket(socket);
       return;
     }
     let set = this.sockets.get(hash);
@@ -159,11 +161,7 @@ export class TokenStore {
       if (this.entries.has(hash)) continue;
       this.sockets.delete(hash);
       for (const sock of set) {
-        try {
-          sock.close(1008, 'token revoked');
-        } catch {
-          /* already closing */
-        }
+        endSocket(sock);
       }
     }
   }
@@ -325,6 +323,20 @@ export class TokenStore {
     const st = this.stat();
     this.sig = st === 'absent' || st === null ? null : this.sigOf(st);
     this.closeRevoked();
+  }
+}
+
+/** Say why (1008), then kill the connection: a revoked token's session ends NOW, not when the peer acknowledges. */
+function endSocket(sock: BoundSocket): void {
+  try {
+    sock.close(1008, 'token revoked');
+  } catch {
+    /* already closing */
+  }
+  try {
+    sock.terminate();
+  } catch {
+    /* already gone */
   }
 }
 

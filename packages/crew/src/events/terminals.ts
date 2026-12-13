@@ -220,6 +220,8 @@ export function registerTerminalWs(
       }
       owners.set(id, bearer);
       tokens?.bind(bearer, ws);
+    } else {
+      owners.delete(id); // an unbound (OIDC or local) attach replaced a token-owned socket: nothing is owned now
     }
     // Liveness, unless the hub remembers the exit (register then closes at once; codex c6-r1/r3/r4):
     // an empty write is a no-op on a live terminal and refused for one the engine does not hold. A
@@ -232,6 +234,8 @@ export function registerTerminalWs(
     // input bytes for the PTY. Failures (unknown/closed id) are swallowed — the
     // exit/close path tears the socket down.
     ws.on('message', (data: RawData) => {
+      // A closing or terminated socket (a revoked token) can still deliver frames the peer sent: none reaches the PTY.
+      if (ws.readyState !== ws.OPEN) return;
       void adapter.writeTerminal(id, toBuffer(data)).catch(() => {
         /* terminal gone */
       });

@@ -7,6 +7,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync, lstatSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { WebSocket } from 'ws';
+import net from 'node:net';
+import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { CoreAdapter } from '../../src/core/adapter.js';
 import { createServer } from '../../src/api/server.js';
@@ -312,8 +314,8 @@ describe('a revoked token ends its live sockets', () => {
     const term = await openWs(wsUrl, '/ws/terminals/term-1', a.token);
     const other = await openWs(wsUrl, '/ws', b.token);
     expect((await call('DELETE', `/api/v1/auth/tokens/${a.id}`, T.admin, undefined, wsUrl)).status).toBe(200);
-    expect(await within(evs.closed, 3000)).toBe(1008);
-    expect(await within(term.closed, 3000)).toBe(1008);
+    expect([1008, 1006]).toContain(await within(evs.closed, 3000)); // 1008 says why; terminate may cut the frame (1006)
+    expect([1008, 1006]).toContain(await within(term.closed, 3000));
     expect(await within(other.closed, 500)).toBe('open');
     other.ws.close();
     // a revoked token cannot open a new one either
@@ -327,7 +329,40 @@ describe('a revoked token ends its live sockets', () => {
     raw.tokens = raw.tokens.filter((t) => t.sha256 !== tokenHash(a.token));
     writeFileSync(wsFile, JSON.stringify(raw), { mode: 0o600 });
     expect((await call('GET', '/api/v1/whoami', T.admin, undefined, wsUrl)).status).toBe(200); // any request reloads
-    expect(await within(evs.closed, 3000)).toBe(1008);
+    expect([1008, 1006]).toContain(await within(evs.closed, 3000));
+  });
+
+  it('a client that never acknowledges the close cannot write one more keystroke after DELETE returns', async () => {
+    const written: string[] = [];
+    adapter.writeTerminal = async (_id: string, data: Buffer) => {
+      if (data.length > 0) written.push(data.toString());
+      return 'ok';
+    };
+    const a = await mintOp('raw-client');
+    const port = new URL(wsUrl).port;
+    const sock = net.connect(Number(port), '127.0.0.1');
+    await new Promise<void>((r) => sock.once('connect', () => r()));
+    sock.on('error', () => undefined);
+    sock.write(
+      `GET /ws/terminals/term-raw HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+        `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer ${a.token}\r\n\r\n`,
+    );
+    await new Promise<void>((r) => sock.once('data', () => r())); // 101; frames are never read or answered after this
+    const frame = (text: string): Buffer => {
+      const payload = Buffer.from(text);
+      const mask = randomBytes(4);
+      return Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, Buffer.from(payload.map((b, i) => b ^ mask[i % 4]!))]);
+    };
+    sock.write(frame('before'));
+    await new Promise((r) => setTimeout(r, 300));
+    expect(written).toEqual(['before']);
+    expect((await call('DELETE', `/api/v1/auth/tokens/${a.id}`, T.admin, undefined, wsUrl)).status).toBe(200);
+    for (const t of ['after-1', 'after-2', 'after-3']) {
+      sock.write(frame(t)); // the raw client ignores the close frame and keeps typing
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    sock.destroy();
+    expect(written).toEqual(['before']);
   });
 
   it('another token cannot take over a terminal; the owner can reattach', async () => {

@@ -241,7 +241,8 @@ Minting one, without hashing by hand:
 - **CLI, the headless first token:** `TOKEN=$(wicked-crew token create --label "first admin")` prints the bearer alone on
   stdout. A running team daemon accepts it on its next request.
 - **Revoking ends live sessions.** A revoked token (the API, or a hand edit the daemon reloads) closes every `/ws` and terminal
-  socket it opened (close code 1008); another token cannot attach a terminal a token already holds. OIDC sessions are not covered.
+  socket it opened (close code 1008, then the connection is destroyed at once, so a client that never answers the close cannot keep typing); another token cannot attach a terminal a token already holds. OIDC sessions are not covered.
+- **A hand edit takes effect at the next authenticated request** (there is no file watcher): a token removed by hand stays live, and its sockets stay open, until something next touches the daemon. Use `DELETE` for an immediate revoke.
 - **A broken file is visible, not silent.** If `tokens.json` cannot be re-read (malformed hand edit, bad permissions), the
   daemon keeps the previous set in force, so a token you removed by that edit is STILL valid until the file is fixed.
   `GET /auth/tokens` and `GET /diagnostics` (`authTokens.reload_error`) say why; the API refuses changes meanwhile.
