@@ -125,6 +125,7 @@ import { SourceReadLog } from '../knowledge/gate/record.js';
 import { ToolboxBinary, toolboxRunRoot } from '../knowledge/adapters/toolbox/binary.js';
 import { ToolboxSupervisor } from '../knowledge/adapters/toolbox/supervisor.js';
 import { platformSecretStore } from '../mcp/secrets.js';
+import { LocalModelsStore } from '../local-models/store.js';
 import { startProjectBus, MEMBERSHIP_ATTACHED, membershipAttachedKey } from '../projects/events.js';
 import { startInteractiveWsRelay, registerInteractiveEventRoutes } from '../interactive/ws-relay.js';
 import { startTeamWsRelay } from '../team/ws-relay.js';
@@ -718,6 +719,9 @@ export async function createServer(
   // The Advanced settings (crew#2013) — council size and stagger included: the same boot + on-change
   // env seam. A variable the host environment set is left alone (core/env-settings.ts).
   applyEnvSettings(bootSettings);
+  // Local model backends (core#2204 follow-up): the saved declaration's TOML and key variables are exported BEFORE the
+  // daemon takes a launch, so the first gateway provision already serves them. A failure is a warning, never a boot error.
+  await new LocalModelsStore(platformSecretStore()).apply().catch((e: unknown) => app.log.warn(`local models: not exported at boot (${e instanceof Error && e.name === 'Error' ? e.message.slice(0, 120) : 'see the declaration file'})`));
 
   // The skills seam (skills keystone): boot-time only — there is NO skills setting to re-apply on
   // PUT /settings (codex round 5: `skills_root` and its env override are retired). The store hangs
