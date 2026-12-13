@@ -17,7 +17,8 @@ import { createHash } from 'node:crypto';
 import type { McpRestMapping, McpToolAnnotations, McpToolClass } from '../core/types.js';
 
 /** A server name: a lowercase token that is safe inside `mcp:<server>/<tool>` and a keychain account. */
-export const MCP_SERVER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+/** (core#2204) `localmodel-<name>` is the keychain account of a local model backend's key (same OS service): no connector may take the prefix. */
+export const MCP_SERVER_NAME_RE = /^(?!localmodel-)[a-z0-9][a-z0-9_-]{0,62}$/;
 
 /** The reserved server name of the broker's estate relay (wicked-core#1018, `estate-relay.ts`):
  *  `mcp:estate/<tool>` never reaches a registered server, and no server may be saved under it. */
