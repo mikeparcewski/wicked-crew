@@ -32,6 +32,7 @@ import type { Actor, ActorKind, TrustLevel } from '../core/types.js';
 import { type AddressPolicy, dialFetch, type DialOptions, exactRangesFor, validateAllowRanges } from '../sources/dialer.js';
 import { API_PREFIX } from './api-prefix.js';
 import type { InstallConsent } from './install-consent.js';
+import { TokenStore } from './auth-tokens.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -114,6 +115,12 @@ export interface TokenFileEntry {
   actor: Actor;
   /** Operator note ("ci runner", "maria's laptop"); never used for decisions. */
   label?: string;
+}
+
+/** The sha256 of the static token a request authenticated with (never the token). Read when a WebSocket binds. */
+const BEARER_HASH = new WeakMap<object, string>();
+export function bearerHashOf(req: object): string | null {
+  return BEARER_HASH.get(req) ?? null;
 }
 
 /** `sha256` hex of a presented token — the only form the daemon stores or compares. */
@@ -596,6 +603,8 @@ export interface ResolvedAuth {
   verifiers: TokenVerifier[];
   /** `null` = any origin (required mode's default); else an allowlist. Studio's dev origin always passes (origin-guard.ts). */
   allowedOrigins: string[] | null;
+  /** The token file's owner (null when the embedder replaced the verifiers). Idle in local mode: no file is read or created. */
+  tokens?: TokenStore | null;
 }
 
 /** Resolve mode + verifier chain. Reads files ONLY in required mode. */
@@ -609,14 +618,15 @@ export function resolveAuth(options: AuthOptions | undefined, warn: (msg: string
       : null);
   if (mode === 'off') {
     // Local default: no verifier exists, no file is read, no request is denied.
-    return { mode, verifiers: [], allowedOrigins };
+    return { mode, verifiers: [], allowedOrigins, tokens: new TokenStore(options?.tokensPath ?? defaultTokensPath(), warn) };
   }
   if (options?.verifiers !== undefined) {
-    return { mode, verifiers: options.verifiers, allowedOrigins };
+    return { mode, verifiers: options.verifiers, allowedOrigins, tokens: null };
   }
-  const verifiers: TokenVerifier[] = [
-    createStaticVerifier(loadTokenFile(options?.tokensPath ?? defaultTokensPath(), warn)),
-  ];
+  const tokens = new TokenStore(options?.tokensPath ?? defaultTokensPath(), warn);
+  tokens.loadAtBoot();
+  // The store re-reads the file when it changes, so a minted or revoked token is live with no restart.
+  const verifiers: TokenVerifier[] = [{ name: 'static-tokens', verify: (t) => Promise.resolve(tokens.verify(t)) }];
   // The OIDC verifier is optional: an `auth.json` with an `oidc` block registers it, and a
   // malformed one fails the boot loudly rather than being silently skipped.
   const configPath = options?.configPath ?? defaultAuthConfigPath();
@@ -646,7 +656,7 @@ export function resolveAuth(options: AuthOptions | undefined, warn: (msg: string
       verifiers.push(createOidcVerifier(parsed.oidc)); // throws only on a malformed config
     }
   }
-  return { mode, verifiers, allowedOrigins };
+  return { mode, verifiers, allowedOrigins, tokens };
 }
 
 // ── The trust ladder over routes ─────────────────────────────────────────────
@@ -670,6 +680,11 @@ const SOURCE_MANAGEMENT_READ = new RegExp(`^${API_PREFIX}/sources/[^/]+/(?:catal
 const SOURCE_MANAGEMENT_ROUTES: ReadonlySet<string> = new Set(['catalog', 'describe', 'privileges', 'check', 'safety', 'test'].map((r) => `${API_PREFIX}/sources/:name/${r}`));
 
 const HUMAN_ONLY_RULES = [
+  {
+    routes: new Set([`${API_PREFIX}/auth/tokens`, `${API_PREFIX}/auth/tokens/:id`]),
+    path: new RegExp(`^${API_PREFIX}/auth/tokens(?:/|$)`),
+    reason: 'tokens are managed by a human admin only',
+  },
   {
     routes: SOURCE_MANAGEMENT_ROUTES,
     path: SOURCE_MANAGEMENT_READ,
@@ -736,6 +751,8 @@ export function requiredTrust(method: string, path: string, body: unknown): Trus
   // channels — inbound frames are raw PTY stdin. The HTTP upgrade uses GET but the
   // socket carries operator-level writes. Guard both with and without trailing slash.
   if (path === '/ws/terminals' || path.startsWith('/ws/terminals/')) return 'operator';
+  // Token management (a list names who may sign in): admin for every verb, GET included.
+  if (path === `${API_PREFIX}/auth/tokens` || path.startsWith(`${API_PREFIX}/auth/tokens/`)) return 'admin';
   if (method === 'GET' || method === 'HEAD') return 'observer';
   // A named query of an accepted app version is a read: the route itself checks the receipt.
   if (method === 'POST' && APP_QUERY_PATH.test(path)) return 'observer';
@@ -932,6 +949,8 @@ export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, cons
       const actor = await verifier.verify(token);
       if (actor !== null) {
         req.actor = actor;
+        // A socket opened with this bearer is closed if the token is revoked (auth-tokens.ts `bind`).
+        if (verifier.name === 'static-tokens') BEARER_HASH.set(req, tokenHash(token));
         return;
       }
     }
