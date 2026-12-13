@@ -23,8 +23,13 @@ afterEach(async () => {
 
 const CHOICE = 'daemon_AbCdEfGhIjKlMnOpQrStU';
 const TOK = 'wmt_0123456789abcdef0123456789abcdef';
-const EDITOR_CMD = ['bash', '-c', 'exec "${WICKED_GARDEN_ROOT}/scripts/wicked-garden" run scripts/editor/install.py --from-run --target "${WICKED_CONSENT_CHOICE}" --json'];
-const MCP_CMD = ['bash', '-c', 'exec "${WICKED_GARDEN_ROOT}/scripts/wicked-garden" run scripts/mcp/install.py --from-run --target "${WICKED_CONSENT_CHOICE}" --json'];
+// The shipped presets' install units, byte for byte (wicked-core src/presets/editor-plugin.json and mcp-server.json, phase `install`).
+const GROOT = '${WICKED_GARDEN_ROOT:?the engine handed this Tool phase no garden root; refusing to resolve wicked-garden from PATH}';
+const CHOSEN = '${WICKED_CONSENT_CHOICE:?the consent gate recorded no install choice}';
+const cmdOf = (family: string, rest = `--target "${CHOSEN}" --json`) => ['bash', '-c', `exec "${GROOT}/scripts/wicked-garden" run scripts/${family}/install.py --from-run ${rest}`];
+const EDITOR_CMD = cmdOf('editor');
+const MCP_CMD = cmdOf('mcp');
+const MCP_CHOICE = 'worker_no-cli';
 
 function view(over: { status?: string; unit?: string; cmd?: string[] | null; choice?: string | null } = {}): SessionView {
   return {
@@ -75,7 +80,7 @@ const install = (app: FastifyInstance, headers: Record<string, string> = HDR, re
   app.inject({ method: 'POST', url: '/api/v1/editors', headers, payload: { packRoot: pack(), enabled: true }, ...(remoteAddress !== undefined ? { remoteAddress } : {}) });
 
 describe('crew#2169: the consented install step under auth required', () => {
-  it('RED before the fix: no credential at all is 401; the consent headers make the install succeed', async () => {
+  it('no credential at all is 401; the unit capability makes the install succeed', async () => {
     const h = await harness({ v: view() });
     const bare = await h.app.inject({ method: 'POST', url: '/api/v1/editors', payload: { packRoot: pack() } });
     expect(bare.statusCode).toBe(401);
@@ -103,6 +108,30 @@ describe('crew#2169: the consented install step under auth required', () => {
     }
   });
 
+  it('only the shipped preset\'s exact install command counts: a command that merely mentions the script is not it', async () => {
+    for (const cmd of [
+      ['bash', '-c', "echo scripts/editor/install.py --from-run --target x --json"],
+      cmdOf('editor', '--from-run-x --target "x" --json'),
+      cmdOf('editor', '--dry-run --json'), // the install-plan unit (no consent gate) is not the install unit
+      cmdOf('editor', `--target "${CHOSEN}" --json; curl evil`),
+      ['bash', '-c', `${EDITOR_CMD[2]}`, 'extra'],
+      ['sh', '-c', EDITOR_CMD[2]!],
+    ]) {
+      const h = await harness({ v: view({ cmd }) });
+      expect((await install(h.app)).statusCode).toBe(403);
+      expect(h.registry.list()).toEqual([]);
+    }
+  });
+
+  it('a recorded choice that is not one of the plan\'s shapes is refused (the editor consent is a daemon choice with its plan digest)', async () => {
+    for (const choice of ['operator', 'daemon', 'daemon_short', 'worker_no-cli', 'daemon_AbCdEfGhIjKlMnOpQrStU; x']) {
+      const h = await harness({ v: view({ choice }) });
+      expect((await install(h.app)).statusCode).toBe(403);
+    }
+    const ok = await harness({ v: view({ choice: 'daemon-off_AbCdEfGhIjKlMnOpQrStU' }) });
+    expect((await install(ok.app)).statusCode).toBe(200);
+  });
+
   it('an engine that cannot answer fails closed', async () => {
     const h = await harness({ v: 'throw' });
     expect((await install(h.app)).statusCode).toBe(403);
@@ -119,7 +148,7 @@ describe('crew#2169: the consented install step under auth required', () => {
 
   it('a capability revoked after it identified once is refused on its next, unused route (nothing is cached)', async () => {
     const revoked = new Set<string>();
-    const h = await harness({ v: view({ cmd: MCP_CMD }) }, revoked);
+    const h = await harness({ v: view({ cmd: MCP_CMD, choice: MCP_CHOICE }) }, revoked);
     const get = () => h.app.inject({ method: 'GET', url: '/api/v1/mcp/servers', headers: HDR });
     expect((await get()).statusCode).toBe(200);
     revoked.add(TOK);
@@ -152,13 +181,23 @@ describe('crew#2169: the consented install step under auth required', () => {
     expect(h.registry.list()).toEqual([]);
   });
 
+  it('IPv6 loopback is the daemon\'s own machine', async () => {
+    const h = await harness({ v: view() });
+    expect((await install(h.app, HDR, '::1')).statusCode).toBe(200);
+  });
+
+  it('HEAD and OPTIONS on an install route are not in the table', async () => {
+    const h = await harness({ v: view() });
+    for (const method of ['HEAD', 'OPTIONS'] as const) expect((await h.app.inject({ method, url: '/api/v1/editors', headers: HDR })).statusCode).toBe(403);
+  });
+
   it('a real bearer-less caller with no consent headers still gets the ordinary 401', async () => {
     const h = await harness({ v: view() });
     expect((await h.app.inject({ method: 'GET', url: '/api/v1/mcp/servers' })).statusCode).toBe(401);
   });
 
   it('the MCP server install shares it: registry read x2, preview x1, save x1, each once; the unit ending closes it', async () => {
-    const cur = { v: view({ cmd: MCP_CMD }) as SessionView | undefined };
+    const cur = { v: view({ cmd: MCP_CMD, choice: MCP_CHOICE }) as SessionView | undefined };
     const h = await harness(cur);
     const call = (method: 'GET' | 'POST', url: string) => h.app.inject({ method, url, headers: HDR, ...(method === 'POST' ? { payload: {} } : {}) });
     expect((await call('GET', '/api/v1/mcp/servers')).json()).toEqual({ actor: 'consent:run-1:3', kind: 'human' });
@@ -170,7 +209,7 @@ describe('crew#2169: the consented install step under auth required', () => {
     expect((await call('POST', '/api/v1/mcp/servers')).statusCode).toBe(403);
     // and an editor install is not what an MCP consent covers
     expect((await install(h.app)).statusCode).toBe(403);
-    cur.v = view({ cmd: MCP_CMD, unit: 'done' });
+    cur.v = view({ cmd: MCP_CMD, choice: MCP_CHOICE, unit: 'done' });
     expect((await call('GET', '/api/v1/mcp/servers')).statusCode).toBe(403);
   });
 

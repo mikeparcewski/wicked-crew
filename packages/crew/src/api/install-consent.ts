@@ -17,8 +17,10 @@
  *  2. the request is one of the few install routes of the matching install script (a table, never a prefix) and the
  *     peer is the daemon's own machine;
  *  3. the run is live (not waiting on a person, not finished) and the unit is an unfinished Tool unit whose command is
- *     that install script, `--from-run`, with a recorded consent choice (the engine writes it only for a choice the
- *     person's answer named);
+ *     exactly the shipped preset's install command for that family, with a recorded consent choice of the plan's shape
+ *     (the engine writes it only for a choice the person's answer named). Honest limit: the grant is route-scoped, not
+ *     content-scoped: crew does not compare the pack or server spec in the request to what was shown, so garden's own
+ *     staging and digest check is the validator of the content;
  *  4. each route is allowed a fixed number of times per token (the editor install once), so a replay is refused.
  *
  * The caller then acts as a consent-scoped human operator for exactly those routes. A caller that has no unit token (an
@@ -46,17 +48,33 @@ const ROUTES: ReadonlyMap<string, { family: Family; max: number }> = new Map([
   [`POST ${API_PREFIX}/mcp/servers`, { family: 'mcp', max: 1 }],
 ]);
 
-const SCRIPT: Record<Family, RegExp> = {
-  editor: /scripts\/editor\/install\.py\b/u,
-  mcp: /scripts\/mcp\/install\.py\b/u,
+/**
+ * The ONE command each family's consented install unit has, exactly as wicked-core's shipped presets write it
+ * (`src/presets/editor-plugin.json` and `mcp-server.json`, phase `install`): `bash -c 'exec "$WICKED_GARDEN_ROOT/scripts/wicked-garden"
+ * run scripts/<family>/install.py --from-run --target "$WICKED_CONSENT_CHOICE" --json'`. Anchored, three argv words: a command that only
+ * mentions the script (an echo, a longer flag, another path) is not it. The `${VAR:?message}` texts are the preset's own words.
+ */
+const SCRIPT_RE: Record<Family, RegExp> = {
+  editor: /^exec "\$\{WICKED_GARDEN_ROOT:\?[^}"]*\}\/scripts\/wicked-garden" run scripts\/editor\/install\.py --from-run --target "\$\{WICKED_CONSENT_CHOICE:\?[^}"]*\}" --json$/u,
+  mcp: /^exec "\$\{WICKED_GARDEN_ROOT:\?[^}"]*\}\/scripts\/wicked-garden" run scripts\/mcp\/install\.py --from-run --target "\$\{WICKED_CONSENT_CHOICE:\?[^}"]*\}" --json$/u,
+};
+
+function isInstallUnitCmd(family: Family, cmd: readonly string[] | null | undefined): boolean {
+  return Array.isArray(cmd) && cmd.length === 3 && cmd[0] === 'bash' && cmd[1] === '-c' && SCRIPT_RE[family].test(cmd[2] ?? '');
+}
+
+/** The choice ids a consent plan offers: editor `daemon`/`daemon-off` with the plan's digest; MCP `worker`/`operator` (garden's `--target`). */
+const CHOICE_RE: Record<Family, RegExp> = {
+  editor: /^(?:daemon|daemon-off)_[A-Za-z0-9_-]{21}$/u,
+  mcp: /^(?:worker|operator)(?:_[A-Za-z0-9_-]+)?$/u,
 };
 
 /** The statuses of a run whose Tool unit may be running now (a run waiting on a person, or finished, is not). */
 const LIVE_RUN = new Set(['executing', 'distributing']);
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const TOKEN = /^[A-Za-z0-9._~+/=-]{8,512}$/u;
-/** The longest a consent's uses are remembered (the daemon's own conformance run alone may take 300 s). */
-const USE_TTL_MS = 30 * 60_000;
+/** The most spent allowances remembered; the oldest go first. A spent token is never forgotten by age (a unit can outlive any TTL). */
+const MAX_USES = 4096;
 
 export type ConsentVerdict = { actor: Actor } | { refused: string } | null;
 
@@ -120,7 +138,6 @@ export class InstallConsent {
       return { refused: 'the engine could not confirm the consent, so nothing was changed; try again' };
     }
     const unit = named === null ? undefined : view?.units.find((u) => u.ord === named.ord);
-    const cmd = Array.isArray(unit?.tool_cmd) ? unit.tool_cmd.join(' ') : '';
     const recorded = (unit as { consent_choice?: unknown } | undefined)?.consent_choice;
     const live =
       named !== null &&
@@ -128,23 +145,25 @@ export class InstallConsent {
       unit !== undefined &&
       LIVE_RUN.has(view.session.status) &&
       (unit.status === 'pending' || unit.status === 'distributed' || unit.status === 'rejected') &&
-      SCRIPT[route.family].test(cmd) &&
-      /--from-run\b/u.test(cmd) &&
+      isInstallUnitCmd(route.family, unit.tool_cmd) &&
       typeof recorded === 'string' &&
-      recorded !== '';
+      CHOICE_RE[route.family].test(recorded);
     if (!live || named === null) return { refused: 'no consented install is running for that unit' };
     this.sweep();
     const routeKey = `${createHash('sha256').update(token).digest('hex')}\u0000${method.toUpperCase()} ${path}`;
     const used = this.uses.get(routeKey)?.count ?? 0;
     if (used >= route.max) return { refused: 'this consent was already used for that install call' };
+    this.uses.delete(routeKey);
     this.uses.set(routeKey, { count: used + 1, at: this.now() });
     this.opts.log?.(`[install-consent] ${method.toUpperCase()} ${path.slice(API_PREFIX.length)} authorised by the consent on run ${named.runId} unit ${named.ord}`);
     return { actor: { id: `consent:${named.runId}:${named.ord}`, kind: 'human', trust: 'operator' } };
   }
 
-  /** Spent uses are remembered no longer than a token can live. */
+  /** Bound the map: the oldest entries go (insertion order), never by age. */
   private sweep(): void {
-    const cutoff = this.now() - USE_TTL_MS;
-    for (const [k, v] of this.uses) if (v.at < cutoff) this.uses.delete(k);
+    for (const k of this.uses.keys()) {
+      if (this.uses.size < MAX_USES) break;
+      this.uses.delete(k);
+    }
   }
 }
