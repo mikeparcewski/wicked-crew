@@ -28,9 +28,11 @@ import { keychainRef, parseSecretRef, resolveSecret, type SecretStore } from '..
 export const LOCAL_MODELS_FILE_ENV = 'WICKED_LOCAL_MODELS_FILE';
 export const LOCAL_KEY_ENV_PREFIX = 'WICKED_LOCAL_KEY_';
 /** The CLIs a backend may be enabled for here. The engine admits each one only with its own live proof (core `LOCAL_ROUTE_SEATS`); a CLI it has not admitted reads `cli_not_admitted` in its status. */
-export const LOCAL_MODEL_SEATS = ['opencode', 'pi'] as const;
+export const LOCAL_MODEL_SEATS = ['opencode', 'pi', 'codex', 'claude'] as const;
 export type LocalModelSeat = (typeof LOCAL_MODEL_SEATS)[number];
-export const LOCAL_MODEL_WIRES = ['chat'] as const;
+export const LOCAL_MODEL_WIRES = ['chat', 'responses', 'messages'] as const;
+/** The wire each CLI speaks to a local backend (core `local_models::wire_needed`): a backend must offer it to serve the CLI. */
+export const LOCAL_SEAT_WIRE: Record<(typeof LOCAL_MODEL_SEATS)[number], (typeof LOCAL_MODEL_WIRES)[number]> = { opencode: 'chat', pi: 'chat', codex: 'responses', claude: 'messages' };
 export const MAX_BACKENDS = 16;
 
 /** Host aliases the gateway resolves to the daemon's host (core `seat_gateway::HOST_ALIASES`). */
@@ -199,6 +201,10 @@ export function parseDeclaration(body: unknown): { declaration: LocalModelsDecla
     };
     const seats = pick('seats', LOCAL_MODEL_SEATS, ['opencode']);
     const wires = pick('wires', LOCAL_MODEL_WIRES, ['chat']);
+    // A CLI is served only by a backend that speaks its wire (the engine says `wire_missing` otherwise): say so here, at save.
+    for (const seat of seats) {
+      if (!wires.includes(LOCAL_SEAT_WIRE[seat])) bad(at('seats'), `${seat} needs a backend that speaks the ${LOCAL_SEAT_WIRE[seat]} wire: add it to wires (Test connection lists what the server answers)`);
+    }
     if (typeof name === 'string' && typeof baseUrl === 'string' && Array.isArray(models)) {
       out.push({ name, baseUrl, models: models as string[], ...(key !== undefined ? { key } : {}), seats, wires });
     }

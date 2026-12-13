@@ -120,12 +120,31 @@ describe('the declaration', () => {
     expect(bad({ backends: [OLLAMA, { ...OLLAMA, baseUrl: 'http://127.0.0.1:9/v1' }] })).toBe(true);
     expect(bad({ backends: [OLLAMA, { ...OLLAMA, name: 'other' }] })).toBe(true);
     expect(bad({ backends: [{ ...OLLAMA, models: ['a', 'a'] }] })).toBe(true);
-    expect(bad({ backends: [{ ...OLLAMA, seats: ['codex'] }] })).toBe(true);
+    expect(bad({ backends: [{ ...OLLAMA, seats: ['copilot'] }] })).toBe(true);
+    expect(bad({ backends: [{ ...OLLAMA, wires: ['grpc'] }] })).toBe(true);
+    // opencode needs the chat wire: a responses-only backend cannot serve it.
     expect(bad({ backends: [{ ...OLLAMA, wires: ['responses'] }] })).toBe(true);
     expect(bad({ backends: [OLLAMA], defaults: { pi: 'ollama/nope' } })).toBe(true);
     expect(bad({ backends: [{ ...OLLAMA, seats: ['opencode'] }], defaults: { pi: 'ollama/llama3.3' } })).toBe(true);
     expect(bad({ backends: Array.from({ length: 17 }, (_, i) => ({ ...OLLAMA, name: `b${i}`, baseUrl: `http://127.0.0.1:${2000 + i}/v1` })) })).toBe(true);
     expect(bad({ backends: [OLLAMA], extra: 1 })).toBe(true);
+  });
+
+  it('serves codex and claude only from a backend that speaks their wire', () => {
+    const ok = (b: unknown) => 'declaration' in parseDeclaration({ backends: [b] });
+    expect(ok({ ...OLLAMA, seats: ['codex'] })).toBe(false); // chat only
+    expect(ok({ ...OLLAMA, seats: ['codex'], wires: ['chat', 'responses'] })).toBe(true);
+    expect(ok({ ...OLLAMA, seats: ['claude'], wires: ['chat', 'responses'] })).toBe(false);
+    expect(ok({ ...OLLAMA, seats: ['opencode', 'pi', 'codex', 'claude'], wires: ['chat', 'responses', 'messages'] })).toBe(true);
+    const r = parseDeclaration({ backends: [{ ...OLLAMA, seats: ['codex', 'claude'], wires: ['responses', 'messages'] }], defaults: { claude: 'ollama/qwen3-coder:30b', codex: 'ollama/llama3.3' } });
+    if (!('declaration' in r)) throw new Error('valid');
+    const toml = renderToml(r.declaration);
+    expect(toml).toContain('seats = ["codex", "claude"]');
+    expect(toml).toContain('wires = ["responses", "messages"]');
+    expect(toml).toContain('claude = "ollama/qwen3-coder:30b"');
+    // The error names the wire, never a value from the body.
+    const bad = parseDeclaration({ backends: [{ ...OLLAMA, seats: ['claude'] }] });
+    expect('problems' in bad && bad.problems[0]!.message).toContain('messages wire');
   });
 
   it('renders the TOML core reads: key by env name, never a value', () => {

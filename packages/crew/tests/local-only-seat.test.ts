@@ -48,7 +48,7 @@ async function roster(registry: Array<Record<string, unknown>> = [{ key: 'claude
     seatImages: { unbuildable: () => null },
   });
   close.push(() => r.close?.());
-  for (const k of ['claude', 'opencode', 'pi', 'codex']) await containerStatus.refresh(k);
+  for (const k of ['claude', 'opencode', 'pi', 'codex', 'copilot']) await containerStatus.refresh(k);
   return r;
 }
 
@@ -110,10 +110,10 @@ describe('a seat with only a local backend', () => {
     expect(seatOf(rows, 'opencode')).toMatchObject({ auth: 'signed_out', work_eligible: false });
   });
 
-  it("a roster naming local_models for a CLI the engine does not admit gives that seat nothing (codex stays signed out)", async () => {
-    const rows = (await roster([{ key: 'claude' }, { key: 'codex', local_models: ['local-ollama/qwen3-coder:30b'] }]))();
-    expect(seatOf(rows, 'codex')).toMatchObject({ auth: 'signed_out', work_eligible: false });
-    expect(seatOf(rows, 'codex').local_only).toBeUndefined();
+  it("a roster naming local_models for a CLI the engine does not admit gives that seat nothing (copilot stays signed out)", async () => {
+    const rows = (await roster([{ key: 'claude' }, { key: 'copilot', local_models: ['local-ollama/qwen3-coder:30b'] }]))();
+    expect(seatOf(rows, 'copilot')).toMatchObject({ auth: 'signed_out', work_eligible: false });
+    expect(seatOf(rows, 'copilot').local_only).toBeUndefined();
   });
 
   it('an expired sign-in or a status the broker could not read is never overridden to ready', async () => {
@@ -126,5 +126,17 @@ describe('a seat with only a local backend', () => {
       expect(seatOf(rows, 'opencode').login_note, stdout).not.toBe(LOCAL_ONLY_NOTE);
       expect(seatOf(rows, 'opencode').local_only, stdout).toBeUndefined();
     }
+  });
+
+  it('codex and claude are ready on a backend that serves them (with the wire), and signed out on one that does not', async () => {
+    const d = parseDeclaration({ backends: [{ name: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', models: ['qwen3-coder:30b'], seats: ['codex', 'claude'], wires: ['responses', 'messages'] }] });
+    if (!('declaration' in d)) throw new Error('valid');
+    const store = new LocalModelsStore(noSecrets, () => join(home, 'lm'), {});
+    await store.save(d.declaration);
+    // claude is signed in at the broker in this fixture, so only codex is the local-only case.
+    const rows = (await roster([{ key: 'claude' }, { key: 'codex' }, { key: 'pi' }]))();
+    expect(seatOf(rows, 'codex')).toMatchObject({ auth: 'signed_in', work_eligible: true, local_only: true });
+    expect(seatOf(rows, 'pi')).toMatchObject({ auth: 'signed_out', work_eligible: false });
+    expect(seatOf(rows, 'claude').local_only).toBeUndefined(); // signed in: its own reading stands
   });
 });
