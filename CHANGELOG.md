@@ -10,7 +10,7 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
-- Docs and a test: Antigravity (agy) is an official seat from the wicked-core release that contains wicked-core#2220; until then the engine keeps it benched (Refs wicked-core#1103). `docs/seats.md` now gives its sign-in (a Gemini API key in the container login), its two floors and its pin, and a test holds that an agy sign-in refusal names Antigravity.
+- Docs and a test: Antigravity (agy) is an official work seat from the wicked-core release containing wicked-core#2220; council and judge duty follows once agy has a read-only lever (Refs wicked-core#1103). `docs/seats.md` now gives its sign-in (a Gemini API key in the container login), its two floors and its pin, and a test holds that an agy sign-in refusal names Antigravity.
 
 - **Security:** `GET /api/v1/diagnostics` and `GET /api/v1/memory` no longer return a Postgres memory-store URL with its password (crew#2153). `memoryStoreInfo()` returned the `WICKED_MEMORY_DB` value as the store `path`; for a `postgres://` or `postgresql://` store it now returns `Postgres (WICKED_MEMORY_DB)`, the same label the system snapshot uses, and its notice is passed through the Postgres-URL redaction. The estate spawn still receives the real spec. Other store-URL variables were checked: the governance store already shows only a credential-free path, and estate errors already redact Postgres URLs.
 
