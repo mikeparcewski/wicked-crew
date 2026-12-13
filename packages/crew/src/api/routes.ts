@@ -221,6 +221,7 @@ import { registerSourceRoutes } from '../sources/routes.js';
 import { seatTurn } from '../standing-orders/parse.js';
 import { registerMcpRoutes } from './mcp.js';
 import { registerLocalModelsRoutes } from './local-models.js';
+import { registerAuthTokenRoutes } from './auth-tokens.js';
 import { LocalModelsStore } from '../local-models/store.js';
 import { platformSecretStore } from '../mcp/secrets.js';
 import { chatKnowledgeFor, chatMcpToolsFor } from './chat-mcp.js';
@@ -1463,6 +1464,8 @@ const STUDIO_SETTINGS_MAX_BYTES = 512 * 1024;
 export interface SecurityDeps {
   audit: AuditLog;
   authMode: AuthMode;
+  /** The token file's owner (`auth.tokens`); absent for an embedder that brings its own identity source. */
+  tokens?: import('./auth-tokens.js').TokenStore | null;
 }
 
 /**
@@ -3004,6 +3007,8 @@ export function registerRoutes(
         floorCache,
         // crew-0183: the repo watcher's standing and loop numbers; null on a route set without it.
         repoWatch: runtime.repoWatch?.diagnostics() ?? null,
+        // Settings C3: why the token file's last reload failed (the previous set is in force); null when fine, absent without a store.
+        ...(security.tokens != null ? { authTokens: { reload_error: security.tokens.reloadError() } } : {}),
         // wicked-crew#1481: every project graph refresh since boot — running (with its budget) or idle, and its last failure.
         projectGraphRefresh: projectGraphRefreshDiagnostics(),
         // The daemon's Kubernetes cluster (k8s runner), on the container floor only.
@@ -12867,6 +12872,7 @@ export function registerRoutes(
   const localModelsSecrets = platformSecretStore();
   const localModels = new LocalModelsStore(localModelsSecrets);
   registerLocalModelsRoutes(app, { store: localModels, secrets: localModelsSecrets, audit, actorOf });
+  registerAuthTokenRoutes(app, { store: security.tokens ?? null, audit, actorOf, mode: security.authMode });
   // Apps data sources (DES-APPS-001 §5): the source sheet's routes over the same registry. "Ask a
   // question of this data" drafts through the standing-order parse's one-shot seat turn (one seat, one
   // `understand` step, never the warm chat pool).

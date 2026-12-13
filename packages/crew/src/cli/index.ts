@@ -16,7 +16,8 @@ import { daemonSignalLog } from '../core/daemon-signal-log.js';
 import { installDaemonShutdown, type ConformanceStopper } from '../core/shutdown.js';
 import { describeThrown, installProcessGuards, type ProcessGuards } from '../core/process-guards.js';
 import { startServer, type BootStages } from '../api/server.js';
-import { resolveAuthMode } from '../api/auth.js';
+import { defaultTokensPath, loadTokenFile, resolveAuthMode } from '../api/auth.js';
+import { hostOption, isLoopbackBind, resolveBindHost } from './bind-host.js';
 import { crewStateHome, setCrewStateHome, stateHomeOfDb } from '../projects/state-home.js';
 import { assertWickedRootsOutsideStateHome, StateHomePlacementError } from '../projects/state-home-preflight.js';
 import { CrewBusError, resolveCrewBus, type CrewBusLocation } from '../interactive/bus-location.js';
@@ -35,6 +36,7 @@ import {
 import { probeLegacyOutbox, replayCommand } from '../api/governance-health.js';
 import { crewPackageVersion, runGovernance } from './governance.js';
 import { runMcpServer } from './mcp.js';
+import { runToken } from './token.js';
 import { runAppsCheck } from './apps-check.js';
 import { runAppsProduce } from './apps-produce.js';
 import { runInsightsFacts } from './insights-facts.js';
@@ -70,7 +72,7 @@ function hasFlag(args: string[], name: string): boolean {
 }
 
 /** The `start` options that take a value — the token after one is that value, never a flag. */
-const START_VALUE_FLAGS: ReadonlySet<string> = new Set(['--problem', '--human-confirm', '--workflow', '--repo', '--session', '--db', '--port', '--skip-qe-acceptance']);
+const START_VALUE_FLAGS: ReadonlySet<string> = new Set(['--problem', '--human-confirm', '--workflow', '--repo', '--session', '--db', '--port', '--host', '--bus-db', '--governance-db', '--skip-qe-acceptance']);
 
 /** `name` present AS AN OPTION: never the value of a preceding value-taking option, so
  *  `--problem --reduced-assurance` is a problem text, not an opt-in (codex r2 on crew#923). */
@@ -107,6 +109,8 @@ function isFalsy(val: string | undefined): boolean {
 interface BootstrapOpts {
   dbPath: string;
   port: number;
+  /** `--host`: the address to bind; `undefined` = the default loopback bind (see `bind-host.ts`). */
+  host: string | undefined;
   stub: boolean;
   engineExec: boolean;
   busDbPath: string;
@@ -145,6 +149,22 @@ function parseBootstrap(args: string[]): BootstrapOpts {
   const dbPath = flag(args, '--db') ?? join(stateHome(), 'core.db');
   // F-W1-101: the ONE daemon-port resolver — `status`/`gate` resolve the same way (cli/port.ts).
   const port = resolveDaemonPort(args);
+  const hostOpt = hostOption(args, START_VALUE_FLAGS);
+  if (hostOpt.equalsForm) {
+    console.error('[crew] write the bind address as `--host <addr>` (a space, not `=`): `--host=...` is not read, and the daemon would start where you did not ask.');
+    process.exit(1);
+  }
+  const bind = resolveBindHost(hostOpt.value, {
+    authMode: () => resolveAuthMode(),
+    tokenCount: () => loadTokenFile(defaultTokensPath(), () => undefined).size,
+  }, hostOpt.present);
+  if ('refusal' in bind) {
+    console.error(`[crew] ${bind.refusal}`);
+    process.exit(1);
+  }
+  if (bind.host !== undefined && !isLoopbackBind(bind.host)) {
+    console.error('[crew] listening beyond this machine over plain HTTP: bearer tokens cross the network in the clear. Put a TLS reverse proxy in front, or restrict the port with a firewall (docs/auth.md).');
+  }
   const stub = hasFlag(args, '--stub') || process.env['WICKED_CORE_STUB'] === '1';
   // OPT-IN: arm the event-driven execution-mediation seam (default OFF → in-process path).
   // `--engine-exec` flag or WICKED_BUS_EXEC env turns it on. It mediates over the daemon's ONE bus
@@ -271,7 +291,7 @@ function parseBootstrap(args: string[]): BootstrapOpts {
   // Remove with the fallback once crew's wicked-core-ts floor carries `Core.busConnectionStats`.
   const preRuleExecBusDbPath = flag(args, '--bus-db') ?? process.env['WICKED_BUS_DB'] ?? join(stateHomeOfDb(dbPath), 'bus.db');
   return {
-    dbPath, port, stub, engineExec, busDbPath, preRuleExecBusDbPath, crewBus, governanceStore,
+    dbPath, port, host: bind.host, stub, engineExec, busDbPath, preRuleExecBusDbPath, crewBus, governanceStore,
     interactiveDraftEvents, interactiveEditEvents, interactiveThemeEvents, interactiveReviewEvents, interactiveChatEvents,
     interactiveSeats,
   };
@@ -518,7 +538,7 @@ async function bootstrap(opts: BootstrapOpts, bootStartedAt: number = performanc
   const { port, stages: serverStages } = await startServer(
     adapter,
     opts.port,
-    undefined,
+    opts.host,
     Object.keys(serverOptions).length > 0 ? serverOptions : undefined,
   );
   // Now that the port is known, complete the origin stamp (the engine reads it at emit time).
@@ -583,6 +603,9 @@ async function main(): Promise<void> {
         '\n' +
         'Options:\n' +
         `  --port <n>                      Port to listen on (default: ${DEFAULT_DAEMON_PORT}, env: ${DAEMON_PORT_ENV})\n` +
+        '  --host <addr>                   Address to bind (default 127.0.0.1: this machine only). Opt-in: a non-loopback\n' +
+        '                                  address is refused unless WICKED_CREW_AUTH=required (or WICKED_RUNTIME=team) is on\n' +
+        '                                  and at least one token is registered (docs/auth.md, "Reaching the daemon")\n' +
         '  --db <path>                     Core database path (default: ~/.wicked-crew/core.db)\n' +
         '  --bus-db <path>                 The daemon\'s ONE bus (env: WICKED_BUS_DB): the engine, --engine-exec, the\n' +
         '                                  interactive/project seams, the /ws relay and the bridge crew spawns\n' +
@@ -774,6 +797,8 @@ async function main(): Promise<void> {
       process.exit(1);
     }
     await runMcpServer(port);
+  } else if (command === 'token') {
+    process.exitCode = await runToken(argv, { env: process.env, out: (l) => console.log(l), err: (l) => console.error(l) });
   } else if (command === 'governance') {
     process.exitCode = await runGovernance(argv);
   } else if (command === 'apps-check') {
@@ -786,7 +811,7 @@ async function main(): Promise<void> {
     process.exitCode = await runInsightsFacts({ env: process.env, out: (l) => process.stdout.write(l), err: (l) => console.error(l) });
   } else {
     console.error(`Unknown command: ${command ?? '(none)'}`);
-    console.error('Usage: wicked-crew serve|start|resume|gate|status|mcp|governance|apps-check|apps-produce|insights-facts|version');
+    console.error('Usage: wicked-crew serve|start|resume|gate|status|mcp|token|governance|apps-check|apps-produce|insights-facts|version');
     console.error(
       '  version | --version | -V   the versions of THIS install (wicked-crew, wicked-core-ts, bundled studio);\n' +
         '                             for the daemon running on a port, GET http://127.0.0.1:<port>/api/v1/diagnostics',
