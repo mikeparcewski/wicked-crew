@@ -873,6 +873,8 @@ interface CoreConstructor {
   /** Ingest a directory of local records (a run's QE ledger) onto the team store as append-only `team_record` nodes,
    *  read-only on the source (crew#2155; wicked-core-ts >= the release carrying it). Resolves to a JSON report. */
   liveQeIngestSupported?(): boolean;
+  claimTeamDaemon?(): Promise<string>;
+  teamDaemonLive?(): Promise<string>;
   ingestTeamRecords?(root: string, label: string, scope: string, toDb: string, dryRun: boolean): Promise<string>;
   /** The state-home PREFLIGHT (wicked-core#411 / crew#497; wicked-core-ts ≥ the release carrying
    *  it): survey the state home the worker Read fence classifies and report every entry its
@@ -1914,6 +1916,18 @@ export class CoreAdapter {
       failed: parsed.failed,
       ...(typeof parsed.already_present === 'number' ? { already_present: parsed.already_present } : {}),
     };
+  }
+
+  /** Claim the team store for this process (one daemon per team store; crew#2155). `null` on an engine without it. */
+  static async claimTeamDaemon(): Promise<string | null> {
+    const fn = Core.claimTeamDaemon;
+    return typeof fn === 'function' ? fn.call(Core) : null;
+  }
+
+  /** Whether this process still holds its claim: `'true'`, `'false'` or `'null'`; `null` on an engine without it. */
+  static async teamDaemonLive(): Promise<string | null> {
+    const fn = Core.teamDaemonLive;
+    return typeof fn === 'function' ? fn.call(Core) : null;
   }
 
   /** Whether the engine lands a settled QE ledger on the team store by itself (`Core.liveQeIngestSupported`, crew#2155). */
