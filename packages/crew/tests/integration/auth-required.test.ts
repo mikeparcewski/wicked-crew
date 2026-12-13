@@ -143,9 +143,9 @@ function call(
 }
 
 /** Attempt a WS upgrade; resolve with 'open' or the HTTP status the server denied it with. */
-function wsAttempt(url: string, headers?: Record<string, string>): Promise<'open' | number> {
+function wsAttempt(url: string, headers?: Record<string, string>, protocols?: string[]): Promise<'open' | number> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url, headers !== undefined ? { headers } : {});
+    const ws = new WebSocket(url, protocols ?? [], headers !== undefined ? { headers } : {});
     const timer = setTimeout(() => reject(new Error('ws attempt timed out')), 5000);
     ws.on('open', () => {
       clearTimeout(timer);
@@ -224,6 +224,20 @@ describe('observer — reads yes, writes no', () => {
     const launch = await call('POST', '/api/v1/runs', TOKENS.observer, { problem: 'x' });
     expect(launch.status).toBe(403);
     expect(((await launch.json()) as { error: string }).error).toMatch(/requires 'operator'/);
+  });
+
+  it('connects to /ws with the token as a WebSocket subprotocol (a header: no secret in the URL); a wrong one is a 401', async () => {
+    const carrier = (t: string) => ['wicked.bearer', `wicked.token.${Buffer.from(t).toString('base64url')}`];
+    const url = `${base.replace('http', 'ws')}/ws`;
+    expect(await wsAttempt(url, undefined, carrier(TOKENS.observer))).toBe('open');
+    expect(await wsAttempt(url, undefined, carrier('wrong'))).toBe(401);
+    // The server agrees to wicked.bearer only (the token carrier is never echoed back).
+    const agreed = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(url, carrier(TOKENS.observer));
+      ws.on('open', () => { resolve(ws.protocol); ws.close(); });
+      ws.on('error', reject);
+    });
+    expect(agreed).toBe('wicked.bearer');
   });
 
   it('connects to /ws (the stream is a read) — via query token, the browser path', async () => {

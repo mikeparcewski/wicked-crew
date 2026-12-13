@@ -10,6 +10,8 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+- Team mode: a browser can open `/ws` and `/ws/terminals/:id` with its bearer token as a WebSocket subprotocol (`wicked.bearer` plus `wicked.token.<base64url>`), a request header, so the token is in no URL or access log. The `?access_token=` form still works. Studio's sign-in-to-the-daemon screen uses this (Refs the RC1 known-limits list, item 6).
+
 - First run: a sign-in that fails because this daemon's own Kubernetes namespace is not installed yet (a fresh state home) now says what is missing and gives the one `wicked-core cluster install` command, filled in for this daemon, instead of kubectl's `namespaces ... not found`. The gateway row no longer reads as a fault before the first seat run: not started yet is `ok` (idle), and a starting pod with no run yet says it waits for the first run (the stuck-start alert of crew#1845 is unchanged).
 
 - **Security:** `GET /api/v1/diagnostics` and `GET /api/v1/memory` no longer return a Postgres memory-store URL with its password (crew#2153). `memoryStoreInfo()` returned the `WICKED_MEMORY_DB` value as the store `path`; for a `postgres://` or `postgresql://` store it now returns `Postgres (WICKED_MEMORY_DB)`, the same label the system snapshot uses, and its notice is passed through the Postgres-URL redaction. The estate spawn still receives the real spec. Other store-URL variables were checked: the governance store already shows only a credential-free path, and estate errors already redact Postgres URLs.

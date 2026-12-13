@@ -25,7 +25,7 @@ import { ErrorRing, teeStreamWithErrorRing } from './diagnostics.js';
 import { GateCache } from './gate-cache.js';
 import { ElicitationCache } from './elicitation-cache.js';
 import { AskServer } from '../mcp/ask-server.js';
-import { registerAuthHooks, resolveAuth, type AuthOptions } from './auth.js';
+import { registerAuthHooks, resolveAuth, selectWsProtocol, type AuthOptions } from './auth.js';
 import { corsAllowed, refuseRequest } from './origin-guard.js';
 import { guardUpgrades, registerFrameGuard } from './frame-guard.js';
 import { registerServerErrorBody } from './server-error-body.js';
@@ -2707,7 +2707,7 @@ export async function createServer(
     }
   });
 
-  await app.register(fastifyWebsocket);
+  await app.register(fastifyWebsocket, { options: { handleProtocols: selectWsProtocol } });
   // A successful upgrade's 101 is written by `ws` itself, past both frame-guard hooks.
   guardUpgrades(app.websocketServer, frameDirective);
 
