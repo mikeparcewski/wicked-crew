@@ -371,28 +371,39 @@ export function isValidPgSchema(name: string): boolean {
 
 const GOVERNANCE_SCHEMA_SUFFIX = '_governance';
 
-/** The schema of the governance store derived from a team store whose own schema is `schema` (crew#2155):
- *  `e6pg_store` -> `e6pg_governance`, no schema -> `wicked_governance`. The prefix is cut so the suffix always
- *  fits in 63 bytes. `null` when no valid schema other than the daemon's own can be made. */
-export function teamGovernanceSchema(schema: string | null): string | null {
+/** The schema of a team domain store derived from a team store whose own schema is `schema` (crew#2155): the daemon's
+ *  schema without its `_store` ending, plus `_<domain>` (`e6pg_store` + `governance` -> `e6pg_governance`, `qe` ->
+ *  `e6pg_qe`); no schema -> `wicked_<domain>`. The prefix is cut so the suffix always fits in 63 bytes. `null` when no
+ *  valid schema other than the daemon's own can be made. */
+export function teamDomainSchema(schema: string | null, domain: string): string | null {
+  const suffix = `_${domain}`;
   const stem = schema === null ? 'wicked' : schema.replace(/_?store$/, '') || 'wicked';
-  const prefix = stem.slice(0, 63 - GOVERNANCE_SCHEMA_SUFFIX.length).replace(/_+$/, '') || 'wicked';
-  const derived = `${prefix}${GOVERNANCE_SCHEMA_SUFFIX}`;
+  const prefix = stem.slice(0, 63 - suffix.length).replace(/_+$/, '') || 'wicked';
+  const derived = `${prefix}${suffix}`;
   return isValidPgSchema(derived) && derived !== schema ? derived : null;
 }
 
-/** `raw` (a team store URL, password and all) with its `schema` replaced by the governance schema, or `null`
- *  when it does not parse as a team store or no governance schema can be derived. The credential stays in the
- *  URL: it is the engine's own channel (`WICKED_ESTATE_DB`, read in this process, stripped from every spawn) and
- *  is redacted at every display. */
-export function deriveTeamGovernanceSpec(raw: string): string | null {
+/** {@link teamDomainSchema} for the governance store. */
+export function teamGovernanceSchema(schema: string | null): string | null {
+  return teamDomainSchema(schema, GOVERNANCE_SCHEMA_SUFFIX.slice(1));
+}
+
+/** `raw` (a team store URL, password and all) with its `schema` replaced by the `domain` schema, or `null` when it
+ *  does not parse as a team store or no schema can be derived. The credential stays in the URL: it is the engine's own
+ *  channel (read in this process, stripped from every spawn) and is redacted at every display. */
+export function deriveTeamDomainSpec(raw: string, domain: string): string | null {
   const parsed = parseStoreUrl(raw.trim(), null);
   if (parsed === null) return null;
-  const schema = teamGovernanceSchema(parsed.schema);
+  const schema = teamDomainSchema(parsed.schema, domain);
   if (schema === null) return null;
   const [head, query] = raw.trim().split('?', 2) as [string, string | undefined];
   const kept = (query ?? '').split('&').filter((p) => p !== '' && !p.startsWith('schema='));
   return `${head}?${[...kept, `schema=${schema}`].join('&')}`;
+}
+
+/** {@link deriveTeamDomainSpec} for the governance store. */
+export function deriveTeamGovernanceSpec(raw: string): string | null {
+  return deriveTeamDomainSpec(raw, 'governance');
 }
 
 /** Why `raw` cannot be this team daemon's governance store, or `null` when it can: it must parse as a
