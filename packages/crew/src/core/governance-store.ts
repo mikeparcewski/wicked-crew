@@ -358,6 +358,8 @@ export function childEnvWithBootEstateDb(
   if (bootValue === undefined) delete out[ESTATE_DB_ENGINE_ENV];
   else out[ESTATE_DB_ENGINE_ENV] = bootValue;
   delete out[GOVERNANCE_DB_ENV];
+  // (core#2204) The keys of the local model servers, resolved into this process for the in-process engine, reach no crew child.
+  for (const k of Object.keys(out)) if (k.startsWith('WICKED_LOCAL_KEY_')) delete out[k];
   // (crew#1843) Nor the daemon's raw Azure DevOps credential: the engine in this process reads it, no crew child does but
   // the two that mint a header from it, and they ask for it back by name (`withAdoCredential`, ado-env.ts).
   return withoutAdoCredential(out);

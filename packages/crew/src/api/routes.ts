@@ -220,6 +220,9 @@ import type { SkillUsageRecorder } from '../skills/usage.js';
 import { registerSourceRoutes } from '../sources/routes.js';
 import { seatTurn } from '../standing-orders/parse.js';
 import { registerMcpRoutes } from './mcp.js';
+import { registerLocalModelsRoutes } from './local-models.js';
+import { LocalModelsStore } from '../local-models/store.js';
+import { platformSecretStore } from '../mcp/secrets.js';
 import { chatKnowledgeFor, chatMcpToolsFor } from './chat-mcp.js';
 import type { AskServer } from '../mcp/ask-server.js';
 import type { McpBroker } from '../mcp/broker.js';
@@ -12818,6 +12821,11 @@ export function registerRoutes(
     audit,
     actorOf,
   });
+  // Local model backends (core#2204 follow-up): declared in Settings, rendered to the TOML core reads and exported as
+  // WICKED_LOCAL_MODELS_FILE on every change; the boot export is awaited in server.ts (a host-set variable wins and pins the setting).
+  const localModelsSecrets = platformSecretStore();
+  const localModels = new LocalModelsStore(localModelsSecrets);
+  registerLocalModelsRoutes(app, { store: localModels, secrets: localModelsSecrets, audit, actorOf });
   // Apps data sources (DES-APPS-001 §5): the source sheet's routes over the same registry. "Ask a
   // question of this data" drafts through the standing-order parse's one-shot seat turn (one seat, one
   // `understand` step, never the warm chat pool).
