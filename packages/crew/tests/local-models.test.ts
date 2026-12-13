@@ -451,3 +451,18 @@ describe('the key never leaves as a value', () => {
     }
   });
 });
+
+describe('operator rule: a local single-person install needs ZERO new setup', () => {
+  it('with nothing declared: boot exports nothing, writes nothing, and no request leaves the machine', async () => {
+    await store.apply();
+    expect(env[LOCAL_MODELS_FILE_ENV]).toBeUndefined();
+    expect(Object.keys(env).some((k) => k.startsWith(LOCAL_KEY_ENV_PREFIX))).toBe(false);
+    await expect(stat(join(dir, 'local-models.toml'))).rejects.toThrow();
+    await expect(stat(join(dir, 'declaration.json'))).rejects.toThrow();
+    const view = (await app.inject({ method: 'GET', url: '/api/v1/local-models' })).json();
+    expect(view).toMatchObject({ backends: [], defaults: {}, pinned: null });
+    // Reading the (empty) setting probes no server: nothing detects, dials or guesses an Ollama.
+    expect(fetchLog).toEqual([]);
+    expect(audits).toEqual([]);
+  });
+});

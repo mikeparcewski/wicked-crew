@@ -67,6 +67,10 @@ describe('a seat with only a local backend', () => {
     const rows = (await roster())();
     expect(seatOf(rows, 'opencode')).toMatchObject({ auth: 'signed_out', work_eligible: false });
     expect(primaryRefusal('opencode', launchJson(rows))).toContain('cannot take work');
+    // Zero new setup: no local field appears anywhere on the roster, and a signed-in seat is exactly as before.
+    for (const seat of rows) expect(seat, String(seat.key)).not.toHaveProperty('local_models');
+    expect(JSON.stringify(rows)).not.toContain('local_only');
+    expect(seatOf(rows, 'claude')).toMatchObject({ auth: 'signed_in', work_eligible: true });
   });
 
   it('with a declared backend that serves it: ready, work-eligible, and a launch naming it is accepted', async () => {
