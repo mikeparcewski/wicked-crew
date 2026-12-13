@@ -44,8 +44,10 @@ under its own home. Studio's Agents page shows it with a Copy button.
 
 ### Antigravity (agy)
 
-Antigravity, Google's agy CLI, is an official seat: council-eligible and eligible for governed work
-(wicked-core#1103), on the OS-sandbox floor like codex and copilot. Governance names no model.
+Antigravity, Google's agy CLI, is an official seat from the wicked-core release that contains
+wicked-core#2220 (it admits agy as council-eligible and eligible for governed work, on the OS-sandbox
+floor like codex and copilot; governance names no model). Before that release the engine keeps agy
+benched and routes nothing to it; the sign-in below works either way.
 
 - **Container floor (default):** sign in from studio, Agents, **Sign in** on Antigravity. The login
   container has no network and asks you to paste a Gemini API key from Google AI Studio; agy itself
@@ -55,7 +57,7 @@ Antigravity, Google's agy CLI, is an official seat: council-eligible and eligibl
   agy has no status command, so a `.json` file under `~/.gemini/` only upgrades the roster's reading
   to `signed_in` with `login_check: unverified`; the seat's own refusal is what catches a login that
   no longer works. The host floor does not pin a version; the carrier flags were checked against agy 1.5.30 (the image pins 1.4.2).
-- A signed-out agy is benched like any seat, so no unit or ballot routes to it.
+- Once admitted, a signed-out agy is benched like any seat, so no unit or ballot routes to it.
 
 ### Claude: the keychain entry is keyed by the config dir
 
