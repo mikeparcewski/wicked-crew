@@ -6,7 +6,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { AuditLog } from '../src/api/audit.js';
-import { humanOnlyReason, requiredTrust } from '../src/api/auth.js';
+import { humanOnlyReason, registerAuthHooks, requiredTrust } from '../src/api/auth.js';
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
 import { GateCache } from '../src/api/gate-cache.js';
 import { clusterInstallFixes } from '../src/api/needs.js';
@@ -14,6 +14,7 @@ import { clusterRows, RANCHER_CONTEXT } from '../src/api/cluster-status.js';
 import { registerRoutes } from '../src/api/routes.js';
 import type { SpawnLines } from '../src/api/seat-images.js';
 import { ClusterInstaller, detectSupervisor, manualRestartHelp, RESTART_EXIT_CODE } from '../src/api/system-actions.js';
+import type { Actor } from '../src/core/types.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import { installDaemonShutdown } from '../src/core/shutdown.js';
 import { MembershipIndex } from '../src/projects/membership-index.js';
@@ -43,7 +44,11 @@ describe('detectSupervisor', () => {
     expect(detectSupervisor(7701, { XPC_SERVICE_NAME: 'com.wickedagile.wicked-crew' }, 'darwin')).toBe('launchd');
     // Another port's job is not this daemon's.
     expect(detectSupervisor(7702, { XPC_SERVICE_NAME: 'com.wickedagile.wicked-crew' }, 'darwin')).toBeNull();
-    expect(detectSupervisor(7701, { INVOCATION_ID: 'abc' }, 'linux', () => true)).toBe('systemd');
+    const cg = '0::/user.slice/user-1000.slice/user@1000.service/app.slice/wicked-crew.service';
+    expect(detectSupervisor(7701, { INVOCATION_ID: 'abc' }, 'linux', () => true, () => cg)).toBe('systemd');
+    // Crew's unit file exists but this process runs in some other service (an unrelated systemd-run): no supervisor.
+    expect(detectSupervisor(7701, { INVOCATION_ID: 'abc' }, 'linux', () => true, () => '0::/user.slice/run-r1234.service')).toBeNull();
+    expect(detectSupervisor(7702, { INVOCATION_ID: 'abc' }, 'linux', () => true, () => cg)).toBeNull();
     expect(detectSupervisor(7701, { WICKED_CREW_SUPERVISED: '1' }, 'other')).toBe('declared');
   });
 });
@@ -92,6 +97,17 @@ describe('ClusterInstaller', () => {
     expect(i.current()).toMatchObject({ running: false, rc: 1 });
     expect(i.current()!.error).toMatch(/could not be read in ~\/k/);
     expect((await i.start('/opt/wicked-core', '/data/home', 'rancher-desktop')).started).toBe(true);
+  });
+  it('scrubs a credential an engine or kubectl message carries before it is kept (every observer reads the row)', async () => {
+    const h = heldRunner();
+    const i = new ClusterInstaller(h.run);
+    await i.start('/x', '/h', 'ctx');
+    h.line('error: Authorization: Bearer abcdef0123456789abcdef0123456789 rejected');
+    h.line('error: pulling https://user:hunter2secret@registry.example/x failed');
+    const kept = JSON.stringify(i.current());
+    expect(kept).not.toContain('abcdef0123456789abcdef0123456789');
+    expect(kept).not.toContain('hunter2secret');
+    h.release(1);
   });
   it('refuses a context that could be a flag or carry shell words, no engine, no home; an unstartable engine is not left running', async () => {
     const h = heldRunner();
@@ -191,7 +207,9 @@ describe('routes', () => {
     expect(res.statusCode).toBe(409);
     expect(res.json()).toMatchObject({ restarting: false, supervisor: null });
     expect((res.json() as { reason: string }).reason).toContain('wicked-crew serve --port');
-    expect((res.json() as { reason: string }).reason).toBe(manualRestartHelp(7701));
+    expect((res.json() as { reason: string }).reason).toBe(manualRestartHelp(7701, '/data/home/core.db'));
+    // The command names the daemon's own database, never the default one.
+    expect((res.json() as { reason: string }).reason).toContain('--db /data/home/core.db');
     await new Promise((r) => setTimeout(r, 400));
     expect(restarts).toHaveLength(0);
   });
@@ -219,12 +237,63 @@ describe('routes', () => {
     h.release(0);
   });
 
+  it('restart is refused while a cluster install runs (its child would outlive the daemon)', async () => {
+    const { app, restarts } = await harness();
+    expect((await post(app, '/system/cluster/install', HUMAN)).statusCode).toBe(202);
+    const res = await post(app, '/system/restart', HUMAN);
+    expect(res.statusCode).toBe(409);
+    expect((res.json() as { reason: string }).reason).toMatch(/install or seat image rebuild is running/);
+    await new Promise((r) => setTimeout(r, 400));
+    expect(restarts).toHaveLength(0);
+  });
+
   it('install: a bad body or context is 400 and runs nothing; the host floor is 503', async () => {
     const { app, h } = await harness();
     expect((await post(app, '/system/cluster/install', HUMAN, { context: '--home' })).statusCode).toBe(400);
     expect((await post(app, '/system/cluster/install', HUMAN, { context: 'a', extra: 1 })).statusCode).toBe(400);
+    expect((await post(app, '/system/cluster/install', HUMAN, [])).statusCode).toBe(400);
     process.env['WICKED_SEAT_FLOOR'] = 'host';
     expect((await post(app, '/system/cluster/install', HUMAN)).statusCode).toBe(503);
     expect(h.calls).toHaveLength(0);
+  });
+});
+
+describe('through the real auth hooks (required mode)', () => {
+  const apps: FastifyInstance[] = [];
+  afterEach(async () => { for (const a of apps.splice(0)) await a.close(); });
+
+  it('only a human admin token reaches either action; operator, observer, agent and unauthenticated calls are refused and nothing runs', async () => {
+    const calls: string[] = [];
+    const h = heldRunner();
+    const app = Fastify({ logger: false });
+    apps.push(app);
+    const tokens: Record<string, Actor> = {
+      admin: { id: 'a', kind: 'human', trust: 'admin' },
+      operator: { id: 'o', kind: 'human', trust: 'operator' },
+      observer: { id: 'b', kind: 'human', trust: 'observer' },
+      agent: { id: 'g', kind: 'agent', trust: 'admin' },
+    };
+    registerAuthHooks(app, { mode: 'required', verifiers: [{ name: 'test', verify: async (t) => tokens[t] ?? null }], allowedOrigins: null });
+    const adapter = { sessionsDetail: async () => [], sessions: async () => [], listRepos: async () => [], getSettings: async () => ({}), dbPath: '/data/home/core.db' };
+    process.env['WICKED_SEAT_FLOOR'] = 'container';
+    process.env['WICKED_CORE_EXE'] = '/opt/wicked-core';
+    registerRoutes(app, withRunViews(adapter as unknown as CoreAdapter), new GateCache(), new ElicitationCache(), { bus: null, index: new MembershipIndex(), log: () => undefined }, { audit: AuditLog.noop(), authMode: 'required' }, {
+      clusterInstaller: new ClusterInstaller(h.run),
+      supervisor: () => 'launchd',
+      requestRestart: () => { calls.push('restart'); },
+    });
+    await app.ready();
+    const hit = async (url: string, token?: string) => (await app.inject({ method: 'POST', url, ...(token !== undefined ? { headers: { authorization: `Bearer ${token}` } } : {}) })).statusCode;
+    for (const url of ['/api/v1/system/restart', '/api/v1/system/cluster/install', '/api/v1/system/restart/', '/api/v1/system//cluster/install']) {
+      for (const t of ['operator', 'observer', 'agent', undefined]) expect([401, 403, 404]).toContain(await hit(url, t));
+    }
+    expect(h.calls).toHaveLength(0);
+    await new Promise((r) => setTimeout(r, 400));
+    expect(calls).toHaveLength(0);
+    expect(await hit('/api/v1/system/cluster/install', 'admin')).toBe(202);
+    expect(h.calls).toHaveLength(1);
+    h.release(0);
+    delete process.env['WICKED_SEAT_FLOOR'];
+    delete process.env['WICKED_CORE_EXE'];
   });
 });

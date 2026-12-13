@@ -13043,10 +13043,21 @@ export function registerRoutes(
       const supervisor = (runtime.supervisor ?? detectSupervisor)(port);
       const request = runtime.requestRestart ?? restartHook.request;
       if (supervisor === null || request === null) {
-        const out: SystemRestartResponse = { restarting: false, reason: manualRestartHelp(port), supervisor: null };
+        const out: SystemRestartResponse = { restarting: false, reason: manualRestartHelp(port, typeof adapter.dbPath === 'string' && adapter.dbPath !== '' && adapter.dbPath !== ':memory:' ? adapter.dbPath : null), supervisor: null };
         return reply.code(409).send(out);
       }
-      audit.record('system.restart', actor, { detail: { supervisor } });
+      // Not while the engine is mid-install or mid-rebuild: the child would outlive this daemon, and a press after the
+      // restart could start a second one beside it.
+      if (clusterInstaller.current()?.running === true || seatImageRebuilder.current()?.running === true) {
+        const out: SystemRestartResponse = { restarting: false, reason: 'a cluster install or seat image rebuild is running; restart when it has finished', supervisor };
+        return reply.code(409).send(out);
+      }
+      // On disk before the answer: the daemon exits soon after, and a queued append could be lost with it.
+      try {
+        await audit.recordDurable('system.restart', actor, { detail: { supervisor } });
+      } catch {
+        audit.record('system.restart', actor, { detail: { supervisor } });
+      }
       const out: SystemRestartResponse = { restarting: true, supervisor };
       // The answer leaves first; the graceful exit follows.
       reply.code(202).send(out);
@@ -13061,7 +13072,7 @@ export function registerRoutes(
       const actor = actorOf(req);
       if (!isHumanOperator(actor) || !trustAtLeast(actor, 'admin')) return reply.code(403).send({ error: 'Only an admin person can install the cluster' });
       const body = (req.body ?? {}) as { context?: unknown };
-      if (typeof body !== 'object' || Object.keys(body).some((k) => k !== 'context')) return reply.code(400).send({ error: 'Invalid request body: only "context" is accepted' });
+      if (typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some((k) => k !== 'context')) return reply.code(400).send({ error: 'Invalid request body: only "context" is accepted' });
       const context = body.context === undefined ? RANCHER_CONTEXT : body.context;
       if (!validContext(context)) return reply.code(400).send({ error: 'Invalid request body: "context" is not a cluster context name' });
       if (!isContainerSeatFloor()) {

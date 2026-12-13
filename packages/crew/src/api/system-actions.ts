@@ -13,8 +13,9 @@
  *   message on stderr and exit 1 (wicked-core `src/k8s/cli.rs`).
  */
 import { RESTART_EXIT_CODE } from '../core/shutdown.js';
-import { homeless } from './seat-standing.js';
+import { publicText, shellPath } from './cluster-status.js';
 import { spawnLines, type SpawnLines } from './seat-images.js';
+import { readFileSync } from 'node:fs';
 import { INSTALL_SERVICE_FLAG, installedService, serviceNames, servicePlatform, type ServicePlatform } from '../cli/service.js';
 
 /** `cluster install` builds the floor image and runs the cluster's own proof: minutes. */
@@ -29,23 +30,27 @@ export type SupervisorKind = 'launchd' | 'systemd' | 'declared';
 /**
  * What will restart this daemon when it exits, or `null`. launchd sets `XPC_SERVICE_NAME` to the job's label for its
  * jobs only (a terminal's is `0`); systemd sets `INVOCATION_ID` for a service, and the unit crew wrote must exist for
- * this port. `WICKED_CREW_SUPERVISED=1` is the operator saying their own supervisor (a container policy, pm2) restarts it.
+ * this port and be the cgroup this process runs in. `WICKED_CREW_SUPERVISED=1` is the operator saying their own supervisor (a container policy, pm2) restarts it.
  */
 export function detectSupervisor(
   port: number,
   env: NodeJS.ProcessEnv = process.env,
   platform: ServicePlatform = servicePlatform(),
   unitInstalled: () => boolean = () => installedService(platform, undefined, port) !== null,
+  cgroup: () => string = () => { try { return readFileSync('/proc/self/cgroup', 'utf8'); } catch { return ''; } },
 ): SupervisorKind | null {
   if (platform === 'darwin' && env['XPC_SERVICE_NAME'] === serviceNames(port).label) return 'launchd';
-  if (platform === 'linux' && (env['INVOCATION_ID'] ?? '') !== '' && unitInstalled()) return 'systemd';
+  // This process is in crew's own unit (its cgroup names it), not some other service that happens to have an invocation id.
+  if (platform === 'linux' && (env['INVOCATION_ID'] ?? '') !== '' && unitInstalled() && cgroup().includes(serviceNames(port).unit)) return 'systemd';
   if (env['WICKED_CREW_SUPERVISED'] === '1') return 'declared';
   return null;
 }
 
 /** The 409 text: why, and the exact command to run by hand. */
-export function manualRestartHelp(port: number): string {
-  return `This daemon is not running under a supervisor that restarts it, so it will not restart itself. Stop it and run \`wicked-crew serve --port ${port}\` again; to make it restart on its own (and at login), run \`wicked-crew serve --port ${port} ${INSTALL_SERVICE_FLAG}\`.`;
+export function manualRestartHelp(port: number, dbPath: string | null = null): string {
+  // The same state home, so the command never opens the default one by mistake.
+  const serve = `wicked-crew serve --port ${port}${dbPath !== null ? ` --db ${shellPath(dbPath)}` : ''}`;
+  return `This daemon is not running under a supervisor that restarts it, so it will not restart itself. Stop it and run \`${serve}\` again; to make it restart on its own (and at login), run \`${serve} ${INSTALL_SERVICE_FLAG}\`.`;
 }
 
 export interface InstallState {
@@ -86,7 +91,8 @@ export class ClusterInstaller {
     const onLine = (raw: string): void => {
       const line = raw.trim();
       if (line === '') return;
-      const l = homeless(line);
+      // Credentials in an engine or kubectl message (bearer headers, URL userinfo) are scrubbed BEFORE the cut; every observer reads this.
+      const l = publicText(line);
       const kept = l.length > LINE_MAX ? `${l.slice(0, LINE_MAX - 1)}…` : l;
       state.tail.push(kept);
       if (state.tail.length > TAIL_LINES) state.tail.splice(0, state.tail.length - TAIL_LINES);
@@ -103,7 +109,7 @@ export class ClusterInstaller {
       await h.started;
       void h.done.then(finish, () => finish(1));
     } catch (e) {
-      const why = homeless(e instanceof Error ? e.message : String(e));
+      const why = publicText(e instanceof Error ? e.message : String(e));
       onLine(why);
       finish(127);
       return { started: false, reason: `the engine could not be started: ${why}`, busy: false, state: this.current() };
