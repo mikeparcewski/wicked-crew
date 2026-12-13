@@ -4,9 +4,10 @@
 process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync, chmodSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync, lstatSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { WebSocket } from 'ws';
+import { dirname, join } from 'node:path';
 import { CoreAdapter } from '../../src/core/adapter.js';
 import { createServer } from '../../src/api/server.js';
 import { requiredTrust, tokenHash } from '../../src/api/auth.js';
@@ -266,6 +267,129 @@ describe('failure modes', () => {
     } finally {
       await a.close();
     }
+  });
+});
+
+/** Open a WebSocket with a bearer; resolves once open, with a promise for the close code. */
+function openWs(url: string, path: string, token: string): Promise<{ ws: WebSocket; closed: Promise<number> }> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`${url.replace('http', 'ws')}${path}`, [], { headers: { Authorization: `Bearer ${token}` } });
+    const closed = new Promise<number>((res) => ws.on('close', (code) => res(code)));
+    const timer = setTimeout(() => reject(new Error('ws open timed out')), 5000);
+    ws.on('open', () => {
+      clearTimeout(timer);
+      resolve({ ws, closed });
+    });
+    ws.on('error', reject);
+  });
+}
+const within = <T,>(p: Promise<T>, ms: number): Promise<T | 'open'> => Promise.race([p, new Promise<'open'>((r) => setTimeout(() => r('open'), ms))]);
+
+describe('a revoked token ends its live sockets', () => {
+  // Its own daemon and file: these tests mint several tokens and the per-minute mint cap is per store.
+  const wsFile = join(tmpdir(), `auth-tokens-ws-${process.pid}`, 'tokens.json');
+  let wsApp: Awaited<ReturnType<typeof createServer>>;
+  let wsUrl = '';
+  beforeAll(async () => {
+    mkdirSync(dirname(wsFile), { recursive: true });
+    writeFileSync(wsFile, JSON.stringify({ version: 1, tokens: [entry(T.admin, 'root-op', 'human', 'admin')] }), { mode: 0o600 });
+    ({ a: wsApp, url: wsUrl } = await boot(wsFile, 'required', 'audit-ws.log'));
+  });
+  afterAll(async () => {
+    await wsApp.close();
+    removeScratch(dirname(wsFile));
+  });
+  const mintOp = async (label: string): Promise<{ token: string; id: string }> => {
+    const b = (await (await call('POST', '/api/v1/auth/tokens', T.admin, { label, trust: 'operator' }, wsUrl)).json()) as { token: string; entry: { id: string } };
+    return { token: b.token, id: b.entry.id };
+  };
+
+  it('DELETE closes the /ws and the terminal sockets that token opened (1008), and leaves another token\'s open', async () => {
+    adapter.writeTerminal = async () => 'ok';
+    const a = await mintOp('leaked');
+    const b = await mintOp('innocent');
+    const evs = await openWs(wsUrl, '/ws', a.token);
+    const term = await openWs(wsUrl, '/ws/terminals/term-1', a.token);
+    const other = await openWs(wsUrl, '/ws', b.token);
+    expect((await call('DELETE', `/api/v1/auth/tokens/${a.id}`, T.admin, undefined, wsUrl)).status).toBe(200);
+    expect(await within(evs.closed, 3000)).toBe(1008);
+    expect(await within(term.closed, 3000)).toBe(1008);
+    expect(await within(other.closed, 500)).toBe('open');
+    other.ws.close();
+    // a revoked token cannot open a new one either
+    await expect(openWs(wsUrl, '/ws', a.token)).rejects.toBeDefined();
+  });
+
+  it('a hand edit that removes the token closes its sockets at the next reload', async () => {
+    const a = await mintOp('hand-removed');
+    const evs = await openWs(wsUrl, '/ws', a.token);
+    const raw = JSON.parse(readFileSync(wsFile, 'utf8')) as { tokens: Array<{ sha256: string }> };
+    raw.tokens = raw.tokens.filter((t) => t.sha256 !== tokenHash(a.token));
+    writeFileSync(wsFile, JSON.stringify(raw), { mode: 0o600 });
+    expect((await call('GET', '/api/v1/whoami', T.admin, undefined, wsUrl)).status).toBe(200); // any request reloads
+    expect(await within(evs.closed, 3000)).toBe(1008);
+  });
+
+  it('another token cannot take over a terminal; the owner can reattach', async () => {
+    adapter.writeTerminal = async () => 'ok';
+    const a = await mintOp('owner');
+    const b = await mintOp('intruder');
+    const first = await openWs(wsUrl, '/ws/terminals/term-2', a.token);
+    const intruder = await openWs(wsUrl, '/ws/terminals/term-2', b.token);
+    expect(await within(intruder.closed, 3000)).toBe(1008);
+    expect(await within(first.closed, 300)).toBe('open');
+    first.ws.close();
+  });
+});
+
+describe('a broken reload is visible', () => {
+  it('GET /auth/tokens and /diagnostics carry reload_error (no path) while the file is malformed, and clear when it is repaired', async () => {
+    const own = join(dir, 'visible.json');
+    const good = JSON.stringify({ version: 1, tokens: [entry('v-admin', 'boss', 'human', 'admin')] });
+    writeFileSync(own, good, { mode: 0o600 });
+    const { a, url } = await boot(own, 'required', 'audit-vis.log');
+    try {
+      const ok = (await (await call('GET', '/api/v1/auth/tokens', 'v-admin', undefined, url)).json()) as { reload_error: string | null };
+      expect(ok.reload_error).toBeNull();
+      writeFileSync(own, '{ broken', { mode: 0o600 });
+      const bad = (await (await call('GET', '/api/v1/auth/tokens', 'v-admin', undefined, url)).json()) as { reload_error: string | null };
+      expect(bad.reload_error).toMatch(/not valid JSON/);
+      expect(bad.reload_error).not.toContain(dir);
+      const diag = (await (await call('GET', '/api/v1/diagnostics', 'v-admin', undefined, url)).json()) as { authTokens?: { reload_error: string | null } };
+      expect(diag.authTokens?.reload_error).toMatch(/not valid JSON/);
+      writeFileSync(own, good + ' ', { mode: 0o600 });
+      const fixed = (await (await call('GET', '/api/v1/auth/tokens', 'v-admin', undefined, url)).json()) as { reload_error: string | null };
+      expect(fixed.reload_error).toBeNull();
+    } finally {
+      await a.close();
+    }
+  });
+});
+
+describe('file hygiene', () => {
+  it('refuses to replace a symlinked token file, and keeps unknown top-level keys on rewrite', async () => {
+    const real = join(dir, 'real-target.json');
+    writeFileSync(real, JSON.stringify({ version: 1, tokens: [entry('s-admin', 'boss', 'human', 'admin')], owner: 'config-mgmt' }), { mode: 0o600 });
+    const link = join(dir, 'link.json');
+    symlinkSync(real, link);
+    const viaLink = new TokenStore(link, () => undefined);
+    await expect(viaLink.mint({ label: 'x' })).rejects.toMatchObject({ code: 'tokens_path_symlink' });
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(readFileSync(real, 'utf8')).toContain('config-mgmt');
+    expect(JSON.parse(readFileSync(real, 'utf8')).tokens).toHaveLength(1);
+    const direct = new TokenStore(real, () => undefined);
+    await direct.mint({ label: 'y' });
+    expect(JSON.parse(readFileSync(real, 'utf8'))).toMatchObject({ owner: 'config-mgmt', version: 1 });
+  });
+
+  it('the CLI does not take the next option as a value, and refuses an unknown option (exit 2, nothing written)', async () => {
+    const f = join(dir, 'cli-opts.json');
+    for (const args of [['create', '--file', f, '--label', '--trust', 'admin'], ['create', '--file', f, '--bogus'], ['create', '--file']]) {
+      const out: string[] = [];
+      expect(await runToken(args, { env: {}, out: (l) => out.push(l), err: () => undefined })).toBe(2);
+      expect(out).toEqual([]);
+    }
+    expect(existsSync(f)).toBe(false);
   });
 });
 

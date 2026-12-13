@@ -3006,6 +3006,8 @@ export function registerRoutes(
         floorCache,
         // crew-0183: the repo watcher's standing and loop numbers; null on a route set without it.
         repoWatch: runtime.repoWatch?.diagnostics() ?? null,
+        // Settings C3: why the token file's last reload failed (the previous set is in force); null when fine, absent without a store.
+        ...(security.tokens != null ? { authTokens: { reload_error: security.tokens.reloadError() } } : {}),
         // wicked-crew#1481: every project graph refresh since boot — running (with its budget) or idle, and its last failure.
         projectGraphRefresh: projectGraphRefreshDiagnostics(),
         // The daemon's Kubernetes cluster (k8s runner), on the container floor only.

@@ -17,7 +17,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { closeSync, fsyncSync, mkdirSync, openSync, renameSync, readFileSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, renameSync, readFileSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Actor, TrustLevel } from '../core/types.js';
@@ -66,6 +66,12 @@ interface Fstat {
 const idOf = (sha: string): string => sha.slice(0, 16);
 const isHumanAdmin = (r: Raw): boolean => r.actor.kind === 'human' && r.actor.trust === 'admin';
 
+/** A live WebSocket authenticated with a token: closed (1008) the moment that token leaves the set. */
+export interface BoundSocket {
+  close(code?: number, reason?: string): void;
+  once(event: 'close', cb: () => void): unknown;
+}
+
 export interface TokenStoreOptions {
   now?: () => number;
   /** Test seam: runs after the temp file is written, before the rename (a crash here must leave the old file). */
@@ -81,6 +87,9 @@ export class TokenStore {
   private readonly lastUsed = new Map<string, number>();
   private chain: Promise<unknown> = Promise.resolve();
   private mints: number[] = [];
+  /** Top-level keys of a hand-written file other than `version`/`tokens`, kept on rewrite. */
+  private extra: Record<string, unknown> = {};
+  private readonly sockets = new Map<string, Set<BoundSocket>>();
   private readonly now: () => number;
 
   constructor(readonly path: string, private readonly warn: (msg: string) => void, private readonly opts: TokenStoreOptions = {}) {
@@ -119,10 +128,50 @@ export class TokenStore {
 
   private apply(json: string, sig: string): void {
     const map = parseTokenFile(json, this.path);
-    this.raw = (JSON.parse(json) as { tokens: Raw[] }).tokens;
+    const { tokens, version: _v, ...extra } = JSON.parse(json) as { tokens: Raw[]; version?: unknown } & Record<string, unknown>;
+    void _v;
+    this.raw = tokens;
+    this.extra = extra;
     this.entries = map;
     this.sig = sig;
     this.broken = null;
+    this.closeRevoked();
+  }
+
+  /** Bind a socket to the token it authenticated with; it is closed when that token is revoked or removed by a reload. */
+  bind(hash: string, socket: BoundSocket): void {
+    this.refresh();
+    if (!this.entries.has(hash)) {
+      socket.close(1008, 'token revoked');
+      return;
+    }
+    let set = this.sockets.get(hash);
+    if (set === undefined) this.sockets.set(hash, (set = new Set()));
+    set.add(socket);
+    socket.once('close', () => {
+      set.delete(socket);
+      if (set.size === 0 && this.sockets.get(hash) === set) this.sockets.delete(hash);
+    });
+  }
+
+  private closeRevoked(): void {
+    for (const [hash, set] of [...this.sockets]) {
+      if (this.entries.has(hash)) continue;
+      this.sockets.delete(hash);
+      for (const sock of set) {
+        try {
+          sock.close(1008, 'token revoked');
+        } catch {
+          /* already closing */
+        }
+      }
+    }
+  }
+
+  /** Why the last reload failed (the previous set is still in force), without a path or a secret; null when fine. */
+  reloadError(): string | null {
+    this.refresh();
+    return this.broken === null ? null : this.broken.split(this.path).join('tokens.json');
   }
 
   /** Re-read when the file changed. Never throws: a failure keeps the previous set and marks the store broken. */
@@ -134,6 +183,7 @@ export class TokenStore {
         this.entries = new Map();
         this.sig = 'absent';
         this.broken = null;
+        this.closeRevoked();
       }
       return;
     }
@@ -165,11 +215,12 @@ export class TokenStore {
     return actor;
   }
 
-  list(currentToken: string | null = null): { tokens: Array<TokenView & { current: boolean }>; max: number } {
+  list(currentToken: string | null = null): { tokens: Array<TokenView & { current: boolean }>; max: number; reload_error: string | null } {
     this.refresh();
     const cur = currentToken === null ? null : tokenHash(currentToken);
     return {
       max: MAX_TOKENS,
+      reload_error: this.reloadError(),
       tokens: this.raw.map((r) => ({ ...this.view(r), current: cur === r.sha256 })),
     };
   }
@@ -240,7 +291,14 @@ export class TokenStore {
 
   /** temp + fsync + rename, 0600; memory changes only after the rename succeeded. */
   private commit(next: Raw[]): void {
-    const body = `${JSON.stringify({ version: 1, tokens: next }, null, 2)}\n`;
+    try {
+      if (lstatSync(this.path).isSymbolicLink()) {
+        throw new TokenError(500, 'tokens_path_symlink', 'the token file is a symlink; it was not replaced (point WICKED_CREW_TOKENS at the real file)');
+      }
+    } catch (err) {
+      if (err instanceof TokenError) throw err; // ENOENT: a new file
+    }
+    const body = `${JSON.stringify({ ...this.extra, version: 1, tokens: next }, null, 2)}\n`;
     parseTokenFile(body, this.path); // never write a file we would refuse to read
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
     const tmp = `${this.path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
@@ -266,6 +324,7 @@ export class TokenStore {
     this.entries = parseTokenFile(body, this.path);
     const st = this.stat();
     this.sig = st === 'absent' || st === null ? null : this.sigOf(st);
+    this.closeRevoked();
   }
 }
 

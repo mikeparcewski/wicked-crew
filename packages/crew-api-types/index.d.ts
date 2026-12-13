@@ -12373,6 +12373,8 @@ export type DiagnosticsCluster =
   | { read: 'timeout' | 'error'; detail: string };
 
 export interface DiagnosticsResponse {
+  /** (api-types 0.243.0) The token file's reload state: `reload_error` is why the last reload failed (the previous set stays in force), else null. */
+  authTokens?: { reload_error: string | null };
   components: DiagnosticsComponents;
   daemon: DiagnosticsDaemon;
   /** `core.db` + sidecars + the events dir (as a total), sorted by name, followed by one entry per
@@ -20706,6 +20708,8 @@ export interface AuthTokenView {
 /** `GET /api/v1/auth/tokens`. */
 export interface AuthTokenList {
   tokens: AuthTokenView[];
+  /** Why the token file could not be reloaded (the previous set is in force and changes are refused); null when fine. */
+  reload_error: string | null;
   /** The most tokens the file may hold. */
   max: number;
   authMode: 'required' | 'off';

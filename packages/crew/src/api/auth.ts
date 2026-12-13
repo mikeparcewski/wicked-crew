@@ -117,6 +117,12 @@ export interface TokenFileEntry {
   label?: string;
 }
 
+/** The sha256 of the static token a request authenticated with (never the token). Read when a WebSocket binds. */
+const BEARER_HASH = new WeakMap<object, string>();
+export function bearerHashOf(req: object): string | null {
+  return BEARER_HASH.get(req) ?? null;
+}
+
 /** `sha256` hex of a presented token — the only form the daemon stores or compares. */
 export function tokenHash(token: string): string {
   return createHash('sha256').update(token, 'utf8').digest('hex');
@@ -943,6 +949,8 @@ export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, cons
       const actor = await verifier.verify(token);
       if (actor !== null) {
         req.actor = actor;
+        // A socket opened with this bearer is closed if the token is revoked (auth-tokens.ts `bind`).
+        if (verifier.name === 'static-tokens') BEARER_HASH.set(req, tokenHash(token));
         return;
       }
     }
