@@ -10,6 +10,7 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+- **No child process the daemon starts inherits a local backend's key (Refs crew#2160, core#2227).** A keyed local model backend's key is resolved from the OS keychain into the daemon's environment (`WICKED_LOCAL_KEY_<NAME>_<digest>`) for the in-process engine to read. Every child would have inherited it: a spawn with no `env` option, `env: process.env`, or a copy of it (about 45 call sites). `core/child-env.ts` is now the one choke point: when a key first enters the environment it wraps `node:child_process` (`spawn`, `spawnSync`, `execFile`, `execFileSync`, `fork`, `exec`, `execSync`, and the promisified `execFile`/`exec`) so that whatever environment a child is started with loses every `WICKED_LOCAL_KEY_` variable. A daemon with no keyed local backend is unchanged. `childEnvWithBootEstateDb` strips too.
 - Docs and a test: Antigravity (agy) is an official work seat from the wicked-core release containing wicked-core#2220; council and judge duty follows once agy has a read-only lever (Refs wicked-core#1103). `docs/seats.md` now gives its sign-in (a Gemini API key in the container login), its two floors and its pin, and a test holds that an agy sign-in refusal names Antigravity.
 
 
