@@ -325,6 +325,19 @@ function isWsl(): boolean {
   }
 }
 
+/** Whether a serve option carries a credential: a URL (as the whole argument or after `--flag=`) with a password in its
+ *  userinfo (`user:password@`, up to the LAST `@` before the query) or a `password=` / `sslpassword=` parameter. A URL with only
+ *  a user name is the safe form and passes. */
+export function argCarriesCredential(arg: string): boolean {
+  const value = arg.replace(/^--[a-z][a-z-]*=/, '');
+  if (!/^[A-Za-z][A-Za-z0-9+.-]+:\/\//.test(value)) return false;
+  const start = value.indexOf('://') + 3;
+  // The userinfo runs to the LAST `@` of the whole value (a password may hold `?`, `/`, `#`): a colon in it is a password.
+  const at = value.lastIndexOf('@');
+  if (at >= start && value.slice(start, at).includes(':')) return true;
+  return /[?&](ssl)?password=/i.test(value);
+}
+
 /** `0` on success, `1` on a refusal or a failed service-manager call (the reason is logged). */
 export async function installService(input: InstallInput, deps: ServiceDeps): Promise<number> {
   const names = serviceNames(input.port);
@@ -339,6 +352,16 @@ export async function installService(input: InstallInput, deps: ServiceDeps): Pr
     deps.log(
       'wicked-crew: refusing to install a login service that runs from the npx cache (it is not durable). ' +
         'Install crew with `npx wicked-installer`, then run `wicked-crew serve --install-service`.',
+    );
+    return 1;
+  }
+  // (crew#2155) A serve option that carries a credential (`--governance-db postgres://user:password@host/...`) would be
+  // written into the unit file's arguments and printed with them. Refused before anything is written or logged; the
+  // credential belongs in the environment (WICKED_STORE_URL), which the team profile derives the store from.
+  if (input.serveArgs.some(argCarriesCredential)) {
+    deps.log(
+      'wicked-crew: refusing to install a login service whose serve options carry a credential (a URL with a user and password). ' +
+        'Set the team store in the environment instead (WICKED_RUNTIME=team, WICKED_STORE_URL), which the governance store is derived from; a user name without a password is fine.',
     );
     return 1;
   }

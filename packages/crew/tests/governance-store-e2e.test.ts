@@ -144,7 +144,7 @@ describe('the origin stamp pattern', () => {
 });
 
 describe.runIf(existsSync(CLI))('governance store on a fresh --db daemon (crew#495)', () => {
-  it('C. a `postgres://` governance store is REFUSED at boot — the emit seam is SQLite-only — exit 1 before anything starts, and the credential is never echoed', async () => {
+  it('C. a `postgres://` governance store is REFUSED at boot outside the team profile — exit 1 before anything starts, and the credential is never echoed', async () => {
     scratch = mkdtempSync(join(tmpdir(), 'crew-gov-e2e-c-'));
     const env: NodeJS.ProcessEnv = { ...process.env };
     delete env['WICKED_ESTATE_DB'];
@@ -165,7 +165,7 @@ describe.runIf(existsSync(CLI))('governance store on a fresh --db daemon (crew#4
     });
     expect(result.code).toBe(1);
     expect(result.stdout).not.toContain('WICKED_CREW_READY');
-    expect(result.stderr).toMatch(/emit seam stores to SQLite/);
+    expect(result.stderr).toMatch(/only in the team profile/);
     expect(result.stderr).toContain('postgres://***@h/gov');
     expect(result.stderr).not.toContain('s3cret');
     expect(existsSync(join(scratch, 'state', 'core.db.governance'))).toBe(false); // nothing was created

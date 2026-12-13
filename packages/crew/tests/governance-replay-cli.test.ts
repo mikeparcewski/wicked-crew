@@ -126,7 +126,7 @@ describe('replayTarget — the target store follows serve\'s rule', () => {
     });
     expect(() => replayTarget(['--db'], env)).toThrow(UsageError);
     expect(() => replayTarget(['--governance-db', '--dry-run'], env)).toThrow(/requires a value/);
-    // A URL spec is refused here exactly as `serve` refuses it (the emit seam is SQLite-only) — exit 2, no secret echoed.
+    // A URL spec is refused here exactly as `serve` refuses it outside the team profile — exit 2, no secret echoed.
     expect(() => replayTarget(['--governance-db', 'postgres://u:s3cret@h/db'], env)).toThrow(GovernanceStoreError);
     expect(() => replayTarget(['--governance-db', 'postgres://u:s3cret@h/db'], env)).not.toThrow(/s3cret/);
     // …and so are the bus db (resolved the way `serve` resolves it: WICKED_BUS_DB › WICKED_BUS_DATA_DIR › the sidecar) and the core db.
@@ -333,7 +333,7 @@ describe.runIf(existsSync(CLI))('wicked-crew governance (dist CLI)', () => {
   it('prints usage and exits 2 without a subcommand; `replay --dry-run` prints the fold as JSON', () => {
     const bad = spawnSync(process.execPath, [CLI, 'governance'], { encoding: 'utf8', timeout: 20_000 });
     expect(bad.status).toBe(2);
-    expect(bad.stderr).toContain('Usage: wicked-crew governance replay');
+    expect(bad.stderr).toContain('wicked-crew governance replay <outbox');
     expect(GOVERNANCE_USAGE).toContain('--dry-run');
 
     const { outbox, coreDb } = fixture();
