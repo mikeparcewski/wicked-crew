@@ -20,6 +20,7 @@
 // (201 on core-ts ≥ 0.7.22).
 process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 
+import { defaultLaunchRoster } from '../src/core/opt-in-seats.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -280,12 +281,19 @@ describe('POST /campaigns receives the roster WITH standing (F-086 parity), tran
     expect(received).toHaveLength(1);
     const wire = JSON.parse(received[0]!) as CampaignDef;
     const seats = seatsOf(wire, 0);
-    expect(seats.map((s) => s['key'])).toEqual(roster.map((s) => s['key']));
+    // POST /testing/recon launches on the DEFAULT launch roster: opt-in seats (opencode) are left out
+    // whenever another seat could be convened. The hermetic home holds no credential, yet agy (a
+    // work seat since core#1103, no sign-in check) reads work-eligible, so the default pool is every
+    // seat but opencode. Derive the expectation from the rule, not from "everything GET /roster serves".
+    expect(seats.map((s) => s['key'])).toEqual(defaultLaunchRoster(roster).map((s) => s['key']));
     for (const seat of seats) {
       expectNoCrewReadings(seat);
       const standing = roster.find((s) => s['key'] === seat['key'])!;
       const health = seat['health'] as { usable?: unknown; reason?: unknown };
-      expect(health.usable, `${String(seat['key'])} bench verdict mirrors council_eligible`).toBe(standing['council_eligible']);
+      // crew#916: one confirmed role keeps a seat (agy: work_eligible, not council_eligible), so the
+      // engine's bench verdict mirrors council_eligible OR work_eligible (core/engine-roster.ts).
+      const confirmed = standing['council_eligible'] === true || standing['work_eligible'] === true;
+      expect(health.usable, `${String(seat['key'])} bench verdict mirrors the standing`).toBe(confirmed);
       if (health.usable === false) expect(typeof health.reason, `${String(seat['key'])} names its bench reason`).toBe('string');
     }
     const codex = seats.find((s) => s['key'] === 'codex')!;
