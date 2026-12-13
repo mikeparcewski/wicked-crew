@@ -195,3 +195,16 @@ describe('team profile governance store', () => {
     }
   });
 });
+
+describe('qeTeamDbSpec (crew#2155: settled QE ledgers land on the team store)', () => {
+  const env = { WICKED_RUNTIME: 'team', WICKED_STORE_URL: 'postgres://wicked_app:s3cretpw@db.internal:5432/wicked_e6?schema=e6pg_store' } as NodeJS.ProcessEnv;
+  it('is the <prefix>_qe schema in the team profile on an engine that can, and nothing otherwise', async () => {
+    const { qeTeamDbSpec, childEnvWithBootEstateDb: child } = await import('../src/core/governance-store.js');
+    expect(qeTeamDbSpec(env, true)).toBe('postgres://wicked_app:s3cretpw@db.internal:5432/wicked_e6?schema=e6pg_qe');
+    expect(qeTeamDbSpec(env, false)).toBeNull();
+    expect(qeTeamDbSpec({ ...env, WICKED_RUNTIME: 'local' }, true)).toBeNull();
+    expect(qeTeamDbSpec({ WICKED_RUNTIME: 'team' } as NodeJS.ProcessEnv, true)).toBeNull();
+    // Never handed to a child.
+    expect(child({ WICKED_QE_TEAM_DB: 'postgres://u:pw@h/d?schema=x_qe' }, undefined)['WICKED_QE_TEAM_DB']).toBeUndefined();
+  });
+});
