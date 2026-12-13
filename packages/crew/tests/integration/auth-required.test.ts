@@ -410,6 +410,12 @@ describe('worker-facing MCP routes — authenticated by the unit token, not the 
 });
 
 describe('CORS pairing (the R2 gap)', () => {
+  it('exposes WWW-Authenticate to a cross-origin page, so a split-host studio can read the Bearer challenge', async () => {
+    const res = await fetch(`${base}/api/v1/health`, { headers: { Origin: 'https://studio.example' } });
+    expect(res.status).toBe(401);
+    expect(res.headers.get('access-control-expose-headers') ?? '').toMatch(/WWW-Authenticate/i);
+  });
+
   it('required mode reflects a non-loopback origin, with Authorization allowed', async () => {
     const res = await call('GET', '/api/v1/health', TOKENS.observer);
     void res;

@@ -2681,6 +2681,8 @@ export async function createServer(
       reply.header('Vary', 'Origin');
       reply.header('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
       reply.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      // A cross-origin studio (split-host) can only read the Bearer challenge if it is exposed.
+      reply.header('Access-Control-Expose-Headers', 'WWW-Authenticate');
     }
     if (req.method === 'OPTIONS') {
       await reply.code(204).send();

@@ -218,9 +218,19 @@ export const CONTEXT_NOTE = `${RANCHER_CONTEXT} is Rancher Desktop's cluster; fo
 /** State homes (by path) whose last seat sign-in failed with this daemon's own namespace missing. Older engines do not
  *  report `daemonNamespace`, so crew keeps what the sign-in itself proved until a read says present or a sign-in gets
  *  past it. In memory: a restart reads the cluster afresh. */
-const NAMESPACE_MISSING_NOTED = new Set<string>();
-export const noteNamespaceMissing = (home: string | null): void => { if (home !== null) NAMESPACE_MISSING_NOTED.add(home); };
+const NAMESPACE_MISSING_NOTED = new Map<string, number>();
+/** How long a sign-in's proof stands. The person fixes it from a terminal (`cluster install`), which crew never sees, so
+ *  the note lapses by itself instead of masking a healthy cluster until the next sign-in. */
+export const NAMESPACE_NOTE_TTL_MS = 60_000;
+export const noteNamespaceMissing = (home: string | null): void => { if (home !== null) NAMESPACE_MISSING_NOTED.set(home, Date.now()); };
 export const clearNamespaceMissing = (home: string | null): void => { if (home !== null) NAMESPACE_MISSING_NOTED.delete(home); };
+const namespaceMissingNoted = (home: string | null): boolean => {
+  if (home === null) return false;
+  const at = NAMESPACE_MISSING_NOTED.get(home);
+  if (at === undefined) return false;
+  if (Date.now() - at > NAMESPACE_NOTE_TTL_MS) { NAMESPACE_MISSING_NOTED.delete(home); return false; }
+  return true;
+};
 
 export const NO_ENGINE: EngineSpot = { exe: null, home: null };
 /** A resolved path as Rust's `fs::canonicalize` spells it: on Windows it keeps the verbatim prefix (`\\?\C:\…`,
@@ -348,7 +358,7 @@ export function clusterRows(read: Settled<ClusterStatus> | null, containerFloor:
     };
   }
   if (s.daemonNamespace === 'present') clearNamespaceMissing(engine.home);
-  if (s.daemonNamespace === 'missing' || (s.daemonNamespace === null && engine.home !== null && NAMESPACE_MISSING_NOTED.has(engine.home))) {
+  if (s.daemonNamespace === 'missing' || (s.daemonNamespace === null && namespaceMissingNoted(engine.home))) {
     // A fresh state home boots "ok" against a shared controller, but this daemon's own namespace is made only by `cluster install`.
     return {
       cluster: infraRow('cluster', 'down', `answers${ctx}, but this daemon's own namespace isn't installed yet, so no seat can start (a fresh install needs it once)`, INSTALL, startedAt, d),

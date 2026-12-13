@@ -5,6 +5,7 @@ import { join, relative } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   clearNamespaceMissing,
+  NAMESPACE_NOTE_TTL_MS,
   noteNamespaceMissing,
   CLUSTER_TIMEOUT_MS,
   ClusterStatusReader,
@@ -132,6 +133,20 @@ describe('clusterRows', () => {
     noteNamespaceMissing(engine.home);
     clearNamespaceMissing(engine.home);
     expect(clusterRows(ok({ ...READY }), true, at, engine).cluster.state).toBe('ok');
+  });
+  it('the note lapses on its own: after the person ran the install without signing in, the row is not stuck down (R-B r1)', () => {
+    vi.useFakeTimers();
+    try {
+      const engine = { exe: '/opt/core/wicked-core', home: '/srv/ttl-home' };
+      noteNamespaceMissing(engine.home);
+      expect(clusterRows(ok({ ...READY }), true, at, engine).cluster.state).toBe('down');
+      vi.advanceTimersByTime(NAMESPACE_NOTE_TTL_MS + 1);
+      expect(clusterRows(ok({ ...READY }), true, at, engine).cluster.state).toBe('ok');
+      // A fresh failure sets it again.
+      noteNamespaceMissing(engine.home);
+      expect(clusterRows(ok({ ...READY }), true, at, engine).cluster.state).toBe('down');
+      clearNamespaceMissing(engine.home);
+    } finally { vi.useRealTimers(); }
   });
   it('parses the engine field only as present or missing', () => {
     expect(parseClusterStatus(JSON.stringify({ ...READY, daemonNamespace: 'missing' }))?.daemonNamespace).toBe('missing');

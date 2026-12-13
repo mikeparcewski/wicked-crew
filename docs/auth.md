@@ -394,11 +394,12 @@ Required mode is unchanged by this guard.
 request authenticates via `Authorization: Bearer` — or, because the browser
 `WebSocket` constructor cannot set headers, via a subprotocol or
 `?access_token=<token>` (RFC 6750 §2.3). Prefer the subprotocol, which is a
-request header and so is in no URL or access log:
+request header, so it is in no URL (crew's own logger never records request headers; a proxy in front of crew must not log
+`Sec-WebSocket-Protocol` either):
 `new WebSocket(url, ['wicked.bearer', 'wicked.token.' + base64url(token)])`.
 The server agrees to `wicked.bearer` only. Order: `Authorization` header,
 subprotocol, query; the subprotocol and query forms are accepted **only** on
-the WS paths). A missing/bad token fails the upgrade with
+the WS paths. `/ws/terminals/:id` stays a human operator's route whichever way the token arrives. A missing/bad token fails the upgrade with
 HTTP 401.
 
 ## Env reference
