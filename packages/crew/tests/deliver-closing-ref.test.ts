@@ -6,7 +6,7 @@
 //  - a negated verb ("does not fix #1") never closes, and a mention ("see #1", "(tiny-math issue #1)") stays Refs;
 //  - the person's note at the deliver gate (an `amend` ruling on the deliver unit) corrects the closing line.
 import { describe, expect, it } from 'vitest';
-import { composeDeliverText, deliveryNotesOf, factsFromRun, issueRefs, rulesSummaryLine } from '../src/core/deliver-text.js';
+import { composeDeliverText, composeEmbeddedDeliverText, deliveryNotesOf, factsFromRun, issueRefs, rulesSummaryLine } from '../src/core/deliver-text.js';
 import type { SessionView, WorkUnit } from '../src/core/types.js';
 
 /** The exact intent of run e56eb6b5 (the job-title form studio uses for an issue). */
@@ -81,6 +81,25 @@ describe('F4: "Fix <repo> issue #N" closes the issue in the delivery repo', () =
 
   it('a negated verb in the same intent wins over a closing one for that ref only', () => {
     expect(issueRefs('Fix #1 and #2. This does not close #2.', 'tiny-math')).toEqual({ fixes: ['#1'], refs: ['#2'] });
+  });
+
+  it.each([
+    'Put "Part of #1" in the PR body.',
+    'Put `Part of tiny-math#1` in the PR body.',
+    'Use no closing keywords in the PR body.',
+    'Deliver without a closing keyword.',
+  ])('keeps the issue open when the bug intent says %s', (instruction) => {
+    const run = view(`${F4_INTENT}\n\n${instruction}`, []);
+    const facts = factsFromRun(run, null);
+
+    for (const { body } of [composeDeliverText(facts), composeEmbeddedDeliverText(facts)]) {
+      expect(body).toContain('\nRefs: #1\n');
+      expect(body).not.toMatch(/\nFixes #1\b/);
+    }
+  });
+
+  it('keeps only the named partial issue open when other issues are fixed', () => {
+    expect(issueRefs('Fix #1 and #2. This work is part of #1.', 'tiny-math')).toEqual({ fixes: ['#2'], refs: ['#1'] });
   });
 });
 
