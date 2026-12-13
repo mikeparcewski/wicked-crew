@@ -22,11 +22,12 @@ import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
+import { installChildEnvScrub, LOCAL_KEY_ENV_PREFIX } from '../core/child-env.js';
 import { mcpStateDir } from '../mcp/registry-store.js';
 import { keychainRef, parseSecretRef, resolveSecret, type SecretStore } from '../mcp/secrets.js';
 
 export const LOCAL_MODELS_FILE_ENV = 'WICKED_LOCAL_MODELS_FILE';
-export const LOCAL_KEY_ENV_PREFIX = 'WICKED_LOCAL_KEY_';
+export { LOCAL_KEY_ENV_PREFIX };
 /** The CLIs a backend may be enabled for here. The engine admits each one only with its own live proof (core `LOCAL_ROUTE_SEATS`); a CLI it has not admitted reads `cli_not_admitted` in its status. */
 export const LOCAL_MODEL_SEATS = ['opencode', 'pi'] as const;
 export type LocalModelSeat = (typeof LOCAL_MODEL_SEATS)[number];
@@ -399,6 +400,8 @@ export class LocalModelsStore {
         delete this.env[name];
         mine.delete(name);
       } else {
+        // The key is about to enter this process's environment: from here no child inherits it (core/child-env.ts).
+        if (this.env === process.env) installChildEnvScrub();
         this.env[name] = value;
         mine.set(name, value);
       }
