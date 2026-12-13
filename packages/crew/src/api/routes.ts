@@ -12822,10 +12822,9 @@ export function registerRoutes(
     actorOf,
   });
   // Local model backends (core#2204 follow-up): declared in Settings, rendered to the TOML core reads and exported as
-  // WICKED_LOCAL_MODELS_FILE at boot and on every change (a host-set variable wins and pins the setting).
+  // WICKED_LOCAL_MODELS_FILE on every change; the boot export is awaited in server.ts (a host-set variable wins and pins the setting).
   const localModelsSecrets = platformSecretStore();
   const localModels = new LocalModelsStore(localModelsSecrets);
-  void localModels.apply().catch((e: unknown) => app.log.warn(`local models: not exported at boot: ${e instanceof Error ? e.message : 'unknown error'}`));
   registerLocalModelsRoutes(app, { store: localModels, secrets: localModelsSecrets, audit, actorOf });
   // Apps data sources (DES-APPS-001 §5): the source sheet's routes over the same registry. "Ask a
   // question of this data" drafts through the standing-order parse's one-shot seat turn (one seat, one

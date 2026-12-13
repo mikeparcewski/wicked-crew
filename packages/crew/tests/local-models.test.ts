@@ -2,7 +2,7 @@
 // The TOML assertions pin what core's parser (src/local_models.rs `parse`) accepts, from the writer's own output.
 
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -20,7 +20,9 @@ import {
   parseDeclaration,
   renderToml,
 } from '../src/local-models/store.js';
-import type { SecretStore } from '../src/mcp/secrets.js';
+import { SecretStoreError, type SecretStore } from '../src/mcp/secrets.js';
+import { MCP_SERVER_NAME_RE } from '../src/mcp/classify.js';
+import { childEnvWithBootEstateDb } from '../src/core/governance-store.js';
 
 const HUMAN: Actor = { id: 'priya', kind: 'human', trust: 'operator' };
 const AGENT: Actor = { id: 'seat-pi', kind: 'agent', trust: 'operator' };
@@ -44,6 +46,7 @@ class MemorySecrets implements SecretStore {
 }
 
 const OLLAMA = { name: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', models: ['qwen3-coder:30b', 'llama3.3'], seats: ['opencode', 'pi'] };
+const KEYVAR = (name: string, baseUrl: string, ref: string): string => localKeyEnv(name, baseUrl, ref);
 // Made-up values: none is a credential.
 const KEY_VALUE = 'made-up-local-backend-key'; // ggignore: a made-up test value
 
@@ -133,9 +136,12 @@ describe('the declaration', () => {
     expect(toml).toContain('[[backend]]\nname = "ollama"\nbase_url = "http://127.0.0.1:11434/v1"');
     expect(toml).toContain('models = ["qwen3-coder:30b", "llama3.3"]');
     expect(toml).toContain('seats = ["opencode", "pi"]');
-    expect(toml).toContain(`key_env = "${localKeyEnv('ollama')}"`);
+    expect(toml).toContain(`key_env = "${localKeyEnv('ollama', OLLAMA.baseUrl, 'env:VLLM_API_KEY')}"`);
     expect(toml).not.toContain('VLLM_API_KEY');
-    expect(localKeyEnv('my-gpu')).toBe(`${LOCAL_KEY_ENV_PREFIX}MY_GPU`);
+    expect(localKeyEnv('my-gpu', 'http://127.0.0.1:1/v1', 'env:X')).toMatch(new RegExp(`^${LOCAL_KEY_ENV_PREFIX}MY_GPU_[0-9A-F]{8}$`));
+    // A changed address or reference is a NEW variable (core never pairs the old address with the new key).
+    expect(localKeyEnv('a', 'http://127.0.0.1:1/v1', 'env:X')).not.toBe(localKeyEnv('a', 'http://127.0.0.1:2/v1', 'env:X'));
+    expect(localKeyEnv('a', 'http://127.0.0.1:1/v1', 'env:X')).not.toBe(localKeyEnv('a', 'http://127.0.0.1:1/v1', 'env:Y'));
   });
 });
 
@@ -168,19 +174,20 @@ describe('the store and the env', () => {
     const r = parseDeclaration({ backends: [{ ...OLLAMA, key: { ref: 'env:MY_UPSTREAM_KEY' } }] });
     if (!('declaration' in r)) throw new Error('valid');
     await store.save(r.declaration);
-    expect(env[localKeyEnv('ollama')]).toBe(KEY_VALUE);
+    expect(env[KEYVAR('ollama', OLLAMA.baseUrl, 'env:MY_UPSTREAM_KEY')]).toBe(KEY_VALUE);
     const written = await readFile(join(dir, 'declaration.json'), 'utf8');
     const toml = await readFile(join(dir, 'local-models.toml'), 'utf8');
     expect(written + toml).not.toContain(KEY_VALUE);
     await store.save({ backends: [{ ...r.declaration.backends[0]!, key: undefined as never }], defaults: {} });
-    expect(env[localKeyEnv('ollama')]).toBeUndefined();
+    expect(Object.keys(env).some((k) => k.startsWith(LOCAL_KEY_ENV_PREFIX))).toBe(false);
   });
 
   it('a corrupt saved declaration is an error, never silently replaced by an empty one', async () => {
-    const { writeFile } = await import('node:fs/promises');
-    await writeFile(join(dir, 'declaration.json'), '{not json');
+    await writeFile(join(dir, 'declaration.json'), `{"pasted": ${KEY_VALUE}`);
     await expect(store.load()).rejects.toThrow();
-    expect((await app.inject({ method: 'GET', url: '/api/v1/local-models' })).statusCode).toBe(503);
+    const res = await app.inject({ method: 'GET', url: '/api/v1/local-models' });
+    expect(res.statusCode).toBe(503);
+    expect(res.body).not.toContain(KEY_VALUE);
   });
 });
 
@@ -222,7 +229,7 @@ describe('the routes', () => {
     expect(res.json()).toEqual({ ref: localKeychainRef('ollama'), set: true });
     expect(res.body).not.toContain(KEY_VALUE);
     expect(secrets.values.get('localmodel-ollama')).toBe(KEY_VALUE);
-    expect(env[localKeyEnv('ollama')]).toBe(KEY_VALUE);
+    expect(env[KEYVAR('ollama', OLLAMA.baseUrl, localKeychainRef('ollama'))]).toBe(KEY_VALUE);
     const view = (await app.inject({ method: 'GET', url: '/api/v1/local-models' })).body;
     expect(view).not.toContain(KEY_VALUE);
     expect(JSON.parse(view).backends[0].key).toEqual({ ref: localKeychainRef('ollama'), set: true });
@@ -277,15 +284,139 @@ describe('Test connection', () => {
     expect(await probeBackend(OLLAMA.baseUrl, null, respond(200))).toMatchObject({ ok: false, error: expect.stringContaining('model list') });
   });
 
-  it('does not follow a redirect and stops reading a huge answer', async () => {
-    let followed = false;
+  it('does not follow a redirect and stops reading a valid but oversized answer', async () => {
+    let redirect: string | undefined;
+    let pulled = 0;
+    let cancelled = false;
+    const chunk = new TextEncoder().encode(`{"data":[${'{"id":"m"},'.repeat(4000)}`);
     const f = (async (_u: string, init?: RequestInit) => {
-      followed = init?.redirect === 'follow' || followed;
-      return new Response('x'.repeat(2_000_000), { status: 200 });
+      redirect = init?.redirect;
+      const body = new ReadableStream({
+        pull(c) {
+          pulled += chunk.length;
+          c.enqueue(chunk);
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(body, { status: 200 });
     }) as unknown as typeof fetch;
     const r = await probeBackend(OLLAMA.baseUrl, null, f);
-    expect(followed).toBe(false);
-    expect(r.ok).toBe(false); // truncated JSON is not a model list
+    expect(redirect).toBe('manual');
+    expect(cancelled).toBe(true);
+    expect(pulled).toBeLessThan(2_000_000);
+    expect(r.ok).toBe(false); // the capped text is not a whole model list
+  });
+
+  it('a 200 that is not a model list is not a success, and an id that holds the key is dropped', async () => {
+    const answer = (text: string) => (async () => new Response(text, { status: 200 })) as unknown as typeof fetch;
+    expect(await probeBackend(OLLAMA.baseUrl, null, answer('{}'))).toMatchObject({ ok: false });
+    expect(await probeBackend(OLLAMA.baseUrl, null, answer('{"error":"wrong endpoint"}'))).toMatchObject({ ok: false });
+    const r = await probeBackend(OLLAMA.baseUrl, KEY_VALUE, (async (u: string) => (u.endsWith('/models') ? new Response(JSON.stringify({ data: [{ id: KEY_VALUE }, { id: 'ok-model' }] }), { status: 200 }) : new Response('{}', { status: 400 }))) as unknown as typeof fetch);
+    expect(r.models).toEqual(['ok-model']);
+    expect(JSON.stringify(r)).not.toContain(KEY_VALUE);
+  });
+
+  it('audits only a validated target: a URL that failed its rules is never written', async () => {
+    const res = await app.inject({ method: 'POST', url: '/api/v1/local-models/test', payload: { baseUrl: `http://user:${KEY_VALUE}@127.0.0.1:8000/v1?api_key=${KEY_VALUE}` } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().ok).toBe(false);
+    expect(JSON.stringify(audits)).not.toContain(KEY_VALUE);
+    expect(res.body).not.toContain(KEY_VALUE);
+  });
+});
+
+describe('transactions, rollback and the key variable', () => {
+  const declared = () => {
+    const r = parseDeclaration({ backends: [OLLAMA] });
+    if (!('declaration' in r)) throw new Error('valid');
+    return r.declaration;
+  };
+
+  it('a failed publish restores the keychain value the secret write replaced', async () => {
+    await put({ backends: [OLLAMA] });
+    secrets.values.set('localmodel-ollama', 'the-previous-value'); // ggignore: a made-up test value
+    await chmod(dir, 0o500); // the declaration cannot be written
+    try {
+      const res = await app.inject({ method: 'PUT', url: '/api/v1/local-models/ollama/secret', payload: { value: KEY_VALUE } });
+      expect(res.statusCode).toBeGreaterThanOrEqual(500);
+    } finally {
+      await chmod(dir, 0o700);
+    }
+    expect(secrets.values.get('localmodel-ollama')).toBe('the-previous-value'); // ggignore: a made-up test value
+  });
+
+  it('a failed publish of a new declaration leaves the old one served', async () => {
+    await store.save(declared());
+    const before = await readFile(join(dir, 'declaration.json'), 'utf8');
+    await chmod(dir, 0o500);
+    try {
+      expect((await put({ backends: [{ ...OLLAMA, name: 'other', baseUrl: 'http://127.0.0.1:9/v1' }] })).statusCode).toBeGreaterThanOrEqual(500);
+    } finally {
+      await chmod(dir, 0o700);
+    }
+    expect(await readFile(join(dir, 'declaration.json'), 'utf8')).toBe(before);
+    expect((await store.load()).backends.map((b) => b.name)).toEqual(['ollama']);
+  });
+
+  it('repointing a backend gives its key a new variable and the old one is gone once the new TOML is published', async () => {
+    env['UP_KEY'] = KEY_VALUE;
+    const withKey = (baseUrl: string) => ({ backends: [{ ...OLLAMA, baseUrl, key: { ref: 'env:UP_KEY' } }] });
+    await put(withKey('http://127.0.0.1:11434/v1'));
+    const first = KEYVAR('ollama', 'http://127.0.0.1:11434/v1', 'env:UP_KEY');
+    expect(env[first]).toBe(KEY_VALUE);
+    await put(withKey('http://127.0.0.1:9999/v1'));
+    const second = KEYVAR('ollama', 'http://127.0.0.1:9999/v1', 'env:UP_KEY');
+    expect(env[second]).toBe(KEY_VALUE);
+    expect(env[first]).toBeUndefined();
+    expect(await readFile(join(dir, 'local-models.toml'), 'utf8')).toContain(`key_env = "${second}"`);
+  });
+
+  it('a reference into the generated key namespace is refused (it could copy another backend\'s key)', () => {
+    expect('problems' in parseDeclaration({ backends: [{ ...OLLAMA, key: { ref: `env:${LOCAL_KEY_ENV_PREFIX}OLLAMA_AAAAAAAA` } }] })).toBe(true);
+  });
+
+  it('DELETE keeps the backend and says so when the keychain refuses, so it can be repeated', async () => {
+    await put({ backends: [OLLAMA] });
+    await app.inject({ method: 'PUT', url: '/api/v1/local-models/ollama/secret', payload: { value: KEY_VALUE } });
+    const real = secrets.delete.bind(secrets);
+    secrets.delete = async () => {
+      throw new SecretStoreError('the keychain refused');
+    };
+    expect((await app.inject({ method: 'DELETE', url: '/api/v1/local-models/ollama' })).statusCode).toBe(502);
+    expect((await store.load()).backends).toHaveLength(1);
+    secrets.delete = real;
+    expect((await app.inject({ method: 'DELETE', url: '/api/v1/local-models/ollama' })).statusCode).toBe(200);
+  });
+
+  it('a secret that is part of its own reference is refused', async () => {
+    await put({ backends: [OLLAMA] });
+    const res = await app.inject({ method: 'PUT', url: '/api/v1/local-models/ollama/secret', payload: { value: 'localmodel-ollama' } });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().code).toBe('secret_in_ref');
+  });
+
+  it('two writes at once never interleave: both complete and the last declaration wins whole', async () => {
+    const [a, b] = await Promise.all([put({ backends: [OLLAMA] }), put({ backends: [{ ...OLLAMA, name: 'other', baseUrl: 'http://127.0.0.1:9/v1' }] })]);
+    expect([a.statusCode, b.statusCode]).toEqual([200, 200]);
+    const saved = await store.load();
+    const toml = await readFile(join(dir, 'local-models.toml'), 'utf8');
+    expect(toml).toContain(`name = "${saved.backends[0]!.name}"`);
+    expect(saved.backends).toHaveLength(1);
+  });
+
+  it('no crew child process inherits a resolved key, and a connector cannot take the keychain account prefix', () => {
+    const child = childEnvWithBootEstateDb({ PATH: '/bin', [`${LOCAL_KEY_ENV_PREFIX}OLLAMA_AAAAAAAA`]: KEY_VALUE });
+    expect(Object.keys(child).some((k) => k.startsWith(LOCAL_KEY_ENV_PREFIX))).toBe(false);
+    expect(child['PATH']).toBe('/bin');
+    expect(MCP_SERVER_NAME_RE.test('localmodel-ollama')).toBe(false);
+    expect(MCP_SERVER_NAME_RE.test('local-model-notes')).toBe(true);
+  });
+
+  it('a validation problem never repeats a submitted value', () => {
+    const r = parseDeclaration({ backends: [{ ...OLLAMA, name: KEY_VALUE, key: { ref: 'keychain:wicked-mcp/x' } }], [KEY_VALUE]: 1 });
+    expect(JSON.stringify(r)).not.toContain(KEY_VALUE);
   });
 });
 

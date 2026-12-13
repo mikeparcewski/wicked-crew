@@ -19,7 +19,7 @@
  */
 
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
 import { mcpStateDir } from '../mcp/registry-store.js';
@@ -76,9 +76,15 @@ export function localKeyAccount(name: string): string {
 export function localKeychainRef(name: string): string {
   return keychainRef(localKeyAccount(name));
 }
-/** The daemon env variable a backend's resolved key is exported as (the TOML's `key_env`). */
-export function localKeyEnv(name: string): string {
-  return `${LOCAL_KEY_ENV_PREFIX}${name.toUpperCase().replace(/-/g, '_')}`;
+/**
+ * The daemon env variable a backend's resolved key is exported as (the TOML's `key_env`). The name carries a short digest
+ * of the backend's address and key reference, so a change of either is a NEW variable: core, reading the old TOML while
+ * crew publishes the new one, never pairs the old address with the new server's key (the old variable stays until the new
+ * TOML is published, then goes).
+ */
+export function localKeyEnv(name: string, baseUrl = '', ref = ''): string {
+  const digest = createHash('sha256').update(`${baseUrl}\n${ref}`).digest('hex').slice(0, 8).toUpperCase();
+  return `${LOCAL_KEY_ENV_PREFIX}${name.toUpperCase().replace(/-/g, '_')}_${digest}`;
 }
 
 /** What a base URL names, by the rules core enforces (`target()` in `src/local_models.rs`): a port on the daemon's host, or an in-cluster service. */
@@ -126,7 +132,7 @@ export function parseDeclaration(body: unknown): { declaration: LocalModelsDecla
             message: 'a key is named by reference only: {"key": {"ref": "env:NAME"}} or set through PUT /local-models/:name/secret',
             code: 'inline_key',
           });
-        } else scan(x, `${path}.${k}`);
+        } else scan(x, path);
       }
     }
   };
@@ -179,7 +185,7 @@ export function parseDeclaration(body: unknown): { declaration: LocalModelsDecla
       const ref = isRecord(raw['key']) ? (raw['key']['ref'] as string) : '';
       const parsed = typeof ref === 'string' ? parseSecretRef(ref) : null;
       const own = typeof name === 'string' && ref === localKeychainRef(name);
-      if (parsed === null || parsed.kind === 'gh-cli' || (parsed.kind === 'keychain' && !own)) bad(at('key'), `ref must be env:<NAME> or this backend's own keychain entry (${typeof name === 'string' ? localKeychainRef(name) : 'keychain:wicked-mcp/localmodel-<name>'})`);
+      if (parsed === null || parsed.kind === 'gh-cli' || (parsed.kind === 'keychain' && !own) || (parsed.kind === 'env' && parsed.name.startsWith(LOCAL_KEY_ENV_PREFIX))) bad(at('key'), "ref must be env:<NAME> (not a WICKED_LOCAL_KEY_ variable) or this backend's own keychain entry (keychain:wicked-mcp/localmodel-<name>)");
       else key = { ref };
     }
     const pick = <T extends string>(f: string, allowed: readonly T[], dflt: T[]): T[] => {
@@ -228,7 +234,7 @@ export function renderToml(d: LocalModelsDeclaration): string {
   }
   for (const b of d.backends) {
     lines.push('', '[[backend]]', `name = ${q(b.name)}`, `base_url = ${q(b.baseUrl)}`, `models = ${list(b.models)}`, `seats = ${list(b.seats)}`, `wires = ${list(b.wires)}`);
-    if (b.key !== undefined) lines.push(`key_env = ${q(localKeyEnv(b.name))}`);
+    if (b.key !== undefined) lines.push(`key_env = ${q(localKeyEnv(b.name, b.baseUrl, b.key.ref))}`);
   }
   return `${lines.join('\n')}\n`;
 }
@@ -269,6 +275,13 @@ async function atomicWrite(path: string, text: string): Promise<void> {
   await rename(tmp, path);
 }
 
+/** The saved declaration cannot be read. The message is fixed: a file's own words can hold a pasted credential. */
+export class CorruptDeclarationError extends Error {
+  constructor() {
+    super('the saved local models declaration is not valid; fix or remove declaration.json');
+  }
+}
+
 export class LocalModelsStore {
   constructor(
     private readonly secrets: SecretStore,
@@ -285,39 +298,74 @@ export class LocalModelsStore {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { backends: [], defaults: {} };
       throw e;
     }
-    const parsed = parseDeclaration(JSON.parse(text));
-    if ('problems' in parsed) throw new Error('the saved local models declaration is not valid; fix or remove declaration.json');
+    let raw: unknown;
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      // A parser's own message can quote the file: fixed words only.
+      throw new CorruptDeclarationError();
+    }
+    const parsed = parseDeclaration(raw);
+    if ('problems' in parsed) throw new CorruptDeclarationError();
     return parsed.declaration;
   }
 
-  /** Save `d` (replace, never merge), render the TOML and export the env. Serialized. */
-  save(d: LocalModelsDeclaration): Promise<void> {
+  /**
+   * Run `work` under the one lock every write takes (the declaration file, the keychain, the TOML and the env move
+   * together): `work` reads the saved declaration, may change the keychain, and returns the declaration to publish (or
+   * `null` to publish nothing). If publishing fails the previous declaration and export are restored, and `work`'s
+   * `undo` (a keychain write's rollback) runs, so a failed request leaves what it found.
+   */
+  transaction<T>(work: (current: LocalModelsDeclaration) => Promise<{ next: LocalModelsDeclaration | null; undo?: () => Promise<void>; result: T }>): Promise<T> {
     return serial(async () => {
-      const dir = this.dir();
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-      await atomicWrite(join(dir, 'declaration.json'), `${JSON.stringify(d, null, 2)}\n`);
-      await this.applyLocked(d);
+      const current = await this.load();
+      const out = await work(current);
+      if (out.next === null) return out.result;
+      try {
+        await this.publish(out.next);
+      } catch (e) {
+        await out.undo?.().catch(() => undefined);
+        // Back to what was committed: the old declaration, its TOML and its key variables.
+        await this.publish(current).catch(() => undefined);
+        throw e;
+      }
+      return out.result;
     });
   }
 
-  /** Export the saved declaration (at boot). */
+  /** Save `d` (replace, never merge), render the TOML and export the env. */
+  save(d: LocalModelsDeclaration): Promise<void> {
+    return this.transaction(async () => ({ next: d, result: undefined }));
+  }
+
+  /** Export the saved declaration (at boot, and after a keychain change that touches no declaration). Serialized. */
   apply(): Promise<void> {
     return serial(async () => this.applyLocked(await this.load()));
   }
 
+  private async publish(d: LocalModelsDeclaration): Promise<void> {
+    const dir = this.dir();
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await atomicWrite(join(dir, 'declaration.json'), `${JSON.stringify(d, null, 2)}\n`);
+    await this.applyLocked(d);
+  }
+
+  /**
+   * Export `d`. Order matters for the engine reading concurrently (it reads the TOML, then each `key_env` it names): new
+   * key variables first (a changed address or reference is a new variable name), then the TOML, then the old variables go.
+   */
   private async applyLocked(d: LocalModelsDeclaration): Promise<void> {
     const dir = this.dir();
     const mine = writtenIn(this.env);
-    // Key variables first: the value is resolved here, set in this process's env for the in-process engine to read
-    // (core `local_models::routes` reads `key_env` there), and never written anywhere else.
     const wanted = new Set<string>();
     for (const b of d.backends) {
       if (b.key === undefined) continue;
-      const name = localKeyEnv(b.name);
+      const name = localKeyEnv(b.name, b.baseUrl, b.key.ref);
       wanted.add(name);
       let value: string | null = null;
       try {
-        value = await resolveSecret(b.key.ref, this.secrets, this.env);
+        // Resolved against an env without our own generated variables: a reference can never read one.
+        value = await resolveSecret(b.key.ref, this.secrets, this.envWithoutGenerated());
       } catch {
         value = null; // a locked keychain: the engine reports `key_missing` for that backend
       }
@@ -331,18 +379,24 @@ export class LocalModelsStore {
         mine.set(name, value);
       }
     }
-    for (const name of [...mine.keys()]) {
-      if (name.startsWith(LOCAL_KEY_ENV_PREFIX) && !wanted.has(name)) {
-        if (this.env[name] === mine.get(name)) delete this.env[name];
-        mine.delete(name);
+    const dropStale = (): void => {
+      for (const name of [...mine.keys()]) {
+        if (name.startsWith(LOCAL_KEY_ENV_PREFIX) && !wanted.has(name)) {
+          if (this.env[name] === mine.get(name)) delete this.env[name];
+          mine.delete(name);
+        }
       }
-    }
+    };
     // The file variable: absent when nothing is declared (core reads unset as none), the host's value wins.
-    if (pinnedLocalModelsFile(this.env) !== null) return;
+    if (pinnedLocalModelsFile(this.env) !== null) {
+      dropStale();
+      return;
+    }
     if (d.backends.length === 0) {
       delete this.env[LOCAL_MODELS_FILE_ENV];
       mine.delete(LOCAL_MODELS_FILE_ENV);
       await rm(join(dir, 'local-models.toml'), { force: true });
+      dropStale();
       return;
     }
     await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -350,6 +404,14 @@ export class LocalModelsStore {
     await atomicWrite(file, renderToml(d));
     this.env[LOCAL_MODELS_FILE_ENV] = file;
     mine.set(LOCAL_MODELS_FILE_ENV, file);
+    dropStale();
+  }
+
+  /** `env` minus every variable this module generated (never what the host set). */
+  private envWithoutGenerated(): NodeJS.ProcessEnv {
+    const out: NodeJS.ProcessEnv = {};
+    for (const [k, v] of Object.entries(this.env)) if (!k.startsWith(LOCAL_KEY_ENV_PREFIX) || !writtenIn(this.env).has(k)) out[k] = v;
+    return out;
   }
 
   /** Whether each backend's key reference resolves (booleans only, never a value). */
@@ -358,7 +420,7 @@ export class LocalModelsStore {
     for (const b of d.backends) {
       if (b.key === undefined) continue;
       try {
-        const v = await resolveSecret(b.key.ref, this.secrets, this.env);
+        const v = await resolveSecret(b.key.ref, this.secrets, this.envWithoutGenerated());
         out[b.name] = v !== null && v !== '';
       } catch {
         out[b.name] = false;

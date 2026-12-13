@@ -30,6 +30,7 @@ import {
   parseBaseUrl,
   parseDeclaration,
   pinnedLocalModelsFile,
+  CorruptDeclarationError,
   type LocalModelsDeclaration,
   type LocalModelsStore,
   type Problem,
@@ -65,7 +66,8 @@ function problems(reply: FastifyReply, list: Problem[]): FastifyReply {
   });
 }
 
-const PROBE_TIMEOUT_MS = 5000;
+/** One deadline for the whole probe (four requests share it). */
+const PROBE_TIMEOUT_MS = 8000;
 const PROBE_MAX_BYTES = 256 * 1024;
 
 export interface ProbeResult {
@@ -90,8 +92,9 @@ export async function probeBackend(baseUrl: string, key: string | null, fetchImp
   }
   const base = `http://127.0.0.1:${target.port}/v1`; // every host alias and loopback spelling means this host
   const headers: Record<string, string> = { 'content-type': 'application/json', ...(key !== null ? { authorization: `Bearer ${key}` } : {}) };
+  const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
   const call = async (method: string, path: string, body?: string): Promise<{ status: number; text: string }> => {
-    const res = await fetchImpl(`${base}${path}`, { method, headers, redirect: 'manual', signal: AbortSignal.timeout(PROBE_TIMEOUT_MS), ...(body !== undefined ? { body } : {}) });
+    const res = await fetchImpl(`${base}${path}`, { method, headers, redirect: 'manual', signal, ...(body !== undefined ? { body } : {}) });
     const reader = res.body?.getReader();
     let text = '';
     let size = 0;
@@ -122,8 +125,12 @@ export async function probeBackend(baseUrl: string, key: string | null, fetchImp
   if (listed.status !== 200) return { ok: false, reach: 'reached', status: listed.status, latencyMs, models: [], wires: [], error: `GET /v1/models answered ${listed.status}` };
   const models: string[] = [];
   try {
-    const data = (JSON.parse(listed.text) as { data?: Array<{ id?: unknown }> }).data;
-    for (const m of data ?? []) if (typeof m.id === 'string' && /^[A-Za-z0-9._:/@+-]{1,128}$/.test(m.id)) models.push(m.id);
+    const data = (JSON.parse(listed.text) as { data?: unknown }).data;
+    if (!Array.isArray(data)) throw new Error('not a model list');
+    // A server's own words never carry the key back: an id that holds it is dropped.
+    for (const m of data as Array<{ id?: unknown }>) {
+      if (typeof m?.id === 'string' && /^[A-Za-z0-9._:/@+-]{1,128}$/.test(m.id) && !(key !== null && key !== '' && m.id.includes(key))) models.push(m.id);
+    }
   } catch {
     return { ok: false, reach: 'reached', status: 200, latencyMs, models: [], wires: [], error: 'GET /v1/models did not answer an OpenAI model list' };
   }
@@ -172,10 +179,13 @@ export function registerLocalModelsRoutes(app: FastifyInstance, deps: LocalModel
       try {
         return await view(await deps.store.load());
       } catch (e) {
-        return reply.code(503).send({ error: (e as Error).message, code: 'declaration_corrupt' });
+        return reply.code(503).send({ error: e instanceof CorruptDeclarationError ? e.message : 'could not read the declaration', code: 'declaration_corrupt' });
       }
     },
   );
+
+  const corrupt = (reply: FastifyReply, e: unknown): FastifyReply | null =>
+    e instanceof CorruptDeclarationError ? reply.code(503).send({ error: e.message, code: 'declaration_corrupt' }) : null;
 
   app.put(
     `${V}/local-models`,
@@ -188,7 +198,7 @@ export function registerLocalModelsRoutes(app: FastifyInstance, deps: LocalModel
       try {
         await deps.store.save(parsed.declaration);
       } catch (e) {
-        return storeError(reply, e);
+        return corrupt(reply, e) ?? storeError(reply, e);
       }
       deps.audit.record('local_models.saved', deps.actorOf(req), {
         detail: { backends: parsed.declaration.backends.map((b) => ({ name: b.name, baseUrl: b.baseUrl, models: b.models.length, seats: b.seats, keyed: b.key !== undefined })), defaults: parsed.declaration.defaults },
@@ -206,27 +216,32 @@ export function registerLocalModelsRoutes(app: FastifyInstance, deps: LocalModel
       const value = (req.body as { value?: unknown } | null)?.value;
       if (typeof value !== 'string' || value.length < 8 || value.length > 8192 || /[\r\n\0]/.test(value)) return reply.code(400).send({ error: 'value: a secret is one line of 8-8192 characters' });
       if (!deps.secrets.available) return reply.code(501).send({ error: 'this platform has no OS secret store; name the key as env:<NAME> instead', code: 'no_secret_store' });
-      let d: LocalModelsDeclaration;
+      const name = req.params.name;
+      const ref = localKeychainRef(name);
+      // The value must not sit inside the reference that gets persisted beside it.
+      if (ref.includes(value)) return reply.code(400).send({ error: 'value: a secret cannot be part of its own reference', code: 'secret_in_ref' });
       try {
-        d = await deps.store.load();
+        await deps.store.transaction(async (d) => {
+          const backend = d.backends.find((b) => b.name === name);
+          if (backend === undefined) throw new NotFound();
+          // Keep what the keychain held, so a failed publish puts it back.
+          const previous = await deps.secrets.get(localKeyAccount(name));
+          await deps.secrets.set(localKeyAccount(name), value);
+          const next: LocalModelsDeclaration = { ...d, backends: d.backends.map((b) => (b === backend ? { ...b, key: { ref } } : b)) };
+          return {
+            next,
+            result: undefined,
+            undo: async () => {
+              if (previous === null) await deps.secrets.delete(localKeyAccount(name));
+              else await deps.secrets.set(localKeyAccount(name), previous);
+            },
+          };
+        });
       } catch (e) {
-        return reply.code(503).send({ error: (e as Error).message, code: 'declaration_corrupt' });
+        if (e instanceof NotFound) return reply.code(404).send({ error: 'no such backend; save it first', code: 'not_found' });
+        return corrupt(reply, e) ?? storeError(reply, e);
       }
-      const backend = d.backends.find((b) => b.name === req.params.name);
-      if (backend === undefined) return reply.code(404).send({ error: 'no such backend; save it first', code: 'not_found' });
-      const ref = localKeychainRef(backend.name);
-      try {
-        await deps.secrets.set(localKeyAccount(backend.name), value);
-        if (backend.key?.ref !== ref) {
-          backend.key = { ref };
-          await deps.store.save(d);
-        } else {
-          await deps.store.apply();
-        }
-      } catch (e) {
-        return storeError(reply, e);
-      }
-      deps.audit.record('local_models.secret_set', deps.actorOf(req), { detail: { name: backend.name } });
+      deps.audit.record('local_models.secret_set', deps.actorOf(req), { detail: { name } });
       return { ref, set: true };
     },
   );
@@ -237,26 +252,25 @@ export function registerLocalModelsRoutes(app: FastifyInstance, deps: LocalModel
     async (req, reply) => {
       const refused = refuse(reply, req);
       if (refused !== null) return refused;
-      let d: LocalModelsDeclaration;
+      let after: LocalModelsDeclaration | null = null;
       try {
-        d = await deps.store.load();
+        await deps.store.transaction(async (d) => {
+          const gone = d.backends.find((b) => b.name === req.params.name);
+          if (gone === undefined) throw new NotFound();
+          // The keychain entry first: a failure leaves the backend declared, and the request can be repeated.
+          if (deps.secrets.available) await deps.secrets.delete(localKeyAccount(gone.name));
+          after = {
+            backends: d.backends.filter((b) => b !== gone),
+            defaults: Object.fromEntries(Object.entries(d.defaults).filter(([, v]) => !String(v).startsWith(`${gone.name}/`))),
+          };
+          return { next: after, result: undefined };
+        });
       } catch (e) {
-        return reply.code(503).send({ error: (e as Error).message, code: 'declaration_corrupt' });
+        if (e instanceof NotFound) return reply.code(404).send({ error: 'no such backend', code: 'not_found' });
+        return corrupt(reply, e) ?? storeError(reply, e);
       }
-      const gone = d.backends.find((b) => b.name === req.params.name);
-      if (gone === undefined) return reply.code(404).send({ error: 'no such backend', code: 'not_found' });
-      const next: LocalModelsDeclaration = {
-        backends: d.backends.filter((b) => b !== gone),
-        defaults: Object.fromEntries(Object.entries(d.defaults).filter(([, v]) => !String(v).startsWith(`${gone.name}/`))),
-      };
-      try {
-        await deps.store.save(next);
-        if (deps.secrets.available) await deps.secrets.delete(localKeyAccount(gone.name)).catch(() => undefined);
-      } catch (e) {
-        return storeError(reply, e);
-      }
-      deps.audit.record('local_models.removed', deps.actorOf(req), { detail: { name: gone.name } });
-      return view(next);
+      deps.audit.record('local_models.removed', deps.actorOf(req), { detail: { name: req.params.name } });
+      return view(after ?? { backends: [], defaults: {} });
     },
   );
 
@@ -270,17 +284,19 @@ export function registerLocalModelsRoutes(app: FastifyInstance, deps: LocalModel
       const body = (req.body ?? {}) as { baseUrl?: unknown; name?: unknown };
       let baseUrl = typeof body.baseUrl === 'string' ? body.baseUrl : null;
       let key: string | null = null;
+      let tested: string | null = null;
       if (typeof body.name === 'string') {
         // A saved backend: probe it with its own key (resolved here for this call only, never echoed).
         let d: LocalModelsDeclaration;
         try {
           d = await deps.store.load();
         } catch (e) {
-          return reply.code(503).send({ error: (e as Error).message, code: 'declaration_corrupt' });
+          return corrupt(reply, e) ?? reply.code(503).send({ error: 'could not read the declaration', code: 'declaration_corrupt' });
         }
         const b = d.backends.find((x) => x.name === body.name);
         if (b === undefined) return reply.code(400).send({ error: 'name: no such backend' });
         baseUrl = b.baseUrl;
+        tested = b.name;
         if (b.key !== undefined && parseSecretRef(b.key.ref) !== null) {
           try {
             key = await resolveSecret(b.key.ref, deps.secrets, env);
@@ -291,8 +307,12 @@ export function registerLocalModelsRoutes(app: FastifyInstance, deps: LocalModel
       }
       if (baseUrl === null) return reply.code(400).send({ error: 'baseUrl or name is required' });
       const result = await probeBackend(baseUrl, key, deps.fetchImpl);
-      deps.audit.record('local_models.tested', actor, { detail: { baseUrl, reach: result.reach, ok: result.ok } });
+      // Audit only what validated: a URL that failed its rules may hold anything (credentials in the authority or query).
+      const valid = typeof parseBaseUrl(baseUrl) !== 'string';
+      deps.audit.record('local_models.tested', actor, { detail: { ...(tested !== null ? { name: tested } : valid ? { baseUrl } : { baseUrl: 'invalid' }), reach: result.reach, ok: result.ok } });
       return result;
     },
   );
 }
+
+class NotFound extends Error {}
