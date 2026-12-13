@@ -3683,6 +3683,30 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/system/cluster/install",
+      "requestType": "ClusterInstallRequest",
+      "responseType": "ClusterInstallResponse",
+      "statusCodes": [
+        202,
+        400,
+        403,
+        409,
+        503
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/restart",
+      "requestType": null,
+      "responseType": "SystemRestartResponse",
+      "statusCodes": [
+        202,
+        403,
+        409
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/system/seat-images/rebuild",
       "requestType": null,
       "responseType": "RebuildSeatImagesResponse",

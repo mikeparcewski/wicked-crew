@@ -51,7 +51,9 @@ const DETAIL_MAX = 240;
  *  JSON or YAML spelling, and URL userinfo. */
 const CREDENTIAL_SPELLINGS: ReadonlyArray<[RegExp, string]> = [
   [/\b(authorization|proxy-authorization)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[A-Za-z]+\s+[^\s,;"']+|[^\s,;"']+)/gi, '$1: [REDACTED]'],
-  [/(["']?)\b(token|access[_-]?token|refresh[_-]?token|id[_-]?token|password|passwd|secret|client[_-]?secret|api[_-]?key|private[_-]?key)\1(\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]]+)/gi, '$1$2$1$3[REDACTED]'],
+  [/(["']?)\b(token|access[_-]?token|refresh[_-]?token|id[_-]?token|password|passwd|secret|client[_-]?secret|api[_-]?key|private[_-]?key|client[_-]?key[_-]?data|client[_-]?certificate[_-]?data|certificate[_-]?authority[_-]?data)\1(\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]]+)/gi, '$1$2$1$3[REDACTED]'],
+  // A PEM block in one piece of text (the stream scrubber drops one that arrives line by line).
+  [/-----BEGIN [A-Z0-9 ]+-----[\s\S]*?(?:-----END [A-Z0-9 ]+-----|$)/g, '[key or certificate block redacted]'],
   [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1[REDACTED]@'],
 ];
 
@@ -344,7 +346,7 @@ export function clusterRows(read: Settled<ClusterStatus> | null, containerFloor:
   }
   if (!s.configured) {
     return {
-      cluster: infraRow('cluster', 'down', 'no Kubernetes cluster is configured for this daemon, so governed seats cannot start', INSTALL, startedAt, d),
+      cluster: infraRow('cluster', 'down', 'no Kubernetes cluster is configured for this daemon, so governed seats cannot start', INSTALL, startedAt, { ...d, installable: true }),
       gateway: infraRow('gateway', 'down', 'no cluster is configured, so there is no gateway', INSTALL, startedAt, d),
     };
   }
@@ -361,7 +363,7 @@ export function clusterRows(read: Settled<ClusterStatus> | null, containerFloor:
   if (s.daemonNamespace === 'missing' || (s.daemonNamespace === null && namespaceMissingNoted(engine.home))) {
     // A fresh state home boots "ok" against a shared controller, but this daemon's own namespace is made only by `cluster install`.
     return {
-      cluster: infraRow('cluster', 'down', `answers${ctx}, but this daemon's own namespace isn't installed yet, so no seat can start (a fresh install needs it once)`, INSTALL, startedAt, d),
+      cluster: infraRow('cluster', 'down', `answers${ctx}, but this daemon's own namespace isn't installed yet, so no seat can start (a fresh install needs it once)`, INSTALL, startedAt, { ...d, installable: true }),
       gateway: infraRow('gateway', 'unknown', "this daemon's namespace isn't installed, so there is no gateway to read", INSTALL, startedAt, d),
     };
   }
