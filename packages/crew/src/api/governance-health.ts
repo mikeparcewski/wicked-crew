@@ -35,6 +35,7 @@ import { createInterface } from 'node:readline';
 
 import {
   governanceSidecarDb,
+  isUrlSpec,
   legacyOutboxScope,
   type GovernanceStoreLocation,
   type GovernanceStoreSource,
@@ -338,6 +339,10 @@ export function shellQuote(arg: string): string {
 export function replayCommand(outboxPath: string, target: GovernanceStoreLocation | null): string {
   const base = `wicked-crew governance replay ${shellQuote(outboxPath)}`;
   if (target === null) return base;
+  // A team store's spec carries a credential and is shown redacted: the recipe never passes it as a flag (the
+  // redacted form would not parse). The command resolves the team store the way the daemon does, from
+  // WICKED_RUNTIME=team and WICKED_STORE_URL, so it names the core db and that profile instead.
+  if (isUrlSpec(target.dbPath)) return `WICKED_RUNTIME=team ${base} --db ${shellQuote(target.coreDbPath)}`;
   const durable = target.dbPath === ':memory:' ? governanceSidecarDb(target.coreDbPath) : target.displayPath;
   return `${base} --governance-db ${shellQuote(durable)}`;
 }

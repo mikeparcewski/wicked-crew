@@ -329,26 +329,45 @@ export function resolveGovernanceStore(input: GovernanceStoreInput): GovernanceS
   // team database (a `<prefix>_governance` schema beside the graph's), not on this machine's disk.
   if (team && teamStore !== null) {
     const derived = deriveTeamGovernanceSpec(present(input.teamStoreUrl)!);
-    if (derived !== null) return at(derived, 'team-store');
+    if (derived === null) {
+      // Never a silent fall back to this machine's disk: the operator names a store, or fixes the team schema.
+      throw new GovernanceStoreError(
+        'the team store URL (WICKED_STORE_URL) gives no usable schema to derive the governance store from; name one with `--governance-db postgres://USER@HOST:PORT/DB?schema=<name>_governance`',
+      );
+    }
+    return at(derived, 'team-store');
   }
   return at(join(sidecarDir, GOVERNANCE_DB_FILENAME), 'core-db-sidecar');
 }
 
+/** Estate's own rule for a Postgres schema name (`PgSchema::parse`): lowercase letters, digits and `_`, not
+ *  starting with a digit, at most 63 bytes, and not the reserved `pg_` prefix. A spec whose schema fails it
+ *  boots and then dead-letters every event, so it is refused here. */
+export function isValidPgSchema(name: string): boolean {
+  return name.length > 0 && name.length <= 63 && /^[a-z_][a-z0-9_]*$/.test(name) && !name.startsWith('pg_');
+}
+
+const GOVERNANCE_SCHEMA_SUFFIX = '_governance';
+
 /** The schema of the governance store derived from a team store whose own schema is `schema` (crew#2155):
- *  `e6pg_store` -> `e6pg_governance`, no schema -> `wicked_governance`. */
-export function teamGovernanceSchema(schema: string | null): string {
-  const prefix = schema === null ? 'wicked' : schema.replace(/_?store$/, '') || 'wicked';
-  return `${prefix}_governance`.slice(0, 63);
+ *  `e6pg_store` -> `e6pg_governance`, no schema -> `wicked_governance`. The prefix is cut so the suffix always
+ *  fits in 63 bytes. `null` when no valid schema other than the daemon's own can be made. */
+export function teamGovernanceSchema(schema: string | null): string | null {
+  const stem = schema === null ? 'wicked' : schema.replace(/_?store$/, '') || 'wicked';
+  const prefix = stem.slice(0, 63 - GOVERNANCE_SCHEMA_SUFFIX.length).replace(/_+$/, '') || 'wicked';
+  const derived = `${prefix}${GOVERNANCE_SCHEMA_SUFFIX}`;
+  return isValidPgSchema(derived) && derived !== schema ? derived : null;
 }
 
 /** `raw` (a team store URL, password and all) with its `schema` replaced by the governance schema, or `null`
- *  when it does not parse as a team store. The credential stays in the URL: it is the engine's own channel
- *  (`WICKED_ESTATE_DB`, read in this process, stripped from every spawn) and is redacted at every display. */
+ *  when it does not parse as a team store or no governance schema can be derived. The credential stays in the
+ *  URL: it is the engine's own channel (`WICKED_ESTATE_DB`, read in this process, stripped from every spawn) and
+ *  is redacted at every display. */
 export function deriveTeamGovernanceSpec(raw: string): string | null {
   const parsed = parseStoreUrl(raw.trim(), null);
   if (parsed === null) return null;
   const schema = teamGovernanceSchema(parsed.schema);
-  if (!/^[a-z0-9_]+$/.test(schema) || schema === parsed.schema) return null;
+  if (schema === null) return null;
   const [head, query] = raw.trim().split('?', 2) as [string, string | undefined];
   const kept = (query ?? '').split('&').filter((p) => p !== '' && !p.startsWith('schema='));
   return `${head}?${[...kept, `schema=${schema}`].join('&')}`;
@@ -361,7 +380,9 @@ function teamGovernanceSpecRefusal(raw: string, teamStore: ReturnType<typeof tea
   const parsed = parseStoreUrl(raw.trim(), null);
   if (parsed === null) return 'it is not a valid team store URL (`postgres://USER[:PASSWORD]@HOST:PORT/DB?schema=<name>`; only `schema` and `sslmode` parameters)';
   if (parsed.schema === null) return 'it names no `schema` (the governance store needs its own, e.g. `<prefix>_governance`)';
-  if (teamStore !== null && parsed.identity === teamStore.identity && parsed.schema === teamStore.schema) {
+  if (!isValidPgSchema(parsed.schema)) return 'its schema is not a valid Postgres schema name for the store (lowercase letters, digits and `_`, not starting with a digit or `pg_`, at most 63 bytes)';
+  // The same database and schema by ANY role or sslmode: the guard is about where the records land, not who writes them.
+  if (teamStore !== null && parsed.location === teamStore.location && parsed.schema === teamStore.schema) {
     return `its schema \`${parsed.schema}\` is the daemon's own team store schema; give the governance store a schema of its own`;
   }
   return null;
@@ -516,13 +537,13 @@ const SSL_MODES = new Set(['disable', 'allow', 'prefer', 'require', 'verify-ca',
  * `identity` is where it connects, spelled one way (crew#2132 review): either scheme, the host in lower case (an IPv6
  * literal canonical), the port as a number and the user decoded, so equivalent spellings of one store compare equal. `password` is decoded and never shown.
  */
-export function teamStoreOf(raw: string | undefined): { shownBase: string; identity: string; password: string | null; schema: string | null } | null {
+export function teamStoreOf(raw: string | undefined): { shownBase: string; identity: string; password: string | null; schema: string | null; location: string } | null {
   // Core's `TeamStore::parse` requires the port, so a daemon URL's effective port is always the one it spells.
   return parseStoreUrl(raw, null);
 }
 
 /** {@link teamStoreOf}'s parse. `omittedPort` is the port a URL without one connects to; `null` refuses such a URL. */
-function parseStoreUrl(raw: string | undefined, omittedPort: number | null): { shownBase: string; identity: string; password: string | null; schema: string | null } | null {
+function parseStoreUrl(raw: string | undefined, omittedPort: number | null): { shownBase: string; identity: string; password: string | null; schema: string | null; location: string } | null {
   if (raw === undefined) return null;
   const at = raw.indexOf('://');
   const scheme = at < 0 ? '' : raw.slice(0, at);
@@ -571,7 +592,7 @@ function parseStoreUrl(raw: string | undefined, omittedPort: number | null): { s
   const tail = `/${db}${sslmode === null ? '' : `?sslmode=${sslmode}`}`;
   // An IPv6 literal in its canonical form (WHATWG URL compresses it), the port as a number: one spelling per place.
   const where = `${ipv6 ? canonicalIpv6(host) : host.toLowerCase()}:${Number(port)}`;
-  return { shownBase: `${scheme}://${user}@${authority}${tail}`, identity: `${percentDecoded(user)!}@${where}${tail}`, password, schema };
+  return { shownBase: `${scheme}://${user}@${authority}${tail}`, identity: `${percentDecoded(user)!}@${where}${tail}`, password, schema, location: `${where}/${db}` };
 }
 
 /** `[0:0:0:0:0:0:0:1]` and `[::1]` are one address; a literal URL cannot parse keeps its own (lower-case) text. */

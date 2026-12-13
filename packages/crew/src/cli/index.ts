@@ -207,13 +207,11 @@ function parseBootstrap(args: string[]): BootstrapOpts {
     console.error(`[crew] ${err.message}`);
     process.exit(1);
   }
-  if (
-    process.env['WICKED_RUNTIME']?.trim().toLowerCase() === 'team' &&
-    governanceStore.source === 'core-db-sidecar' &&
-    !CoreAdapter.copyGovernanceEventsSupported()
-  ) {
+  if (process.env['WICKED_RUNTIME']?.trim().toLowerCase() === 'team' && governanceStore.source === 'core-db-sidecar') {
     console.warn(
-      '[crew] team profile: the governance records stay on this machine (SQLite) because the linked wicked-core-ts cannot write them to the team store yet; upgrade it to share them (crew#2155)',
+      CoreAdapter.copyGovernanceEventsSupported()
+        ? '[crew] team profile without a usable WICKED_STORE_URL: the governance records stay on this machine (SQLite), not the team store (crew#2155)'
+        : '[crew] team profile: the governance records stay on this machine (SQLite) because the linked wicked-core-ts cannot write them to the team store yet; upgrade it to share them (crew#2155)',
     );
   }
   // DEFAULT ON (closes #261): answer wicked-interactive's `doc.created` (kind:source) with a

@@ -52,12 +52,13 @@ describe('governance migrate --to-team', () => {
     const local = makeLocalStore();
     vi.spyOn(CoreAdapter, 'copyGovernanceEventsSupported').mockReturnValue(true);
     const spy = vi.spyOn(CoreAdapter, 'copyGovernanceEvents').mockResolvedValue({
-      read: 5, already_present: 2, copied: 3, dry_run: true, by_type: { 'wicked.crew.governance.conformance_recorded': [5, 3] }, failed: [],
+      read: 5, already_present: 2, copied: 3, renamed: 1, target_missing: true, dry_run: true, by_type: { 'wicked.crew.governance.conformance_recorded': [5, 3] }, failed: [],
     });
     const { outcome, exitCode } = await migrateGovernance(['--to-team', '--db', coreDb, '--dry-run'], teamEnv);
     expect(spy).toHaveBeenCalledWith(local, 'postgres://wicked_app:s3cretpw@db.internal:5432/wicked_e6?schema=e6pg_governance', true);
     expect(exitCode).toBe(0);
-    expect(outcome).toMatchObject({ read: 5, alreadyPresent: 2, copied: 3, failed: 0, dryRun: true });
+    expect(outcome).toMatchObject({ read: 5, alreadyPresent: 2, copied: 3, renamed: 1, targetMissing: true, failed: 0, dryRun: true });
+    expect(outcome.note).toMatch(/no complete store yet/);
     expect(JSON.stringify(outcome)).not.toContain('s3cretpw');
     expect(outcome.to).toBe('postgres://***@db.internal:5432/wicked_e6?schema=e6pg_governance');
   });
