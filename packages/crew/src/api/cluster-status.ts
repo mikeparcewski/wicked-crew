@@ -51,7 +51,9 @@ const DETAIL_MAX = 240;
  *  JSON or YAML spelling, and URL userinfo. */
 const CREDENTIAL_SPELLINGS: ReadonlyArray<[RegExp, string]> = [
   [/\b(authorization|proxy-authorization)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[A-Za-z]+\s+[^\s,;"']+|[^\s,;"']+)/gi, '$1: [REDACTED]'],
-  [/(["']?)\b(token|access[_-]?token|refresh[_-]?token|id[_-]?token|password|passwd|secret|client[_-]?secret|api[_-]?key|private[_-]?key)\1(\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]]+)/gi, '$1$2$1$3[REDACTED]'],
+  [/(["']?)\b(token|access[_-]?token|refresh[_-]?token|id[_-]?token|password|passwd|secret|client[_-]?secret|api[_-]?key|private[_-]?key|client[_-]?key[_-]?data|client[_-]?certificate[_-]?data|certificate[_-]?authority[_-]?data)\1(\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]]+)/gi, '$1$2$1$3[REDACTED]'],
+  // A PEM block in one piece of text (the stream scrubber drops one that arrives line by line).
+  [/-----BEGIN [A-Z0-9 ]+-----[\s\S]*?(?:-----END [A-Z0-9 ]+-----|$)/g, '[key or certificate block redacted]'],
   [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1[REDACTED]@'],
 ];
 

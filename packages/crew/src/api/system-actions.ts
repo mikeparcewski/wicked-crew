@@ -14,6 +14,7 @@
  */
 import { RESTART_EXIT_CODE } from '../core/shutdown.js';
 import { publicText, shellPath } from './cluster-status.js';
+import { OutputScrubber } from './output-scrub.js';
 import { spawnLines, type SpawnLines } from './seat-images.js';
 import { readFileSync } from 'node:fs';
 import { INSTALL_SERVICE_FLAG, installedService, serviceNames, servicePlatform, type ServicePlatform } from '../cli/service.js';
@@ -88,11 +89,11 @@ export class ClusterInstaller {
     if (!validContext(context)) return { started: false, reason: 'the cluster context is not a valid name', busy: false, state: this.current() };
     const state: InstallState = { running: true, startedAt: this.now().toISOString(), finishedAt: null, rc: null, context, tail: [], error: null };
     this.state = state; // taken before the spawn settles: a second press is refused, never a second run
+    const scrub = new OutputScrubber();
     const onLine = (raw: string): void => {
-      const line = raw.trim();
-      if (line === '') return;
-      // Credentials in an engine or kubectl message (bearer headers, URL userinfo) are scrubbed BEFORE the cut; every observer reads this.
-      const l = publicText(line);
+      // Credentials (bearer headers, URL userinfo, kubeconfig fields, PEM blocks across lines) are scrubbed BEFORE the cut; every observer reads this.
+      const l = scrub.line(raw);
+      if (l === null) return;
       const kept = l.length > LINE_MAX ? `${l.slice(0, LINE_MAX - 1)}…` : l;
       state.tail.push(kept);
       if (state.tail.length > TAIL_LINES) state.tail.splice(0, state.tail.length - TAIL_LINES);

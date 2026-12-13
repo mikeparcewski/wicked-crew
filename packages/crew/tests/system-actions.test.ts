@@ -157,7 +157,7 @@ describe('routes', () => {
     }
   });
 
-  async function harness(opts: { supervisor?: 'launchd' | null } = {}) {
+  async function harness(opts: { supervisor?: 'launchd' | null; auditDelayMs?: number; rebuilder?: unknown } = {}) {
     process.env['WICKED_SEAT_FLOOR'] = 'container';
     process.env['WICKED_CORE_EXE'] = '/opt/wicked-core';
     const h = heldRunner();
@@ -174,6 +174,7 @@ describe('routes', () => {
     });
     const adapter = { sessionsDetail: async () => [], sessions: async () => [], listRepos: async () => [], getSettings: async () => ({}), dbPath: '/data/home/core.db' };
     const audit = AuditLog.noop();
+    if (opts.auditDelayMs !== undefined) (audit as { recordDurable: unknown }).recordDurable = async () => { await new Promise((r) => setTimeout(r, opts.auditDelayMs)); return 0; };
     const real = audit.record.bind(audit);
     (audit as { record: unknown }).record = ((action: string, actor: unknown, extra?: { detail?: unknown }) => {
       recorded.push({ action, detail: extra?.detail });
@@ -188,6 +189,7 @@ describe('routes', () => {
       { audit, authMode: 'required' },
       {
         clusterInstaller: new ClusterInstaller(h.run),
+        ...(opts.rebuilder !== undefined ? { seatImageRebuilder: opts.rebuilder as never } : {}),
         supervisor: () => (opts.supervisor === undefined ? 'launchd' : opts.supervisor),
         requestRestart: () => { restarts.push(1); },
       },
@@ -245,6 +247,33 @@ describe('routes', () => {
     expect((res.json() as { reason: string }).reason).toMatch(/install or seat image rebuild is running/);
     await new Promise((r) => setTimeout(r, 400));
     expect(restarts).toHaveLength(0);
+  });
+
+  it('restart is a LATCH: an install or rebuild pressed during the audit await or the exit timer is 409 and runs nothing; a second restart is 409', async () => {
+    const { app, h, restarts } = await harness({ auditDelayMs: 120 });
+    const first = post(app, '/system/restart', HUMAN);
+    await new Promise((r) => setTimeout(r, 30)); // inside the audit await
+    const install = await post(app, '/system/cluster/install', HUMAN);
+    expect(install.statusCode).toBe(409);
+    expect((install.json() as { reason: string }).reason).toMatch(/restarting/);
+    expect((await post(app, '/system/seat-images/rebuild', HUMAN)).statusCode).toBe(409);
+    expect((await post(app, '/system/restart', HUMAN)).statusCode).toBe(409);
+    expect((await first).statusCode).toBe(202);
+    // After the answer, inside the 250 ms exit timer.
+    expect((await post(app, '/system/cluster/install', HUMAN)).statusCode).toBe(409);
+    expect(h.calls).toHaveLength(0);
+    await new Promise((r) => setTimeout(r, 400));
+    expect(restarts).toHaveLength(1);
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it('install and a seat image rebuild exclude each other', async () => {
+    const busy = { current: () => ({ running: true }), start: async () => ({ started: false, reason: 'x', state: null }) };
+    const { app, h } = await harness({ rebuilder: busy });
+    const res = await post(app, '/system/cluster/install', HUMAN);
+    expect(res.statusCode).toBe(409);
+    expect((res.json() as { reason: string }).reason).toMatch(/rebuild is running/);
+    expect(h.calls).toHaveLength(0);
   });
 
   it('install: a bad body or context is 400 and runs nothing; the host floor is 503', async () => {

@@ -12967,6 +12967,12 @@ export function registerRoutes(
   // per request, and one background `seat-image build` at a time.
   const coreExe = (): string | null => process.env['WICKED_CORE_EXE'] || null;
   const seatImageRebuilder = runtime.seatImageRebuilder ?? new SeatImageRebuilder(coreExe);
+  const clusterInstaller = runtime.clusterInstaller ?? new ClusterInstaller();
+  // The restart LATCH: set in the same tick as restart's busy check (before any await), never cleared (the process is about
+  // to exit). From then on neither the install nor the seat image rebuild may start, so no subprocess is ever started
+  // into a daemon that is leaving, and the busy check below stays true up to the exit.
+  let restarting = false;
+  const RESTARTING = 'the daemon is restarting; try again once it is back';
   const seatImageStatus = runtime.seatImageStatus ?? seatImageStatusVia(coreExe);
   // The roster's seats (on the container floor every seat runs in an image); `null` when unreadable.
   const rosterSeatsNow = (): RosterSeatLike[] => {
@@ -12996,6 +13002,10 @@ export function registerRoutes(
         const out: RebuildSeatImagesResponse = { started: false, reason: 'seats run on the host floor: there are no seat images to rebuild', rebuild: null };
         return reply.code(503).send(out);
       }
+      if (restarting || clusterInstaller.current()?.running === true) {
+        const out: RebuildSeatImagesResponse = { started: false, reason: restarting ? RESTARTING : 'a cluster install is running; rebuild when it has finished', rebuild: seatImageRebuilder.current() };
+        return reply.code(409).send(out);
+      }
       // A rebuild already running is 409 before anything else is asked of a busy runtime.
       const active = seatImageRebuilder.current();
       if (active?.running === true) {
@@ -13015,6 +13025,11 @@ export function registerRoutes(
         return reply.code(503).send(out);
       }
       const known = new Set(st.value.seats.map((x) => x.cli));
+      // Re-checked after the awaits above: a restart (or an install) that latched meanwhile wins.
+      if (restarting || clusterInstaller.current()?.running === true) {
+        const out: RebuildSeatImagesResponse = { started: false, reason: restarting ? RESTARTING : 'a cluster install is running; rebuild when it has finished', rebuild: seatImageRebuilder.current() };
+        return reply.code(409).send(out);
+      }
       const r = await seatImageRebuilder.start(roster.filter((c) => known.has(c)));
       if (r.started) {
         audit.record('system.seat_images.rebuild', actorOf(req), { detail: { clis: r.state.clis } });
@@ -13028,7 +13043,6 @@ export function registerRoutes(
 
   // ── POST /system/restart and POST /system/cluster/install — Settings' system actions (settings design C4) ──
   // A person's, an admin's, audited, and optional: nothing on the default local start path needs either.
-  const clusterInstaller = runtime.clusterInstaller ?? new ClusterInstaller();
   const boundPort = (): number => {
     const bound = app.server.address();
     return bound !== null && typeof bound === 'object' ? bound.port : DEFAULT_DAEMON_PORT;
@@ -13046,12 +13060,12 @@ export function registerRoutes(
         const out: SystemRestartResponse = { restarting: false, reason: manualRestartHelp(port, typeof adapter.dbPath === 'string' && adapter.dbPath !== '' && adapter.dbPath !== ':memory:' ? adapter.dbPath : null), supervisor: null };
         return reply.code(409).send(out);
       }
-      // Not while the engine is mid-install or mid-rebuild: the child would outlive this daemon, and a press after the
-      // restart could start a second one beside it.
-      if (clusterInstaller.current()?.running === true || seatImageRebuilder.current()?.running === true) {
-        const out: SystemRestartResponse = { restarting: false, reason: 'a cluster install or seat image rebuild is running; restart when it has finished', supervisor };
+      // Not while the engine is mid-install or mid-rebuild, and not twice: checked and latched with NO await between them.
+      if (restarting || clusterInstaller.current()?.running === true || seatImageRebuilder.current()?.running === true) {
+        const out: SystemRestartResponse = { restarting: restarting, reason: restarting ? 'a restart is already under way' : 'a cluster install or seat image rebuild is running; restart when it has finished', supervisor };
         return reply.code(409).send(out);
       }
+      restarting = true;
       // On disk before the answer: the daemon exits soon after, and a queued append could be lost with it.
       try {
         await audit.recordDurable('system.restart', actor, { detail: { supervisor } });
@@ -13080,6 +13094,8 @@ export function registerRoutes(
         return reply.code(503).send(out);
       }
       const db = typeof adapter.dbPath === 'string' && adapter.dbPath !== '' && adapter.dbPath !== ':memory:' ? adapter.dbPath : null;
+      if (restarting) return reply.code(409).send({ started: false, reason: RESTARTING, install: clusterInstaller.current() } satisfies ClusterInstallResponse);
+      if (seatImageRebuilder.current()?.running === true) return reply.code(409).send({ started: false, reason: 'a seat image rebuild is running; install when it has finished', install: clusterInstaller.current() } satisfies ClusterInstallResponse);
       const r = await clusterInstaller.start(coreExe(), db !== null ? stateHomeOfDb(db) : null, context);
       if (r.started) {
         audit.record('system.cluster.install', actor, { detail: { context } });
