@@ -1,7 +1,7 @@
 // crew#2160: the keys of the local model backends sit in this process's environment for the in-process engine; no child the
 // daemon starts may inherit one, however it is started. Real children print what they were handed.
 
-import { exec, execFile, execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
+import { exec, execFile, execFileSync, execSync, spawn, spawnSync, type SpawnOptions } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -30,9 +30,9 @@ afterAll(() => {
 const NONE = [null, 'kept'];
 const parse = (s: string | Buffer): unknown => JSON.parse(String(s));
 
-function spawnOut(args: Parameters<typeof spawn>): Promise<string> {
+function spawnOut(command: string, args: string[], options: SpawnOptions = {}): Promise<string> {
   return new Promise((resolve, reject) => {
-    const c = spawn(...args);
+    const c = spawn(command, args, options);
     let out = '';
     c.stdout?.on('data', (d: Buffer) => (out += d.toString()));
     c.on('error', reject);
@@ -46,10 +46,10 @@ describe('no child inherits a local backend key', () => {
   });
 
   it('spawn: with no env option, with process.env itself, and with a copy of it', async () => {
-    expect(parse(await spawnOut([node, ['-e', PRINT]]))).toEqual(NONE);
-    expect(parse(await spawnOut([node, ['-e', PRINT], { env: process.env }]))).toEqual(NONE);
-    expect(parse(await spawnOut([node, ['-e', PRINT], { env: { ...process.env } }]))).toEqual(NONE);
-    expect(parse(await spawnOut([node, ['-e', PRINT], { stdio: ['ignore', 'pipe', 'pipe'] }]))).toEqual(NONE);
+    expect(parse(await spawnOut(node, ['-e', PRINT]))).toEqual(NONE);
+    expect(parse(await spawnOut(node, ['-e', PRINT], { env: process.env }))).toEqual(NONE);
+    expect(parse(await spawnOut(node, ['-e', PRINT], { env: { ...process.env } }))).toEqual(NONE);
+    expect(parse(await spawnOut(node, ['-e', PRINT], { stdio: ['ignore', 'pipe', 'pipe'] }))).toEqual(NONE);
   });
 
   it('spawnSync, execFileSync and execSync', () => {
