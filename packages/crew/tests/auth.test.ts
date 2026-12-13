@@ -18,6 +18,7 @@ import {
   parseTokenFile,
   requiredTrust,
   resolveAuthMode,
+  selectWsProtocol,
   tokenHash,
   trustAtLeast,
 } from '../src/api/auth.js';
@@ -284,6 +285,36 @@ describe('extractToken', () => {
     expect(extractToken(req({}, { access_token: 'tok-2' }), '/api/v1/runs')).toBeNull();
     // The header wins when both are present.
     expect(extractToken(req({ authorization: 'Bearer tok-1' }, { access_token: 'tok-2' }), '/ws')).toBe('tok-1');
+  });
+});
+
+describe('extractToken: the WebSocket subprotocol (a header, so the token is in no URL)', () => {
+  const req = (headers: Record<string, string | string[]>, query?: Record<string, string>) =>
+    ({ headers, query }) as unknown as Parameters<typeof extractToken>[0];
+  const carrier = (t: string) => `wicked.token.${Buffer.from(t).toString('base64url')}`;
+
+  it('reads the token from Sec-WebSocket-Protocol on the WS paths only', () => {
+    const h = { 'sec-websocket-protocol': `wicked.bearer, ${carrier('tok+/=9')}` };
+    expect(extractToken(req(h), '/ws')).toBe('tok+/=9');
+    expect(extractToken(req(h), '/ws/terminals/t1')).toBe('tok+/=9');
+    expect(extractToken(req(h), '/api/v1/runs')).toBeNull();
+  });
+  it('needs both entries, and a clean carrier; anything else is no token', () => {
+    expect(extractToken(req({ 'sec-websocket-protocol': carrier('t') }), '/ws')).toBeNull();
+    expect(extractToken(req({ 'sec-websocket-protocol': 'wicked.bearer' }), '/ws')).toBeNull();
+    expect(extractToken(req({ 'sec-websocket-protocol': 'wicked.bearer, wicked.token.@@@' }), '/ws')).toBeNull();
+    expect(extractToken(req({ 'sec-websocket-protocol': 'wicked.bearer, wicked.token.' }), '/ws')).toBeNull();
+  });
+  it('the Authorization header wins, then the subprotocol, then the query', () => {
+    const sub = { 'sec-websocket-protocol': `wicked.bearer, ${carrier('from-protocol')}` };
+    expect(extractToken(req({ authorization: 'Bearer from-header', ...sub }), '/ws')).toBe('from-header');
+    expect(extractToken(req(sub, { access_token: 'from-query' }), '/ws')).toBe('from-protocol');
+    expect(extractToken(req({}, { access_token: 'from-query' }), '/ws')).toBe('from-query');
+  });
+  it('the server agrees to wicked.bearer alone and never echoes the token carrier', () => {
+    expect(selectWsProtocol(new Set(['wicked.bearer', carrier('t')]))).toBe('wicked.bearer');
+    expect(selectWsProtocol(new Set([carrier('t')]))).toBe(false);
+    expect(selectWsProtocol(new Set(['graphql-ws']))).toBe(false);
   });
 });
 

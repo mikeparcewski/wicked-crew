@@ -502,7 +502,7 @@ describe('a gateway that never serves and a failing credential refresh (crew#184
   const MIN = 60_000;
   const status = (gateway: 'serving' | 'starting' | 'stopped' | 'absent'): ClusterStatus => ({
     configured: true, reachable: true, kind: null, context: 'rancher-desktop', controller: { ready: true, detail: null },
-    controllerVersion: '0.1.0', gateway, runNamespaces: 1, pendingPods: 0, detail: null,
+    controllerVersion: '0.1.0', gateway, runNamespaces: 1, pendingPods: 0, daemonNamespace: null, detail: null,
   });
   const gatewayRow = (gateway: 'serving' | 'starting' | 'stopped' | 'absent'): SystemInfraRow =>
     clusterRows({ kind: 'ok', value: status(gateway), ms: 5 }, true, NOW).gateway;
