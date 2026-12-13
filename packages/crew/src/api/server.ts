@@ -126,6 +126,7 @@ import { SourceReadLog } from '../knowledge/gate/record.js';
 import { ToolboxBinary, toolboxRunRoot } from '../knowledge/adapters/toolbox/binary.js';
 import { ToolboxSupervisor } from '../knowledge/adapters/toolbox/supervisor.js';
 import { platformSecretStore } from '../mcp/secrets.js';
+import { redactingStream, requestLogSerializers } from './log-redact.js';
 import { LocalModelsStore } from '../local-models/store.js';
 import { startProjectBus, MEMBERSHIP_ATTACHED, membershipAttachedKey } from '../projects/events.js';
 import { startInteractiveWsRelay, registerInteractiveEventRoutes } from '../interactive/ws-relay.js';
@@ -608,7 +609,9 @@ export async function createServer(
   const app = Fastify({
     logger: {
       level: process.env['LOG_LEVEL'] ?? 'info',
-      stream: teeStreamWithErrorRing(errorRing),
+      stream: redactingStream(teeStreamWithErrorRing(errorRing)),
+      // (crew#2186) `/ws?access_token=` carries the bearer in the URL: no request line prints it.
+      serializers: requestLogSerializers,
     },
     // DES-CHAT-ARTIFACTS-001 A2: a proposal id is `<chat id>:<turn uuid>` and a chat id may be 128 characters, so a
     // path parameter may be up to 165 (Fastify's default limit is 100). Generous, still bounded. Under
