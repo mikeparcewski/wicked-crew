@@ -30,9 +30,7 @@ describe('resolveBindHost', () => {
     expect(resolveBindHost(undefined, UNREAD)).toEqual({ host: undefined });
   });
   it('loopback names bind with no auth and no token', () => {
-    for (const h of ['127.0.0.1', 'localhost', '::1', '[::1]', '0:0:0:0:0:0:0:1']) {
-      expect(resolveBindHost(h, deps('off', 0))).toMatchObject({ host: h.replace(/^\[|\]$/g, '') });
-    }
+    expect(resolveBindHost('127.0.0.1', deps('off', 0))).toEqual({ host: '127.0.0.1' });
   });
   it('refuses a non-loopback bind while auth is off, naming the fix', () => {
     for (const h of ['0.0.0.0', '::']) {
@@ -55,7 +53,7 @@ describe('resolveBindHost', () => {
     expect(resolveBindHost(undefined, deps('required', 1), true)).toHaveProperty('refusal');
   });
   it('refuses a specific interface address or a name, whatever the auth state, naming why and the wildcard + firewall/TLS recipe', () => {
-    for (const h of ['192.168.1.20', '10.1.2.3', 'crew.internal', 'fe80::1', '::ffff:10.0.0.1']) {
+    for (const h of ['192.168.1.20', '10.1.2.3', 'crew.internal', 'fe80::1', '::ffff:10.0.0.1', '::1', '[::1]', '0:0:0:0:0:0:0:1', 'localhost']) {
       for (const d of [deps('off', 0), deps('required', 3)]) {
         const r = resolveBindHost(h, d) as { refusal: string };
         expect(r.refusal).toMatch(/only 127\.0\.0\.1 .* or a wildcard/);
@@ -71,6 +69,9 @@ describe('resolveBindHost', () => {
     for (const h of ['', ' ', '--port']) expect(resolveBindHost(h, deps('required', 1))).toHaveProperty('refusal');
   });
   it('isLoopbackBind does not take look-alikes for loopback', () => {
+    expect(isLoopbackBind('127.0.0.1')).toBe(true);
+    expect(isLoopbackBind('::1')).toBe(false);
+    expect(isLoopbackBind('localhost')).toBe(false);
     expect(isLoopbackBind('127.0.0.1.evil.example')).toBe(false);
     expect(isLoopbackBind('localhost.evil.example')).toBe(false);
     expect(isLoopbackBind('::ffff:10.0.0.1')).toBe(false);

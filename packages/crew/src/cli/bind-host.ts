@@ -8,24 +8,16 @@
  * terminal that runs programs) to the network, and the Host/Origin guard (`api/origin-guard.ts`) exists only for the
  * loopback case: in required mode it steps aside because a bearer token carries no ambient credential.
  */
-import { isIP } from 'node:net';
 
 import type { AuthMode } from '../api/auth.js';
 
 /** The only non-loopback binds: every interface. */
 const WILDCARDS: ReadonlySet<string> = new Set(['0.0.0.0', '::']);
 
-/** Loopback only: `localhost`, `127.0.0.1` and `::1` (written any way the URL parser reads as `::1`). Nothing else:
- *  the Host guard and the local CLI clients know exactly these names, and a look-alike must never read as loopback. */
+/** Loopback: the IPv4 literal `127.0.0.1` only. The local CLI verbs (`status`, `gate`, `mcp`), the install workers and the Host
+ *  guard all dial or know exactly that; `localhost` and `::1` may resolve elsewhere or are not served by the clients. */
 export function isLoopbackBind(host: string): boolean {
-  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (h === 'localhost' || h === '127.0.0.1') return true;
-  if (isIP(h) !== 6) return false;
-  try {
-    return new URL(`http://[${h}]`).hostname === '[::1]';
-  } catch {
-    return false;
-  }
+  return host.trim() === '127.0.0.1';
 }
 
 export interface BindDeps {
@@ -49,7 +41,7 @@ export function resolveBindHost(host: string | undefined, deps: BindDeps, given 
   if (!WILDCARDS.has(h.replace(/^\[|\]$/g, ''))) {
     return {
       refusal:
-        `--host ${h}: only 127.0.0.1 (this machine) or a wildcard (0.0.0.0, ::) can be bound. A bind to one specific address is not served on ` +
+        `--host ${h}: only 127.0.0.1 (this machine) or a wildcard (0.0.0.0, ::) can be bound. A bind to one specific address (::1 and names included) is not served on ` +
         '127.0.0.1, which the daemon\'s own `wicked-crew status`, `gate` and `mcp` and its install workers dial, so they would stop working. ' +
         'Bind --host 0.0.0.0 and restrict who can reach it with a firewall, or put a TLS reverse proxy in front (docs/auth.md, "Reaching the daemon from another machine").',
     };
