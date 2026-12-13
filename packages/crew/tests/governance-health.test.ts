@@ -1,7 +1,7 @@
 // `GET /diagnostics` → `governance` (crew#495 / F-022): the dead-letter fold, its cache, the
 // record counter and the findings — over fixture outboxes, never a real engine.
 
-import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -9,6 +9,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   DeadletterFoldCache,
   emptyDeadletterFold,
+  probeQueue,
+  GOVERNANCE_QUEUE_STALE_MS,
   foldDeadletters,
   GovernanceDiagnostics,
   GovernanceRecordCounter,
@@ -168,6 +170,37 @@ describe('GovernanceRecordCounter', () => {
 
 describe('governanceHealth (the findings)', () => {
   const location = resolveGovernanceStore({ coreDbPath: '/state/core.db' });
+
+  it('crew#2155 probeQueue counts the emit queue and any file an interrupted drain left, and stamps the oldest record; a missing queue is empty', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'crew-queue-'));
+    try {
+      const outbox = join(dir, 'emit-outbox.ndjson');
+      expect(await probeQueue(outbox)).toEqual({ entries: 0, bytes: 0, oldestTs: null });
+      writeFileSync(join(dir, 'emit-queue.ndjson'), '{"ts":2000,"type":"a"}\n{"ts":3000,"type":"b"}\n');
+      writeFileSync(join(dir, 'emit-queue.ndjson.draining.abc'), '{"ts":1000,"type":"c"}');
+      writeFileSync(join(dir, 'unrelated.ndjson'), '{"ts":1}\n');
+      const q = await probeQueue(outbox);
+      expect(q.entries).toBe(3);
+      expect(q.oldestTs).toBe(1000);
+      expect(q.bytes).toBeGreaterThan(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('crew#2155 a queue that has waited past the stale limit is a governance.queued warning; a fresh or empty one is not', () => {
+    const base = { location: null, records: { total: 1, sinceBoot: 1 }, fold: emptyDeadletterFold(null), legacyOutbox: null };
+    const now = 10_000_000;
+    const stale = governanceHealth({ ...base, now, queue: { entries: 4, bytes: 400, oldestTs: now - GOVERNANCE_QUEUE_STALE_MS - 1000 } });
+    expect(stale.findings.find((f) => f.kind === 'governance.queued')).toMatchObject({ severity: 'warning' });
+    expect(stale.findings.find((f) => f.kind === 'governance.queued')!.message).toMatch(/4 governance record/);
+    for (const queue of [{ entries: 4, bytes: 400, oldestTs: now - 5_000 }, { entries: 0, bytes: 0, oldestTs: null }, null]) {
+      expect(governanceHealth({ ...base, now, queue }).findings.map((f) => f.kind)).not.toContain('governance.queued');
+    }
+    // An unstamped record cannot be aged: it is reported (it is waiting).
+    expect(governanceHealth({ ...base, now, queue: { entries: 1, bytes: 10, oldestTs: null } }).findings.map((f) => f.kind)).toContain('governance.queued');
+    expect(governanceHealth({ ...base }).queue).toBeNull();
+  });
 
   it('crew#2155 the team profile with its records on this machine is a governance.local-store warning (and only then)', () => {
     const base = { location: null, records: { total: 1, sinceBoot: 1 }, fold: emptyDeadletterFold(null), legacyOutbox: null };
