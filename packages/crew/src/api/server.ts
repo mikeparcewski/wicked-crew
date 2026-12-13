@@ -25,7 +25,8 @@ import { ErrorRing, teeStreamWithErrorRing } from './diagnostics.js';
 import { GateCache } from './gate-cache.js';
 import { ElicitationCache } from './elicitation-cache.js';
 import { AskServer } from '../mcp/ask-server.js';
-import { registerAuthHooks, resolveAuth, selectWsProtocol, type AuthOptions } from './auth.js';
+import { bearerHashOf, registerAuthHooks, resolveAuth, selectWsProtocol, type AuthOptions } from './auth.js';
+import type { BoundSocket } from './auth-tokens.js';
 import { InstallConsent, installUnitResolver } from './install-consent.js';
 import { corsAllowed, refuseRequest } from './origin-guard.js';
 import { guardUpgrades, registerFrameGuard } from './frame-guard.js';
@@ -2749,13 +2750,19 @@ export async function createServer(
   });
   registerAuthHooks(app, auth, new InstallConsent({ resolveUnit: installUnitResolver(CoreAdapter.estateScopeResolver()), runView: (id) => adapter.runView(id), log: (m) => app.log.info(m) }));
 
-  app.get('/ws', { websocket: true }, (socket) => {
+  app.get('/ws', { websocket: true }, (socket, req) => {
+    // A revoked token ends its sockets (1008): the bearer is verified at the upgrade only.
+    const bearer = bearerHashOf(req);
+    if (bearer !== null) auth.tokens?.bind(bearer, socket as unknown as BoundSocket);
     // Late-join gets no replay; the studio reconciles with a one-shot GET /runs.
     registerClient(socket as unknown as WebSocket);
   });
 
   // One dedicated WS channel per PTY: /ws/terminals/:id (DES-TERMINAL-001 §6).
-  registerTerminalWs(app, adapter, terminals);
+  registerTerminalWs(app, adapter, terminals, {
+    bearerOf: bearerHashOf,
+    bind: (hash, ws) => auth.tokens?.bind(hash, ws as unknown as BoundSocket),
+  });
 
   // Resolved HERE (not at the static-serving block below) because the routes need it too:
   // diagnostics reads the bundle's shipped version manifest from the same root the static
@@ -3009,7 +3016,7 @@ export async function createServer(
       log: (m) => app.log.warn(m),
       settings: projectSettings,
     },
-    { audit, authMode: auth.mode },
+    { audit, authMode: auth.mode, tokens: auth.tokens ?? null },
     {
       seatHealth,
       deliveryFreeze,
