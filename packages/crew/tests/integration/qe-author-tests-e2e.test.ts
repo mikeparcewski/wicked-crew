@@ -339,8 +339,11 @@ beforeAll(async () => {
   // Two eligible seats for the SHIPPED DEF case, named from the registry the author route validates
   // against — read AFTER the HOME redirect above, since `registry_roster()` reads
   // `$HOME/.config/wicked-council/clis.toml` over the built-in table. See `authorSeats`.
-  const registryKeys = (CoreAdapter.roster() as Array<{ key?: unknown }>).flatMap((s) =>
-    typeof s.key === 'string' ? [s.key] : [],
+  // Council-enabled seats only: agy is a WORK-only seat since wicked-core#1103 (`enabled_for_council:
+  // false`), so it can create but cannot be the distinct evaluator this run needs, and a [claude, agy]
+  // pair is refused "no seat distinct from the creator" before the author floor runs.
+  const registryKeys = (CoreAdapter.roster() as Array<{ key?: unknown; enabled_for_council?: unknown }>).flatMap((s) =>
+    typeof s.key === 'string' && s.enabled_for_council !== false ? [s.key] : [],
   );
   expect(
     registryKeys.length,
