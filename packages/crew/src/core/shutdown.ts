@@ -7,6 +7,9 @@
  * first, best-effort; when they have not finished within the deadline the process exits anyway.
  */
 
+/** The exit code of a requested restart: non-zero, because launchd (`SuccessfulExit=false`) and systemd (`Restart=on-failure`) restart only a failed exit. */
+export const RESTART_EXIT_CODE = 75;
+
 /** How long the graceful half of a shutdown may take before the process exits regardless. */
 export const SHUTDOWN_DEADLINE_MS = 5_000;
 
@@ -106,8 +109,9 @@ function stopConformance(core: ConformanceStopper): void {
  * {@link shutdownWithDeadline}: the bridge children are reaped and the engine subscription closed. A plain exit stops the
  * harness too, beside the synchronous bridge sweep; the stop runs at most once per process.
  */
-export function installDaemonShutdown(deps: DaemonShutdownDeps): void {
+export function installDaemonShutdown(deps: DaemonShutdownDeps): { restart: () => void } {
   let shuttingDown = false;
+  let restarting = false;
   // Once per process (review r1): the graceful path's stop is followed by `process.exit`, whose 'exit' handler must not
   // wait on the engine a second time.
   let conformanceStopped = false;
@@ -172,7 +176,7 @@ export function installDaemonShutdown(deps: DaemonShutdownDeps): void {
       } catch {
         /* already closed */
       }
-    }, deps.exit, deps.deadlineMs ?? (engineCanStop() ? ENGINE_STOP_BOUND_MS : SHUTDOWN_DEADLINE_MS), warn);
+    }, (code) => deps.exit(restarting && code === 0 ? RESTART_EXIT_CODE : code), deps.deadlineMs ?? (engineCanStop() ? ENGINE_STOP_BOUND_MS : SHUTDOWN_DEADLINE_MS), warn);
   };
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     deps.on(signal, () => {
@@ -190,4 +194,11 @@ export function installDaemonShutdown(deps: DaemonShutdownDeps): void {
     stopOnce();
     deps.sweepSync();
   });
+  // Settings' Restart: the same graceful path as a signal, leaving with a non-zero code so a supervisor starts it again.
+  return {
+    restart: () => {
+      restarting = true;
+      shutdown();
+    },
+  };
 }
