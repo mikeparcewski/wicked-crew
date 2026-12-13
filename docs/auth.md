@@ -28,7 +28,7 @@ The bind is **refused at boot**, with the fix named, unless both hold:
 1. authentication is required (`WICKED_CREW_AUTH=required`, or `WICKED_RUNTIME=team`), and
 2. at least one token is registered (see "Workload tokens").
 
-Loopback addresses (`127.0.0.1`, `localhost`, `::1`) are always accepted. The daemon speaks plain HTTP: put TLS in front
+Loopback names (`127.0.0.1`, `localhost`, `::1`) are always accepted; any other address needs the two conditions. The daemon speaks plain HTTP: put TLS in front
 (a reverse proxy) before exposing it beyond a trusted network.
 
 What changes with a network bind, and what does not:
@@ -40,8 +40,8 @@ What changes with a network bind, and what does not:
 - **Studio's auth proxy.** It runs beside studio on a machine and forwards to a daemon address with the token added; it
   assumes nothing about the bind, so pointing it at `http://<host>:<port>` works once the daemon is reachable. On the
   daemon's own machine it keeps using loopback, which a wildcard bind still serves.
-- **Workers** reach the daemon at loopback when the bind is a wildcard, and at the named address otherwise.
-- The token check is made once, at boot: register your first token before starting.
+- The token file is read once, at boot: register your first token before starting, and restart the daemon after removing one (a token removed from the file stays valid until the restart).
+- Prefer `0.0.0.0` (or `::`) with a firewall to one specific interface address: the daemon's own `wicked-crew status`/`gate`/`mcp` and its install workers reach it at `127.0.0.1`, which a bind to one other address does not serve.
 
 ## Authentication and Estate stores
 

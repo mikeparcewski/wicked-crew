@@ -151,7 +151,7 @@ function parseBootstrap(args: string[]): BootstrapOpts {
   const bind = resolveBindHost(flag(args, '--host'), {
     authMode: () => resolveAuthMode(),
     tokenCount: () => loadTokenFile(defaultTokensPath(), () => undefined).size,
-  });
+  }, hasFlag(args, '--host'));
   if ('refusal' in bind) {
     console.error(`[crew] ${bind.refusal}`);
     process.exit(1);

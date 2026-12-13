@@ -15,13 +15,17 @@ import type { AuthMode } from '../api/auth.js';
 /** Hostname grammar for a bind name; an address literal is checked by `isIP`. */
 const HOSTNAME = /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
 
-/** Loopback only: `localhost`, `127.0.0.0/8`, `::1` (and its `::ffff:127.x` mapping). */
+/** Loopback only: `localhost`, `127.0.0.1` and `::1` (written any way the URL parser reads as `::1`). Nothing else:
+ *  the Host guard and the local CLI clients know exactly these names, and a look-alike must never read as loopback. */
 export function isLoopbackBind(host: string): boolean {
   const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (h === 'localhost') return true;
-  if (isIP(h) === 4) return h.startsWith('127.');
-  if (isIP(h) === 6) return h === '::1' || /^(0:){5}ffff:7f|^::ffff:127\./.test(h);
-  return false;
+  if (h === 'localhost' || h === '127.0.0.1') return true;
+  if (isIP(h) !== 6) return false;
+  try {
+    return new URL(`http://[${h}]`).hostname === '[::1]';
+  } catch {
+    return false;
+  }
 }
 
 export interface BindDeps {
@@ -36,8 +40,9 @@ export type BindDecision = { host: string | undefined } | { refusal: string };
  * `host` is the `--host` value (`undefined` = not given: the default loopback bind, untouched).
  * Returns the address to hand `startServer`, or why the boot is refused (the message names the fix).
  */
-export function resolveBindHost(host: string | undefined, deps: BindDeps): BindDecision {
-  if (host === undefined) return { host: undefined };
+export function resolveBindHost(host: string | undefined, deps: BindDeps, given = host !== undefined): BindDecision {
+  // `given` without a value (`serve --host` last on the line) is a refusal, never the default bind.
+  if (host === undefined) return given ? { refusal: '--host needs an address or name to bind, for example --host 0.0.0.0' } : { host: undefined };
   const h = host.trim();
   if (h === '' || h.startsWith('-')) return { refusal: '--host needs an address or name to bind, for example --host 192.168.1.20' };
   if (isIP(h.replace(/^\[|\]$/g, '')) === 0 && !HOSTNAME.test(h)) return { refusal: `--host "${h}" is not an address or a host name` };

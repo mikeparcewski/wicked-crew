@@ -30,7 +30,7 @@ describe('resolveBindHost', () => {
     expect(resolveBindHost(undefined, UNREAD)).toEqual({ host: undefined });
   });
   it('loopback names bind with no auth and no token', () => {
-    for (const h of ['127.0.0.1', 'localhost', '::1', '[::1]', '127.0.0.5']) {
+    for (const h of ['127.0.0.1', 'localhost', '::1', '[::1]', '0:0:0:0:0:0:0:1']) {
       expect(resolveBindHost(h, deps('off', 0))).toMatchObject({ host: h.replace(/^\[|\]$/g, '') });
     }
   });
@@ -51,6 +51,9 @@ describe('resolveBindHost', () => {
     expect(resolveBindHost('0.0.0.0', deps('required', 1))).toEqual({ host: '0.0.0.0' });
     expect(resolveBindHost('10.1.2.3', deps('required', 2))).toEqual({ host: '10.1.2.3' });
   });
+  it('refuses `--host` given with no value (last on the line), never the default bind', () => {
+    expect(resolveBindHost(undefined, deps('required', 1), true)).toHaveProperty('refusal');
+  });
   it('refuses a missing value, a flag in its place, and a malformed name', () => {
     for (const h of ['', ' ', '--port', 'a b', 'x;y', 'a/b']) expect(resolveBindHost(h, deps('required', 1))).toHaveProperty('refusal');
   });
@@ -58,6 +61,9 @@ describe('resolveBindHost', () => {
     expect(isLoopbackBind('127.0.0.1.evil.example')).toBe(false);
     expect(isLoopbackBind('localhost.evil.example')).toBe(false);
     expect(isLoopbackBind('::ffff:10.0.0.1')).toBe(false);
+    // An expanded mapped address is 7.240.0.1, not loopback; other 127/8 names are not known to the Host guard.
+    expect(isLoopbackBind('0:0:0:0:0:ffff:7f0:1')).toBe(false);
+    expect(isLoopbackBind('127.0.0.5')).toBe(false);
     expect(isLoopbackBind('0.0.0.0')).toBe(false);
   });
 });
@@ -107,11 +113,17 @@ describe('the default local start is unchanged', () => {
 });
 
 describe('wiring', () => {
-  it('the CLI judges --host before the engine boots and hands startServer the decision (no other bind site)', () => {
+  it('parseBootstrap judges --host (before the engine boots) and exits on a refusal; startServer gets the decision; no other bind site', () => {
     const src = readFileSync(new URL('../src/cli/index.ts', import.meta.url), 'utf8');
-    expect(src).toMatch(/resolveBindHost\(flag\(args, '--host'\)/);
-    expect(src).toMatch(/process\.exit\(1\)/);
+    const from = src.indexOf('function parseBootstrap');
+    const body = src.slice(from, src.indexOf('\n}\n', from));
+    const call = body.indexOf("resolveBindHost(flag(args, '--host')");
+    expect(call).toBeGreaterThan(0);
+    expect(body).toContain("hasFlag(args, '--host')");
+    expect(body.slice(call, call + 700)).toMatch(/'refusal' in bind[\s\S]*process\.exit\(1\)/);
+    // parseBootstrap runs before the engine is started (bootstrap awaits startServer after it).
     expect(src).toMatch(/startServer\(\s*adapter,\s*opts\.port,\s*opts\.host,/);
     expect(src.match(/startServer\(/g)).toHaveLength(1);
+    expect(src.indexOf('const opts = parseBootstrap(argv)')).toBeLessThan(src.indexOf('await bootstrap(opts, t0)'));
   });
 });
