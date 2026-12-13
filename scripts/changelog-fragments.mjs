@@ -43,6 +43,8 @@ const CATEGORIES = [
   ['fixed', 'Fixed'], ['security', 'Security'], ['known-limits', 'Known limits'],
 ];
 const LINKDEF = /^\[[^\]]+\]:\s*https?:\/\/\S+\s*$/;
+// Per-repo: manifests whose `version` changing makes a PR a release vehicle whatever its branch is called.
+const VERSION_FILES = ['packages/crew/package.json'];
 const SLUG = /^[a-z0-9][a-z0-9._-]*\.md$/;
 
 const fail = (m) => { console.error(`changelog: ${m}`); process.exit(1); };
@@ -208,7 +210,10 @@ function checkPr() {
   const fork = process.env.PR_FORK === 'true';
   const frags = existsSync(DIR) ? validate() : [];
   // A release vehicle must have assembled everything: no fragment may remain in the tree.
-  const vehicle = (!fork && RELEASE_BRANCH.test(ref)) || (deleted > 0 && paths.includes(FILE));
+  const versionPr = VERSION_FILES.some((f) => {
+    try { const v = (r) => JSON.parse(git('show', `${r}:${f}`)).version; return v(base) !== v(head); } catch { return false; }
+  });
+  const vehicle = (!fork && RELEASE_BRANCH.test(ref)) || (deleted > 0 && paths.includes(FILE)) || versionPr;
   if (vehicle && frags.length) {
     console.error(`changelog: this release PR leaves ${frags.length} unassembled fragment(s) (${frags.map((x) => x.f).join(', ')}). ` +
       'If this release is still the newest section after merging main, run "npm run changelog:assemble -- <version> --refresh". ' +

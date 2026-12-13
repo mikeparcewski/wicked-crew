@@ -14,7 +14,7 @@ let dir = '';
 const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: dir, encoding: 'utf8' });
 const run = (args: string[], env: Record<string, string> = {}, script = SCRIPT) => {
   try {
-    const out = execFileSync('node', [script, ...args], { cwd: dir, encoding: 'utf8', stdio: 'pipe', env: { PATH: process.env.PATH ?? '', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', ...env } });
+    const out = execFileSync('node', [script, ...args], { cwd: dir, encoding: 'utf8', stdio: 'pipe', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', BASE: '', HEAD: '', PR_LABELS: '', PR_AUTHOR: '', PR_HEAD_REF: '', PR_FORK: '', ...env } });
     return { code: 0, out };
   } catch (e) {
     const x = e as { status: number; stdout: string; stderr: string };
@@ -253,5 +253,22 @@ describe('changelog fragments', () => {
     expect(after).toMatch(/^## \[9\.9\.9\] — 2030-01-01$/m);
     expect(after).toContain('- A new route (api-types next).');
     expect(after.indexOf('## [Unreleased]')).toBeLessThan(after.indexOf('## [9.9.9]'));
+  });
+
+  it("a crew version PR on any branch name must assemble: a manifest version bump with a fragment left fails, without passes", () => {
+    write('packages/crew/package.json', '{"version":"1.0.0"}\n');
+    write('changelog.d/pending.md', 'category: fixed\nPending (api-types next).\n');
+    commit('crew 1.0.0 and a pending fragment');
+    write('packages/crew/package.json', '{"version":"1.1.0"}\n');
+    write('CHANGELOG.md', readFileSync(join(dir, 'CHANGELOG.md'), 'utf8') + '\nhand edit\n');
+    commit('wicked/abc123: version PR');
+    const bad = run(['check-pr'], { BASE: 'HEAD^1', PR_HEAD_REF: 'wicked/abc123' });
+    expect(bad.code).toBe(1);
+    expect(bad.out).toMatch(/unassembled/);
+    expect(run(['assemble', '1.1.0', '--date', '2026-02-03']).code).toBe(0);
+    commit('assembled');
+    const ok = run(['check-pr'], { BASE: 'HEAD^1', PR_HEAD_REF: 'wicked/abc123' });
+    expect(ok.code).toBe(0);
+    expect(ok.out).toMatch(/release vehicle/);
   });
 });
