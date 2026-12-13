@@ -41,7 +41,7 @@ import { signedInHeuristic } from './seat-signin.js';
 import { SeatProbe, type SeatProbeReading } from './seat-probe.js';
 import { SeatContainerStatus, containerSignInOn, isContainerLoginCli, isContainerSeatFloor, isHostSeatFloor, type BrokerReading } from './seat-container-login.js';
 import { seatGovernanceModes, type GovernanceScopeKind, type SeatGovernanceMode } from './seat-governance.js';
-import { localModelsServing } from '../local-models/store.js';
+import { LOCAL_MODEL_SEATS, localModelsServing } from '../local-models/store.js';
 import { HOST_FLOOR_UNKNOWN_COPY, recentBenchReason, seatStanding, chatSeatAdmission, type StandingSeat, type SeatStanding } from './seat-standing.js';
 import { seatVersion, seatVersions, type SeatVersionCache } from './seat-version.js';
 import { SeatImageReading, seatImageStatusVia, type UnbuildableSeatImage } from './seat-images.js';
@@ -381,10 +381,15 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
       // wicked-core's roster names its `local_models` (an engine that carries core#2215), else this daemon's own
       // declaration says so. Such a seat is ready, said plainly, and a signed-in one keeps its sign-in reading.
       const engineLocal = (seat as { local_models?: unknown }).local_models;
-      const localIds = containerSeat && !runtimeDown
+      // Only the CLIs the engine admits to local routes (LOCAL_MODEL_SEATS) can be ready on one: a roster that names
+      // `local_models` for any other container seat gives it nothing.
+      const localCli = (LOCAL_MODEL_SEATS as readonly string[]).includes(key.split('#', 1)[0] ?? key);
+      const localIds = containerSeat && !runtimeDown && localCli
         ? Array.isArray(engineLocal) && engineLocal.length > 0 ? engineLocal.filter((m): m is string => typeof m === 'string') : localModelsServing(key.split('#', 1)[0] ?? key)
         : [];
-      const localOnly = localIds.length > 0 && broker !== undefined && broker.signed_in !== true;
+      // Only a broker that READS signed out. An expired sign-in, a failing refresh or a status the broker could not
+      // read (`unknown`, an error) is never overridden to ready: the person is told what is wrong with the sign-in.
+      const localOnly = localIds.length > 0 && broker !== undefined && broker.state === 'signed_out';
       const probed = runtimeDown ? undefined : containerSeat
         ? broker === undefined
           ? undefined

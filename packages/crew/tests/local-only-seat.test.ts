@@ -33,9 +33,9 @@ afterEach(() => {
 });
 
 /** claude is signed in at the broker; opencode and pi are signed out (the fresh-home case of the issue). */
-async function roster(registry: Array<Record<string, unknown>> = [{ key: 'claude' }, { key: 'opencode' }, { key: 'pi' }]) {
+async function roster(registry: Array<Record<string, unknown>> = [{ key: 'claude' }, { key: 'opencode' }, { key: 'pi' }], otherStdout = '{"status":"signed_out","detail":{}}') {
   const exec = vi.fn<ExecLike>(async (_file, args) => ({
-    stdout: args.some((a) => a === 'claude' || a.startsWith('claude')) ? '{"status":"signed_in","detail":{"expires_at":null}}' : '{"status":"signed_out","detail":{}}',
+    stdout: args.some((a) => a === 'claude' || a.startsWith('claude')) ? '{"status":"signed_in","detail":{"expires_at":null}}' : otherStdout,
     stderr: '',
   }));
   const containerStatus = new SeatContainerStatus({ exec, gatewayDir: join(home, 'gateway') });
@@ -48,7 +48,7 @@ async function roster(registry: Array<Record<string, unknown>> = [{ key: 'claude
     seatImages: { unbuildable: () => null },
   });
   close.push(() => r.close?.());
-  for (const k of ['claude', 'opencode', 'pi']) await containerStatus.refresh(k);
+  for (const k of ['claude', 'opencode', 'pi', 'codex']) await containerStatus.refresh(k);
   return r;
 }
 
@@ -108,5 +108,23 @@ describe('a seat with only a local backend', () => {
     await store.save({ backends: [], defaults: {} });
     const rows = (await roster())();
     expect(seatOf(rows, 'opencode')).toMatchObject({ auth: 'signed_out', work_eligible: false });
+  });
+
+  it("a roster naming local_models for a CLI the engine does not admit gives that seat nothing (codex stays signed out)", async () => {
+    const rows = (await roster([{ key: 'claude' }, { key: 'codex', local_models: ['local-ollama/qwen3-coder:30b'] }]))();
+    expect(seatOf(rows, 'codex')).toMatchObject({ auth: 'signed_out', work_eligible: false });
+    expect(seatOf(rows, 'codex').local_only).toBeUndefined();
+  });
+
+  it('an expired sign-in or a status the broker could not read is never overridden to ready', async () => {
+    await declare(['opencode']);
+    for (const stdout of ['{"status":"expired","detail":{}}', 'not json at all', '{"status":"error"}']) {
+      forgetLocalModels();
+      await declare(['opencode']);
+      const rows = (await roster([{ key: 'claude' }, { key: 'opencode' }], stdout))();
+      expect(seatOf(rows, 'opencode').auth, stdout).not.toBe('signed_in');
+      expect(seatOf(rows, 'opencode').login_note, stdout).not.toBe(LOCAL_ONLY_NOTE);
+      expect(seatOf(rows, 'opencode').local_only, stdout).toBeUndefined();
+    }
   });
 });
