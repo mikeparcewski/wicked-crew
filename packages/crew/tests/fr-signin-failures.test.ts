@@ -8,6 +8,21 @@ let home: string;
 beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'fr-signin-')); vi.stubEnv('HOME', home); });
 afterEach(() => { vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); });
 
+describe('a fresh state home: the daemon namespace is not installed (the known first-run gap)', () => {
+  // kubectl's own words, as the engine's seat-login passes them through
+  const MISSING = 'wicked-core seat-login: Error from server (NotFound): namespaces "wicked-sys-w1ece3474c38c" not found';
+  it('says what is missing and names the one install command, filled in for this daemon', () => {
+    const f = signInFailure(MISSING, 'claude', { exe: '/opt/core/wicked-core', home: '/srv/state' });
+    expect(f.code).toBe('no_cluster');
+    expect(f.error).toContain("own Kubernetes namespace isn't set up yet");
+    expect(f.error).toContain('/opt/core/wicked-core cluster install --admin-context rancher-desktop --home /srv/state');
+  });
+  it('another namespace missing, or an unrelated refusal, is not this message', () => {
+    expect(signInFailure('namespaces "other" not found', 'claude').code).toBe('signin_failed');
+    expect(signInFailure('boom', 'claude').code).toBe('signin_failed');
+  });
+});
+
 describe('signInFailure', () => {
   it('replaces the runtime diagnostic with the one runtime repair', () => {
     expect(signInFailure('seat-login: container_runtime_down: /Users/x/.rd/docker failed\ntrace', 'claude')).toEqual({

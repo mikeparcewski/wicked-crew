@@ -356,9 +356,14 @@ export function clusterRows(read: Settled<ClusterStatus> | null, containerFloor:
     : s.gateway === 'serving'
       ? infraRow('gateway', 'ok', 'serving (in the cluster)', null, startedAt, d)
       : s.gateway === 'starting'
-        ? infraRow('gateway', 'degraded', 'starting: its pod is not serving yet', 'Re-check in a minute; a run waits for it.', startedAt, d)
-        : s.gateway === 'stopped'
-          ? infraRow('gateway', 'down', 'stopped: scaled to no replicas (a quarantine), so seats have no route to their models', 'The engine starts it again before the next seat runs; a run that cannot says why on its gate.', startedAt, d)
-          : infraRow('gateway', 'degraded', 'not started yet: the engine starts it before the first seat runs', 'Nothing to do unless a run is waiting on it; a run that cannot start its gateway says why on its gate.', startedAt, d);
+        ? infraRow('gateway', 'degraded', s.runNamespaces === 0
+          // Before any seat has run, nothing has configured the gateway pod: that is how a fresh install reads, not a fault.
+          // A pod that stays so is raised by the needs rule (crew#1845) once it is past its start bound.
+          ? 'starting: its pod waits for the first seat run to configure it, which is normal on a fresh install'
+          : 'starting: its pod is not serving yet', 'Re-check in a minute; a run waits for it.', startedAt, d)
+      : s.gateway === 'stopped'
+        ? infraRow('gateway', 'down', 'stopped: scaled to no replicas (a quarantine), so seats have no route to their models', 'The engine starts it again before the next seat runs; a run that cannot says why on its gate.', startedAt, d)
+        // Not a fault: the gateway is created on demand, so before the first seat run there is none to be unhealthy.
+        : infraRow('gateway', 'ok', 'idle: not started yet; the engine starts it before the first seat runs', null, startedAt, d);
   return { cluster, gateway };
 }

@@ -123,6 +123,9 @@ export function engineSpotOf(deps: SeatLoginDeps, env: NodeJS.ProcessEnv = proce
   };
 }
 
+/** kubectl's refusal when the daemon's own namespace is absent (`namespaces "wicked-sys-w…" not found`). */
+const NAMESPACE_MISSING_RE = /\bnamespaces? "wicked-sys-[^"\s]+" not found/i;
+
 /** A sign-in refused by the cluster, in words the operator can act on; `null` for any other refusal. */
 export function clusterRefusal(stderr: string, cli: string, label: string, engine: EngineSpot = { exe: null, home: null }): { code: ClusterKind; error: string } | null {
   const m = CLUSTER_KIND_RE.exec(stderr);
@@ -155,6 +158,12 @@ export function signInFailure(stderr: string, cli: string, engine?: EngineSpot):
   };
   const k8s = clusterRefusal(stderr, cli, label, engine);
   if (k8s !== null) return k8s;
+  // A fresh state home boots "cluster ok", but this daemon's own namespace is created only by `cluster install`; the
+  // first sign-in then fails with kubectl's `namespaces "wicked-sys-w…" not found`. Say what is missing and the one fix.
+  if (NAMESPACE_MISSING_RE.test(stderr)) return {
+    code: 'no_cluster',
+    error: `This daemon's own Kubernetes namespace isn't set up yet (a fresh install needs it once), so the ${label} sign-in can't start. Run \`${clusterInstallCommand(engine ?? { exe: null, home: null })}\` (${CONTEXT_NOTE}), then try again.`,
+  };
   if (/is not installed on this host/i.test(stderr)) {
     const command = stderr.match(/\b(?:npm (?:install|i) (?:-g |--global )?[@a-z0-9_./-]+|brew install [a-z0-9_./-]+|uv tool install [a-z0-9_./-]+)/i)?.[0];
     return { code: 'cli_not_installed', error: `${label} isn't installed on this computer. Its sign-in runs your own ${cli}: install it (${command === undefined ? 'see its install guide' : loginDetail(command)}), then try again.` };

@@ -101,7 +101,13 @@ describe('clusterRows', () => {
   it('each gateway state', () => {
     expect(clusterRows(ok({ ...READY, gateway: 'starting' }), true, at).gateway.state).toBe('degraded');
     expect(clusterRows(ok({ ...READY, gateway: 'stopped' }), true, at).gateway).toMatchObject({ state: 'down', reason: expect.stringContaining('quarantine') });
-    expect(clusterRows(ok({ ...READY, gateway: 'absent' }), true, at).gateway).toMatchObject({ state: 'degraded', reason: expect.stringContaining('not started yet') });
+    expect(clusterRows(ok({ ...READY, gateway: 'absent' }), true, at).gateway).toMatchObject({ state: 'ok', reason: expect.stringContaining('not started yet'), remedy: null });
+  });
+  it('a fresh install reads honestly before its first seat run (no run namespace yet): the starting pod says it waits for the first run', () => {
+    const fresh = clusterRows(ok({ ...READY, gateway: 'starting', runNamespaces: 0 }), true, at).gateway;
+    expect(fresh.state).toBe('degraded'); // the needs rule (crew#1845) still raises it once past its bound
+    expect(fresh.reason).toContain('waits for the first seat run');
+    expect(clusterRows(ok({ ...READY, gateway: 'starting', runNamespaces: 2 }), true, at).gateway.reason).toBe('starting: its pod is not serving yet');
   });
   it('not configured, not answering, no controller: down, with the one repair', () => {
     const none = clusterRows(ok({ configured: false, reachable: false, kind: 'no_cluster' }), true, at);
