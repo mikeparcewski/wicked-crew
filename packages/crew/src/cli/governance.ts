@@ -52,6 +52,8 @@ import {
   GOVERNANCE_DB_FLAG,
   GovernanceStoreError,
   isStoreSpec,
+  isUrlSpec,
+  governanceSidecarDb,
   resolveGovernanceStore,
   type GovernanceStoreLocation,
 } from '../core/governance-store.js';
@@ -59,7 +61,12 @@ import { foldDeadletters, type DeadletterFold } from '../api/governance-health.j
 import { crewStateHome } from '../projects/state-home.js';
 
 export const GOVERNANCE_USAGE =
-  'Usage: wicked-crew governance replay <outbox.ndjson> [--governance-db <path> | --db <core db>] [--dry-run]\n' +
+  'Usage: wicked-crew governance migrate --to-team [--db <core db>] [--dry-run]\n' +
+  '       Copy this machine\'s local governance store into the team store (team profile only), keeping\n' +
+  '       every record\'s id. Safe to repeat: only what is missing is written. The local store is never\n' +
+  '       changed; delete it yourself once the counts match.\n' +
+  '\n' +
+  '       wicked-crew governance replay <outbox.ndjson> [--governance-db <path> | --db <core db>] [--dry-run]\n' +
   '\n' +
   'Replay a dead-letter outbox (the engine\'s NDJSON spool of governance events it could not store)\n' +
   'into the governance store. Resolution of the store matches `serve`:\n' +
@@ -135,6 +142,9 @@ export function replayTarget(args: string[], env: NodeJS.ProcessEnv = process.en
     envEstateDb: env[ESTATE_DB_ENGINE_ENV],
     coreDbPath,
     busDbPath: bus.dbPath,
+    runtime: env['WICKED_RUNTIME'],
+    teamStoreUrl: env['WICKED_STORE_URL'],
+    teamGovernanceSupported: CoreAdapter.copyGovernanceEventsSupported(),
   });
 }
 
@@ -357,7 +367,7 @@ export async function replayOutboxInto(
   }
   // The sidecar (or whatever directory the store lives in) must exist before the engine opens it
   // — for a filesystem path, never for an engine spec (`postgres://…`; `:memory:` was refused above).
-  if (!isStoreSpec(store.dbPath)) mkdirSync(dirname(store.dbPath), { recursive: true });
+  if (!isStoreSpec(store.dbPath) && !isUrlSpec(store.dbPath)) mkdirSync(dirname(store.dbPath), { recursive: true });
 
   // 1. Archive first — atomic, so nothing the daemon appends from here on is lost; the name is
   //    fresh (timestamp + pid + nonce, checked), so no earlier archive is ever renamed over.
@@ -411,9 +421,10 @@ export async function replayOutboxInto(
  */
 export async function runGovernance(argv: string[]): Promise<number> {
   const [sub, ...rest] = argv;
-  if (sub !== 'replay' || rest.includes('--help') || rest.includes('-h')) {
+  if (sub === 'migrate' && !rest.includes('--help') && !rest.includes('-h')) return runGovernanceMigrate(rest);
+  if ((sub !== 'replay' && sub !== 'migrate') || rest.includes('--help') || rest.includes('-h')) {
     console.error(GOVERNANCE_USAGE);
-    return sub === 'replay' ? 0 : 2;
+    return sub === 'replay' || sub === 'migrate' ? 0 : 2;
   }
   try {
     const { outcome, exitCode } = await replayOutbox(rest);
@@ -433,6 +444,80 @@ export async function runGovernance(argv: string[]): Promise<number> {
         `[governance] ${err.message}\n` +
           'Nothing was moved. Inspect the outbox with --dry-run; replay once the engine is upgraded.',
       );
+      return 2;
+    }
+    throw err;
+  }
+}
+
+/** What `governance migrate --to-team` reports. */
+export interface GovernanceMigrateOutcome {
+  from: string;
+  to: string;
+  dryRun: boolean;
+  read: number;
+  alreadyPresent: number;
+  copied: number;
+  failed: number;
+  byType: Record<string, [number, number]>;
+  note: string | null;
+}
+
+/**
+ * `wicked-crew governance migrate --to-team` (crew#2155): copy the local governance store's EVENT nodes onto
+ * the team store, ids kept. Refuses unless the daemon's resolved store IS a team (Postgres) one. The source is
+ * `<core db>.governance/governance.db`, read only; a missing source is 0 records (nothing to move).
+ */
+export async function migrateGovernance(
+  args: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ outcome: GovernanceMigrateOutcome; exitCode: number }> {
+  if (!args.includes('--to-team')) throw new UsageError('governance migrate needs --to-team');
+  if (!CoreAdapter.copyGovernanceEventsSupported()) throw new GovernanceReplayUnsupportedError('Copying governance events to the team store');
+  const target = replayTarget(args, env);
+  if (!isUrlSpec(target.dbPath)) {
+    throw new UsageError(
+      `the governance store resolves to ${target.displayPath} (${target.source}), not a team store: set WICKED_RUNTIME=team and WICKED_STORE_URL (or ${GOVERNANCE_DB_FLAG} <postgres spec>) so there is a team store to move records to`,
+    );
+  }
+  const dryRun = args.includes('--dry-run');
+  const local = governanceSidecarDb(target.coreDbPath);
+  if (!existsSync(local)) {
+    return {
+      outcome: { from: local, to: target.displayPath, dryRun, read: 0, alreadyPresent: 0, copied: 0, failed: 0, byType: {}, note: 'there is no local governance store: nothing to move' },
+      exitCode: 0,
+    };
+  }
+  const report = await CoreAdapter.copyGovernanceEvents(local, target.dbPath, dryRun);
+  return {
+    outcome: {
+      from: local,
+      to: target.displayPath,
+      dryRun,
+      read: report.read,
+      alreadyPresent: report.already_present,
+      copied: report.copied,
+      failed: report.failed.length,
+      byType: report.by_type,
+      note: report.failed.length > 0 ? `${report.failed.length} record(s) did not land (run it again to retry only those)` : dryRun ? 'dry run: nothing was written' : 'the local store is unchanged; remove it once the counts match',
+    },
+    exitCode: report.failed.length > 0 ? 1 : 0,
+  };
+}
+
+async function runGovernanceMigrate(args: string[]): Promise<number> {
+  try {
+    const { outcome, exitCode } = await migrateGovernance(args);
+    console.log(JSON.stringify(outcome, null, 2));
+    if (outcome.note !== null) console.error(`[governance] ${outcome.note}`);
+    return exitCode;
+  } catch (err) {
+    if (err instanceof UsageError || err instanceof GovernanceStoreError || err instanceof CrewBusError) {
+      console.error(`[governance] ${err.message}\n\n${GOVERNANCE_USAGE}`);
+      return 2;
+    }
+    if (err instanceof GovernanceReplayUnsupportedError) {
+      console.error(`[governance] ${err.message}\nNothing was moved; upgrade the engine.`);
       return 2;
     }
     throw err;

@@ -87,7 +87,7 @@ export interface IndexBudget {
 export const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set(['completed', 'cancelled', 'failed']);
 const ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set(['planning', 'distributing', 'executing']);
 import { resolveProjectGraphBinding, type ProjectGraphBinding } from '../projects/graph.js';
-import { applyGovernanceStoreEnv, estateRepoKey, isStoreSpec, type GovernanceStoreLocation } from './governance-store.js';
+import { applyGovernanceStoreEnv, estateRepoKey, isStoreSpec, isUrlSpec, type GovernanceStoreLocation } from './governance-store.js';
 import { checkoutRemote } from './repo-origin.js';
 import { TeamGraphUnsupportedError } from './repoPaths.js';
 import { isCouncilSize, isCouncilStaggerMs } from './council-settings.js';
@@ -866,6 +866,10 @@ interface CoreConstructor {
   /** Replay a dead-letter outbox (the engine's NDJSON spool records) into the estate store at
    *  `dbPath`; resolves to a JSON `{ read, replayed, failed: [{ line, reason }] }` report. */
   replayEmitOutbox?(outboxPath: string, dbPath: string): Promise<string>;
+  /** Copy every governance EVENT node of the local store `fromDb` onto the team store `toDb`, keeping
+   *  ids (crew#2155; wicked-core-ts >= the release carrying it). Idempotent; `dryRun` writes nothing.
+   *  Resolves to a JSON `{ read, already_present, copied, dry_run, by_type, failed }` report. */
+  copyGovernanceEvents?(fromDb: string, toDb: string, dryRun: boolean): Promise<string>;
   /** The state-home PREFLIGHT (wicked-core#411 / crew#497; wicked-core-ts ≥ the release carrying
    *  it): survey the state home the worker Read fence classifies and report every entry its
    *  registry cannot classify — resolves to the JSON `{ stateHome, derivedFrom, unregistered,
@@ -935,6 +939,18 @@ interface CoreConstructor {
 export interface McpEngineGate {
   evaluateCall(requestJson: string): Promise<string>;
   evaluateOutput(requestJson: string): Promise<string>;
+}
+
+/** The engine's governance copy report (`Core.copyGovernanceEvents`), parsed (crew#2155). */
+export interface GovernanceCopyReport {
+  read: number;
+  already_present: number;
+  copied: number;
+  dry_run: boolean;
+  /** `event_type` -> [read, copied (or would copy on a dry run)]. */
+  by_type: Record<string, [number, number]>;
+  /** `[id, reason]` of each node whose write failed; the rest still landed. */
+  failed: Array<[string, string]>;
 }
 
 /** The engine's replay report (`Core.replayEmitOutbox`), parsed. */
@@ -1815,8 +1831,17 @@ export class CoreAdapter {
     const fn = Core.eventStoreCount;
     if (typeof fn !== 'function') return null;
     return async (dbPath: string): Promise<number> => {
-      if (!isStoreSpec(dbPath) && !existsSync(dbPath)) return 0;
-      const raw = await fn.call(Core, dbPath);
+      // A URL spec is a team store: no file to look for (crew#2155).
+      if (!isStoreSpec(dbPath) && !isUrlSpec(dbPath) && !existsSync(dbPath)) return 0;
+      let raw: string;
+      try {
+        raw = await fn.call(Core, dbPath);
+      } catch (err) {
+        // A team schema the first emit has not created yet holds no store: nothing has landed, which is
+        // a count of 0. Any other failure (unreachable, denied) stays an error: "cannot count", not 0.
+        if (isUrlSpec(dbPath) && err instanceof Error && /holds no complete estate store/.test(err.message)) return 0;
+        throw err;
+      }
       const n = Number(JSON.parse(raw));
       if (!Number.isInteger(n) || n < 0) throw new Error(`eventStoreCount answered a non-count: ${raw}`);
       return n;
@@ -1863,6 +1888,30 @@ export class CoreAdapter {
       replayed: parsed.replayed,
       failed: parsed.failed,
       ...(typeof parsed.already_present === 'number' ? { already_present: parsed.already_present } : {}),
+    };
+  }
+
+  /** Whether the installed addon can copy governance events to a team store (`Core.copyGovernanceEvents`, crew#2155). */
+  static copyGovernanceEventsSupported(): boolean {
+    return typeof Core.copyGovernanceEvents === 'function';
+  }
+
+  /** Copy the local governance store's EVENT nodes onto the team store, keeping ids (idempotent). */
+  static async copyGovernanceEvents(fromDb: string, toDb: string, dryRun: boolean): Promise<GovernanceCopyReport> {
+    const fn = Core.copyGovernanceEvents;
+    if (typeof fn !== 'function') throw new GovernanceReplayUnsupportedError('Copying governance events to the team store');
+    const raw = await fn.call(Core, fromDb, toDb, dryRun);
+    const parsed = JSON.parse(raw) as Partial<GovernanceCopyReport>;
+    if (typeof parsed.read !== 'number' || typeof parsed.copied !== 'number' || typeof parsed.already_present !== 'number' || !Array.isArray(parsed.failed)) {
+      throw new Error(`copyGovernanceEvents answered an unexpected report: ${raw.slice(0, 200)}`);
+    }
+    return {
+      read: parsed.read,
+      already_present: parsed.already_present,
+      copied: parsed.copied,
+      dry_run: parsed.dry_run === true,
+      by_type: parsed.by_type ?? {},
+      failed: parsed.failed,
     };
   }
 

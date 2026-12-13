@@ -207,7 +207,7 @@ wicked-crew serve|start|resume|gate|status|mcp|governance|version
 | `gate` | answer a pending human gate from the terminal |
 | `status` | inspect run state |
 | `mcp` | stdio MCP server — crew-as-a-tool for coding agents |
-| `governance` | `governance replay <outbox>` drains governance events the engine could not store |
+| `governance` | `governance replay <outbox>` drains governance events the engine could not store; `governance migrate --to-team` moves a local governance store to the team database |
 | `version` | the versions of this install (wicked-crew, wicked-core-ts, the bundled studio) |
 
 ## Links

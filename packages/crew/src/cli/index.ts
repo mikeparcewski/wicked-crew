@@ -195,6 +195,9 @@ function parseBootstrap(args: string[]): BootstrapOpts {
       envOutbox: process.env[EMIT_DEADLETTER_ENGINE_ENV],
       coreDbPath: dbPath,
       busDbPath: crewBus.dbPath,
+      runtime: process.env['WICKED_RUNTIME'],
+      teamStoreUrl: process.env['WICKED_STORE_URL'],
+      teamGovernanceSupported: CoreAdapter.copyGovernanceEventsSupported(),
     });
   } catch (err) {
     // A store the engine cannot honour (a URL spec on the SQLite-only emit seam) or must not share
@@ -203,6 +206,15 @@ function parseBootstrap(args: string[]): BootstrapOpts {
     if (!(err instanceof GovernanceStoreError)) throw err;
     console.error(`[crew] ${err.message}`);
     process.exit(1);
+  }
+  if (
+    process.env['WICKED_RUNTIME']?.trim().toLowerCase() === 'team' &&
+    governanceStore.source === 'core-db-sidecar' &&
+    !CoreAdapter.copyGovernanceEventsSupported()
+  ) {
+    console.warn(
+      '[crew] team profile: the governance records stay on this machine (SQLite) because the linked wicked-core-ts cannot write them to the team store yet; upgrade it to share them (crew#2155)',
+    );
   }
   // DEFAULT ON (closes #261): answer wicked-interactive's `doc.created` (kind:source) with a
   // governed `interactive-draft` run. The bus is already required for the project bridge.
@@ -574,8 +586,10 @@ async function main(): Promise<void> {
         '  --governance-db <path>          Governance store the engine writes conformance claims, phase transitions and\n' +
         '                                  rule-lifecycle events to (env: WICKED_CREW_GOVERNANCE_DB; an inherited\n' +
         '                                  WICKED_ESTATE_DB is honoured next; default <core db>.governance/governance.db).\n' +
-        '                                  The emit seam stores to SQLite only: a URL-form WICKED_ESTATE_DB (postgres://…)\n' +
-        '                                  in the shell refuses boot until --governance-db names a SQLite file.\n' +
+        '                                  In the team profile (WICKED_RUNTIME=team) the default is the team database\n' +
+        '                                  (WICKED_STORE_URL with schema <prefix>_governance) and a postgres:// spec with its own\n' +
+        '                                  schema is honoured; elsewhere the store is SQLite and a URL spec refuses boot.\n' +
+        '                                  `wicked-crew governance migrate --to-team` moves an existing local store.\n' +
         '                                  Dead letters spool to <core db>.governance/emit-outbox.ndjson by default — under the\n' +
         '                                  state home, not HOME (an explicit WICKED_APPS_EMIT_DEADLETTER is honoured);\n' +
         '                                  see `wicked-crew governance replay`\n' +

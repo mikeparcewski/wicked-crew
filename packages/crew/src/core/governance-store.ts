@@ -96,7 +96,7 @@ export const EMIT_OUTBOX_FILENAME = 'emit-outbox.ndjson';
 export const BOOT_ESTATE_DB: string | undefined = process.env[ESTATE_DB_ENGINE_ENV];
 
 /** What decided the store — logged at boot and reported on `/diagnostics` so an operator can see which rule won. */
-export type GovernanceStoreSource = 'flag' | 'env-crew' | 'env-estate' | 'core-db-sidecar';
+export type GovernanceStoreSource = 'flag' | 'env-crew' | 'env-estate' | 'team-store' | 'core-db-sidecar';
 /** What decided the outbox: the engine's own override in the environment, or the sidecar default. */
 export type GovernanceOutboxSource = 'env' | 'core-db-sidecar';
 
@@ -134,6 +134,15 @@ export interface GovernanceStoreInput {
   coreDbPath: string;
   /** The daemon's cross-product bus db (`resolveCrewBus().dbPath`) — refused as a governance store too. */
   busDbPath?: string | undefined;
+  /** `WICKED_RUNTIME`: `team` puts the daemon in the team profile (crew#2155), where the governance
+   *  store is the team's Postgres store and a `postgres://` spec is honoured. */
+  runtime?: string | undefined;
+  /** `WICKED_STORE_URL`: the team store the default governance store is derived from (crew#2155). */
+  teamStoreUrl?: string | undefined;
+  /** Whether the linked engine's emit seam can write to Postgres (`CoreAdapter.copyGovernanceEventsSupported()`: the
+   *  same engine release carries both). An older engine would dead-letter every event handed a `postgres://` store,
+   *  so without this the team profile keeps the SQLite sidecar and an explicit Postgres spec is refused. Default false. */
+  teamGovernanceSupported?: boolean | undefined;
 }
 
 /** A governance store the engine could not honour — a boot error, not a warning: the alternative is a
@@ -266,15 +275,30 @@ export function resolveGovernanceStore(input: GovernanceStoreInput): GovernanceS
     ...outbox,
   });
 
+  const teamProfile = present(input.runtime)?.toLowerCase() === 'team';
+  const team = teamProfile && input.teamGovernanceSupported === true;
+  const teamStore = teamStoreOf(present(input.teamStoreUrl));
+
   /** An explicit store (flag / env) must be one the engine can honour and must not be a store
    *  another writer already owns — refused loudly at boot, never silently dead-lettered. */
   const explicit = (raw: string, source: GovernanceStoreSource, how: string): GovernanceStoreLocation => {
     if (isUrlSpec(raw)) {
-      throw new GovernanceStoreError(
-        `${how} names ${redactStoreSpec(raw)}, but the engine's emit seam stores to SQLite (wicked-apps-core ` +
-          '`open_store` → `SqliteStore::open`); a `postgres://` (or any URL) governance store is not supported — ' +
-          'every governance event would dead-letter. Name a SQLite file (default: <core db>.governance/governance.db) or `:memory:`.',
-      );
+      // (crew#2155) The emit seam writes to a Postgres store through the engine's own opener. Only in
+      // the team profile, and only a spec this daemon can vouch for: a team store URL with exactly one
+      // `schema=` that is not the daemon's own graph schema or a repo graph's.
+      const refusal = team
+        ? teamGovernanceSpecRefusal(raw, teamStore)
+        : teamProfile
+          ? 'the linked engine\'s emit seam cannot write to Postgres yet (it would dead-letter every event): upgrade wicked-core-ts'
+          : 'a `postgres://` governance store is honoured only in the team profile (WICKED_RUNTIME=team)';
+      if (refusal !== null) {
+        throw new GovernanceStoreError(
+          `${how} names ${redactStoreSpec(raw)}, which cannot be the governance store: ${refusal}. ` +
+            'Name a SQLite file (default: <core db>.governance/governance.db), `:memory:`, or in the team profile a ' +
+            '`postgres://USER@HOST:PORT/DB?schema=<name>_governance` spec of the team database.',
+        );
+      }
+      return at(raw.trim(), source);
     }
     const dbPath = absoluteStore(raw);
     // Compared CANONICALLY (symlinks resolved), so an alias of the core db or the bus db is caught.
@@ -301,7 +325,46 @@ export function resolveGovernanceStore(input: GovernanceStoreInput): GovernanceS
   if (envCrewDb !== undefined) return explicit(envCrewDb, 'env-crew', GOVERNANCE_DB_ENV);
   const envEstateDb = present(input.envEstateDb);
   if (envEstateDb !== undefined) return explicit(envEstateDb, 'env-estate', `an inherited ${ESTATE_DB_ENGINE_ENV}`);
+  // (crew#2155) The team profile's default: the governance records are the team's, so they live in the
+  // team database (a `<prefix>_governance` schema beside the graph's), not on this machine's disk.
+  if (team && teamStore !== null) {
+    const derived = deriveTeamGovernanceSpec(present(input.teamStoreUrl)!);
+    if (derived !== null) return at(derived, 'team-store');
+  }
   return at(join(sidecarDir, GOVERNANCE_DB_FILENAME), 'core-db-sidecar');
+}
+
+/** The schema of the governance store derived from a team store whose own schema is `schema` (crew#2155):
+ *  `e6pg_store` -> `e6pg_governance`, no schema -> `wicked_governance`. */
+export function teamGovernanceSchema(schema: string | null): string {
+  const prefix = schema === null ? 'wicked' : schema.replace(/_?store$/, '') || 'wicked';
+  return `${prefix}_governance`.slice(0, 63);
+}
+
+/** `raw` (a team store URL, password and all) with its `schema` replaced by the governance schema, or `null`
+ *  when it does not parse as a team store. The credential stays in the URL: it is the engine's own channel
+ *  (`WICKED_ESTATE_DB`, read in this process, stripped from every spawn) and is redacted at every display. */
+export function deriveTeamGovernanceSpec(raw: string): string | null {
+  const parsed = parseStoreUrl(raw.trim(), null);
+  if (parsed === null) return null;
+  const schema = teamGovernanceSchema(parsed.schema);
+  if (!/^[a-z0-9_]+$/.test(schema) || schema === parsed.schema) return null;
+  const [head, query] = raw.trim().split('?', 2) as [string, string | undefined];
+  const kept = (query ?? '').split('&').filter((p) => p !== '' && !p.startsWith('schema='));
+  return `${head}?${[...kept, `schema=${schema}`].join('&')}`;
+}
+
+/** Why `raw` cannot be this team daemon's governance store, or `null` when it can: it must parse as a
+ *  team store URL (no unknown parameter, a port, a user), carry exactly one `schema`, and that schema must not
+ *  be the daemon's own store schema when both name the same database. */
+function teamGovernanceSpecRefusal(raw: string, teamStore: ReturnType<typeof teamStoreOf>): string | null {
+  const parsed = parseStoreUrl(raw.trim(), null);
+  if (parsed === null) return 'it is not a valid team store URL (`postgres://USER[:PASSWORD]@HOST:PORT/DB?schema=<name>`; only `schema` and `sslmode` parameters)';
+  if (parsed.schema === null) return 'it names no `schema` (the governance store needs its own, e.g. `<prefix>_governance`)';
+  if (teamStore !== null && parsed.identity === teamStore.identity && parsed.schema === teamStore.schema) {
+    return `its schema \`${parsed.schema}\` is the daemon's own team store schema; give the governance store a schema of its own`;
+  }
+  return null;
 }
 
 /**
@@ -317,7 +380,7 @@ export function applyGovernanceStoreEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): void {
   mkdirSync(location.sidecarDir, { recursive: true });
-  if (!isStoreSpec(location.dbPath)) mkdirSync(dirname(location.dbPath), { recursive: true });
+  if (!isStoreSpec(location.dbPath) && !isUrlSpec(location.dbPath)) mkdirSync(dirname(location.dbPath), { recursive: true });
   mkdirSync(dirname(location.outboxPath), { recursive: true });
   env[ESTATE_DB_ENGINE_ENV] = location.dbPath;
   env[EMIT_DEADLETTER_ENGINE_ENV] = location.outboxPath;
@@ -453,13 +516,13 @@ const SSL_MODES = new Set(['disable', 'allow', 'prefer', 'require', 'verify-ca',
  * `identity` is where it connects, spelled one way (crew#2132 review): either scheme, the host in lower case (an IPv6
  * literal canonical), the port as a number and the user decoded, so equivalent spellings of one store compare equal. `password` is decoded and never shown.
  */
-export function teamStoreOf(raw: string | undefined): { shownBase: string; identity: string; password: string | null } | null {
+export function teamStoreOf(raw: string | undefined): { shownBase: string; identity: string; password: string | null; schema: string | null } | null {
   // Core's `TeamStore::parse` requires the port, so a daemon URL's effective port is always the one it spells.
   return parseStoreUrl(raw, null);
 }
 
 /** {@link teamStoreOf}'s parse. `omittedPort` is the port a URL without one connects to; `null` refuses such a URL. */
-function parseStoreUrl(raw: string | undefined, omittedPort: number | null): { shownBase: string; identity: string; password: string | null } | null {
+function parseStoreUrl(raw: string | undefined, omittedPort: number | null): { shownBase: string; identity: string; password: string | null; schema: string | null } | null {
   if (raw === undefined) return null;
   const at = raw.indexOf('://');
   const scheme = at < 0 ? '' : raw.slice(0, at);
@@ -508,7 +571,7 @@ function parseStoreUrl(raw: string | undefined, omittedPort: number | null): { s
   const tail = `/${db}${sslmode === null ? '' : `?sslmode=${sslmode}`}`;
   // An IPv6 literal in its canonical form (WHATWG URL compresses it), the port as a number: one spelling per place.
   const where = `${ipv6 ? canonicalIpv6(host) : host.toLowerCase()}:${Number(port)}`;
-  return { shownBase: `${scheme}://${user}@${authority}${tail}`, identity: `${percentDecoded(user)!}@${where}${tail}`, password };
+  return { shownBase: `${scheme}://${user}@${authority}${tail}`, identity: `${percentDecoded(user)!}@${where}${tail}`, password, schema };
 }
 
 /** `[0:0:0:0:0:0:0:1]` and `[::1]` are one address; a literal URL cannot parse keeps its own (lower-case) text. */

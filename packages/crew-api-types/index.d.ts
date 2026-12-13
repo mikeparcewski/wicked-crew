@@ -12493,8 +12493,9 @@ export interface MemoryStoreInfo {
 // emit-outbox.ndjson`), never under HOME; this block is the read-only account of both.
 
 /** Which rule chose the store: the flag, crew's env override, the engine's own inherited
- *  `WICKED_ESTATE_DB`, or the default sidecar of the core db. */
-export type DiagnosticsGovernanceStoreSource = 'flag' | 'env-crew' | 'env-estate' | 'core-db-sidecar';
+ *  `WICKED_ESTATE_DB`, the team store (`WICKED_RUNTIME=team`: a `<prefix>_governance` schema of the team
+ *  database derived from `WICKED_STORE_URL`, crew#2155, api-types next), or the default sidecar of the core db. */
+export type DiagnosticsGovernanceStoreSource = 'flag' | 'env-crew' | 'env-estate' | 'team-store' | 'core-db-sidecar';
 
 /** The store the engine's emit seam writes governance events to. */
 export interface DiagnosticsGovernanceStore {

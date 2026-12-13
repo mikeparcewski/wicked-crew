@@ -84,7 +84,7 @@ describe('resolveGovernanceStore (crew#495)', () => {
     expect(resolveGovernanceStore({ ...core, flagDb: ':memory:' }).dbPath).toBe(':memory:');
   });
 
-  it('REFUSES a URL spec at every explicit rung — the emit seam is SQLite-only, so a postgres store would dead-letter 100 % — and the refusal never echoes a credential', () => {
+  it('REFUSES a URL spec at every explicit rung OUTSIDE the team profile — a postgres store is honoured only with WICKED_RUNTIME=team (crew#2155) — and the refusal never echoes a credential', () => {
     const core = { coreDbPath: '/x/core.db' };
     for (const input of [
       { ...core, flagDb: 'postgres://user:s3cret@h:5432/gov' },
@@ -99,8 +99,8 @@ describe('resolveGovernanceStore (crew#495)', () => {
       }
       expect(thrown).toBeInstanceOf(GovernanceStoreError);
       const msg = (thrown as Error).message;
-      expect(msg).toMatch(/emit seam stores to SQLite/);
-      expect(msg).toMatch(/not supported/);
+      expect(msg).toMatch(/only in the team profile/);
+      expect(msg).toMatch(/cannot be the governance store/);
       expect(msg).not.toContain('s3cret');
     }
     expect(() => resolveGovernanceStore({ ...core, flagDb: 'postgres://user:s3cret@h/gov' })).toThrow(/postgres:\/\/\*\*\*@h\/gov/);
