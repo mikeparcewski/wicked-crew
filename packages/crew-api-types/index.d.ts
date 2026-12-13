@@ -12366,6 +12366,8 @@ export type DiagnosticsCluster =
       gateway: 'serving' | 'starting' | 'stopped' | 'absent' | null;
       runNamespaces: number | null;
       pendingPods: number | null;
+      /** This daemon's own namespace (made once by `cluster install`); `null` when the engine did not say. Optional: older daemons omit it. */
+      daemonNamespace?: 'present' | 'missing' | null;
       detail: string | null;
     }
   | { read: 'timeout' | 'error'; detail: string };
