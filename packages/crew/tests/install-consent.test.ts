@@ -43,7 +43,7 @@ function pack(): string {
   return root;
 }
 
-async function harness(current: { v: SessionView | undefined | 'throw' }) {
+async function harness(current: { v: SessionView | undefined | 'throw' }, revoked: Set<string> = new Set()) {
   const home = mkdtempSync(join(tmpdir(), 'install-consent-home-'));
   scratches.push(home);
   const studio = mkdtempSync(join(tmpdir(), 'install-consent-studio-'));
@@ -59,7 +59,7 @@ async function harness(current: { v: SessionView | undefined | 'throw' }) {
   };
   const logs: string[] = [];
   const app = Fastify({ logger: false });
-  const consent = new InstallConsent({ resolveUnit: async (t) => { if (t === 'engine-fault') throw new Error('engine down'); return t === TOK ? { runId: 'run-1', ord: 3 } : null; }, runView: async () => { if (current.v === 'throw') throw new Error('engine down'); return current.v; }, log: (m) => logs.push(m) });
+  const consent = new InstallConsent({ resolveUnit: async (t) => { if (t === 'engine-fault') throw new Error('engine down'); return t === TOK && !revoked.has(t) ? { runId: 'run-1', ord: 3 } : null; }, runView: async () => { if (current.v === 'throw') throw new Error('engine down'); return current.v; }, log: (m) => logs.push(m) });
   registerAuthHooks(app, { mode: 'required', verifiers: [], allowedOrigins: null }, consent);
   registerEditorRoutes(app, { registry, adapter: {}, packCheck: async () => ({ ok: true, errors: [], warnings: [] }), conformance, log: (m) => logs.push(m) });
   for (const [method, url] of [['GET', '/api/v1/mcp/servers'], ['POST', '/api/v1/mcp/servers/preview'], ['POST', '/api/v1/mcp/servers'], ['GET', '/api/v1/runs']] as const) {
@@ -115,6 +115,16 @@ describe('crew#2169: the consented install step under auth required', () => {
     const again = await install(h.app);
     expect(again.statusCode).toBe(403);
     expect(again.json().error).toContain('already used');
+  });
+
+  it('a capability revoked after it identified once is refused on its next, unused route (nothing is cached)', async () => {
+    const revoked = new Set<string>();
+    const h = await harness({ v: view({ cmd: MCP_CMD }) }, revoked);
+    const get = () => h.app.inject({ method: 'GET', url: '/api/v1/mcp/servers', headers: HDR });
+    expect((await get()).statusCode).toBe(200);
+    revoked.add(TOK);
+    expect((await get()).statusCode).toBe(403);
+    expect((await h.app.inject({ method: 'POST', url: '/api/v1/mcp/servers/preview', headers: HDR, payload: {} })).statusCode).toBe(403);
   });
 
   it('a refused call of another family never resets the spent allowance', async () => {
