@@ -63,8 +63,11 @@ export function qeLedgerRoots(root: string): Array<{ runId: string; dir: string 
     try {
       const st = lstatSync(dir);
       if (st.isDirectory() && !st.isSymbolicLink() && !lstatSync(join(root, name)).isSymbolicLink()) out.push({ runId: name, dir });
-    } catch {
-      /* no ledger in this run */
+    } catch (err) {
+      // Only "there is no ledger in this run" is nothing to move. An unreadable run directory (EACCES, EIO) is a run whose ledger
+      // could not be checked: the whole migration fails loudly rather than reporting success with that ledger left out.
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT' || (err as NodeJS.ErrnoException).code === 'ENOTDIR') continue;
+      throw new QeMigrateUsageError(`cannot read the QE ledger of run ${name}: ${(err as NodeJS.ErrnoException).code ?? 'error'}; nothing was moved`);
     }
   }
   return out;

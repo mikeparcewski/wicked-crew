@@ -330,14 +330,12 @@ function isWsl(): boolean {
  *  a user name is the safe form and passes. */
 export function argCarriesCredential(arg: string): boolean {
   const value = arg.replace(/^--[a-z][a-z-]*=/, '');
-  const schemeEnd = value.search(/^[A-Za-z][A-Za-z0-9+.-]+:\/\//);
-  if (schemeEnd !== 0) return false;
+  if (!/^[A-Za-z][A-Za-z0-9+.-]+:\/\//.test(value)) return false;
   const start = value.indexOf('://') + 3;
-  const q = value.indexOf('?', start);
-  const head = q < 0 ? value.slice(start) : value.slice(start, q);
-  const at = head.lastIndexOf('@');
-  if (at >= 0 && head.slice(0, at).includes(':')) return true;
-  return q >= 0 && /(^|&)(ssl)?password=/i.test(value.slice(q + 1));
+  // The userinfo runs to the LAST `@` of the whole value (a password may hold `?`, `/`, `#`): a colon in it is a password.
+  const at = value.lastIndexOf('@');
+  if (at >= start && value.slice(start, at).includes(':')) return true;
+  return /[?&](ssl)?password=/i.test(value);
 }
 
 /** `0` on success, `1` on a refusal or a failed service-manager call (the reason is logged). */
