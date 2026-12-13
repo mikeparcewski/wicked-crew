@@ -20686,3 +20686,45 @@ export interface AppSiteHealth {
   refused: Array<{ kind: 'query' | 'action'; id: string; code: string }>;
   actions: boolean;
 }
+
+/** One token of `GET /api/v1/auth/tokens` (an admin human's only). Never carries a hash or the bearer. */
+export interface AuthTokenView {
+  /** Names one entry for `DELETE /auth/tokens/:id` (a prefix of its stored hash; not a credential). */
+  id: string;
+  label: string;
+  actor: { id: string; kind: 'human' | 'agent' | 'system' | 'plugin'; trust: 'observer' | 'operator' | 'admin' };
+  /** ISO time the API minted it; null for an entry written by hand. */
+  created: string | null;
+  /** ISO time of its last use since this daemon started (not persisted); null when unused. */
+  lastUsed: string | null;
+  /** In `tokens.json` without a `created` stamp: not managed by this API. */
+  managedOutside: boolean;
+  /** This is the token that made the request. */
+  current: boolean;
+}
+
+/** `GET /api/v1/auth/tokens`. */
+export interface AuthTokenList {
+  tokens: AuthTokenView[];
+  /** The most tokens the file may hold. */
+  max: number;
+  authMode: 'required' | 'off';
+}
+
+/** `POST /api/v1/auth/tokens` body. `actor` defaults to a slug of `label`; an agent is never `admin`. */
+export interface AuthTokenMintRequest {
+  label: string;
+  trust?: 'observer' | 'operator' | 'admin';
+  kind?: 'human' | 'agent';
+  actor?: string;
+}
+
+/**
+ * `POST /api/v1/auth/tokens` 201: the bearer, shown ONCE (only its sha256 is stored). Errors carry `code`:
+ * `invalid`, `agent_admin`, `token_limit`, `rate_limited` (429), `tokens_unreadable`, `write_failed`, `tokens_unmanaged`.
+ * `DELETE /auth/tokens/:id` answers `{revoked: AuthTokenView-like}` or 409 `last_admin` / 404 `not_found`.
+ */
+export interface AuthTokenMinted {
+  token: string;
+  entry: Omit<AuthTokenView, 'current'>;
+}

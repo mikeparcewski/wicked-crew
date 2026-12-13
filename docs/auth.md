@@ -231,7 +231,18 @@ Static bearer tokens, mapped to actors in
 }
 ```
 
-Minting one:
+Minting one, without hashing by hand:
+
+- **API (a human admin only):** `POST /api/v1/auth/tokens {label, trust?, kind?, actor?}` answers the bearer ONCE (201,
+  `Cache-Control: no-store`); `GET /api/v1/auth/tokens` lists label, actor, created and last used (never a hash or bearer);
+  `DELETE /api/v1/auth/tokens/:id` revokes. The daemon writes `tokens.json` atomically at 0600 and picks any change up with
+  no restart (a hand edit too: an unreadable edit keeps the previous set and refuses API changes). The last admin token
+  cannot be revoked (409 `last_admin`). An agent token is never `admin`. At most 200 tokens and 10 mints a minute.
+- **CLI, the headless first token:** `TOKEN=$(wicked-crew token create --label "first admin")` prints the bearer alone on
+  stdout. A running team daemon accepts it on its next request.
+- **Local mode is untouched:** with auth off nothing reads or creates `tokens.json` until you mint a token.
+
+By hand:
 
 ```bash
 TOKEN=$(openssl rand -hex 32)          # give this to the client

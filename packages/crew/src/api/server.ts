@@ -3006,7 +3006,7 @@ export async function createServer(
       log: (m) => app.log.warn(m),
       settings: projectSettings,
     },
-    { audit, authMode: auth.mode },
+    { audit, authMode: auth.mode, tokens: auth.tokens ?? null },
     {
       seatHealth,
       deliveryFreeze,
