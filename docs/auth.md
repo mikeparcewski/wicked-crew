@@ -20,28 +20,37 @@ is on.
 ## Reaching the daemon from another machine (`--host`)
 
 By default the daemon binds `127.0.0.1`: only this machine can reach it, and nothing below applies. A teammate's
-machine reaches it only if you opt in with `wicked-crew serve --host <address>` (`0.0.0.0` for every interface, or one
-interface's address). There is no environment variable for it, so a daemon never starts exposed by accident.
+machine reaches it only if you opt in with `wicked-crew serve --host 0.0.0.0` (or `--host ::`): every interface. Write the
+address after a space (`--host=0.0.0.0` is refused, not guessed at). There is no environment variable for it, so a daemon
+never starts exposed by accident.
 
-The bind is **refused at boot**, with the fix named, unless both hold:
+**Only loopback or a wildcard.** A bind to one specific interface address is refused: it is not served on `127.0.0.1`,
+which the daemon's own `wicked-crew status`, `gate` and `mcp` and its install workers (and their consent check, which
+needs a loopback peer) dial, so they would stop working. Bind the wildcard and restrict who can reach the port with a
+firewall, or put a TLS reverse proxy in front.
+
+A wildcard bind is **refused at boot**, with the fix named, unless both hold:
 
 1. authentication is required (`WICKED_CREW_AUTH=required`, or `WICKED_RUNTIME=team`), and
-2. at least one token is registered (see "Workload tokens").
+2. at least one token is registered (`wicked-crew token create` where your build has it; see "Workload tokens").
 
-Loopback names (`127.0.0.1`, `localhost`, `::1`) are always accepted; any other address needs the two conditions. The daemon speaks plain HTTP: put TLS in front
-(a reverse proxy) before exposing it beyond a trusted network.
+The daemon speaks plain HTTP, so a bearer token crosses the network in the clear: put TLS in front (a reverse proxy)
+before exposing it beyond a trusted network. Boot prints a warning on every network bind.
 
 What changes with a network bind, and what does not:
 
+- **Not every route checks the bearer.** In required mode these skip it by design and are guarded by their own
+  credential: the unit-token routes (`/mcp/call`, `/mcp/tools`, `/mcp/ask`, `/apps/check`, `/apps/produce`, `/insights/facts`, `/deliver/text`) and the install-consent
+  path (a loopback peer plus a capability); the studio's public assets and CORS preflights are open too. They are reachable
+  over the network, so the firewall or proxy is part of the protection.
 - **Host and Origin.** The loopback-only Host/Origin guard (which exists to stop a web page on the same machine, or a
   DNS-rebinding page, from reaching an unauthenticated daemon) applies only with auth off, which a network bind refuses.
-  With auth required, every request needs a bearer token, so a foreign page holds nothing; cross-origin browsers are
-  governed by `WICKED_CREW_ALLOWED_ORIGINS` (see "CORS pairing").
-- **Studio's auth proxy.** It runs beside studio on a machine and forwards to a daemon address with the token added; it
-  assumes nothing about the bind, so pointing it at `http://<host>:<port>` works once the daemon is reachable. On the
-  daemon's own machine it keeps using loopback, which a wildcard bind still serves.
-- The token file is read once, at boot: register your first token before starting, and restart the daemon after removing one (a token removed from the file stays valid until the restart).
-- Prefer `0.0.0.0` (or `::`) with a firewall to one specific interface address: the daemon's own `wicked-crew status`/`gate`/`mcp` and its install workers reach it at `127.0.0.1`, which a bind to one other address does not serve.
+  With auth required, the API needs a bearer token, so a foreign page holds nothing; cross-origin browsers are governed
+  by `WICKED_CREW_ALLOWED_ORIGINS` (see "CORS pairing").
+- **Studio's auth proxy.** It adds the bearer token for whoever reaches it. Run it on the daemon's machine (loopback)
+  or behind your own login; **never expose the proxy itself on a network**, or anyone who reaches it holds the token.
+- **The token file is read once, at boot.** Register your first token before starting. A token removed from the file stays
+  valid until the daemon restarts (hot reload is tracked as crew#2193).
 
 ## Authentication and Estate stores
 

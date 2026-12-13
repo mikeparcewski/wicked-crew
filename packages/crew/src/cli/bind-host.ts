@@ -12,8 +12,8 @@ import { isIP } from 'node:net';
 
 import type { AuthMode } from '../api/auth.js';
 
-/** Hostname grammar for a bind name; an address literal is checked by `isIP`. */
-const HOSTNAME = /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+/** The only non-loopback binds: every interface. */
+const WILDCARDS: ReadonlySet<string> = new Set(['0.0.0.0', '::']);
 
 /** Loopback only: `localhost`, `127.0.0.1` and `::1` (written any way the URL parser reads as `::1`). Nothing else:
  *  the Host guard and the local CLI clients know exactly these names, and a look-alike must never read as loopback. */
@@ -42,11 +42,18 @@ export type BindDecision = { host: string | undefined } | { refusal: string };
  */
 export function resolveBindHost(host: string | undefined, deps: BindDeps, given = host !== undefined): BindDecision {
   // `given` without a value (`serve --host` last on the line) is a refusal, never the default bind.
-  if (host === undefined) return given ? { refusal: '--host needs an address or name to bind, for example --host 0.0.0.0' } : { host: undefined };
+  if (host === undefined) return given ? { refusal: '--host needs 0.0.0.0 (every interface) or :: , for example --host 0.0.0.0' } : { host: undefined };
   const h = host.trim();
-  if (h === '' || h.startsWith('-')) return { refusal: '--host needs an address or name to bind, for example --host 192.168.1.20' };
-  if (isIP(h.replace(/^\[|\]$/g, '')) === 0 && !HOSTNAME.test(h)) return { refusal: `--host "${h}" is not an address or a host name` };
+  if (h === '' || h.startsWith('-')) return { refusal: '--host needs 0.0.0.0 (every interface) or ::, for example --host 0.0.0.0' };
   if (isLoopbackBind(h)) return { host: h.replace(/^\[|\]$/g, '') };
+  if (!WILDCARDS.has(h.replace(/^\[|\]$/g, ''))) {
+    return {
+      refusal:
+        `--host ${h}: only 127.0.0.1 (this machine) or a wildcard (0.0.0.0, ::) can be bound. A bind to one specific address is not served on ` +
+        '127.0.0.1, which the daemon\'s own `wicked-crew status`, `gate` and `mcp` and its install workers dial, so they would stop working. ' +
+        'Bind --host 0.0.0.0 and restrict who can reach it with a firewall, or put a TLS reverse proxy in front (docs/auth.md, "Reaching the daemon from another machine").',
+    };
+  }
   if (deps.authMode() !== 'required') {
     return {
       refusal:
@@ -59,8 +66,26 @@ export function resolveBindHost(host: string | undefined, deps: BindDeps, given 
     return {
       refusal:
         `--host ${h} would open the daemon to the network with no token registered, so every request would be refused. ` +
-        'Register a token first (docs/auth.md, "Workload tokens"), then start again.',
+        'Register a token first (`wicked-crew token create` where your build has it; otherwise docs/auth.md, "Workload tokens"), then start again.',
     };
   }
   return { host: h.replace(/^\[|\]$/g, '') };
+}
+
+/**
+ * Where `--host` stands on a command line, read AS AN OPTION: never the value of a preceding value-taking option (so
+ * `start --problem --host` is a problem text), and the `--host=addr` spelling, which the CLI does not read, is named
+ * rather than silently ignored (an ignored bind option would start the daemon where the person did not ask).
+ */
+export function hostOption(args: string[], valueFlags: ReadonlySet<string>): { present: boolean; value: string | undefined; equalsForm: boolean } {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === '--host') {
+      const v = args[i + 1];
+      return { present: true, value: v === undefined || v.startsWith('--') ? undefined : v, equalsForm: false };
+    }
+    if (a.startsWith('--host=')) return { present: true, value: undefined, equalsForm: true };
+    if (valueFlags.has(a)) i++;
+  }
+  return { present: false, value: undefined, equalsForm: false };
 }

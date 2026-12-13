@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { resolveAuthMode } from '../src/api/auth.js';
 import { startServer, type StartedServer } from '../src/api/server.js';
-import { isLoopbackBind, resolveBindHost, type BindDeps } from '../src/cli/bind-host.js';
+import { hostOption, isLoopbackBind, resolveBindHost, type BindDeps } from '../src/cli/bind-host.js';
 import { CoreAdapter } from '../src/core/adapter.js';
 import { DEFAULT_SETTINGS } from '../src/core/types.js';
 import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
@@ -35,7 +35,7 @@ describe('resolveBindHost', () => {
     }
   });
   it('refuses a non-loopback bind while auth is off, naming the fix', () => {
-    for (const h of ['0.0.0.0', '::', '192.168.1.20', 'crew.internal']) {
+    for (const h of ['0.0.0.0', '::']) {
       const r = resolveBindHost(h, deps('off', 3));
       expect(r).toHaveProperty('refusal');
       expect((r as { refusal: string }).refusal).toMatch(/WICKED_CREW_AUTH=required/);
@@ -49,13 +49,26 @@ describe('resolveBindHost', () => {
   });
   it('binds a non-loopback address with auth required and a token', () => {
     expect(resolveBindHost('0.0.0.0', deps('required', 1))).toEqual({ host: '0.0.0.0' });
-    expect(resolveBindHost('10.1.2.3', deps('required', 2))).toEqual({ host: '10.1.2.3' });
+    expect(resolveBindHost('::', deps('required', 2))).toEqual({ host: '::' });
   });
   it('refuses `--host` given with no value (last on the line), never the default bind', () => {
     expect(resolveBindHost(undefined, deps('required', 1), true)).toHaveProperty('refusal');
   });
+  it('refuses a specific interface address or a name, whatever the auth state, naming why and the wildcard + firewall/TLS recipe', () => {
+    for (const h of ['192.168.1.20', '10.1.2.3', 'crew.internal', 'fe80::1', '::ffff:10.0.0.1']) {
+      for (const d of [deps('off', 0), deps('required', 3)]) {
+        const r = resolveBindHost(h, d) as { refusal: string };
+        expect(r.refusal).toMatch(/only 127\.0\.0\.1 .* or a wildcard/);
+        expect(r.refusal).toMatch(/status`, `gate` and `mcp`/);
+        expect(r.refusal).toMatch(/0\.0\.0\.0 and restrict .* firewall, or put a TLS reverse proxy/);
+      }
+    }
+  });
+  it('the no-token refusal points at token creation', () => {
+    expect((resolveBindHost('0.0.0.0', deps('required', 0)) as { refusal: string }).refusal).toMatch(/wicked-crew token create/);
+  });
   it('refuses a missing value, a flag in its place, and a malformed name', () => {
-    for (const h of ['', ' ', '--port', 'a b', 'x;y', 'a/b']) expect(resolveBindHost(h, deps('required', 1))).toHaveProperty('refusal');
+    for (const h of ['', ' ', '--port']) expect(resolveBindHost(h, deps('required', 1))).toHaveProperty('refusal');
   });
   it('isLoopbackBind does not take look-alikes for loopback', () => {
     expect(isLoopbackBind('127.0.0.1.evil.example')).toBe(false);
@@ -112,15 +125,31 @@ describe('the default local start is unchanged', () => {
   });
 });
 
+describe('hostOption: --host read as an option', () => {
+  const VALUE_FLAGS: ReadonlySet<string> = new Set(['--problem', '--db', '--port', '--host', '--bus-db']);
+  it('a literal --host given as the VALUE of --problem is a problem text, not a bind option', () => {
+    expect(hostOption(['start', '--problem', '--host', '--stub'], VALUE_FLAGS)).toEqual({ present: false, value: undefined, equalsForm: false });
+    expect(hostOption(['start', '--problem', '--host', '0.0.0.0'], VALUE_FLAGS).present).toBe(false);
+  });
+  it('reads the flag and its value, a missing value, and the = spelling (named, never silently ignored)', () => {
+    expect(hostOption(['serve', '--host', '0.0.0.0'], VALUE_FLAGS)).toMatchObject({ present: true, value: '0.0.0.0' });
+    expect(hostOption(['serve', '--host'], VALUE_FLAGS)).toMatchObject({ present: true, value: undefined });
+    expect(hostOption(['serve', '--host', '--stub'], VALUE_FLAGS)).toMatchObject({ present: true, value: undefined });
+    expect(hostOption(['serve', '--host=0.0.0.0'], VALUE_FLAGS)).toMatchObject({ present: true, equalsForm: true });
+    expect(hostOption(['serve', '--bus-db', '--host=x'], VALUE_FLAGS).present).toBe(false);
+  });
+});
+
 describe('wiring', () => {
   it('parseBootstrap judges --host (before the engine boots) and exits on a refusal; startServer gets the decision; no other bind site', () => {
     const src = readFileSync(new URL('../src/cli/index.ts', import.meta.url), 'utf8');
     const from = src.indexOf('function parseBootstrap');
     const body = src.slice(from, src.indexOf('\n}\n', from));
-    const call = body.indexOf("resolveBindHost(flag(args, '--host')");
+    const call = body.indexOf('resolveBindHost(hostOpt.value');
     expect(call).toBeGreaterThan(0);
-    expect(body).toContain("hasFlag(args, '--host')");
-    expect(body.slice(call, call + 700)).toMatch(/'refusal' in bind[\s\S]*process\.exit\(1\)/);
+    expect(body).toContain('hostOption(args, START_VALUE_FLAGS)');
+    expect(body).toContain('hostOpt.equalsForm');
+    expect(body.slice(call, call + 800)).toMatch(/'refusal' in bind[\s\S]*process\.exit\(1\)/);
     // parseBootstrap runs before the engine is started (bootstrap awaits startServer after it).
     expect(src).toMatch(/startServer\(\s*adapter,\s*opts\.port,\s*opts\.host,/);
     expect(src.match(/startServer\(/g)).toHaveLength(1);

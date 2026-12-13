@@ -17,7 +17,7 @@ import { installDaemonShutdown, type ConformanceStopper } from '../core/shutdown
 import { describeThrown, installProcessGuards, type ProcessGuards } from '../core/process-guards.js';
 import { startServer, type BootStages } from '../api/server.js';
 import { defaultTokensPath, loadTokenFile, resolveAuthMode } from '../api/auth.js';
-import { resolveBindHost } from './bind-host.js';
+import { hostOption, isLoopbackBind, resolveBindHost } from './bind-host.js';
 import { crewStateHome, setCrewStateHome, stateHomeOfDb } from '../projects/state-home.js';
 import { assertWickedRootsOutsideStateHome, StateHomePlacementError } from '../projects/state-home-preflight.js';
 import { CrewBusError, resolveCrewBus, type CrewBusLocation } from '../interactive/bus-location.js';
@@ -71,7 +71,7 @@ function hasFlag(args: string[], name: string): boolean {
 }
 
 /** The `start` options that take a value — the token after one is that value, never a flag. */
-const START_VALUE_FLAGS: ReadonlySet<string> = new Set(['--problem', '--human-confirm', '--workflow', '--repo', '--session', '--db', '--port', '--host', '--skip-qe-acceptance']);
+const START_VALUE_FLAGS: ReadonlySet<string> = new Set(['--problem', '--human-confirm', '--workflow', '--repo', '--session', '--db', '--port', '--host', '--bus-db', '--governance-db', '--skip-qe-acceptance']);
 
 /** `name` present AS AN OPTION: never the value of a preceding value-taking option, so
  *  `--problem --reduced-assurance` is a problem text, not an opt-in (codex r2 on crew#923). */
@@ -148,13 +148,21 @@ function parseBootstrap(args: string[]): BootstrapOpts {
   const dbPath = flag(args, '--db') ?? join(stateHome(), 'core.db');
   // F-W1-101: the ONE daemon-port resolver — `status`/`gate` resolve the same way (cli/port.ts).
   const port = resolveDaemonPort(args);
-  const bind = resolveBindHost(flag(args, '--host'), {
+  const hostOpt = hostOption(args, START_VALUE_FLAGS);
+  if (hostOpt.equalsForm) {
+    console.error('[crew] write the bind address as `--host <addr>` (a space, not `=`): `--host=...` is not read, and the daemon would start where you did not ask.');
+    process.exit(1);
+  }
+  const bind = resolveBindHost(hostOpt.value, {
     authMode: () => resolveAuthMode(),
     tokenCount: () => loadTokenFile(defaultTokensPath(), () => undefined).size,
-  }, hasFlag(args, '--host'));
+  }, hostOpt.present);
   if ('refusal' in bind) {
     console.error(`[crew] ${bind.refusal}`);
     process.exit(1);
+  }
+  if (bind.host !== undefined && !isLoopbackBind(bind.host)) {
+    console.error('[crew] listening beyond this machine over plain HTTP: bearer tokens cross the network in the clear. Put a TLS reverse proxy in front, or restrict the port with a firewall (docs/auth.md).');
   }
   const stub = hasFlag(args, '--stub') || process.env['WICKED_CORE_STUB'] === '1';
   // OPT-IN: arm the event-driven execution-mediation seam (default OFF → in-process path).
