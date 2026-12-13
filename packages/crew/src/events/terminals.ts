@@ -203,10 +203,26 @@ export function registerTerminalWs(
   app: FastifyInstance,
   adapter: CoreAdapter,
   hub: TerminalHub,
+  /** Token binding (settings C3): the bearer's hash a request authenticated with, and a hook that closes the socket when it is revoked. */
+  tokens?: { bearerOf: (req: object) => string | null; bind: (hash: string, ws: WebSocket) => void },
 ): void {
+  /** Terminal id -> the token that attached it first; another token cannot take the terminal over. */
+  const owners = new Map<string, string>();
   app.get('/ws/terminals/:id', { websocket: true }, (socket, req) => {
     const { id } = req.params as { id: string };
     const ws = socket as unknown as WebSocket;
+    const bearer = tokens?.bearerOf(req) ?? null;
+    if (bearer !== null) {
+      const owner = owners.get(id);
+      if (owner !== undefined && owner !== bearer) {
+        ws.close(1008, 'this terminal belongs to another token');
+        return;
+      }
+      owners.set(id, bearer);
+      tokens?.bind(bearer, ws);
+    } else {
+      owners.delete(id); // an unbound (OIDC or local) attach replaced a token-owned socket: nothing is owned now
+    }
     // Liveness, unless the hub remembers the exit (register then closes at once; codex c6-r1/r3/r4):
     // an empty write is a no-op on a live terminal and refused for one the engine does not hold. A
     // refused socket is closed after a grace in which frames already emitted still arrive.
@@ -218,6 +234,8 @@ export function registerTerminalWs(
     // input bytes for the PTY. Failures (unknown/closed id) are swallowed — the
     // exit/close path tears the socket down.
     ws.on('message', (data: RawData) => {
+      // A closing or terminated socket (a revoked token) can still deliver frames the peer sent: none reaches the PTY.
+      if (ws.readyState !== ws.OPEN) return;
       void adapter.writeTerminal(id, toBuffer(data)).catch(() => {
         /* terminal gone */
       });
@@ -230,6 +248,7 @@ export function registerTerminalWs(
       // A socket a newer attach replaced owns nothing any more (codex c6-r2): unbinding or closing
       // here would strand the newer socket (its sign-in dialog open forever) or kill its terminal.
       if (!hub.isCurrent(id, ws)) return;
+      if (bearer !== null && owners.get(id) === bearer) owners.delete(id);
       const alreadyExited = hub.hasExited(id);
       hub.unregister(id);
       // Socket dropped by the browser (unmount) → close the PTY. Skip when the PTY
