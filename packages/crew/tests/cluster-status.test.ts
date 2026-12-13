@@ -4,6 +4,9 @@ import { createHash } from 'node:crypto';
 import { join, relative } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  clearNamespaceMissing,
+  NAMESPACE_NOTE_TTL_MS,
+  noteNamespaceMissing,
   CLUSTER_TIMEOUT_MS,
   ClusterStatusReader,
   publicText,
@@ -30,7 +33,7 @@ describe('parseClusterStatus', () => {
     const doc = parseClusterStatus(JSON.stringify({ ...READY, secret: 'x', detail: `cannot read ${homedir()}/.wicked-k8s/k8s\nmore` }))!;
     expect(doc).toEqual({
       configured: true, reachable: true, kind: null, context: 'rancher-desktop', controller: { ready: true, detail: null },
-      controllerVersion: 'v0.1.0', gateway: 'serving', runNamespaces: 2, pendingPods: 1, detail: 'cannot read ~/.wicked-k8s/k8s',
+      controllerVersion: 'v0.1.0', gateway: 'serving', runNamespaces: 2, pendingPods: 1, daemonNamespace: null, detail: 'cannot read ~/.wicked-k8s/k8s',
     });
     expect(JSON.stringify(doc)).not.toContain('secret');
   });
@@ -101,7 +104,54 @@ describe('clusterRows', () => {
   it('each gateway state', () => {
     expect(clusterRows(ok({ ...READY, gateway: 'starting' }), true, at).gateway.state).toBe('degraded');
     expect(clusterRows(ok({ ...READY, gateway: 'stopped' }), true, at).gateway).toMatchObject({ state: 'down', reason: expect.stringContaining('quarantine') });
-    expect(clusterRows(ok({ ...READY, gateway: 'absent' }), true, at).gateway).toMatchObject({ state: 'degraded', reason: expect.stringContaining('not started yet') });
+    // Idle only while nothing runs; with a run namespace live a missing gateway is a loss, so it stays degraded (xreview).
+    expect(clusterRows(ok({ ...READY, gateway: 'absent', runNamespaces: 0 }), true, at).gateway).toMatchObject({ state: 'ok', reason: expect.stringContaining('idle: not started yet'), remedy: null });
+    expect(clusterRows(ok({ ...READY, gateway: 'absent' }), true, at).gateway).toMatchObject({ state: 'degraded', reason: expect.stringContaining('not started yet'), remedy: expect.any(String) });
+  });
+  it('a fresh install reads honestly before its first seat run (no run namespace yet): the starting pod says it waits for the first run', () => {
+    const fresh = clusterRows(ok({ ...READY, gateway: 'starting', runNamespaces: 0 }), true, at).gateway;
+    expect(fresh.state).toBe('degraded'); // the needs rule (crew#1845) still raises it once past its bound
+    expect(fresh.reason).toContain('waits for the first seat run');
+    expect(clusterRows(ok({ ...READY, gateway: 'starting', runNamespaces: 2 }), true, at).gateway.reason).toBe('starting: its pod is not serving yet');
+  });
+  it('a fresh state home that boots "ok" but has no namespace of its own is down, with the install command (known first-run gap)', () => {
+    const engine = { exe: '/opt/core/wicked-core', home: '/srv/state' };
+    const { cluster, gateway } = clusterRows(ok({ ...READY, gateway: 'absent', runNamespaces: 0, daemonNamespace: 'missing' }), true, at, engine);
+    expect(cluster).toMatchObject({ state: 'down', reason: expect.stringContaining("own namespace isn't installed"), remedy: expect.stringContaining('/opt/core/wicked-core cluster install --admin-context rancher-desktop --home /srv/state') });
+    expect(gateway.state).toBe('unknown');
+    // An engine that does not say (older) or says present keeps the old reading.
+    expect(clusterRows(ok({ ...READY, daemonNamespace: 'present' }), true, at, engine).cluster.state).toBe('ok');
+    expect(clusterRows(ok({ ...READY }), true, at, engine).cluster.state).toBe('ok');
+  });
+  it('an older engine (no field): a sign-in that proved the namespace missing keeps the row down until a read says present', () => {
+    const engine = { exe: '/opt/core/wicked-core', home: '/srv/older-engine-home' };
+    noteNamespaceMissing(engine.home);
+    expect(clusterRows(ok({ ...READY, gateway: 'absent', runNamespaces: 0 }), true, at, engine).cluster).toMatchObject({ state: 'down', remedy: expect.stringContaining('cluster install --admin-context rancher-desktop --home /srv/older-engine-home') });
+    expect(clusterRows(ok({ ...READY, daemonNamespace: 'present' }), true, at, engine).cluster.state).toBe('ok');
+    // The read said present: the note is gone, so a later read with no field is ok again.
+    expect(clusterRows(ok({ ...READY }), true, at, engine).cluster.state).toBe('ok');
+    noteNamespaceMissing(engine.home);
+    clearNamespaceMissing(engine.home);
+    expect(clusterRows(ok({ ...READY }), true, at, engine).cluster.state).toBe('ok');
+  });
+  it('the note lapses on its own: after the person ran the install without signing in, the row is not stuck down (R-B r1)', () => {
+    vi.useFakeTimers();
+    try {
+      const engine = { exe: '/opt/core/wicked-core', home: '/srv/ttl-home' };
+      noteNamespaceMissing(engine.home);
+      expect(clusterRows(ok({ ...READY }), true, at, engine).cluster.state).toBe('down');
+      vi.advanceTimersByTime(NAMESPACE_NOTE_TTL_MS + 1);
+      expect(clusterRows(ok({ ...READY }), true, at, engine).cluster.state).toBe('ok');
+      // A fresh failure sets it again.
+      noteNamespaceMissing(engine.home);
+      expect(clusterRows(ok({ ...READY }), true, at, engine).cluster.state).toBe('down');
+      clearNamespaceMissing(engine.home);
+    } finally { vi.useRealTimers(); }
+  });
+  it('parses the engine field only as present or missing', () => {
+    expect(parseClusterStatus(JSON.stringify({ ...READY, daemonNamespace: 'missing' }))?.daemonNamespace).toBe('missing');
+    expect(parseClusterStatus(JSON.stringify({ ...READY, daemonNamespace: 'weird' }))?.daemonNamespace).toBeNull();
+    expect(parseClusterStatus(JSON.stringify(READY))?.daemonNamespace).toBeNull();
   });
   it('not configured, not answering, no controller: down, with the one repair', () => {
     const none = clusterRows(ok({ configured: false, reachable: false, kind: 'no_cluster' }), true, at);

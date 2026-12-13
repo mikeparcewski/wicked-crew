@@ -227,12 +227,16 @@ export function isStoreSpec(value: string): boolean {
 export function redactStoreSpec(value: string): string {
   if (!isUrlSpec(value)) return value;
   const schemeEnd = value.indexOf('://') + 3;
-  const q = value.indexOf('?', schemeEnd);
-  const head = q < 0 ? value : value.slice(0, q);
-  const query = q < 0 ? '' : value.slice(q + 1);
-  const at = head.lastIndexOf('@');
-  const shownHead = at < 0 ? head : `${value.slice(0, schemeEnd)}***@${head.slice(at + 1)}`;
-  if (query === '') return shownHead;
+  // The userinfo runs to the LAST `@` of the whole spec, so a password holding `?`, `/`, `#` or `@` leaves no tail. A `@` that
+  // is really inside a query value then over-redacts (the safe direction).
+  const at = value.lastIndexOf('@');
+  const scheme = value.slice(0, schemeEnd);
+  const rest = at < 0 ? value.slice(schemeEnd) : value.slice(at + 1);
+  const shownPrefix = at < 0 ? scheme : `${scheme}***@`;
+  const q = rest.indexOf('?');
+  const head = q < 0 ? rest : rest.slice(0, q);
+  const query = q < 0 ? '' : rest.slice(q + 1);
+  if (query === '') return `${shownPrefix}${head}`;
   const shownQuery = query
     .split('&')
     .map((param) => {
@@ -241,7 +245,7 @@ export function redactStoreSpec(value: string): string {
       return key === 'schema' || key === 'sslmode' ? param : `${key}=***`;
     })
     .join('&');
-  return `${shownHead}?${shownQuery}`;
+  return `${shownPrefix}${head}?${shownQuery}`;
 }
 
 function present(value: string | undefined): string | undefined {
@@ -497,6 +501,8 @@ export function childEnvWithBootEstateDb(
   else out[ESTATE_DB_ENGINE_ENV] = bootValue;
   delete out[GOVERNANCE_DB_ENV];
   delete out[QE_TEAM_DB_ENV];
+  // (core#2204) The keys of the local model servers, resolved into this process for the in-process engine, reach no crew child.
+  for (const k of Object.keys(out)) if (k.startsWith('WICKED_LOCAL_KEY_')) delete out[k];
   // (crew#1843) Nor the daemon's raw Azure DevOps credential: the engine in this process reads it, no crew child does but
   // the two that mint a header from it, and they ask for it back by name (`withAdoCredential`, ado-env.ts).
   return withoutAdoCredential(out);

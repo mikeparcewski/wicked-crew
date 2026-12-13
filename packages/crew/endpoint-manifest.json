@@ -1153,6 +1153,72 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/local-models",
+      "requestType": null,
+      "responseType": "LocalModelsResponse",
+      "statusCodes": [
+        200,
+        503
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/local-models",
+      "requestType": "PutLocalModelsBody",
+      "responseType": "LocalModelsResponse",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        409,
+        502,
+        503
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/local-models/:name",
+      "requestType": null,
+      "responseType": "LocalModelsResponse",
+      "statusCodes": [
+        200,
+        403,
+        404,
+        409,
+        502,
+        503
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/local-models/:name/secret",
+      "requestType": "PutLocalModelSecretBody",
+      "responseType": "LocalModelSecretResponse",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        404,
+        409,
+        501,
+        502,
+        503
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/local-models/test",
+      "requestType": "TestLocalModelBody",
+      "responseType": "TestLocalModelResponse",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        503
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/maintenance",
       "requestType": null,
       "responseType": "MaintenanceState",

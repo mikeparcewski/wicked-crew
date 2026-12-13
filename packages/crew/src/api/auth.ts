@@ -31,6 +31,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Actor, ActorKind, TrustLevel } from '../core/types.js';
 import { type AddressPolicy, dialFetch, type DialOptions, exactRangesFor, validateAllowRanges } from '../sources/dialer.js';
 import { API_PREFIX } from './api-prefix.js';
+import type { InstallConsent } from './install-consent.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -836,11 +837,35 @@ export function isUnitTokenRoute(method: string, path: string): boolean {
   return UNIT_TOKEN_ROUTES.has(`${method.toUpperCase()} ${path}`);
 }
 
+export const WS_BEARER_PROTOCOL = 'wicked.bearer';
+/** The subprotocol that carries a token: `wicked.token.` + the token base64url-encoded (a protocol name must be an
+ *  RFC 7230 token, which a raw token need not be). */
+export const WS_TOKEN_PROTOCOL_PREFIX = 'wicked.token.';
+
+/** The token a browser sends on a WebSocket upgrade as `new WebSocket(url, ['wicked.bearer', 'wicked.token.<b64url>'])`:
+ *  a request header (`Sec-WebSocket-Protocol`), so the secret is in no URL and no access log. Needs both entries. */
+export function subprotocolToken(header: string | string[] | undefined): string | null {
+  const offered = (Array.isArray(header) ? header.join(',') : header ?? '').split(',').map((p) => p.trim());
+  if (!offered.includes(WS_BEARER_PROTOCOL)) return null;
+  const carrier = offered.find((p) => p.startsWith(WS_TOKEN_PROTOCOL_PREFIX));
+  if (carrier === undefined) return null;
+  const encoded = carrier.slice(WS_TOKEN_PROTOCOL_PREFIX.length);
+  if (!/^[A-Za-z0-9_-]+$/.test(encoded)) return null;
+  const token = Buffer.from(encoded, 'base64url').toString('utf8');
+  return token === '' || /\s/.test(token) ? null : token;
+}
+
+/** `ws` `handleProtocols`: agree to `wicked.bearer` only, never echo the carrier of the token back. */
+export function selectWsProtocol(protocols: Set<string>): string | false {
+  return protocols.has(WS_BEARER_PROTOCOL) ? WS_BEARER_PROTOCOL : false;
+}
+
 /**
  * Extract the presented bearer token. `Authorization: Bearer <t>` everywhere;
- * the `/ws` upgrade paths ALSO accept `?access_token=` (RFC 6750 §2.3),
- * because the browser `WebSocket` constructor cannot set headers. Header wins
- * when both are present.
+ * the `/ws` upgrade paths ALSO accept the token as a WebSocket subprotocol
+ * ({@link subprotocolToken}: a header, no URL) and `?access_token=` (RFC 6750 §2.3),
+ * because the browser `WebSocket` constructor cannot set headers. Order: Authorization
+ * header, subprotocol, query.
  */
 export function extractToken(req: FastifyRequest, path: string): string | null {
   const header = req.headers.authorization;
@@ -850,6 +875,8 @@ export function extractToken(req: FastifyRequest, path: string): string | null {
     return null; // a malformed Authorization header is not a token
   }
   if (path === '/ws' || path.startsWith('/ws/')) {
+    const viaProtocol = subprotocolToken(req.headers['sec-websocket-protocol']);
+    if (viaProtocol !== null) return viaProtocol;
     const raw = (req.query as { access_token?: string | string[] } | undefined)?.access_token;
     const first = Array.isArray(raw) ? raw[0] : raw;
     if (typeof first === 'string' && first !== '') return first;
@@ -875,7 +902,7 @@ async function deny401(reply: FastifyReply, error: string): Promise<void> {
  * {@link isProtectedPath}; the SPA shell and its assets stay public so a hosted
  * skin can load and ASK for a token.
  */
-export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth): void {
+export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, consent?: InstallConsent): void {
   app.decorateRequest('actor', null as unknown as Actor);
 
   app.addHook('onRequest', async (req, reply) => {
@@ -890,6 +917,15 @@ export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth): voi
     }
     const token = extractToken(req, path);
     if (token === null) {
+      // crew#2169: a consented install step carries no bearer; the engine's record of the consent identifies it.
+      const verdict = consent === undefined ? null : await consent.identify(req, req.method, path);
+      if (verdict !== null) {
+        if ('actor' in verdict) {
+          req.actor = verdict.actor;
+          return;
+        }
+        return reply.code(403).send({ code: 'install_consent_refused', error: verdict.refused });
+      }
       return deny401(reply, 'Authentication required: send Authorization: Bearer <token>');
     }
     for (const verifier of auth.verifiers) {
