@@ -36,6 +36,12 @@ describe('signInFailure', () => {
     });
     expect(signInFailure('seat-login: container_runtime_down: runtime unavailable', 'claude').error).not.toMatch(/Docker Desktop/);
   });
+  it('names Antigravity, not the seat key, in an agy sign-in refusal (core#1103)', () => {
+    const said = (kind: string) => `wicked-core seat-login: ${kind}: the reason`;
+    expect(signInFailure(said('cluster_unreachable'), 'agy').error).toContain('the Antigravity sign-in');
+    expect(signInFailure(said('image_unavailable'), 'agy').error).toContain('`wicked-core seat-image build agy`');
+    expect(signInFailure('agy is not installed on this host', 'agy').code).toBe('cli_not_installed');
+  });
   it('maps every k8s runner refusal kind to its own code and one repair (wicked-core FloorUnarmed)', () => {
     const said = (kind: string, why = 'the reason') => `wicked-core seat-login: ${kind}: ${why}`;
     const kinds = ['no_cluster', 'cluster_unreachable', 'controller_missing', 'pids_unlimited', 'policy_refused', 'admission_pending', 'image_unavailable', 'exec_stream_lost'];
