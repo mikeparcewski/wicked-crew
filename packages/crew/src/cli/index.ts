@@ -46,6 +46,7 @@ import { retireEnv, scrubRetiredEngineEnv } from '../core/retired-env.js';
 import {
   INSTALL_SERVICE_FLAG,
   UNINSTALL_SERVICE_FLAG,
+  argCarriesCredential,
   installService,
   installedService,
   listeningPid,
@@ -185,6 +186,11 @@ function parseBootstrap(args: string[]): BootstrapOpts {
   if (hasFlag(args, GOVERNANCE_DB_FLAG) && (governanceDbFlag === undefined || governanceDbFlag.startsWith('-'))) {
     console.error(`${GOVERNANCE_DB_FLAG} requires a value (got: ${governanceDbFlag ?? '(missing)'})`);
     process.exit(1);
+  }
+  if (governanceDbFlag !== undefined && argCarriesCredential(governanceDbFlag)) {
+    console.warn(
+      `[crew] ${GOVERNANCE_DB_FLAG} carries a password, which any process listing on this machine can read; use WICKED_CREW_GOVERNANCE_DB in the environment instead (crew#2155)`,
+    );
   }
   let governanceStore: GovernanceStoreLocation;
   try {

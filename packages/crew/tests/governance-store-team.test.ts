@@ -3,17 +3,19 @@
 // pure resolution in `core/governance-store.ts`: the derived default, the explicit rungs, what is refused,
 // and that no credential is echoed.
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import { replayCommand } from '../src/api/governance-health.js';
-import { replayTarget } from '../src/cli/governance.js';
+import { replayOutbox, replayTarget } from '../src/cli/governance.js';
 import { CoreAdapter } from '../src/core/adapter.js';
 import {
   applyGovernanceStoreEnv,
+  childEnvWithBootEstateDb,
   deriveTeamGovernanceSpec,
+  redactStoreSpec,
   isValidPgSchema,
   GovernanceStoreError,
   resolveGovernanceStore,
@@ -48,7 +50,7 @@ describe('team profile governance store', () => {
   it('keeps the SQLite sidecar, and refuses an explicit Postgres spec, when the engine cannot write to Postgres (an old engine would dead-letter every event)', () => {
     const old = { ...team, teamGovernanceSupported: false };
     expect(resolveGovernanceStore(old).source).toBe('core-db-sidecar');
-    expect(() => resolveGovernanceStore({ ...old, flagDb: 'postgres://u:pw@h:5432/d?schema=g_governance' })).toThrow(/upgrade wicked-core-ts/);
+    expect(() => resolveGovernanceStore({ ...old, flagDb: 'postgres://u@h:5432/d?schema=g_governance' })).toThrow(/upgrade wicked-core-ts/);
     expect(resolveGovernanceStore({ ...core, runtime: 'team', teamStoreUrl: TEAM }).source).toBe('core-db-sidecar'); // flag absent = unsupported
   });
 
@@ -66,7 +68,7 @@ describe('team profile governance store', () => {
   });
 
   it('honours an explicit postgres spec in the team profile at every explicit rung, ahead of the derived default', () => {
-    const explicit = 'postgres://u:pw@h:5432/d?schema=audit_governance';
+    const explicit = 'postgres://u@h:5432/d?schema=audit_governance';
     expect(resolveGovernanceStore({ ...team, flagDb: explicit })).toMatchObject({ source: 'flag', dbPath: explicit });
     expect(resolveGovernanceStore({ ...team, envCrewDb: explicit })).toMatchObject({ source: 'env-crew', dbPath: explicit });
     expect(resolveGovernanceStore({ ...team, envEstateDb: explicit })).toMatchObject({ source: 'env-estate', dbPath: explicit });
@@ -74,12 +76,12 @@ describe('team profile governance store', () => {
 
   it('REFUSES a spec that is not a team store URL, has no schema, or reuses the daemon\'s own store schema — and never echoes the password', () => {
     for (const bad of [
-      'postgres://u:pw@h:5432/d', // no schema
-      'postgres://u:pw@h:5432/d?schema=a&schema=b', // two schemas
-      'postgres://u:pw@h:5432/d?schema=a&password=x', // an extra parameter
-      'postgres://u:pw@h/d?schema=a', // no port
+      'postgres://u@h:5432/d', // no schema
+      'postgres://u@h:5432/d?schema=a&schema=b', // two schemas
+      'postgres://u@h:5432/d?schema=a&password=x', // an extra parameter
+      'postgres://u@h/d?schema=a', // no port
       'postgres://wicked_app:s3cretpw@db.internal:5432/wicked_e6?schema=e6pg_store', // the daemon's own schema
-      'postgres://u:pw@h:5432/d?schema=estate_graph__x', // a repo graph's schema
+      'postgres://u@h:5432/d?schema=estate_graph__x', // a repo graph's schema
     ]) {
       let thrown: unknown;
       try {
@@ -94,21 +96,21 @@ describe('team profile governance store', () => {
 
   it('compares the daemon\'s own schema by database and schema alone: another role or another sslmode does not slip past', () => {
     for (const sneaky of [
-      'postgres://other_role:pw@db.internal:5432/wicked_e6?schema=e6pg_store',
+      'postgres://other_role:s3cretpw@db.internal:5432/wicked_e6?schema=e6pg_store',
       'postgres://wicked_app:s3cretpw@db.internal:5432/wicked_e6?sslmode=require&schema=e6pg_store',
       'postgresql://wicked_app@DB.internal:5432/wicked_e6?schema=e6pg_store',
     ]) {
       expect(() => resolveGovernanceStore({ ...team, flagDb: sneaky }), sneaky).toThrow(/own team store schema/);
     }
     // The same schema NAME on another database is a different store.
-    expect(resolveGovernanceStore({ ...team, flagDb: 'postgres://u:pw@db.internal:5432/other_db?schema=e6pg_store' }).source).toBe('flag');
+    expect(resolveGovernanceStore({ ...team, flagDb: 'postgres://u@db.internal:5432/other_db?schema=e6pg_store' }).source).toBe('flag');
   });
 
   it('refuses schema names Estate would refuse (a leading digit, pg_, over 63 bytes), so a spec that boots never dead-letters every event', () => {
     expect(isValidPgSchema('audit_governance')).toBe(true);
     for (const bad of ['1audit', 'pg_catalog', 'a'.repeat(64), 'Upper', '']) expect(isValidPgSchema(bad), bad).toBe(false);
     for (const bad of ['1audit', 'pg_catalog', 'a'.repeat(64)]) {
-      expect(() => resolveGovernanceStore({ ...team, flagDb: `postgres://u:pw@h:5432/d?schema=${bad}` }), bad).toThrow(GovernanceStoreError);
+      expect(() => resolveGovernanceStore({ ...team, flagDb: `postgres://u@h:5432/d?schema=${bad}` }), bad).toThrow(/valid Postgres schema/);
     }
   });
 
@@ -128,6 +130,56 @@ describe('team profile governance store', () => {
     const resolved = replayTarget(['--db', '/state/core.db'], { WICKED_RUNTIME: 'team', WICKED_STORE_URL: TEAM } as NodeJS.ProcessEnv);
     expect(resolved).toMatchObject({ source: 'team-store', dbPath: loc.dbPath });
     vi.restoreAllMocks();
+  });
+
+  it('a recipe for an explicit spec points at the daemon\'s route, not at a shell that cannot reproduce it; a real replay from a team shell with no usable store is refused', async () => {
+    const explicit = resolveGovernanceStore({ ...team, flagDb: 'postgres://u@h:5432/d?schema=audit_governance' });
+    expect(replayCommand('/o', explicit)).toMatch(/POST \/api\/v1\/governance\/deadletters\/replay/);
+    const spy = vi.spyOn(CoreAdapter, 'copyGovernanceEventsSupported').mockReturnValue(true);
+    try {
+      const dir = mkdtempSync(join(tmpdir(), 'crew-gov-replay-'));
+      const outbox = join(dir, 'o.ndjson');
+      writeFileSync(outbox, '{"type":"x"}\n');
+      await expect(replayOutbox([outbox, '--db', join(dir, 'core.db')], { WICKED_RUNTIME: 'team' } as NodeJS.ProcessEnv)).rejects.toThrow(/refusing to replay the team's events into a local SQLite/);
+      rmSync(dir, { recursive: true, force: true });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('never prints a secret that is not plain userinfo: a password= parameter, an unencoded @ or / in the password', () => {
+    const secrets = ['Zq8wPlainSecret', 'Tail4Secret', 'Slash5Secret'];
+    for (const bad of [
+      `postgres://u@h:5432/d?schema=a_governance&password=${secrets[0]}`,
+      `postgres://u:p@${secrets[1]}@h:5432/d?schema=a_governance`,
+      `postgres://u:pa/${secrets[2]}@h/d?schema=a_governance`,
+    ]) {
+      let thrown: unknown;
+      try {
+        resolveGovernanceStore({ ...team, flagDb: bad });
+      } catch (err) {
+        thrown = err;
+      }
+      expect(thrown, bad).toBeInstanceOf(GovernanceStoreError);
+      for (const secret of secrets) expect((thrown as Error).message, bad).not.toContain(secret);
+    }
+    expect(redactStoreSpec('postgres://u@h:5432/d?schema=a&password=hunter2xyz')).toBe('postgres://***@h:5432/d?schema=a&password=***');
+    expect(redactStoreSpec('postgres://u:p@ss@h:5432/d')).toBe('postgres://***@h:5432/d');
+    expect(redactStoreSpec('postgres://u:pa/ss@h/d')).toBe('postgres://***@h/d');
+    expect(redactStoreSpec('postgres://h/d?schema=a')).toBe('postgres://h/d?schema=a');
+  });
+
+  it('an explicit spec uses the daemon\'s own credential or none (a separate one would reach every child through the exported variable); public and information_schema are refused', () => {
+    expect(() => resolveGovernanceStore({ ...team, flagDb: 'postgres://u:otherpw@h:5432/d?schema=g_governance' })).toThrow(/different credential/);
+    expect(resolveGovernanceStore({ ...team, flagDb: 'postgres://u@h:5432/d?schema=g_governance' }).source).toBe('flag');
+    expect(resolveGovernanceStore({ ...team, flagDb: 'postgres://u:s3cretpw@h:5432/d?schema=g_governance' }).source).toBe('flag');
+    expect(isValidPgSchema('public')).toBe(false);
+    expect(isValidPgSchema('information_schema')).toBe(false);
+  });
+
+  it('childEnvWithBootEstateDb never restores a URL spec (a credential) into a child, and still restores a path', () => {
+    expect(childEnvWithBootEstateDb({ A: '1', WICKED_ESTATE_DB: 'postgres://u:pw@h/d' }, 'postgres://u:pw@h:5432/d?schema=x')['WICKED_ESTATE_DB']).toBeUndefined();
+    expect(childEnvWithBootEstateDb({ A: '1' }, '/ops/store.db')['WICKED_ESTATE_DB']).toBe('/ops/store.db');
   });
 
   it('exports the spec to the engine without creating a directory for it', () => {

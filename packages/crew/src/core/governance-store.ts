@@ -101,15 +101,16 @@ export type GovernanceStoreSource = 'flag' | 'env-crew' | 'env-estate' | 'team-s
 export type GovernanceOutboxSource = 'env' | 'core-db-sidecar';
 
 export interface GovernanceStoreLocation {
-  /** The estate store the engine's emit seam writes to — exported as `WICKED_ESTATE_DB`. An
-   *  absolute SQLite path, or `:memory:` (the engine's "no shared store"). The emit seam is
-   *  SQLite-only (`wicked-apps-core::emit::emit_event` → `open_store` → `SqliteStore::open`), so a
-   *  URL spec is REFUSED at resolution ({@link GovernanceStoreError}) — never handed to an engine
-   *  that would dead-letter every event and print the spec, credentials included, on stderr. */
+  /** The estate store the engine's emit seam writes to — exported as `WICKED_ESTATE_DB`. An absolute SQLite path,
+   *  `:memory:` (the engine's "no shared store"), or, in the team profile on an engine that can write to Postgres
+   *  (crew#2155), a `postgres://...?schema=` spec with the credential in it (the engine reads this process's
+   *  environment). Any other URL spec is REFUSED at resolution ({@link GovernanceStoreError}). Never shown as it is:
+   *  surfaces print {@link GovernanceStoreLocation.displayPath}. */
   dbPath: string;
   /** What operator-facing surfaces print — the boot log, the readiness line,
-   *  `/diagnostics.governance.store.path`, `governance replay` output. Equal to `dbPath` for every
-   *  value the resolver admits; the userinfo redaction ({@link redactStoreSpec}) is defence in depth. */
+   *  `/diagnostics.governance.store.path`, `governance replay` output. Equal to `dbPath` for a path or `:memory:`;
+   *  for a Postgres spec the credential and every parameter value but `schema`/`sslmode` are redacted
+   *  ({@link redactStoreSpec}). */
   displayPath: string;
   source: GovernanceStoreSource;
   /** The dead-letter outbox — exported as `WICKED_APPS_EMIT_DEADLETTER`. */
@@ -204,15 +205,28 @@ export function isStoreSpec(value: string): boolean {
   return value === ':memory:';
 }
 
-/** The userinfo of a URL spec — everything between `scheme://` and the first `@` before a `/`. */
-const URL_USERINFO_RE = /^([A-Za-z][A-Za-z0-9+.-]+:\/\/)[^/@]*@/;
-
-/** DEFENCE IN DEPTH: a value safe to print — a URL's credentials become `***` (`postgres://u:p@h/db`
- *  → `postgres://***@h/db`); `:memory:` and filesystem paths are returned unchanged. URL specs are
- *  refused at resolution, so in practice this is the identity; it stays so that no future rung can
- *  print a credential by accident (the refusal message itself uses it). */
+/** DEFENCE IN DEPTH: a value safe to print. A URL's credentials become `***` (`postgres://u:p@h/db` ->
+ *  `postgres://***@h/db`) up to the LAST `@` before the query, so a password holding `@` or `/` leaves no tail;
+ *  every query parameter but `schema` and `sslmode` keeps its name and loses its value (`password=***`); `:memory:`
+ *  and filesystem paths are returned unchanged. It is the ONLY way a store spec is ever shown. */
 export function redactStoreSpec(value: string): string {
-  return isUrlSpec(value) ? value.replace(URL_USERINFO_RE, '$1***@') : value;
+  if (!isUrlSpec(value)) return value;
+  const schemeEnd = value.indexOf('://') + 3;
+  const q = value.indexOf('?', schemeEnd);
+  const head = q < 0 ? value : value.slice(0, q);
+  const query = q < 0 ? '' : value.slice(q + 1);
+  const at = head.lastIndexOf('@');
+  const shownHead = at < 0 ? head : `${value.slice(0, schemeEnd)}***@${head.slice(at + 1)}`;
+  if (query === '') return shownHead;
+  const shownQuery = query
+    .split('&')
+    .map((param) => {
+      const eq = param.indexOf('=');
+      const key = eq < 0 ? param : param.slice(0, eq);
+      return key === 'schema' || key === 'sslmode' ? param : `${key}=***`;
+    })
+    .join('&');
+  return `${shownHead}?${shownQuery}`;
 }
 
 function present(value: string | undefined): string | undefined {
@@ -344,7 +358,15 @@ export function resolveGovernanceStore(input: GovernanceStoreInput): GovernanceS
  *  starting with a digit, at most 63 bytes, and not the reserved `pg_` prefix. A spec whose schema fails it
  *  boots and then dead-letters every event, so it is refused here. */
 export function isValidPgSchema(name: string): boolean {
-  return name.length > 0 && name.length <= 63 && /^[a-z_][a-z0-9_]*$/.test(name) && !name.startsWith('pg_');
+  return (
+    name.length > 0 &&
+    name.length <= 63 &&
+    /^[a-z_][a-z0-9_]*$/.test(name) &&
+    !name.startsWith('pg_') &&
+    // Never Postgres's own shared schemas: the governance store is a schema of its own.
+    name !== 'public' &&
+    name !== 'information_schema'
+  );
 }
 
 const GOVERNANCE_SCHEMA_SUFFIX = '_governance';
@@ -381,6 +403,11 @@ function teamGovernanceSpecRefusal(raw: string, teamStore: ReturnType<typeof tea
   if (parsed === null) return 'it is not a valid team store URL (`postgres://USER[:PASSWORD]@HOST:PORT/DB?schema=<name>`; only `schema` and `sslmode` parameters)';
   if (parsed.schema === null) return 'it names no `schema` (the governance store needs its own, e.g. `<prefix>_governance`)';
   if (!isValidPgSchema(parsed.schema)) return 'its schema is not a valid Postgres schema name for the store (lowercase letters, digits and `_`, not starting with a digit or `pg_`, at most 63 bytes)';
+  // One credential per daemon: it is exported to this process's environment, so a separate one would reach every
+  // child that inherits it. The spec carries the team store's password or none.
+  if (teamStore !== null && parsed.password !== null && parsed.password !== teamStore.password) {
+    return 'it carries a different credential than WICKED_STORE_URL (the governance store uses the daemon\'s own team store credential)';
+  }
   // The same database and schema by ANY role or sslmode: the guard is about where the records land, not who writes them.
   if (teamStore !== null && parsed.location === teamStore.location && parsed.schema === teamStore.schema) {
     return `its schema \`${parsed.schema}\` is the daemon's own team store schema; give the governance store a schema of its own`;
@@ -439,7 +466,8 @@ export function childEnvWithBootEstateDb(
   bootValue: string | undefined = BOOT_ESTATE_DB,
 ): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = { ...env };
-  if (bootValue === undefined) delete out[ESTATE_DB_ENGINE_ENV];
+  // A URL spec carries a database credential: never handed to a child (crew#2155).
+  if (bootValue === undefined || isUrlSpec(bootValue)) delete out[ESTATE_DB_ENGINE_ENV];
   else out[ESTATE_DB_ENGINE_ENV] = bootValue;
   delete out[GOVERNANCE_DB_ENV];
   // (crew#1843) Nor the daemon's raw Azure DevOps credential: the engine in this process reads it, no crew child does but
