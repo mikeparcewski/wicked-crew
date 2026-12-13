@@ -54,7 +54,7 @@ Antigravity, Google's agy CLI, is an official seat: council-eligible and eligibl
 - **Interim host floor:** the daemon runs whatever `agy` is on `PATH` under `HOME=<worker home>/agy`.
   agy has no status command, so a `.json` file under `~/.gemini/` only upgrades the roster's reading
   to `signed_in` with `login_check: unverified`; the seat's own refusal is what catches a login that
-  no longer works. The host floor does not pin a version.
+  no longer works. The host floor does not pin a version; the carrier flags were checked against agy 1.5.30 (the image pins 1.4.2).
 - A signed-out agy is benched like any seat, so no unit or ballot routes to it.
 
 ### Claude: the keychain entry is keyed by the config dir
