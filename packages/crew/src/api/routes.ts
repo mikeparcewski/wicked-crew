@@ -117,7 +117,7 @@ import type {
   WorkUnit,
 } from '../core/types.js';
 import { execCapped, ExecOutputTooLarge } from '../core/exec.js';
-import { callEstateTool, EstateMcpError, ESTATE_INSTALL_HINT, memoryStoreInfo } from '../core/estate-mcp-client.js';
+import { callEstateTool, EstateMcpError, ESTATE_INSTALL_HINT, memoryStoreInfo, resolveMemoryDbPath } from '../core/estate-mcp-client.js';
 import { NO_LEARNINGS_WORKFLOWS, type RunLearningsService } from '../learnings/service.js';
 import { APPROVED_MEMORY_PREFIX } from '../learnings/recall.js';
 import { REPLACES_KEY, refuseStaleReplacement, replacesOf } from '../learnings/replacement-lineage.js';
@@ -13106,7 +13106,7 @@ export function registerRoutes(
           readLock: (root) => readBridgeLockAsync(root),
           health: async (url, timeoutMs) => (await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })).status,
         }),
-        probeEstate({ memoryStore: memoryStoreInfo(), call: estateReadonlyCall(memoryStoreInfo().path) }),
+        probeEstate({ memoryStore: memoryStoreInfo(), call: estateReadonlyCall(resolveMemoryDbPath()) }),
         probeBus({
           unavailable: (adapter.busUnavailable as { reason?: unknown } | undefined) ?? null,
           seamsOff: adapter.busSeamsOff ?? null,
