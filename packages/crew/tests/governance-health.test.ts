@@ -169,6 +169,14 @@ describe('GovernanceRecordCounter', () => {
 describe('governanceHealth (the findings)', () => {
   const location = resolveGovernanceStore({ coreDbPath: '/state/core.db' });
 
+  it('crew#2155 the team profile with its records on this machine is a governance.local-store warning (and only then)', () => {
+    const base = { location: null, records: { total: 1, sinceBoot: 1 }, fold: emptyDeadletterFold(null), legacyOutbox: null };
+    expect(governanceHealth({ ...base, teamProfileLocal: true }).findings.map((f) => f.kind)).toContain('governance.local-store');
+    const f = governanceHealth({ ...base, teamProfileLocal: true }).findings.find((x) => x.kind === 'governance.local-store')!;
+    expect(f.severity).toBe('warning');
+    expect(governanceHealth({ ...base }).findings.map((x) => x.kind)).not.toContain('governance.local-store');
+  });
+
   it('a resolved store with an empty outbox: store reported with its source, no findings', () => {
     const health = governanceHealth({
       location,

@@ -325,6 +325,21 @@ function isWsl(): boolean {
   }
 }
 
+/** Whether a serve option carries a credential: a URL (as the whole argument or after `--flag=`) with a password in its
+ *  userinfo (`user:password@`, up to the LAST `@` before the query) or a `password=` / `sslpassword=` parameter. A URL with only
+ *  a user name is the safe form and passes. */
+export function argCarriesCredential(arg: string): boolean {
+  const value = arg.replace(/^--[a-z][a-z-]*=/, '');
+  const schemeEnd = value.search(/^[A-Za-z][A-Za-z0-9+.-]+:\/\//);
+  if (schemeEnd !== 0) return false;
+  const start = value.indexOf('://') + 3;
+  const q = value.indexOf('?', start);
+  const head = q < 0 ? value.slice(start) : value.slice(start, q);
+  const at = head.lastIndexOf('@');
+  if (at >= 0 && head.slice(0, at).includes(':')) return true;
+  return q >= 0 && /(^|&)(ssl)?password=/i.test(value.slice(q + 1));
+}
+
 /** `0` on success, `1` on a refusal or a failed service-manager call (the reason is logged). */
 export async function installService(input: InstallInput, deps: ServiceDeps): Promise<number> {
   const names = serviceNames(input.port);
@@ -345,10 +360,10 @@ export async function installService(input: InstallInput, deps: ServiceDeps): Pr
   // (crew#2155) A serve option that carries a credential (`--governance-db postgres://user:password@host/...`) would be
   // written into the unit file's arguments and printed with them. Refused before anything is written or logged; the
   // credential belongs in the environment (WICKED_STORE_URL), which the team profile derives the store from.
-  if (input.serveArgs.some((a) => /^(?:--[a-z-]+=)?[A-Za-z][A-Za-z0-9+.-]+:\/\/[^/@\s]*@/.test(a))) {
+  if (input.serveArgs.some(argCarriesCredential)) {
     deps.log(
       'wicked-crew: refusing to install a login service whose serve options carry a credential (a URL with a user and password). ' +
-        'Set the team store in the environment instead (WICKED_RUNTIME=team, WICKED_STORE_URL), which the governance store is derived from.',
+        'Set the team store in the environment instead (WICKED_RUNTIME=team, WICKED_STORE_URL), which the governance store is derived from; a user name without a password is fine.',
     );
     return 1;
   }

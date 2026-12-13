@@ -61,8 +61,8 @@ import { foldDeadletters, type DeadletterFold } from '../api/governance-health.j
 import { crewStateHome } from '../projects/state-home.js';
 
 export const GOVERNANCE_USAGE =
-  'Usage: wicked-crew governance migrate --to-team [--db <core db>] [--dry-run]\n' +
-  '       Copy this machine\'s local governance store into the team store (team profile only), keeping\n' +
+  'Usage: wicked-crew governance migrate --to-team [--db <core db>] [--from <sqlite file>] [--dry-run]\n' +
+  '       Copy this machine\'s local governance store (default <core db>.governance/governance.db) into the team store (team profile only), keeping\n' +
   '       every record\'s id. Safe to repeat: only what is missing is written. The local store is never\n' +
   '       changed; delete it yourself once the counts match.\n' +
   '\n' +
@@ -113,7 +113,7 @@ export class UsageError extends Error {
 }
 
 /** The flags that take a value — their value is never a positional. */
-const VALUE_FLAGS: ReadonlySet<string> = new Set(['--db', GOVERNANCE_DB_FLAG]);
+const VALUE_FLAGS: ReadonlySet<string> = new Set(['--db', GOVERNANCE_DB_FLAG, '--from']);
 
 /** The non-flag arguments, in order (`--dry-run` takes no value; `--db` / `--governance-db` do). */
 export function positionalArgs(args: string[]): string[] {
@@ -325,7 +325,22 @@ export async function replayOutbox(
   if (outboxArg === undefined) throw new UsageError('missing <outbox.ndjson>');
   const outbox = resolve(outboxArg);
   if (!existsSync(outbox)) throw new UsageError(`outbox not found: ${outbox}`);
-  return replayOutboxInto(outbox, replayTarget(args, env), { dryRun: args.includes('--dry-run') });
+  const target = replayTarget(args, env);
+  // (crew#2155) A team-profile shell that cannot reach the team store (no usable WICKED_STORE_URL) would resolve to
+  // the local sidecar, archive the outbox and "replay" the team's events into SQLite on this machine. Refused for a
+  // real replay unless the target was named outright.
+  if (
+    !args.includes('--dry-run') &&
+    env['WICKED_RUNTIME']?.trim().toLowerCase() === 'team' &&
+    target.source === 'core-db-sidecar' &&
+    CoreAdapter.copyGovernanceEventsSupported() &&
+    flagValue(args, GOVERNANCE_DB_FLAG) === undefined
+  ) {
+    throw new UsageError(
+      'WICKED_RUNTIME=team, but no team store resolves from this shell (set WICKED_STORE_URL to the daemon\'s team store, or name the target with --governance-db): refusing to replay the team\'s events into a local SQLite store',
+    );
+  }
+  return replayOutboxInto(outbox, target, { dryRun: args.includes('--dry-run') });
 }
 
 /**
@@ -485,7 +500,8 @@ export async function migrateGovernance(
     );
   }
   const dryRun = args.includes('--dry-run');
-  const local = governanceSidecarDb(target.coreDbPath);
+  const fromArg = flagValue(args, '--from');
+  const local = fromArg !== undefined ? resolve(fromArg) : governanceSidecarDb(target.coreDbPath);
   if (!existsSync(local)) {
     return {
       outcome: { from: local, to: target.displayPath, dryRun, read: 0, alreadyPresent: 0, copied: 0, renamed: 0, targetMissing: false, failed: 0, byType: {}, note: 'there is no local governance store: nothing to move' },

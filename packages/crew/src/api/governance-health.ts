@@ -79,7 +79,7 @@ export interface LegacyOutbox {
   scope: LegacyOutboxScope;
 }
 
-export type GovernanceFindingKind = 'governance.store' | 'governance.deadletter' | 'governance.legacy-outbox';
+export type GovernanceFindingKind = 'governance.store' | 'governance.deadletter' | 'governance.legacy-outbox' | 'governance.local-store';
 
 export interface GovernanceFinding {
   kind: GovernanceFindingKind;
@@ -342,7 +342,13 @@ export function replayCommand(outboxPath: string, target: GovernanceStoreLocatio
   // A team store's spec carries a credential and is shown redacted: the recipe never passes it as a flag (the
   // redacted form would not parse). The command resolves the team store the way the daemon does, from
   // WICKED_RUNTIME=team and WICKED_STORE_URL, so it names the core db and that profile instead.
-  if (isUrlSpec(target.dbPath)) return `WICKED_RUNTIME=team ${base} --db ${shellQuote(target.coreDbPath)}`;
+  if (isUrlSpec(target.dbPath)) {
+    // Only the derived store can be named from the profile alone; an explicit spec lives in the DAEMON's environment,
+    // which a shell command cannot reproduce without the credential. The daemon's own route replays into the right one.
+    return target.source === 'team-store'
+      ? `WICKED_RUNTIME=team ${base} --db ${shellQuote(target.coreDbPath)}`
+      : 'POST /api/v1/governance/deadletters/replay (the daemon holds the store spec and credential)';
+  }
   const durable = target.dbPath === ':memory:' ? governanceSidecarDb(target.coreDbPath) : target.displayPath;
   return `${base} --governance-db ${shellQuote(durable)}`;
 }
@@ -353,10 +359,22 @@ export interface GovernanceHealthInputs {
   fold: DeadletterFold;
   /** The pre-fix HOME outbox when it exists and is non-empty — path, size and whose it is — else `null`. */
   legacyOutbox: LegacyOutbox | null;
+  /** (crew#2155) The daemon runs the team profile but its governance records are on this machine's disk (no usable
+   *  team store URL, or an engine that cannot write to Postgres): the team cannot see them. */
+  teamProfileLocal?: boolean;
 }
 
 export function governanceHealth(input: GovernanceHealthInputs): GovernanceHealth {
   const findings: GovernanceFinding[] = [];
+  if (input.teamProfileLocal === true) {
+    findings.push({
+      kind: 'governance.local-store',
+      severity: 'warning',
+      message:
+        'this daemon runs the team profile (WICKED_RUNTIME=team) but its governance records (conformance claims, phase transitions, rule events) are on this machine only, so a teammate cannot see or audit them; ' +
+        'give the daemon a Postgres WICKED_STORE_URL (a login service drops a credentialed URL: set it where the service reads it) on a wicked-core-ts that can write to the team store, or name one with WICKED_CREW_GOVERNANCE_DB',
+    });
+  }
   // `displayPath`, never `dbPath`: a URL spec's credentials are for the engine, not the wire.
   const store: GovernanceStoreInfo | null =
     input.location !== null ? { path: input.location.displayPath, source: input.location.source } : null;
@@ -483,6 +501,8 @@ export class GovernanceDiagnostics {
         this.location?.coreDbPath ?? null,
       ),
     ]);
-    return governanceHealth({ location: this.location, records, fold, legacyOutbox });
+    const teamProfileLocal =
+      process.env['WICKED_RUNTIME']?.trim().toLowerCase() === 'team' && this.location !== null && this.location.source === 'core-db-sidecar';
+    return governanceHealth({ location: this.location, records, fold, legacyOutbox, teamProfileLocal });
   }
 }
