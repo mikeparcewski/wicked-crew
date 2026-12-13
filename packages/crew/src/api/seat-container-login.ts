@@ -8,7 +8,7 @@ import type { SeatContainerLoginOutcome } from '../core/types.js';
 import type { RosterWithStanding } from './roster-standing.js';
 import type { SeatHealthTracker } from './seat-health.js';
 import { execCapped } from '../core/exec.js';
-import { CONTEXT_NOTE, RANCHER_CONTEXT, clusterInstallCommand, engineCommand, publicText, type EngineSpot } from './cluster-status.js';
+import { CONTEXT_NOTE, RANCHER_CONTEXT, clearNamespaceMissing, clusterInstallCommand, noteNamespaceMissing, engineCommand, publicText, type EngineSpot } from './cluster-status.js';
 import { canonicalize } from '../projects/state-home-preflight.js';
 import { crewStateHome, stateHomeOfDb } from '../projects/state-home.js';
 import { homeless } from './seat-standing.js';
@@ -125,6 +125,7 @@ export function engineSpotOf(deps: SeatLoginDeps, env: NodeJS.ProcessEnv = proce
 
 /** kubectl's refusal when the daemon's own namespace is absent (`namespaces "wicked-sys-w…" not found`). */
 const NAMESPACE_MISSING_RE = /\bnamespaces? "wicked-sys-[^"\s]+" not found/i;
+export const isNamespaceMissing = (stderr: string): boolean => NAMESPACE_MISSING_RE.test(stderr);
 
 /** A sign-in refused by the cluster, in words the operator can act on; `null` for any other refusal. */
 export function clusterRefusal(stderr: string, cli: string, label: string, engine: EngineSpot = { exe: null, home: null }): { code: ClusterKind; error: string } | null {
@@ -361,7 +362,10 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
   const V = '/api/v1';
   const message = (err: unknown): string => err instanceof Error ? err.message : String(err);
   const failureBody = (stderr: string, cli: string): SeatSignInFailure => {
-    const failure = signInFailure(stderr, cli, engineSpotOf(seatLoginDeps));
+    const engine = engineSpotOf(seatLoginDeps);
+    // The sign-in proved this daemon's namespace is missing: the cluster row says so too, whatever the engine reports.
+    if (isNamespaceMissing(stderr)) noteNamespaceMissing(engine.home);
+    const failure = signInFailure(stderr, cli, engine);
     return { ...failure, ...(failure.code === 'cli_not_installed' ? { cli } : {}) };
   };
   const containerLoginOutcomes = new Map<string, SeatContainerLoginOutcome>();
@@ -470,6 +474,7 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
         release(cli, generation);
         return reply.code(502).send(failureBody(out.stderr, cli));
       }
+      clearNamespaceMissing(engineSpotOf(seatLoginDeps).home); // the engine got past the namespace
       let argv: string[];
       try {
         const value: unknown = JSON.parse(out.stdout);

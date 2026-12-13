@@ -4,6 +4,8 @@ import { createHash } from 'node:crypto';
 import { join, relative } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  clearNamespaceMissing,
+  noteNamespaceMissing,
   CLUSTER_TIMEOUT_MS,
   ClusterStatusReader,
   publicText,
@@ -118,6 +120,17 @@ describe('clusterRows', () => {
     expect(gateway.state).toBe('unknown');
     // An engine that does not say (older) or says present keeps the old reading.
     expect(clusterRows(ok({ ...READY, daemonNamespace: 'present' }), true, at, engine).cluster.state).toBe('ok');
+    expect(clusterRows(ok({ ...READY }), true, at, engine).cluster.state).toBe('ok');
+  });
+  it('an older engine (no field): a sign-in that proved the namespace missing keeps the row down until a read says present', () => {
+    const engine = { exe: '/opt/core/wicked-core', home: '/srv/older-engine-home' };
+    noteNamespaceMissing(engine.home);
+    expect(clusterRows(ok({ ...READY, gateway: 'absent', runNamespaces: 0 }), true, at, engine).cluster).toMatchObject({ state: 'down', remedy: expect.stringContaining('cluster install --admin-context rancher-desktop --home /srv/older-engine-home') });
+    expect(clusterRows(ok({ ...READY, daemonNamespace: 'present' }), true, at, engine).cluster.state).toBe('ok');
+    // The read said present: the note is gone, so a later read with no field is ok again.
+    expect(clusterRows(ok({ ...READY }), true, at, engine).cluster.state).toBe('ok');
+    noteNamespaceMissing(engine.home);
+    clearNamespaceMissing(engine.home);
     expect(clusterRows(ok({ ...READY }), true, at, engine).cluster.state).toBe('ok');
   });
   it('parses the engine field only as present or missing', () => {
