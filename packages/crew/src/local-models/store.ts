@@ -28,9 +28,11 @@ import { keychainRef, parseSecretRef, resolveSecret, type SecretStore } from '..
 export const LOCAL_MODELS_FILE_ENV = 'WICKED_LOCAL_MODELS_FILE';
 export const LOCAL_KEY_ENV_PREFIX = 'WICKED_LOCAL_KEY_';
 /** The CLIs a backend may be enabled for here. The engine admits each one only with its own live proof (core `LOCAL_ROUTE_SEATS`); a CLI it has not admitted reads `cli_not_admitted` in its status. */
-export const LOCAL_MODEL_SEATS = ['opencode', 'pi'] as const;
+export const LOCAL_MODEL_SEATS = ['opencode', 'pi', 'codex', 'claude'] as const;
 export type LocalModelSeat = (typeof LOCAL_MODEL_SEATS)[number];
-export const LOCAL_MODEL_WIRES = ['chat'] as const;
+export const LOCAL_MODEL_WIRES = ['chat', 'responses', 'messages'] as const;
+/** The wire each CLI speaks to a local backend (core `local_models::wire_needed`): a backend must offer it to serve the CLI. */
+export const LOCAL_SEAT_WIRE: Record<(typeof LOCAL_MODEL_SEATS)[number], (typeof LOCAL_MODEL_WIRES)[number]> = { opencode: 'chat', pi: 'chat', codex: 'responses', claude: 'messages' };
 export const MAX_BACKENDS = 16;
 
 /** Host aliases the gateway resolves to the daemon's host (core `seat_gateway::HOST_ALIASES`). */
@@ -199,6 +201,10 @@ export function parseDeclaration(body: unknown): { declaration: LocalModelsDecla
     };
     const seats = pick('seats', LOCAL_MODEL_SEATS, ['opencode']);
     const wires = pick('wires', LOCAL_MODEL_WIRES, ['chat']);
+    // A CLI is served only by a backend that speaks its wire (the engine says `wire_missing` otherwise): say so here, at save.
+    for (const seat of seats) {
+      if (!wires.includes(LOCAL_SEAT_WIRE[seat])) bad(at('seats'), `${seat} needs a backend that speaks the ${LOCAL_SEAT_WIRE[seat]} wire: add it to wires (Test connection lists what the server answers)`);
+    }
     if (typeof name === 'string' && typeof baseUrl === 'string' && Array.isArray(models)) {
       out.push({ name, baseUrl, models: models as string[], ...(key !== undefined ? { key } : {}), seats, wires });
     }
@@ -281,18 +287,40 @@ async function atomicWrite(path: string, text: string): Promise<void> {
  * declaration per daemon). The roster reads it synchronously to give a seat standing without a sign-in (crew#2165).
  */
 let servedBySeat: ReadonlyMap<string, string[]> = new Map();
+let blockedBySeat: ReadonlyMap<string, string[]> = new Map();
+/** Whether each declared backend can be used now: it needs no key, or its key resolves. Set where the keys are resolved. */
+let usableBackend: ReadonlyMap<string, boolean> = new Map();
 function remember(d: LocalModelsDeclaration): void {
-  const m = new Map<string, string[]>();
-  for (const b of d.backends) for (const seat of b.seats) m.set(seat, [...(m.get(seat) ?? []), ...b.models.map((x) => `local-${b.name}/${x}`)]);
-  servedBySeat = m;
+  const served = new Map<string, string[]>();
+  const blocked = new Map<string, string[]>();
+  for (const b of d.backends) {
+    // An unkeyed backend is usable; a keyed one only once its key is known to resolve (unknown reads as not yet).
+    const ok = b.key === undefined || usableBackend.get(b.name) === true;
+    for (const seat of b.seats) {
+      if (ok) served.set(seat, [...(served.get(seat) ?? []), ...b.models.map((x) => `local-${b.name}/${x}`)]);
+      else blocked.set(seat, [...(blocked.get(seat) ?? []), b.name]);
+    }
+  }
+  servedBySeat = served;
+  blockedBySeat = blocked;
 }
-/** `local-<backend>/<model>` ids a declared local backend serves to this CLI (empty = none). */
+/** `local-<backend>/<model>` ids a declared local backend that can be used NOW serves to this CLI (empty = none). */
 export function localModelsServing(seat: string): string[] {
   return servedBySeat.get(seat) ?? [];
+}
+/** The declared backends that would serve this CLI but cannot be used (their key does not resolve). */
+export function localModelsBlocked(seat: string): string[] {
+  return blockedBySeat.get(seat) ?? [];
+}
+/** Whether the declaration knows `backend` and its key does not resolve (so the engine would skip its route). */
+export function localBackendBlocked(backend: string): boolean {
+  return [...blockedBySeat.values()].some((names) => names.includes(backend));
 }
 /** Test seam: forget the snapshot. */
 export function forgetLocalModels(): void {
   servedBySeat = new Map();
+  blockedBySeat = new Map();
+  usableBackend = new Map();
 }
 
 export class CorruptDeclarationError extends Error {
@@ -382,8 +410,12 @@ export class LocalModelsStore {
     const dir = this.dir();
     const mine = writtenIn(this.env);
     const wanted = new Set<string>();
+    const usable = new Map<string, boolean>();
     for (const b of d.backends) {
-      if (b.key === undefined) continue;
+      if (b.key === undefined) {
+        usable.set(b.name, true);
+        continue;
+      }
       const name = localKeyEnv(b.name, b.baseUrl, b.key.ref);
       wanted.add(name);
       let value: string | null = null;
@@ -394,7 +426,11 @@ export class LocalModelsStore {
         value = null; // a locked keychain: the engine reports `key_missing` for that backend
       }
       if (mine.has(name) && mine.get(name) !== this.env[name]) mine.delete(name);
-      if (this.env[name] !== undefined && !mine.has(name)) continue; // the host's own variable wins
+      if (this.env[name] !== undefined && !mine.has(name)) {
+        usable.set(b.name, true); // the host's own variable wins
+        continue;
+      }
+      usable.set(b.name, value !== null && value !== '');
       if (value === null || value === '') {
         delete this.env[name];
         mine.delete(name);
@@ -403,6 +439,8 @@ export class LocalModelsStore {
         mine.set(name, value);
       }
     }
+    usableBackend = usable;
+    remember(d);
     const dropStale = (): void => {
       for (const name of [...mine.keys()]) {
         if (name.startsWith(LOCAL_KEY_ENV_PREFIX) && !wanted.has(name)) {

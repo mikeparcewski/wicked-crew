@@ -41,7 +41,7 @@ import { signedInHeuristic } from './seat-signin.js';
 import { SeatProbe, type SeatProbeReading } from './seat-probe.js';
 import { SeatContainerStatus, containerSignInOn, isContainerLoginCli, isContainerSeatFloor, isHostSeatFloor, type BrokerReading } from './seat-container-login.js';
 import { seatGovernanceModes, type GovernanceScopeKind, type SeatGovernanceMode } from './seat-governance.js';
-import { LOCAL_MODEL_SEATS, localModelsServing } from '../local-models/store.js';
+import { LOCAL_MODEL_SEATS, localBackendBlocked, localModelsBlocked, localModelsServing } from '../local-models/store.js';
 import { HOST_FLOOR_UNKNOWN_COPY, recentBenchReason, seatStanding, chatSeatAdmission, type StandingSeat, type SeatStanding } from './seat-standing.js';
 import { seatVersion, seatVersions, type SeatVersionCache } from './seat-version.js';
 import { SeatImageReading, seatImageStatusVia, type UnbuildableSeatImage } from './seat-images.js';
@@ -384,11 +384,15 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
       // Only the CLIs the engine admits to local routes (LOCAL_MODEL_SEATS) can be ready on one: a roster that names
       // `local_models` for any other container seat gives it nothing.
       const localCli = (LOCAL_MODEL_SEATS as readonly string[]).includes(key.split('#', 1)[0] ?? key);
+      const baseKey = key.split('#', 1)[0] ?? key;
+      const engineIds = Array.isArray(engineLocal) ? engineLocal.filter((m): m is string => typeof m === 'string') : [];
+      // The engine's list names a model even when its route is skipped for a missing key: a backend this daemon knows
+      // cannot be used (its key does not resolve) never counts, whichever side listed it.
+      const usableEngine = engineIds.filter((id) => !localBackendBlocked(/^local-(.+?)\//.exec(id)?.[1] ?? ''));
       const localIds = containerSeat && !runtimeDown && localCli
-        ? Array.isArray(engineLocal) && engineLocal.length > 0 ? engineLocal.filter((m): m is string => typeof m === 'string') : localModelsServing(key.split('#', 1)[0] ?? key)
+        ? engineIds.length > 0 ? usableEngine : localModelsServing(baseKey)
         : [];
-      // Only a broker that READS signed out. An expired sign-in, a failing refresh or a status the broker could not
-      // read (`unknown`, an error) is never overridden to ready: the person is told what is wrong with the sign-in.
+      const blockedBackends = containerSeat && !runtimeDown && localCli && localIds.length === 0 ? localModelsBlocked(baseKey) : [];
       const localOnly = localIds.length > 0 && broker !== undefined && broker.state === 'signed_out';
       const probed = runtimeDown ? undefined : containerSeat
         ? broker === undefined
@@ -522,6 +526,7 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
         ...(imageReason !== null ? { seat_image_unavailable: imageReason } : {}),
         ...(versionPin !== undefined ? { version_pin: versionPin } : {}),
         ...standing,
+        ...(blockedBackends.length > 0 && broker?.state === 'signed_out' ? { local_blocked: blockedBackends, login_note: `A local model backend is declared for this seat but needs its key (${blockedBackends.join(', ')}): set it in Settings, Local models` } : {}),
         ...(localIds.length > 0 ? { local_models: localIds, ...(localOnly ? { local_only: true, login_note: LOCAL_ONLY_NOTE } : {}) } : {}),
         // ASK-C2: the admission an ASK applies (every chat is a path after ASK-C1): `unscoped` =
         // standing only; `scoped` = the wider-scope rule (several repos / a project); `scoped_bound` =

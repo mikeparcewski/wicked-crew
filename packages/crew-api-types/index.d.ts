@@ -16224,7 +16224,10 @@ export interface McpSecretResponse {
 // ── Local models (core#2204 follow-up) ────────────────────────────────────────────────────────────
 
 /** A CLI a local backend may be enabled for. The engine admits each only with its own live proof. */
-export type LocalModelSeat = 'opencode' | 'pi';
+export type LocalModelSeat = 'opencode' | 'pi' | 'codex' | 'claude';
+
+/** A wire a backend speaks: OpenAI chat completions (opencode, pi), the OpenAI Responses API (codex), the Anthropic Messages API (claude). */
+export type LocalModelWire = 'chat' | 'responses' | 'messages';
 
 /** One declared local model server. A key is a REFERENCE, never a value. */
 export interface LocalModelBackend {
@@ -16236,12 +16239,12 @@ export interface LocalModelBackend {
   /** `env:<NAME>` or this backend's own keychain entry. On a response `set` says whether it resolves now. */
   key?: { ref: string; set?: boolean };
   seats: LocalModelSeat[];
-  wires: 'chat'[];
+  wires: LocalModelWire[];
 }
 
 /** `PUT /local-models`: replaces the whole declaration. A body that carries a key inline is refused whole (400 `inline_key`). */
 export interface PutLocalModelsBody {
-  backends: Array<Omit<LocalModelBackend, 'key' | 'seats' | 'wires'> & { key?: { ref: string }; seats?: LocalModelSeat[]; wires?: 'chat'[] }>;
+  backends: Array<Omit<LocalModelBackend, 'key' | 'seats' | 'wires'> & { key?: { ref: string }; seats?: LocalModelSeat[]; wires?: LocalModelWire[] }>;
   /** `<cli>` -> `<backend>/<model>`: the model a unit of that CLI runs when it names none. */
   defaults?: Partial<Record<LocalModelSeat, string>>;
 }
@@ -16252,7 +16255,7 @@ export interface LocalModelsResponse {
   defaults: Partial<Record<LocalModelSeat, string>>;
   /** What a backend may name. */
   seats: LocalModelSeat[];
-  wires: 'chat'[];
+  wires: LocalModelWire[];
   /** The host environment already sets `WICKED_LOCAL_MODELS_FILE`: it wins, and writes answer 409 `pinned`. */
   pinned: { env: string; value: string } | null;
   /** `false` = no OS secret store (name a key as `env:<NAME>`). */

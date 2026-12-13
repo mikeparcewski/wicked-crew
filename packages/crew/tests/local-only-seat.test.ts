@@ -48,7 +48,7 @@ async function roster(registry: Array<Record<string, unknown>> = [{ key: 'claude
     seatImages: { unbuildable: () => null },
   });
   close.push(() => r.close?.());
-  for (const k of ['claude', 'opencode', 'pi', 'codex']) await containerStatus.refresh(k);
+  for (const k of ['claude', 'opencode', 'pi', 'codex', 'copilot']) await containerStatus.refresh(k);
   return r;
 }
 
@@ -67,6 +67,10 @@ describe('a seat with only a local backend', () => {
     const rows = (await roster())();
     expect(seatOf(rows, 'opencode')).toMatchObject({ auth: 'signed_out', work_eligible: false });
     expect(primaryRefusal('opencode', launchJson(rows))).toContain('cannot take work');
+    // Zero new setup: no local field appears anywhere on the roster, and a signed-in seat is exactly as before.
+    for (const seat of rows) expect(seat, String(seat.key)).not.toHaveProperty('local_models');
+    expect(JSON.stringify(rows)).not.toContain('local_only');
+    expect(seatOf(rows, 'claude')).toMatchObject({ auth: 'signed_in', work_eligible: true });
   });
 
   it('with a declared backend that serves it: ready, work-eligible, and a launch naming it is accepted', async () => {
@@ -110,10 +114,10 @@ describe('a seat with only a local backend', () => {
     expect(seatOf(rows, 'opencode')).toMatchObject({ auth: 'signed_out', work_eligible: false });
   });
 
-  it("a roster naming local_models for a CLI the engine does not admit gives that seat nothing (codex stays signed out)", async () => {
-    const rows = (await roster([{ key: 'claude' }, { key: 'codex', local_models: ['local-ollama/qwen3-coder:30b'] }]))();
-    expect(seatOf(rows, 'codex')).toMatchObject({ auth: 'signed_out', work_eligible: false });
-    expect(seatOf(rows, 'codex').local_only).toBeUndefined();
+  it("a roster naming local_models for a CLI the engine does not admit gives that seat nothing (copilot stays signed out)", async () => {
+    const rows = (await roster([{ key: 'claude' }, { key: 'copilot', local_models: ['local-ollama/qwen3-coder:30b'] }]))();
+    expect(seatOf(rows, 'copilot')).toMatchObject({ auth: 'signed_out', work_eligible: false });
+    expect(seatOf(rows, 'copilot').local_only).toBeUndefined();
   });
 
   it('an expired sign-in or a status the broker could not read is never overridden to ready', async () => {
@@ -126,5 +130,54 @@ describe('a seat with only a local backend', () => {
       expect(seatOf(rows, 'opencode').login_note, stdout).not.toBe(LOCAL_ONLY_NOTE);
       expect(seatOf(rows, 'opencode').local_only, stdout).toBeUndefined();
     }
+  });
+
+  it('codex and claude are ready on a backend that serves them (with the wire), and signed out on one that does not', async () => {
+    const d = parseDeclaration({ backends: [{ name: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', models: ['qwen3-coder:30b'], seats: ['codex', 'claude'], wires: ['responses', 'messages'] }] });
+    if (!('declaration' in d)) throw new Error('valid');
+    const store = new LocalModelsStore(noSecrets, () => join(home, 'lm'), {});
+    await store.save(d.declaration);
+    // claude is signed in at the broker in this fixture, so only codex is the local-only case.
+    const rows = (await roster([{ key: 'claude' }, { key: 'codex' }, { key: 'pi' }]))();
+    expect(seatOf(rows, 'codex')).toMatchObject({ auth: 'signed_in', work_eligible: true, local_only: true });
+    expect(seatOf(rows, 'pi')).toMatchObject({ auth: 'signed_out', work_eligible: false });
+    expect(seatOf(rows, 'claude').local_only).toBeUndefined(); // signed in: its own reading stands
+  });
+
+  describe('a keyed backend is a backend only while its key is usable', () => {
+    const keyed = (seats: string[], wires: string[]) => ({ backends: [{ name: 'vllm', baseUrl: 'http://127.0.0.1:8000/v1', models: ['q'], seats, wires, key: { ref: 'env:MY_UPSTREAM_KEY' } }] });
+    const save = async (env: NodeJS.ProcessEnv, body: unknown) => {
+      const d = parseDeclaration(body);
+      if (!('declaration' in d)) throw new Error('valid');
+      await new LocalModelsStore(noSecrets, () => join(home, 'lm'), env).save(d.declaration);
+    };
+
+    it('its key does not resolve: the seat is NOT ready, and the roster says it needs the key', async () => {
+      await save({}, keyed(['opencode', 'codex'], ['chat', 'responses']));
+      const rows = (await roster([{ key: 'claude' }, { key: 'opencode' }, { key: 'codex' }]))();
+      for (const key of ['opencode', 'codex']) {
+        const seat = seatOf(rows, key);
+        expect(seat, key).toMatchObject({ auth: 'signed_out', work_eligible: false, local_blocked: ['vllm'] });
+        expect(seat.local_only, key).toBeUndefined();
+        expect(String(seat.login_note)).toContain('needs its key');
+      }
+      expect(primaryRefusal('opencode', launchJson(rows))).toContain('cannot take work');
+    });
+
+    it('its key resolves: ready; and the engine roster naming the model of a backend whose key is missing does not make a seat ready', async () => {
+      await save({ MY_UPSTREAM_KEY: 'made-up-local-backend-key' }, keyed(['opencode'], ['chat'])); // ggignore: a made-up test value
+      expect(seatOf((await roster())(), 'opencode')).toMatchObject({ auth: 'signed_in', work_eligible: true, local_only: true });
+      forgetLocalModels();
+      await save({}, keyed(['opencode'], ['chat']));
+      // The engine skips that backend's route for its missing key but still lists the model.
+      const rows = (await roster([{ key: 'claude' }, { key: 'opencode', local_models: ['local-vllm/q'] }]))();
+      expect(seatOf(rows, 'opencode')).toMatchObject({ auth: 'signed_out', work_eligible: false });
+      expect(seatOf(rows, 'opencode').local_only).toBeUndefined();
+    });
+
+    it('an unkeyed backend needs nothing (zero new setup stays)', async () => {
+      await declare(['opencode']);
+      expect(seatOf((await roster())(), 'opencode')).toMatchObject({ auth: 'signed_in', local_only: true });
+    });
   });
 });
