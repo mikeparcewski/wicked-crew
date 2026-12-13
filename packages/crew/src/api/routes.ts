@@ -101,6 +101,8 @@ import type {
   ListMemoriesResponse,
   ListProposalsResponse,
   RebuildSeatImagesResponse,
+  SystemRestartResponse,
+  ClusterInstallResponse,
   ResolveRunResponse,
   MemoryCoverageResponse,
   MemoryItem,
@@ -418,7 +420,7 @@ import {
   type RosterSeatLike,
   type RunEvidence,
 } from './system-snapshot.js';
-import { CLUSTER_TIMEOUT_MS, ClusterStatusReader, clusterDiagnostics, clusterRows } from './cluster-status.js';
+import { CLUSTER_TIMEOUT_MS, RANCHER_CONTEXT, ClusterStatusReader, clusterDiagnostics, clusterRows } from './cluster-status.js';
 import { deliveryRow, readDeliveryReadiness } from '../setup/delivery-readiness.js';
 import { idleClis, probeSeatImages, SeatImageRebuilder, seatImageStatusVia, type SeatImageStatus } from './seat-images.js';
 import { RunCostCache } from './needs.js';
@@ -426,6 +428,7 @@ import { governanceStoreFix, isPostgresStore, legacyHomeOutboxPath } from '../co
 import { UsageError, replayOutboxInto } from '../cli/governance.js';
 import { DEFAULT_DAEMON_PORT } from '../cli/port.js';
 import type { ServicePlatform } from '../cli/service.js';
+import { ClusterInstaller, detectSupervisor, manualRestartHelp, restartHook, validContext, type SupervisorKind } from './system-actions.js';
 import { startOnLoginStatus } from './start-on-login.js';
 import { foldDeadletters } from './governance-health.js';
 import { RetryIndex } from './retry-index.js';
@@ -1574,6 +1577,10 @@ interface RuntimeServices {
   seatImageStatus?: () => Promise<SeatImageStatus | null>;
   /** The "Rebuild seat images" runner; tests inject it. */
   seatImageRebuilder?: SeatImageRebuilder;
+  /** The cluster install runner, the supervisor reading and the restart request; tests inject them. */
+  clusterInstaller?: ClusterInstaller;
+  supervisor?: (port: number) => SupervisorKind | null;
+  requestRestart?: () => void;
   /** Freeze deliveries (studio idea 15) — `createServer` hydrates one from the audit trail so a
    *  restart keeps the freeze; a directly-driven route set gets a fresh (thawed) switch. */
   deliveryFreeze?: DeliveryFreeze;
@@ -13019,6 +13026,60 @@ export function registerRoutes(
     },
   );
 
+  // ── POST /system/restart and POST /system/cluster/install — Settings' system actions (settings design C4) ──
+  // A person's, an admin's, audited, and optional: nothing on the default local start path needs either.
+  const clusterInstaller = runtime.clusterInstaller ?? new ClusterInstaller();
+  const boundPort = (): number => {
+    const bound = app.server.address();
+    return bound !== null && typeof bound === 'object' ? bound.port : DEFAULT_DAEMON_PORT;
+  };
+  app.post(
+    `${V}/system/restart`,
+    { config: { manifest: { responseType: 'SystemRestartResponse', statusCodes: [202, 403, 409] } } },
+    async (req, reply) => {
+      const actor = actorOf(req);
+      if (!isHumanOperator(actor) || !trustAtLeast(actor, 'admin')) return reply.code(403).send({ error: 'Only an admin person can restart the daemon' });
+      const port = boundPort();
+      const supervisor = (runtime.supervisor ?? detectSupervisor)(port);
+      const request = runtime.requestRestart ?? restartHook.request;
+      if (supervisor === null || request === null) {
+        const out: SystemRestartResponse = { restarting: false, reason: manualRestartHelp(port), supervisor: null };
+        return reply.code(409).send(out);
+      }
+      audit.record('system.restart', actor, { detail: { supervisor } });
+      const out: SystemRestartResponse = { restarting: true, supervisor };
+      // The answer leaves first; the graceful exit follows.
+      reply.code(202).send(out);
+      setTimeout(request, 250).unref?.();
+      return reply;
+    },
+  );
+  app.post(
+    `${V}/system/cluster/install`,
+    { config: { manifest: { requestType: 'ClusterInstallRequest', responseType: 'ClusterInstallResponse', statusCodes: [202, 400, 403, 409, 503] } } },
+    async (req, reply) => {
+      const actor = actorOf(req);
+      if (!isHumanOperator(actor) || !trustAtLeast(actor, 'admin')) return reply.code(403).send({ error: 'Only an admin person can install the cluster' });
+      const body = (req.body ?? {}) as { context?: unknown };
+      if (typeof body !== 'object' || Object.keys(body).some((k) => k !== 'context')) return reply.code(400).send({ error: 'Invalid request body: only "context" is accepted' });
+      const context = body.context === undefined ? RANCHER_CONTEXT : body.context;
+      if (!validContext(context)) return reply.code(400).send({ error: 'Invalid request body: "context" is not a cluster context name' });
+      if (!isContainerSeatFloor()) {
+        const out: ClusterInstallResponse = { started: false, reason: 'seats run on the host floor: there is no cluster to install', install: null };
+        return reply.code(503).send(out);
+      }
+      const db = typeof adapter.dbPath === 'string' && adapter.dbPath !== '' && adapter.dbPath !== ':memory:' ? adapter.dbPath : null;
+      const r = await clusterInstaller.start(coreExe(), db !== null ? stateHomeOfDb(db) : null, context);
+      if (r.started) {
+        audit.record('system.cluster.install', actor, { detail: { context } });
+        const out: ClusterInstallResponse = { started: true, install: r.state };
+        return reply.code(202).send(out);
+      }
+      const out: ClusterInstallResponse = { started: false, reason: r.reason, install: r.state };
+      return reply.code(r.busy ? 409 : 503).send(out);
+    },
+  );
+
   // ── GET /system — the Nerve Center snapshot (DES-SYSTEM-VIEW, api-types 0.136.0) ──
   // One derived, READ-ONLY answer: the CLIs with their 7-day record, every unfinished run with a
   // COMPUTED liveness, the infrastructure as real bounded probes, the governance instruments and
@@ -13137,7 +13198,10 @@ export function registerRoutes(
           status: seatImageStatus,
           rebuild: () => seatImageRebuilder.current(),
         }),
-        clusterP.then((rows) => rows.cluster),
+        clusterP.then((rows) => {
+          const install = clusterInstaller.current();
+          return install === null ? rows.cluster : { ...rows.cluster, details: { ...(rows.cluster.details as Record<string, unknown>), install } };
+        }),
         // crew#1527: whether a pull request can be opened — the setup steps' answer, through the same bounded reader.
         (async () => {
           const started = Date.now();

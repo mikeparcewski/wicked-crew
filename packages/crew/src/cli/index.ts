@@ -13,6 +13,7 @@ import { DISABLE_BACKGROUND_TASKS_ENV, ensureForegroundOnlyWorkers } from '../co
 import { bridgeReaper, reapOrphansAtBoot, startOrphanSweep } from '../core/bridge-reaper.js';
 import { defaultSeatFloor } from '../api/seat-container-login.js';
 import { daemonSignalLog } from '../core/daemon-signal-log.js';
+import { restartHook } from '../api/system-actions.js';
 import { installDaemonShutdown, type ConformanceStopper } from '../core/shutdown.js';
 import { describeThrown, installProcessGuards, type ProcessGuards } from '../core/process-guards.js';
 import { startServer, type BootStages } from '../api/server.js';
@@ -537,7 +538,7 @@ async function bootstrap(opts: BootstrapOpts, bootStartedAt: number = performanc
 let processGuards: ProcessGuards | null = null;
 
 function installShutdownHandlers(): void {
-  installDaemonShutdown({
+  const { restart } = installDaemonShutdown({
     on: (event, fn) => { process.on(event, fn); },
     // crew#1835: the engine's install-time conformance harness runs in its own process group; stop it on the way out.
     core: Core as unknown as ConformanceStopper,
@@ -557,6 +558,7 @@ function installShutdownHandlers(): void {
       console.warn(`[daemon] received ${signal} at ${new Date(at).toISOString()} pid=${process.pid} (sender pid unavailable in Node signal callbacks) (crew#411)`);
     },
   });
+  restartHook.request = restart;
 }
 
 function printReady(fields: Record<string, unknown>): void {

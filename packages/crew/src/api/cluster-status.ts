@@ -344,7 +344,7 @@ export function clusterRows(read: Settled<ClusterStatus> | null, containerFloor:
   }
   if (!s.configured) {
     return {
-      cluster: infraRow('cluster', 'down', 'no Kubernetes cluster is configured for this daemon, so governed seats cannot start', INSTALL, startedAt, d),
+      cluster: infraRow('cluster', 'down', 'no Kubernetes cluster is configured for this daemon, so governed seats cannot start', INSTALL, startedAt, { ...d, installable: true }),
       gateway: infraRow('gateway', 'down', 'no cluster is configured, so there is no gateway', INSTALL, startedAt, d),
     };
   }
@@ -361,7 +361,7 @@ export function clusterRows(read: Settled<ClusterStatus> | null, containerFloor:
   if (s.daemonNamespace === 'missing' || (s.daemonNamespace === null && namespaceMissingNoted(engine.home))) {
     // A fresh state home boots "ok" against a shared controller, but this daemon's own namespace is made only by `cluster install`.
     return {
-      cluster: infraRow('cluster', 'down', `answers${ctx}, but this daemon's own namespace isn't installed yet, so no seat can start (a fresh install needs it once)`, INSTALL, startedAt, d),
+      cluster: infraRow('cluster', 'down', `answers${ctx}, but this daemon's own namespace isn't installed yet, so no seat can start (a fresh install needs it once)`, INSTALL, startedAt, { ...d, installable: true }),
       gateway: infraRow('gateway', 'unknown', "this daemon's namespace isn't installed, so there is no gateway to read", INSTALL, startedAt, d),
     };
   }

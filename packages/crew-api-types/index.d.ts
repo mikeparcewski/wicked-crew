@@ -12906,7 +12906,37 @@ export type SystemLevel = 'green' | 'yellow' | 'red';
  *  `open_run` — the run. (0.162.0) `rebuild_seat_images` — `POST /system/seat-images/rebuild`
  *  (the `seat_images` row: missing or unheld seat images); a skin that does not know a kind shows
  *  the item without its button. */
-export type SystemActionKind = 'sign_in' | 'recheck' | 'open_gate' | 'open_run' | 'rebuild_seat_images';
+export type SystemActionKind = 'sign_in' | 'recheck' | 'open_gate' | 'open_run' | 'rebuild_seat_images' | 'install_cluster' | 'restart_daemon';
+
+/** `POST /api/v1/system/restart` (a human admin only: 403; 409 with the exact manual command when nothing supervises the
+ *  daemon, 202 when it will exit gracefully and be started again by its supervisor). `restart_daemon` is its action. */
+export interface SystemRestartResponse {
+  restarting: boolean;
+  reason?: string;
+  supervisor: 'launchd' | 'systemd' | 'declared' | null;
+}
+
+/** `POST /api/v1/system/cluster/install` body: the kube context (default `rancher-desktop`). */
+export interface ClusterInstallRequest {
+  context?: string;
+}
+
+/** `POST /api/v1/system/cluster/install` (a human admin only) → 202 once `wicked-core cluster install` started (progress on
+ *  the `cluster` row, `details.install`); 409 while one runs; 503 on the host floor or when the engine cannot be started;
+ *  400 for a bad context. `install_cluster` is its action. */
+export interface ClusterInstallResponse {
+  started: boolean;
+  reason?: string;
+  install: {
+    running: boolean;
+    startedAt: string;
+    finishedAt: string | null;
+    rc: number | null;
+    context: string;
+    tail: string[];
+    error: string | null;
+  } | null;
+}
 
 /** (0.162.0) `POST /api/v1/system/seat-images/rebuild` (a person only: 403 `{ error }` for an agent
  *  or plugin bearer) → 202 once the engine process started; 409 while a rebuild runs; 503 on the
