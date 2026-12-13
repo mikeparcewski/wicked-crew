@@ -12495,8 +12495,9 @@ export interface MemoryStoreInfo {
 // emit-outbox.ndjson`), never under HOME; this block is the read-only account of both.
 
 /** Which rule chose the store: the flag, crew's env override, the engine's own inherited
- *  `WICKED_ESTATE_DB`, or the default sidecar of the core db. */
-export type DiagnosticsGovernanceStoreSource = 'flag' | 'env-crew' | 'env-estate' | 'core-db-sidecar';
+ *  `WICKED_ESTATE_DB`, the team store (`WICKED_RUNTIME=team`: a `<prefix>_governance` schema of the team
+ *  database derived from `WICKED_STORE_URL`, crew#2155, api-types next), or the default sidecar of the core db. */
+export type DiagnosticsGovernanceStoreSource = 'flag' | 'env-crew' | 'env-estate' | 'team-store' | 'core-db-sidecar';
 
 /** The store the engine's emit seam writes governance events to. */
 export interface DiagnosticsGovernanceStore {
@@ -12552,9 +12553,10 @@ export interface DiagnosticsGovernanceDeadletters {
 /** One governance finding. `governance.store` (error) = no store resolved, every emit dead-letters;
  *  `governance.deadletter` (error) = the outbox holds entries; `governance.legacy-outbox` = the pre-fix
  *  HOME outbox exists — `warning` with the replay command when it is this daemon's own, `info` with none
- *  when it is shared across the host's daemons and not this one's (api-types 0.35.0). */
+ *  when it is shared across the host's daemons and not this one's (api-types 0.35.0); `governance.local-store`
+ *  (warning) = the team profile is on but the records stay on this machine (crew#2155, api-types next). */
 export interface DiagnosticsGovernanceFinding {
-  kind: 'governance.store' | 'governance.deadletter' | 'governance.legacy-outbox';
+  kind: 'governance.store' | 'governance.deadletter' | 'governance.legacy-outbox' | 'governance.local-store';
   severity: 'info' | 'warning' | 'error';
   message: string;
 }
