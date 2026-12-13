@@ -419,7 +419,7 @@ import { CLUSTER_TIMEOUT_MS, ClusterStatusReader, clusterDiagnostics, clusterRow
 import { deliveryRow, readDeliveryReadiness } from '../setup/delivery-readiness.js';
 import { idleClis, probeSeatImages, SeatImageRebuilder, seatImageStatusVia, type SeatImageStatus } from './seat-images.js';
 import { RunCostCache } from './needs.js';
-import { governanceStoreFix, isPostgresStore, legacyHomeOutboxPath } from '../core/governance-store.js';
+import { governanceStoreFix, isPostgresStore, isUrlSpec, legacyHomeOutboxPath } from '../core/governance-store.js';
 import { UsageError, replayOutboxInto } from '../cli/governance.js';
 import { createGovernanceAutoDrain } from './governance-autodrain.js';
 import { DEFAULT_DAEMON_PORT } from '../cli/port.js';
@@ -10014,7 +10014,7 @@ export function registerRoutes(
   // it itself (a boot drain, then a tick that backs off while the store is out of reach). Same replay as
   // the route below, same one-at-a-time flag.
   const teamStore = adapter.governanceStore ?? null;
-  if (teamStore !== null && teamStore.source === 'team-store') {
+  if (teamStore !== null && isUrlSpec(teamStore.dbPath)) {
     const drain = createGovernanceAutoDrain({
       files: [teamStore.outboxPath, join(dirname(teamStore.outboxPath), 'emit-queue.ndjson')],
       supported: () => CoreAdapter.replayEmitOutboxSupported(),
