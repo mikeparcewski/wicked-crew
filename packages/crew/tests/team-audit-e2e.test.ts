@@ -13,6 +13,7 @@ import { auditProve } from '../src/cli/audit-ship.js';
 import { CoreAdapter } from '../src/core/adapter.js';
 import { deriveTeamDomainSpec } from '../src/core/governance-store.js';
 import { McpCallRecordFile } from '../src/mcp/call-records.js';
+import { createServer } from '../src/api/server.js';
 import { AuditShipper } from '../src/team/shipper.js';
 
 const pg = process.env['TEST_POSTGRES_URL'];
@@ -62,5 +63,28 @@ describe.skipIf(!run)('audit shipper -> engine -> Postgres -> prove -> read', ()
     const brk = await CoreAdapter.listTeamRecords(spec, 'broker_call', { run_id: 'r1' });
     expect(brk.records).toHaveLength(1);
     expect((await CoreAdapter.listTeamRecords(spec, 'audit_record', { actor: 'alice', run_id: 'r1' })).records).toHaveLength(1);
+
+    // THROUGH THE ROUTE with the short names (review W18: the route once sent the URL kind, which the engine refuses): a team daemon
+    // over the same store reads each kind back.
+    const saved = { rt: process.env['WICKED_RUNTIME'], url: process.env['WICKED_STORE_URL'] };
+    process.env['WICKED_RUNTIME'] = 'team';
+    process.env['WICKED_STORE_URL'] = `${(pg as string).split('?')[0]}?schema=${schema}`;
+    const app = await createServer({ stub: true, projectsSupported: () => false, getSettings: async () => ({}), onLaunch: () => () => undefined, onEvent: () => () => {} } as unknown as CoreAdapter, {
+      auth: { mode: 'off' }, auditPath: join(home, 'route-audit.log'), projectEvents: { disabled: true }, interactiveWsRelay: { disabled: true }, stallWatchdog: { enabled: false }, studioRoot: join(home, 'no-studio'),
+    });
+    try {
+      await app.ready();
+      for (const [name, query, n] of [['decisions', 'actor=alice', 1], ['broker', 'run=r1', 1], ['audit', 'actor=alice&run=r1', 1]] as const) {
+        const res = await app.inject({ method: 'GET', url: `/api/v1/team-audit/${name}?${query}` });
+        expect([name, res.statusCode]).toEqual([name, 200]);
+        expect((res.json() as { records: unknown[] }).records).toHaveLength(n);
+      }
+    } finally {
+      await app.close();
+      for (const [k, v] of [['WICKED_RUNTIME', saved.rt], ['WICKED_STORE_URL', saved.url]] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 });

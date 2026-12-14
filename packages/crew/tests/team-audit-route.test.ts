@@ -85,15 +85,37 @@ describe('GET /api/v1/team-audit/:kind', () => {
     expect(body).toEqual({ kind: 'decisions', records: [{ id: 'a' }], next_cursor: '42:id-9' });
     const [spec, kind, filter] = list.mock.calls[0]!;
     expect(spec).toMatch(/schema=team_x_audit/);
-    expect(kind).toBe('decisions');
+    expect(kind).toBe('decision_line'); // the ENGINE's kind (its valid_kind), not the URL's short name
     expect(filter).toEqual({ since_ms: 10, until_ms: 99, actor: 'ann', run_id: 'r1', limit: 5, after: [7, 'abc'] });
+  });
+
+  it('sends each short name to the engine as its own kind (the one table the CLI proof also uses)', async () => {
+    team();
+    const list = vi.spyOn(CoreAdapter, 'listTeamRecords').mockResolvedValue({ records: [] });
+    for (const name of ['audit', 'decisions', 'broker']) expect((await get(`/api/v1/team-audit/${name}`)).status).toBe(200);
+    expect(list.mock.calls.map((c) => c[1])).toEqual(['audit_record', 'decision_line', 'broker_call']);
+    expect((await get('/api/v1/team-audit/audit_record')).status).toBe(404); // an engine kind is not a URL kind
+    expect((await get('/api/v1/team-audit/constructor')).status).toBe(404);
+  });
+
+  it('an unreachable store is 503 with a fixed message (no engine text, no libpq password); a request the engine refuses is 400', async () => {
+    team();
+    const list = vi.spyOn(CoreAdapter, 'listTeamRecords');
+    list.mockRejectedValue(new Error('connection refused: host=db.example user=u password=hunter2 dbname=w'));
+    const down = await get('/api/v1/team-audit/audit');
+    expect(down.status).toBe(503);
+    expect(JSON.stringify(down.body)).not.toMatch(/hunter2|db\.example/);
+    list.mockRejectedValue(new Error('the window is longer than 400 days'));
+    const bad = await get('/api/v1/team-audit/audit?since=1');
+    expect(bad.status).toBe(400);
+    expect(String(bad.body['error'])).toMatch(/400 days/);
   });
 
   it('refuses a bad parameter (400) and never echoes a store URL from an engine error', async () => {
     team();
     expect((await get('/api/v1/team-audit/audit?limit=9999')).status).toBe(400);
     expect((await get('/api/v1/team-audit/audit?bogus=1')).status).toBe(400);
-    vi.spyOn(CoreAdapter, 'listTeamRecords').mockRejectedValue(new Error('window too long; connect postgres://u:pw@db.example/x failed'));
+    vi.spyOn(CoreAdapter, 'listTeamRecords').mockRejectedValue(new Error('window too long; see postgres://u:pw@db.example/x'));
     const r = await get('/api/v1/team-audit/audit');
     expect(r.status).toBe(400);
     expect(JSON.stringify(r.body)).not.toContain('pw@');

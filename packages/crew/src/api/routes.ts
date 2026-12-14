@@ -427,6 +427,8 @@ import { idleClis, probeSeatImages, SeatImageRebuilder, seatImageStatusVia, type
 import { RunCostCache } from './needs.js';
 import { auditTeamDbSpec, governanceStoreFix, isPostgresStore, legacyHomeOutboxPath } from '../core/governance-store.js';
 import { UsageError, replayOutboxInto } from '../cli/governance.js';
+import { TEAM_KIND_BY_NAME, type TeamKindName } from '../team/shipper.js';
+import { classifyTeamAuditError } from './team-audit-errors.js';
 import { DEFAULT_DAEMON_PORT } from '../cli/port.js';
 import type { ServicePlatform } from '../cli/service.js';
 import { ClusterInstaller, detectSupervisor, manualRestartHelp, restartHook, validContext, type SupervisorKind } from './system-actions.js';
@@ -10020,9 +10022,9 @@ export function registerRoutes(
   // (crew#2155 slice C) The team's shared audit trail, decision ledger and broker ledger, read back from the team store.
   // Admin only (auth.ts: `team-audit` is an admin path for GET too): these name who did what. Bounded by the engine: a
   // window of at most 400 days (default the last 7), a page of at most 500, keyset paging by `cursor`.
-  app.get(`${V}/team-audit/:kind`, { config: { manifest: { responseType: 'TeamAuditPage', statusCodes: [200, 400, 404, 409] } } }, async (req, reply) => {
+  app.get(`${V}/team-audit/:kind`, { config: { manifest: { responseType: 'TeamAuditPage', statusCodes: [200, 400, 404, 409, 503] } } }, async (req, reply) => {
     const kind = (req.params as { kind: string }).kind;
-    if (kind !== 'audit' && kind !== 'decisions' && kind !== 'broker') return reply.code(404).send({ error: 'kind must be audit, decisions or broker' });
+    if (!Object.prototype.hasOwnProperty.call(TEAM_KIND_BY_NAME, kind)) return reply.code(404).send({ error: 'kind must be audit, decisions or broker' });
     const spec = auditTeamDbSpec(process.env, CoreAdapter.listTeamRecordsSupported());
     if (spec === null) return reply.code(409).send({ error: 'this daemon is not in the team profile (or its engine cannot read team records): there is no shared audit store to read' });
     const q = z.strictObject({
@@ -10045,11 +10047,11 @@ export function registerRoutes(
       filter.after = [Number(q.data.cursor.slice(0, i)), q.data.cursor.slice(i + 1)];
     }
     try {
-      const page = await CoreAdapter.listTeamRecords(spec, kind, filter);
+      const page = await CoreAdapter.listTeamRecords(spec, TEAM_KIND_BY_NAME[kind as TeamKindName], filter);
       return { kind, records: page.records, ...(page.next !== undefined ? { next_cursor: `${page.next[0]}:${page.next[1]}` } : {}) };
     } catch (err) {
-      // The engine's refusal (a window over 400 days) is the caller's to narrow; the message carries no credential (the engine redacts it).
-      return reply.code(400).send({ error: err instanceof Error ? err.message.replace(/[a-z]+:\/\/\S+/gi, '<url>') : 'could not read the team store' });
+      const e = classifyTeamAuditError(err);
+      return reply.code(e.status).send({ error: e.message });
     }
   });
 

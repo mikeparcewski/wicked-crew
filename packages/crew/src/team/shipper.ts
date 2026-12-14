@@ -24,6 +24,10 @@ import { dirname, join } from 'node:path';
 
 export type TeamRecordKind = 'audit_record' | 'decision_line' | 'broker_call';
 
+/** The ONE table from the short names the read route and the CLI speak to the engine's record kinds (its `valid_kind`). */
+export const TEAM_KIND_BY_NAME = { audit: 'audit_record', decisions: 'decision_line', broker: 'broker_call' } as const satisfies Record<string, TeamRecordKind>;
+export type TeamKindName = keyof typeof TEAM_KIND_BY_NAME;
+
 export interface ShipSource {
   /** Path relative to the state home (`audit.log`, `decisions/_unscoped.jsonl`): the file key in every id. */
   file: string;
