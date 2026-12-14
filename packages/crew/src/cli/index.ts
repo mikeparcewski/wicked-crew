@@ -24,6 +24,7 @@ import { assertWickedRootsOutsideStateHome, StateHomePlacementError } from '../p
 import { CrewBusError, resolveCrewBus, type CrewBusLocation } from '../interactive/bus-location.js';
 import {
   applyEmitOrigin,
+  auditTeamDbSpec,
   emitOrigin,
   EMIT_DEADLETTER_ENGINE_ENV,
   ESTATE_DB_ENGINE_ENV,
@@ -37,6 +38,8 @@ import {
 import { probeLegacyOutbox, replayCommand } from '../api/governance-health.js';
 import { crewPackageVersion, runGovernance } from './governance.js';
 import { runQe } from './qe-migrate.js';
+import { runAudit } from './audit-ship.js';
+import { AuditShipper, setActiveShipper } from '../team/shipper.js';
 import { runMcpServer } from './mcp.js';
 import { runToken } from './token.js';
 import { runAppsCheck } from './apps-check.js';
@@ -378,6 +381,22 @@ async function bootstrap(opts: BootstrapOpts, bootStartedAt: number = performanc
     `[crew] governance store: ${governanceStore.displayPath} (${governanceStore.source}); ` +
       `dead letters: ${governanceStore.outboxPath} (${governanceStore.outboxSource})`,
   );
+  // (crew#2155) The audit shipper: in the team profile, on an engine that can append team records, the audit trail, the decision
+  // ledger and the broker ledger reach the team store from their files (the files stay: they are the write-ahead buffer).
+  {
+    const spec = auditTeamDbSpec(process.env, CoreAdapter.appendTeamRecordsSupported());
+    if (spec !== null) {
+      const shipper = new AuditShipper({
+        stateHome: stateHomeOfDb(opts.dbPath),
+        append: (kind, json, dryRun) => CoreAdapter.appendTeamRecords(spec, kind, json, dryRun),
+      });
+      setActiveShipper(shipper);
+      shipper.start();
+      console.error('[crew] audit shipper: audit trail, decisions and broker ledger are shipped to the team store');
+    } else if (process.env['WICKED_RUNTIME']?.trim().toLowerCase() === 'team' && !CoreAdapter.appendTeamRecordsSupported()) {
+      console.warn('[crew] team profile: the audit trail, decisions and broker ledger stay on this machine because the linked wicked-core-ts cannot append team records yet (crew#2155)');
+    }
+  }
   // The interactive bridge crew will spawn (F-081): the default range, or the operator's
   // WICKED_INTERACTIVE_SPEC when it is a semver range — an invalid value is named and ignored.
   const interactive = resolveInteractiveSpec();
@@ -806,6 +825,8 @@ async function main(): Promise<void> {
     process.exitCode = await runGovernance(argv);
   } else if (command === 'qe') {
     process.exitCode = await runQe(argv);
+  } else if (command === 'audit') {
+    process.exitCode = await runAudit(argv);
   } else if (command === 'apps-check') {
     // (DES-APPS-001 §9.2, K5) The `apps-turn` check step: the engine's Tool command, never a person's.
     process.exitCode = await runAppsCheck(argv, { env: process.env, cwd: process.cwd(), out: (l) => console.log(l), err: (l) => console.error(l) });

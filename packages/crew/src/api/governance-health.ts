@@ -31,6 +31,7 @@
 import { createReadStream } from 'node:fs';
 import { promises as fsp } from 'node:fs';
 import { dirname } from 'node:path';
+import { activeShipperStatus, SHIPPER_LAG_WARN_MS } from '../team/shipper.js';
 import { createInterface } from 'node:readline';
 
 import {
@@ -79,7 +80,7 @@ export interface LegacyOutbox {
   scope: LegacyOutboxScope;
 }
 
-export type GovernanceFindingKind = 'governance.store' | 'governance.deadletter' | 'governance.legacy-outbox' | 'governance.local-store';
+export type GovernanceFindingKind = 'governance.store' | 'governance.deadletter' | 'governance.legacy-outbox' | 'governance.local-store' | 'governance.audit-lag';
 
 export interface GovernanceFinding {
   kind: GovernanceFindingKind;
@@ -88,10 +89,22 @@ export interface GovernanceFinding {
   message: string;
 }
 
+/** The audit shipper's state (crew#2155, api-types next): what the team store does not have yet of audit.log, decisions and the broker ledger. */
+export interface GovernanceAudit {
+  unshippedBytes: number;
+  oldestUnshippedTs: number | null;
+  lastAckAt: number | null;
+  lastError: string | null;
+  deadLetters: number;
+  epochs: number;
+}
+
 export interface GovernanceHealth {
   store: GovernanceStoreInfo | null;
   records: GovernanceRecords;
   deadletters: GovernanceDeadletters;
+  /** `null` when no audit shipper runs (a local daemon, or an engine that cannot append team records). */
+  audit: GovernanceAudit | null;
   findings: GovernanceFinding[];
 }
 
@@ -362,10 +375,27 @@ export interface GovernanceHealthInputs {
   /** (crew#2155) The daemon runs the team profile but its governance records are on this machine's disk (no usable
    *  team store URL, or an engine that cannot write to Postgres): the team cannot see them. */
   teamProfileLocal?: boolean;
+  /** (crew#2155) The audit shipper's state, or `null` when none runs. */
+  audit?: GovernanceAudit | null;
+  /** Injectable clock for the lag check. */
+  now?: number;
 }
 
 export function governanceHealth(input: GovernanceHealthInputs): GovernanceHealth {
   const findings: GovernanceFinding[] = [];
+  const audit = input.audit ?? null;
+  if (audit !== null && audit.lastError !== null) {
+    const waited = audit.oldestUnshippedTs !== null ? (input.now ?? Date.now()) - audit.oldestUnshippedTs : null;
+    if (waited === null || waited > SHIPPER_LAG_WARN_MS) {
+      findings.push({
+        kind: 'governance.audit-lag',
+        severity: 'warning',
+        message:
+          `${audit.unshippedBytes} byte(s) of the audit trail, decisions or broker ledger are not on the team store yet (${audit.lastError}); ` +
+          'the daemon keeps retrying and nothing is lost: the local files hold every record',
+      });
+    }
+  }
   if (input.teamProfileLocal === true) {
     findings.push({
       kind: 'governance.local-store',
@@ -443,6 +473,7 @@ export function governanceHealth(input: GovernanceHealthInputs): GovernanceHealt
     store,
     records: input.records,
     deadletters: { ...input.fold, legacyOutbox: input.legacyOutbox },
+    audit,
     findings,
   };
 }
@@ -503,6 +534,6 @@ export class GovernanceDiagnostics {
     ]);
     const teamProfileLocal =
       process.env['WICKED_RUNTIME']?.trim().toLowerCase() === 'team' && this.location !== null && this.location.source === 'core-db-sidecar';
-    return governanceHealth({ location: this.location, records, fold, legacyOutbox, teamProfileLocal });
+    return governanceHealth({ location: this.location, records, fold, legacyOutbox, teamProfileLocal, audit: activeShipperStatus() });
   }
 }
