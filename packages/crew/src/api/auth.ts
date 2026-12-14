@@ -64,7 +64,7 @@ export const LOCAL_ACTOR: Actor = Object.freeze({
 }) as Actor;
 
 /** The caller an editor entry grant stands for: it may read that one bundle and nothing else. */
-const ENTRY_GRANT_ACTOR: Actor = Object.freeze({ id: 'editor-entry-grant', kind: 'system', trust: 'observer' }) as Actor;
+export const ENTRY_GRANT_ACTOR: Actor = Object.freeze({ id: 'editor-entry-grant', kind: 'system', trust: 'observer' }) as Actor;
 
 const TRUST_RANK: Record<TrustLevel, number> = { observer: 0, operator: 1, admin: 2 };
 const KINDS: ReadonlySet<string> = new Set<ActorKind>(['human', 'agent', 'system', 'plugin']);

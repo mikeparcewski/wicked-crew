@@ -10,7 +10,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { registerAuthHooks } from '../src/api/auth.js';
-import { redactLogLine } from '../src/api/log-redact.js';
+import { redactLogLine, redactUrl } from '../src/api/log-redact.js';
 import { ENTRY_GRANT_TTL_MS, mintEntryGrant, verifyEntryGrant } from '../src/editors/entry-grant.js';
 import { EditorRegistry } from '../src/editors/registry.js';
 import { registerEditorRoutes } from '../src/editors/routes.js';
@@ -75,7 +75,7 @@ describe('editor entry grant (crew#2213)', () => {
     const old = mintEntryGrant('wicked-doc', '0.6.0', s, Date.now() - ENTRY_GRANT_TTL_MS - 1000);
     expect(await get(`/api/v1/editors/wicked-doc/0.6.0/entry?sha=${s}&grant=${old}`)).toBe(401); // expired
     const [body, mac] = good.split('.');
-    expect(await get(`/api/v1/editors/wicked-doc/0.6.0/entry?sha=${s}&grant=${body}.${mac!.slice(0, -2)}AA`)).toBe(401); // tampered mac
+    expect(await get(`/api/v1/editors/wicked-doc/0.6.0/entry?sha=${s}&grant=${body}.${mac!.slice(0, -1)}${mac!.endsWith('A') ? 'B' : 'A'}`)).toBe(401); // tampered mac
     expect(await get(`/api/v1/editors/wicked-doc/0.6.0/entry?sha=${s}&grant=nonsense`)).toBe(401);
     // opens nothing else
     expect(await get(`/api/v1/editors?grant=${good}`)).toBe(401);
@@ -87,6 +87,15 @@ describe('editor entry grant (crew#2213)', () => {
     const { app, sha } = await serve('required');
     const r = await app.inject({ method: 'POST', url: '/api/v1/editors/wicked-doc/0.6.0/entry-grant', headers: { authorization: 'Bearer observer-token' }, payload: { sha: sha('wicked-doc') } });
     expect(r.statusCode).toBe(200);
+  });
+
+  it('a grant for a replaced build serves nothing (409)', async () => {
+    const { app, sha } = await serve('required');
+    const s = sha('wicked-doc');
+    const stale = mintEntryGrant('wicked-doc', '0.6.0', 'f'.repeat(64));
+    // a grant whose sha is not the installed one fails at the hook (401); the 409 covers a record replaced after verify
+    expect((await app.inject({ method: 'GET', url: `/api/v1/editors/wicked-doc/0.6.0/entry?sha=${'f'.repeat(64)}&grant=${stale}` })).statusCode).toBe(409);
+    expect((await app.inject({ method: 'GET', url: `/api/v1/editors/wicked-doc/0.6.0/entry?sha=${s}&grant=${mintEntryGrant('wicked-doc', '0.6.0', s)}` })).statusCode).toBe(200);
   });
 
   it('the mint refuses a sha that is not the installed bundle and an unknown editor', async () => {
@@ -108,6 +117,7 @@ describe('editor entry grant (crew#2213)', () => {
     expect(verifyEntryGrant(g, 'a', '1', 'x')).toBe(true);
     expect(verifyEntryGrant(g, 'a', '1', 'y')).toBe(false);
     expect(verifyEntryGrant(undefined, 'a', '1', 'x')).toBe(false);
+    expect(redactUrl('/x?sha=1&%67rant=SECRETGRANT')).not.toContain('SECRETGRANT');
     expect(redactLogLine(`GET /entry?sha=x&grant=${g} 200`)).not.toContain(g);
   });
 });

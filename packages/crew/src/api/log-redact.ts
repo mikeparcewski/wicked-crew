@@ -11,7 +11,7 @@ import { scrubBridgeKey } from '../interactive/bridge-credential.js';
 import type { FastifyRequest } from 'fastify';
 
 /** Query parameter names (compared lowercase, `_` and `-` removed) whose value is a credential. */
-const CREDENTIAL_PARAMS = new Set(['accesstoken', 'token', 'idtoken', 'refreshtoken', 'apikey', 'key', 'secret', 'password', 'passwd', 'bearer', 'authorization', 'auth', 'sig', 'signature']);
+const CREDENTIAL_PARAMS = new Set(['accesstoken', 'token', 'idtoken', 'refreshtoken', 'apikey', 'key', 'secret', 'password', 'passwd', 'bearer', 'authorization', 'auth', 'sig', 'signature', 'grant']);
 
 const MASK = '%5Bredacted%5D';
 

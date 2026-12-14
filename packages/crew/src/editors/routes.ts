@@ -47,7 +47,7 @@ import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from '../zod.js';
 
-import { LOCAL_ACTOR, trustAtLeast } from '../api/auth.js';
+import { ENTRY_GRANT_ACTOR, LOCAL_ACTOR, trustAtLeast } from '../api/auth.js';
 import { seatTokenClear, type UnitTokenProbe } from '../api/seat-token.js';
 import type { Actor, ConformanceRule, CoreEvent, EditorGrantsChangedFrame, EditorGrantsResponse, EditorView, ListEditorsResponse } from '../core/types.js';
 import { ENTRY_GRANT_TTL_MS, mintEntryGrant } from './entry-grant.js';
@@ -535,6 +535,10 @@ export function registerEditorRoutes(app: FastifyInstance, deps: EditorRoutesDep
       const record = registry.get(id);
       if (record === null || record.manifest.version !== version) return reply.code(404).send({ error: 'no such editor bundle' });
       if (!record.enabled) return reply.code(404).send({ error: `${id} is disabled` });
+      // A grant names one bundle hash: if the installed build changed inside its minute, the old grant serves nothing.
+      if ((req as { actor?: unknown }).actor === ENTRY_GRANT_ACTOR && (req.query as { sha?: unknown }).sha !== record.sha256) {
+        return reply.code(409).send({ code: 'build_changed', error: `${id} was replaced since this link was made; reload it` });
+      }
       return serveBundle(record, reply, deps.log);
     },
   );
