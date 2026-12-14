@@ -10,9 +10,15 @@
  * Ids are `<source>[.e<epoch>]/<file>/<byte offset>`: `source` is a random id kept in the state home (it names this install's copy,
  * never a person), the offset is the line's first byte, unique within an append-only file. A file that is SHORTER than its cursor
  * (it was replaced) starts a new epoch, so a record is never overwritten and the event is reported.
+ *
+ * The broker ledger (`mcp/calls.ndjson`) is the one file its writer REWRITES (the 30-day compaction drops old lines and moves the
+ * rest), so its offsets are not stable. Its ids are the line's content (`<source>/<file>/h<sha256>`: a re-send is a no-op whatever
+ * its offset) and its cursor carries an anchor, the hash of the last line shipped: when the bytes before the cursor are no longer
+ * that line, the shipper finds the anchor line again (or starts over, which the content ids make harmless). A call older than 30
+ * days that was never shipped (an outage longer than that) is folded into the daily archive and is not shipped as a call.
  */
 
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
@@ -46,6 +52,8 @@ export interface ShipperDeps {
 interface Cursor {
   offset: number;
   epoch: number;
+  /** The last shipped line: its byte length (newline included) and sha256. Checked for the rewritten broker ledger. */
+  anchor?: { len: number; sha: string };
 }
 
 interface CursorFile {
@@ -152,7 +160,8 @@ export class AuditShipper {
   }
 
   /** The id of the record at `offset` of `file` in this cursor's epoch. */
-  idOf(file: string, epoch: number, offset: number): string {
+  idOf(file: string, epoch: number, offset: number, contentSha?: string): string {
+    if (contentSha !== undefined) return `${this.source}/${file}/h${contentSha.slice(0, 32)}`;
     return `${this.source}${epoch > 0 ? `.e${epoch}` : ''}/${file}/${offset}`;
   }
 
@@ -164,6 +173,19 @@ export class AuditShipper {
     if (this.running) return 'idle';
     this.running = true;
     try {
+      return await this.pass();
+    } catch (err) {
+      // A cursor write that fails after the engine acked (disk full) re-sends the batch next time under the same ids: a no-op.
+      this.status.lastError = redact(err instanceof Error ? err.message : String(err));
+      this.delay = Math.min(this.delay * 2, 60_000);
+      return 'failed';
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private async pass(): Promise<'idle' | 'shipped' | 'failed'> {
+    {
       let shipped = false;
       let unshipped = 0;
       let oldest: number | null = null;
@@ -176,7 +198,15 @@ export class AuditShipper {
           continue; // no such file yet
         }
         let cur = this.cursors.files[src.file] ?? { offset: 0, epoch: 0 };
-        if (size < cur.offset) {
+        if (src.kind === 'broker_call') {
+          if (cur.offset > 0 && !this.anchorHolds(abs, cur, size)) {
+            cur = { offset: this.relocate(abs, cur), epoch: 0 };
+            this.cursors.files[src.file] = cur;
+            this.status.epochs += 1;
+            this.log(`${src.file} was rewritten under its cursor: continuing from the last shipped call (content ids make a re-send a no-op)`);
+            this.saveCursors();
+          }
+        } else if (size < cur.offset) {
           // Replaced or truncated: a new epoch, never an overwrite of what the team store holds.
           cur = { offset: 0, epoch: cur.epoch + 1 };
           this.cursors.files[src.file] = cur;
@@ -185,10 +215,13 @@ export class AuditShipper {
           this.saveCursors();
         }
         // Drain this file, a batch at a time, until it is caught up or a batch fails.
-        for (;;) {
+        for (let n = 0; ; n++) {
+          // Let the daemon's other work run between batches (the reads and the cursor fsync are synchronous).
+          if (n > 0) await new Promise<void>((r) => setImmediate(r));
+          if (n >= 8) break;
           const batch = this.readBatch(abs, cur.offset);
           if (batch === null || batch.lines.length === 0) break;
-          const records = batch.lines.map((l) => ({ id: this.idOf(src.file, cur.epoch, l.offset), line: l.value }));
+          const records = batch.lines.map((l) => ({ id: this.idOf(src.file, cur.epoch, l.offset, src.kind === 'broker_call' ? l.sha : undefined), line: l.value }));
           try {
             const report = await this.shipWithIsolation(src, records);
             void report;
@@ -203,7 +236,8 @@ export class AuditShipper {
             this.status.oldestUnshippedTs = oldest;
             return 'failed';
           }
-          cur = { offset: batch.end, epoch: cur.epoch };
+          const last = batch.lines[batch.lines.length - 1];
+          cur = { offset: batch.end, epoch: cur.epoch, ...(last !== undefined ? { anchor: { len: last.len, sha: last.sha } } : {}) };
           this.cursors.files[src.file] = cur;
           this.saveCursors();
           this.status.lastAckAt = this.now();
@@ -216,9 +250,41 @@ export class AuditShipper {
       this.status.unshippedBytes = unshipped;
       this.status.oldestUnshippedTs = oldest;
       return shipped ? 'shipped' : 'idle';
-    } finally {
-      this.running = false;
     }
+  }
+
+  /** Whether the bytes just before the cursor are still the last line shipped (a rewritten file moves them). */
+  private anchorHolds(abs: string, cur: Cursor, size: number): boolean {
+    if (cur.anchor === undefined || size < cur.offset || cur.anchor.len > cur.offset) return false;
+    let fd: number;
+    try {
+      fd = openSync(abs, 'r');
+    } catch {
+      return false;
+    }
+    try {
+      const buf = Buffer.alloc(cur.anchor.len);
+      return readSync(fd, buf, 0, buf.length, cur.offset - cur.anchor.len) === buf.length && sha256(buf.subarray(0, buf.length - 1)) === cur.anchor.sha;
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  /** The offset after the last copy of the anchor line in the file, or 0 when it is gone (everything ships again, as no-ops). */
+  private relocate(abs: string, cur: Cursor): number {
+    if (cur.anchor === undefined) return 0;
+    let text: Buffer;
+    try {
+      text = readFileSync(abs);
+    } catch {
+      return 0;
+    }
+    let found = 0;
+    let start = 0;
+    for (let i = text.indexOf(0x0a); i !== -1; start = i + 1, i = text.indexOf(0x0a, start)) {
+      if (sha256(text.subarray(start, i)) === cur.anchor.sha) found = i + 1;
+    }
+    return found;
   }
 
   /**
@@ -245,7 +311,7 @@ export class AuditShipper {
   }
 
   /** Complete lines from `offset`, at most a batch; `end` is the offset after the last complete line. */
-  private readBatch(abs: string, offset: number): { lines: Array<{ offset: number; value: unknown; ts?: number }>; end: number } | null {
+  private readBatch(abs: string, offset: number): { lines: BatchLine[]; end: number } | null {
     let fd: number;
     try {
       fd = openSync(abs, 'r');
@@ -257,7 +323,7 @@ export class AuditShipper {
       const n = readSync(fd, buf, 0, buf.length, offset);
       if (n <= 0) return { lines: [], end: offset };
       const chunk = buf.subarray(0, n);
-      const lines: Array<{ offset: number; value: unknown; ts?: number }> = [];
+      const lines: BatchLine[] = [];
       let start = 0;
       let consumed = 0;
       for (let i = 0; i < n && lines.length < MAX_BATCH_LINES; i++) {
@@ -269,18 +335,23 @@ export class AuditShipper {
             value = JSON.parse(text);
           } catch {
             // Never wedge on a torn or foreign line: it ships as a marked raw record, so the offset still moves.
-            value = { malformed: true, raw: text.slice(0, 4096) };
+            value = { malformed: true, raw: text.slice(0, 4096), bytes: i - start, sha256: sha256(chunk.subarray(start, i)) };
           }
           const ts = (value as { ts?: unknown } | null)?.ts;
-          lines.push({ offset: offset + start, value, ...(typeof ts === 'number' ? { ts } : {}) });
+          lines.push({ offset: offset + start, len: i + 1 - start, sha: sha256(chunk.subarray(start, i)), value, ...(typeof ts === 'number' ? { ts } : {}) });
         }
         start = i + 1;
         consumed = start;
       }
-      // A first line longer than the buffer would never complete: ship it as malformed so the shipper cannot wedge.
+      // A first line longer than the buffer: measure it to its newline and ship a marker that says how long it was and its hash
+      // (the engine takes records up to 1 MiB, so it cannot be stored whole). No newline yet: a write in progress, wait for it.
       if (lines.length === 0 && consumed === 0 && n === MAX_BATCH_BYTES) {
-        const text = chunk.toString('utf8');
-        return { lines: [{ offset, value: { malformed: true, raw: text.slice(0, 4096) } }], end: offset + n };
+        const big = measureLongLine(fd, offset);
+        if (big === null) return { lines: [], end: offset };
+        return {
+          lines: [{ offset, len: big.len, sha: big.sha, value: { oversize: true, bytes: big.len - 1, sha256: big.sha, head: chunk.subarray(0, 4096).toString('utf8') } }],
+          end: offset + big.len,
+        };
       }
       return { lines, end: offset + consumed };
     } finally {
@@ -309,6 +380,38 @@ export class AuditShipper {
   }
 }
 
+interface BatchLine {
+  offset: number;
+  /** Bytes of the line, newline included. */
+  len: number;
+  /** sha256 of the line without its newline. */
+  sha: string;
+  value: unknown;
+  ts?: number;
+}
+
+function sha256(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+/** Length (newline included) and sha256 of the line starting at `offset`, read in pieces; `null` when it has no newline yet. */
+function measureLongLine(fd: number, offset: number): { len: number; sha: string } | null {
+  const hash = createHash('sha256');
+  const buf = Buffer.alloc(MAX_BATCH_BYTES);
+  let pos = offset;
+  for (;;) {
+    const n = readSync(fd, buf, 0, buf.length, pos);
+    if (n <= 0) return null;
+    const nl = buf.subarray(0, n).indexOf(0x0a);
+    if (nl !== -1) {
+      hash.update(buf.subarray(0, nl));
+      return { len: pos - offset + nl + 1, sha: hash.digest('hex') };
+    }
+    hash.update(buf.subarray(0, n));
+    pos += n;
+  }
+}
+
 /** Text safe to log: URL userinfo to the last `@` of the run of non-space text. */
 export function redact(text: string): string {
   return text.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)\S*@/g, '$1***@');
@@ -319,6 +422,9 @@ let active: AuditShipper | null = null;
 /** The daemon's running shipper (for diagnostics); `null` when none runs (local daemon, old engine). */
 export function setActiveShipper(s: AuditShipper | null): void {
   active = s;
+}
+export function stopActiveShipper(): void {
+  active?.stop();
 }
 export function activeShipperStatus(): ShipperStatus | null {
   return active === null ? null : active.getStatus();

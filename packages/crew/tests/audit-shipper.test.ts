@@ -207,4 +207,71 @@ describe('audit ship --dry-run, the spec and the diagnostics', () => {
     expect(governanceHealth({ ...base, audit: stale, now: 1_000 + 30_000 }).findings.map((f) => f.kind)).not.toContain('governance.audit-lag');
     expect(governanceHealth({ ...base, audit: { ...stale, lastError: null }, now: 9e12 }).findings.map((f) => f.kind)).not.toContain('governance.audit-lag');
   });
+
+  describe('the folds of the codex check (broker rewrite, disk full, oversize, shutdown)', () => {
+    const call = (n: number): string => `${JSON.stringify({ ts: n, start: new Date(n).toISOString(), tool: 'estate/memory.recall', decision: 'allow', n })}\n`;
+
+    it('a rewritten broker ledger ships every call once: no duplicates under new offsets, none skipped', async () => {
+      mkdirSync(join(home, 'mcp'));
+      const file = join(home, 'mcp', 'calls.ndjson');
+      writeFileSync(file, call(1) + call(2) + call(3));
+      const f = fake();
+      const s = new AuditShipper({ stateHome: home, append: f.append });
+      await s.tick();
+      expect(f.stored.size).toBe(3);
+      // The writer's compaction (src/mcp/call-records.ts read()): the oldest lines leave, the rest moves, a new call lands.
+      writeFileSync(file, call(3) + call(4) + call(5));
+      await s.tick();
+      expect([...f.stored.values()].map((v) => (JSON.parse(v) as { n: number }).n).sort()).toEqual([1, 2, 3, 4, 5]);
+      // The anchor line is gone entirely (everything replaced): the shipper starts over and the content ids make it a no-op.
+      writeFileSync(file, call(6));
+      await s.tick();
+      expect(f.stored.size).toBe(6);
+    });
+
+    it('a cursor write that fails after the engine stored a batch does not throw out of tick, and the batch is not lost', async () => {
+      writeFileSync(join(home, 'audit.log'), audit(1, 'a.b'));
+      const f = fake();
+      const s = new AuditShipper({ stateHome: home, append: f.append });
+      const real = (s as unknown as { saveCursors: () => void }).saveCursors.bind(s);
+      let failing = true;
+      (s as unknown as { saveCursors: () => void }).saveCursors = () => {
+        if (failing) throw new Error('ENOSPC: no space left on device');
+        real();
+      };
+      expect(await s.tick()).toBe('failed');
+      expect(s.getStatus().lastError).toMatch(/ENOSPC/);
+      failing = false;
+      await s.tick();
+      expect(f.stored.size).toBe(1); // re-sent under the same id: one record
+      expect(await s.tick()).toBe('idle');
+    });
+
+    it('a line longer than a batch ships as a marker that says how long it was and its hash, and a half-written one waits', async () => {
+      const big = `${JSON.stringify({ ts: 9, action: 'x', detail: 'y'.repeat(1_200_000) })}\n`;
+      writeFileSync(join(home, 'audit.log'), big.slice(0, -1)); // no newline yet: still being written
+      const f = fake();
+      const s = new AuditShipper({ stateHome: home, append: f.append });
+      expect(await s.tick()).toBe('idle');
+      appendFileSync(join(home, 'audit.log'), '\n' + audit(10, 'next'));
+      await s.tick();
+      const rows = [...f.stored.values()].map((v) => JSON.parse(v) as Record<string, unknown>);
+      const marker = rows.find((r) => r.oversize === true);
+      expect(marker).toMatchObject({ oversize: true, bytes: big.length - 1 });
+      expect(String(marker?.sha256)).toMatch(/^[0-9a-f]{64}$/);
+      expect(rows.some((r) => r.action === 'next')).toBe(true);
+    });
+
+    it('a big catch-up yields to the event loop between batches', async () => {
+      writeFileSync(join(home, 'audit.log'), Array.from({ length: 5000 }, (_, i) => audit(i, 'a.b')).join(''));
+      const f = fake();
+      const s = new AuditShipper({ stateHome: home, append: f.append });
+      let ticks = 0;
+      const t = setInterval(() => { ticks += 1; }, 0);
+      await s.tick();
+      clearInterval(t);
+      expect(f.calls.length).toBeGreaterThan(1);
+      expect(ticks).toBeGreaterThan(0);
+    });
+  });
 });

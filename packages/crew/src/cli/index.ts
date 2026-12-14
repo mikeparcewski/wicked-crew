@@ -39,7 +39,7 @@ import { probeLegacyOutbox, replayCommand } from '../api/governance-health.js';
 import { crewPackageVersion, runGovernance } from './governance.js';
 import { runQe } from './qe-migrate.js';
 import { runAudit } from './audit-ship.js';
-import { AuditShipper, setActiveShipper } from '../team/shipper.js';
+import { AuditShipper, setActiveShipper, stopActiveShipper } from '../team/shipper.js';
 import { runMcpServer } from './mcp.js';
 import { runToken } from './token.js';
 import { runAppsCheck } from './apps-check.js';
@@ -589,7 +589,10 @@ function installShutdownHandlers(): void {
     stopEngine: async () => adapterRef?.stopEngine(),
     canStopEngine: () => adapterRef?.canStopEngine() ?? false,
     sweepSync: () => bridgeReaper.sweepSync(),
-    close: () => adapterRef?.close(),
+    close: () => {
+      stopActiveShipper();
+      return adapterRef?.close();
+    },
     exit: (code) => process.exit(code),
     onSignal: (signal) => {
       const at = Date.now();
