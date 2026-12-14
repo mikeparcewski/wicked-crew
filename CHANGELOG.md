@@ -12,7 +12,7 @@ mentioned only where a daemon release depends on them.
 
 ## [0.28.0-rc.4] — 2026-12-14
 
-Release candidate for 0.28.0, published on the npm dist-tag `next`; `latest` stays at 0.27.2. Requires wicked-core-ts 0.19.0-rc.3 exactly (built against wicked-estate 0.40.0-rc.3) and bundles wicked-studio 0.24.0-rc.2 exactly (both on `next`). Install it with `npm install wicked-crew@next` or the exact version. It carries every entry below and the rc.3 section.
+Release candidate for 0.28.0, published on the npm dist-tag `next`; `latest` stays at 0.27.2. Requires wicked-core-ts 0.19.0-rc.4 exactly (built against wicked-estate 0.40.0-rc.3; it carries the POL-2101 stack-facts fix, core#2260) and bundles wicked-studio 0.24.0-rc.2 exactly (both on `next`). Install it with `npm install wicked-crew@next` or the exact version. It carries every entry below and the rc.3 section.
 
 ## [0.28.0-rc.3] — 2026-12-14
 
