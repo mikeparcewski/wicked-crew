@@ -396,4 +396,88 @@ describe('audit ship --dry-run, the spec and the diagnostics', () => {
       expect(await auditProve(home, async () => [])).toEqual({ error: expect.stringMatching(/never run/) });
     });
   });
+
+  describe('follow-ups from the fresh review of #2204', () => {
+    const decision = (at: number): string => `${JSON.stringify({ op: 'outcome', id: `d${at}`, at, state: 'applied', by: { id: 'alice', kind: 'human' } })}\n`;
+    const call = (n: number): string => `${JSON.stringify({ ts: n, start: new Date(n).toISOString(), tool: 't', n })}\n`;
+
+    it('a decision line (it carries `at`, not `ts`) stamps the oldest unshipped record, so the lag warning waits its two minutes; a line with no stamp counts from the first failure', async () => {
+      mkdirSync(join(home, 'decisions'));
+      writeFileSync(join(home, 'decisions', '_unscoped.jsonl'), decision(5_000));
+      let t = 1_000_000;
+      const f = fake({ fail: () => true });
+      const s = new AuditShipper({ stateHome: home, append: f.append, now: () => t });
+      expect(await s.tick()).toBe('failed');
+      expect(s.getStatus().oldestUnshippedTs).toBe(5_000);
+      // No stamp at all: the first failure is the clock.
+      rmSync(join(home, 'decisions', '_unscoped.jsonl'));
+      writeFileSync(join(home, 'audit.log'), '{"action":"x"}\n');
+      const s2 = new AuditShipper({ stateHome: home, append: f.append, now: () => t });
+      await s2.tick();
+      expect(s2.getStatus().oldestUnshippedTs).toBe(1_000_000);
+      t += 30_000;
+      await s2.tick();
+      expect(s2.getStatus().oldestUnshippedTs).toBe(1_000_000); // still the first failure, not "now"
+      const base = { location: null, records: { total: 0, sinceBoot: 0 }, fold: emptyDeadletterFold(null), legacyOutbox: null };
+      const kinds = (now: number): string[] => governanceHealth({ ...base, audit: s2.getStatus(), now }).findings.map((x) => x.kind);
+      expect(kinds(1_000_000 + 30_000)).not.toContain('governance.audit-lag');
+      expect(kinds(1_000_000 + 3 * 60_000)).toContain('governance.audit-lag');
+    });
+
+    it('a broker call carries its ISO `start`: that is its stamp', async () => {
+      mkdirSync(join(home, 'mcp'));
+      writeFileSync(join(home, 'mcp', 'calls.ndjson'), `${JSON.stringify({ start: new Date(7_000).toISOString(), tool: 't' })}\n`);
+      const s = new AuditShipper({ stateHome: home, append: fake({ fail: () => true }).append });
+      await s.tick();
+      expect(s.getStatus().oldestUnshippedTs).toBe(7_000);
+    });
+
+    it('the dry run honours the broker anchor (a compacted ledger counts only what follows the last shipped call) and counts in pieces', async () => {
+      mkdirSync(join(home, 'mcp'));
+      const file = join(home, 'mcp', 'calls.ndjson');
+      writeFileSync(file, call(1) + call(2) + call(3));
+      await new AuditShipper({ stateHome: home, append: fake().append }).tick();
+      writeFileSync(file, call(3) + call(4) + call(5)); // the writer's compaction: the offsets moved
+      const row = auditDryRun(home).find((r) => r.file === 'mcp/calls.ndjson');
+      expect(row).toMatchObject({ unshippedLines: 2 }); // 4 and 5, not 3 + 4 + 5 and not "nothing beyond the old offset"
+    });
+
+    it('the dry run counts a file larger than its read piece without holding it (1.5 MiB of lines)', () => {
+      const line = `${JSON.stringify({ ts: 1, action: 'x'.repeat(1000) })}\n`;
+      const n = 1500;
+      writeFileSync(join(home, 'audit.log'), line.repeat(n));
+      expect(auditDryRun(home)[0]).toMatchObject({ unshippedLines: n, unshippedBytes: Buffer.byteLength(line) * n });
+    });
+
+    it('a poison line is dead-lettered once however many times its batch is sent again (a restart before the cursor was saved, a full disk)', async () => {
+      writeFileSync(join(home, 'audit.log'), audit(1, 'a') + audit(2, 'bad') + audit(3, 'c'));
+      const reject = (id: string): string | null => (id.endsWith('/' + String(Buffer.byteLength(audit(1, 'a')))) ? 'not a record' : null);
+      const f = fake({ reject });
+      await new AuditShipper({ stateHome: home, append: f.append }).tick();
+      rmSync(join(home, 'daemon-shipper-cursors.json')); // a restart that lost the cursor: the batch goes again
+      const s = new AuditShipper({ stateHome: home, append: f.append });
+      await s.tick();
+      const dead = readFileSync(join(home, 'daemon-shipper-dead.ndjson'), 'utf8').split('\n').filter((l) => l !== '');
+      expect(dead).toHaveLength(1);
+      expect(s.getStatus().deadLetters).toBe(1);
+    });
+
+    it('a replacement file that is LONGER than the old one is told by its first bytes: shipped again as a new epoch', async () => {
+      writeFileSync(join(home, 'audit.log'), audit(1, 'a') + audit(2, 'b'));
+      const f = fake();
+      const s = new AuditShipper({ stateHome: home, append: f.append, log: () => undefined });
+      await s.tick();
+      expect(f.stored.size).toBe(2);
+      writeFileSync(join(home, 'audit.log'), audit(10, 'other') + audit(11, 'other2') + audit(12, 'other3') + audit(13, 'other4'));
+      await s.tick();
+      expect(s.getStatus().epochs).toBe(1);
+      expect(f.stored.size).toBe(6);
+      expect([...f.stored.keys()].some((i) => /\.e1\/audit\.log\/0$/.test(i))).toBe(true);
+      // An ordinary append (the file still starts as it did) is NOT a replacement.
+      appendFileSync(join(home, 'audit.log'), audit(14, 'more'));
+      await s.tick();
+      expect(s.getStatus().epochs).toBe(1);
+      expect(f.stored.size).toBe(7);
+    });
+  });
 });
