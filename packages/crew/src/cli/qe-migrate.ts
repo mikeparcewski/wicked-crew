@@ -42,6 +42,8 @@ export interface QeMigrateOutcome {
   alreadyPresent: number;
   failed: number;
   skippedLinks: number;
+  /** The engine stopped its walk at a file-count or depth cap: some files were not looked at. */
+  truncated: boolean;
   targetMissing: boolean;
   note: string | null;
 }
@@ -77,6 +79,13 @@ export async function migrateQe(
   args: string[],
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ outcome: QeMigrateOutcome; exitCode: number }> {
+  // Strict flags: an ignored `--dry-run=true` would write for real, an ignored `--root=dir` would read the default root.
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === '--to-team' || a === '--dry-run') continue;
+    if (a === '--root') { i += 1; continue; }
+    throw new QeMigrateUsageError(`unknown argument ${JSON.stringify(a.startsWith('--root=') ? '--root=...' : a.split('=')[0])}: use --to-team, --dry-run and --root <dir> (no "=" forms)`);
+  }
   if (!args.includes('--to-team')) throw new QeMigrateUsageError('qe migrate needs --to-team');
   if (!CoreAdapter.ingestTeamRecordsSupported()) throw new GovernanceReplayUnsupportedError('Ingesting the QE ledger into the team store');
   if (env['WICKED_RUNTIME']?.trim().toLowerCase() !== 'team') {
@@ -91,11 +100,11 @@ export async function migrateQe(
   const shown = redactStoreSpec(spec);
   if (!existsSync(root)) {
     return {
-      outcome: { to: shown, dryRun, runs: 0, files: 0, ingested: 0, alreadyPresent: 0, failed: 0, skippedLinks: 0, targetMissing: false, note: `no walkthrough directory at ${root}: nothing to move` },
+      outcome: { to: shown, dryRun, runs: 0, files: 0, ingested: 0, alreadyPresent: 0, failed: 0, skippedLinks: 0, truncated: false, targetMissing: false, note: `no walkthrough directory at ${root}: nothing to move` },
       exitCode: 0,
     };
   }
-  const total: QeMigrateOutcome = { to: shown, dryRun, runs: 0, files: 0, ingested: 0, alreadyPresent: 0, failed: 0, skippedLinks: 0, targetMissing: false, note: null };
+  const total: QeMigrateOutcome = { to: shown, dryRun, runs: 0, files: 0, ingested: 0, alreadyPresent: 0, failed: 0, skippedLinks: 0, truncated: false, targetMissing: false, note: null };
   for (const { runId, dir } of qeLedgerRoots(root)) {
     const report = await CoreAdapter.ingestTeamRecords(dir, 'qe-ledger', runId, spec, dryRun);
     total.runs += 1;
@@ -104,11 +113,14 @@ export async function migrateQe(
     total.alreadyPresent += report.already_present;
     total.failed += report.failed.length;
     total.skippedLinks += report.skipped_links;
+    if (report.truncated) total.truncated = true;
     if (report.target_missing === true) total.targetMissing = true;
   }
   total.note =
     total.failed > 0
       ? `${total.failed} file(s) did not land (run it again to retry only those)`
+      : total.truncated
+        ? 'the engine stopped its walk at a file-count or depth cap: NOT every file was looked at; narrow --root to fewer runs and run it again'
       : total.runs === 0
         ? 'no run has a QE ledger here: nothing to move'
         : dryRun
@@ -116,7 +128,7 @@ export async function migrateQe(
             ? 'dry run: nothing was written; the team store has no QE schema yet, so every file counts as new'
             : 'dry run: nothing was written'
           : 'the local files are unchanged; they stay as the seat wrote them';
-  return { outcome: total, exitCode: total.failed > 0 ? 1 : 0 };
+  return { outcome: total, exitCode: total.failed > 0 || total.truncated ? 1 : 0 };
 }
 
 /** The `wicked-crew qe …` entry. Returns the exit code (no `process.exit`, crew#1660). */
