@@ -23,6 +23,7 @@
  * documented (docs/auth.md), not a per-route registry.
  */
 
+import { BRIDGE_ACTOR, bridgeKeyOf, judgeBridgeCall, type BridgeGate } from '../interactive/bridge-credential.js';
 import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -926,7 +927,7 @@ async function deny401(reply: FastifyReply, error: string): Promise<void> {
  * {@link isProtectedPath}; the SPA shell and its assets stay public so a hosted
  * skin can load and ASK for a token.
  */
-export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, consent?: InstallConsent): void {
+export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, consent?: InstallConsent, bridge?: BridgeGate): void {
   app.decorateRequest('actor', null as unknown as Actor);
 
   app.addHook('onRequest', async (req, reply) => {
@@ -935,6 +936,25 @@ export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, cons
     if (path === null) return reply.code(400).send({ error: 'Malformed request path' });
     // The engine verifies the capability token, including /mcp/ask's Authorization header.
     if (isUnitTokenRoute(req.method, path)) return;
+    // crew#2206: the interactive bridge arrives under its per-spawn `/_bridge/<key>` base, not a bearer. Only an
+    // auth-required daemon has a gate; the key alone decides, whatever else the request carries.
+    const bridgeKey = bridge === undefined ? undefined : bridgeKeyOf(req.raw);
+    if (bridge !== undefined && bridgeKey !== undefined && auth.mode !== 'off') {
+      const verdict = await judgeBridgeCall(bridge, {
+        key: bridgeKey,
+        method: req.method,
+        route: path,
+        projectId: (req.params as { id?: string } | undefined)?.id ?? '',
+        peer: req.socket.remoteAddress ?? '',
+      });
+      if (!verdict.ok) {
+        if (verdict.status === 401) return deny401(reply, verdict.error);
+        return reply.code(403).send({ error: verdict.error });
+      }
+      bridge.audit?.(verdict.user, { via: 'bridge', bridge: BRIDGE_ACTOR.id, spawn: verdict.spawn, call: `${req.method} ${path}`, projectId: (req.params as { id?: string } | undefined)?.id });
+      req.actor = BRIDGE_ACTOR as unknown as Actor;
+      return;
+    }
     if (auth.mode === 'off') {
       req.actor = LOCAL_ACTOR;
       return;
@@ -977,6 +997,11 @@ export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, cons
     // Spike 3: a plugin actor (observer) writes its OWN working-document lines; the route checks that it writes only
     // as itself and only its own section. Nothing else a plugin sends passes this boundary.
     if (req.actor?.kind === 'plugin' && req.method === 'POST' && WORKING_DOC_VERSIONS_PATH.test(path)) return;
+    // The bridge may attach a document only; any other member kind is a person's (a repo, a run).
+    if (req.actor === (BRIDGE_ACTOR as unknown as Actor) && req.method === 'POST') {
+      const kind = (req.body as { kind?: unknown } | null | undefined)?.kind;
+      if (kind !== 'interactive.doc') return reply.code(403).send({ error: 'the interactive bridge may only attach interactive.doc members' });
+    }
     const humanOnly = humanOnlyReason(req.routeOptions?.url, path);
     if (humanOnly !== null && req.actor?.kind !== 'human') {
       return reply.code(403).send({ error: `${humanOnly}; you are ${req.actor?.kind ?? 'unknown'}/${req.actor?.trust ?? 'none'}`, code: 'human_only' });
