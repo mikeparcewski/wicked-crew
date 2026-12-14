@@ -69,15 +69,26 @@ describe.skipIf(!run)('audit shipper -> engine -> Postgres -> prove -> read', ()
     const saved = { rt: process.env['WICKED_RUNTIME'], url: process.env['WICKED_STORE_URL'] };
     process.env['WICKED_RUNTIME'] = 'team';
     process.env['WICKED_STORE_URL'] = `${(pg as string).split('?')[0]}?schema=${schema}`;
+    const ACTORS = {
+      admin: { id: 'op-1', kind: 'human', trust: 'admin' },
+      operator: { id: 'op-2', kind: 'human', trust: 'operator' },
+      agent: { id: 'seat-1', kind: 'agent', trust: 'operator' },
+    } as const;
     const app = await createServer({ stub: true, projectsSupported: () => false, getSettings: async () => ({}), onLaunch: () => () => undefined, onEvent: () => () => {} } as unknown as CoreAdapter, {
-      auth: { mode: 'off' }, auditPath: join(home, 'route-audit.log'), projectEvents: { disabled: true }, interactiveWsRelay: { disabled: true }, stallWatchdog: { enabled: false }, studioRoot: join(home, 'no-studio'),
+      auth: { mode: 'required', verifiers: [{ name: 'e2e', verify: async (t: string) => (ACTORS as Record<string, never>)[t] ?? null }], allowedOrigins: null },
+      auditPath: join(home, 'route-audit.log'), projectEvents: { disabled: true }, interactiveWsRelay: { disabled: true }, stallWatchdog: { enabled: false }, studioRoot: join(home, 'no-studio'),
     });
     try {
       await app.ready();
       for (const [name, query, n] of [['decisions', 'actor=alice', 1], ['broker', 'run=r1', 1], ['audit', 'actor=alice&run=r1', 1]] as const) {
-        const res = await app.inject({ method: 'GET', url: `/api/v1/team-audit/${name}?${query}` });
+        const url = `/api/v1/team-audit/${name}?${query}`;
+        const res = await app.inject({ method: 'GET', url, headers: { authorization: 'Bearer admin' } });
         expect([name, res.statusCode]).toEqual([name, 200]);
         expect((res.json() as { records: unknown[] }).records).toHaveLength(n);
+        // Admin only, GET included: an operator, an agent and no token never reach the store.
+        expect((await app.inject({ method: 'GET', url, headers: { authorization: 'Bearer operator' } })).statusCode).toBe(403);
+        expect((await app.inject({ method: 'GET', url, headers: { authorization: 'Bearer agent' } })).statusCode).toBe(403);
+        expect((await app.inject({ method: 'GET', url })).statusCode).toBe(401);
       }
     } finally {
       await app.close();
