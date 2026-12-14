@@ -171,7 +171,7 @@ describe('GovernanceRecordCounter', () => {
 describe('governanceHealth (the findings)', () => {
   const location = resolveGovernanceStore({ coreDbPath: '/state/core.db' });
 
-  it('crew#2155 probeQueue counts the emit queue and any file an interrupted drain left, and stamps the oldest record; a missing queue is empty', async () => {
+  it('crew#2155 probeQueue counts the emit queue, any file an interrupted drain left and the live outbox (never the archives, which duplicate it), and stamps the oldest record; a missing queue is empty', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'crew-queue-'));
     try {
       const outbox = join(dir, 'emit-outbox.ndjson');
@@ -179,8 +179,9 @@ describe('governanceHealth (the findings)', () => {
       writeFileSync(join(dir, 'emit-queue.ndjson'), '{"ts":2000,"type":"a"}\n{"ts":3000,"type":"b"}\n');
       writeFileSync(join(dir, 'emit-queue.ndjson.draining.abc'), '{"ts":1000,"type":"c"}');
       writeFileSync(join(dir, 'unrelated.ndjson'), '{"ts":1}\n');
-      // An archive an interrupted replay left is a local copy waiting too.
-      writeFileSync(join(dir, 'emit-outbox.ndjson.replayed-2026-12-13T00-00-00-000Z-1-abc'), '{"ts":4000}\n');
+      // The live outbox is the real buffer; an archive of an earlier replay duplicates lines that landed or went back onto it.
+      writeFileSync(outbox, '{"ts":5000}\n');
+      writeFileSync(join(dir, 'emit-outbox.ndjson.replayed-2026-12-13T00-00-00-000Z-1-abc'), '{"ts":4000}\n{"ts":4001}\n{"ts":4002}\n');
       const q = await probeQueue(outbox);
       expect(q.entries).toBe(4);
       expect(q.oldestTs).toBe(1000);

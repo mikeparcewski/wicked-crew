@@ -25,7 +25,7 @@ import { DOMAIN_EXTRACTION_WORKFLOW, domainScopeJsonOf, domainScopeOfWords, ruli
 import { scopeCardFor } from './domain-scope.js';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
-import { readFileSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { promises as fsp } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -427,6 +427,7 @@ import { idleClis, probeSeatImages, SeatImageRebuilder, seatImageStatusVia, type
 import { RunCostCache } from './needs.js';
 import { governanceStoreFix, isPostgresStore, isUrlSpec, legacyHomeOutboxPath } from '../core/governance-store.js';
 import { UsageError, replayOutboxInto } from '../cli/governance.js';
+import { POISON_AFTER, createStoreDrain } from './governance-drain.js';
 import { createGovernanceAutoDrain } from './governance-autodrain.js';
 import { DEFAULT_DAEMON_PORT } from '../cli/port.js';
 import type { ServicePlatform } from '../cli/service.js';
@@ -10030,31 +10031,14 @@ export function registerRoutes(
   // the route below, same one-at-a-time flag.
   const teamStore = adapter.governanceStore ?? null;
   if (teamStore !== null && isUrlSpec(teamStore.dbPath)) {
+    const storeDrain = createStoreDrain(teamStore, {
+      onParked: (n, where) => console.warn(`[crew] ${n} governance record(s) failed ${POISON_AFTER} times and were parked in ${where} (not retried; inspect or replay them by hand)`),
+    });
     const drain = createGovernanceAutoDrain({
-      // ONLY the outbox and the archives of an earlier replay that did not finish: the engine owns the emit queue (it takes the
-      // queue's lock for every append and rename), so crew never renames it under a live writer.
-      files: () => {
-        const dir = dirname(teamStore.outboxPath);
-        const base = basename(teamStore.outboxPath);
-        let archives: string[] = [];
-        try {
-          archives = readdirSync(dir).filter((n) => n.startsWith(`${base}.replayed-`)).sort().map((n) => join(dir, n));
-        } catch {
-          /* no directory yet */
-        }
-        return [teamStore.outboxPath, ...archives];
-      },
+      // The live outbox and any archive an interrupted replay left (governance-drain.ts): the engine owns the emit queue.
+      files: () => storeDrain.files(),
       supported: () => CoreAdapter.replayEmitOutboxSupported(),
-      drain: async (file) => {
-        const { outcome } = await replayOutboxInto(file, teamStore, { dryRun: false });
-        // Everything landed on the team store: the archive the replay keeps as a recovery copy is a second
-        // copy of shared facts on this machine, so it goes (a failed or partial drain keeps it).
-        // Only when EVERY record replayed (landed or already there): a failed or skipped record keeps the archive as the recovery copy.
-        if (outcome.read > 0 && outcome.failed === 0 && outcome.replayed + (outcome.alreadyPresent ?? 0) === outcome.read && typeof outcome.archive === 'string') {
-          rmSync(outcome.archive, { force: true });
-        }
-        return { read: outcome.read, replayed: outcome.replayed, failed: outcome.failed };
-      },
+      drain: (file) => storeDrain.drain(file),
       busy: () => deadletterReplayInFlight,
       setBusy: (v) => {
         deadletterReplayInFlight = v;

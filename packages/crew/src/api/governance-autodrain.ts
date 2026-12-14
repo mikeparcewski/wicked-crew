@@ -2,8 +2,8 @@
  * The team profile's write buffer, drained automatically (crew#2155).
  *
  * With the governance store on the team's Postgres database, the dead-letter outbox
- * (`<core db>.governance/emit-outbox.ndjson`) and the engine's queue (`emit-queue.ndjson` beside it) hold an
- * event while the team store is out of reach: the emit seam buffers there and keeps going. A buffer nobody empties is a fact that lives
+ * (`<core db>.governance/emit-outbox.ndjson`) holds an event the engine could not deliver while the team store was out of
+ * reach (the engine drains its own emit queue, `emit-queue.ndjson`; crew never touches it). A buffer nobody empties is a fact that lives
  * on one machine, so the daemon drains it itself: a tick every minute, doubling after a failed drain up to
  * fifteen minutes, back to a minute on a drain that lands. The drain IS the existing replay
  * (`replayOutboxInto`: archive first by an atomic rename, replay by deterministic ids, whatever did not
@@ -21,8 +21,7 @@ export function redactText(text: string): string {
 }
 
 export interface AutoDrainDeps {
-  /** The files the engine buffers governance events in while the team store is out of reach: the
-   *  dead-letter outbox and the emit queue (`emit-queue.ndjson`). Each is drained by the same replay. */
+  /** What to drain (governance-drain.ts): the dead-letter outbox, then any archive an interrupted replay left. */
   files: string[] | (() => string[]);
   /** Whether a drain can run at all (the engine carries `replayEmitOutbox`). */
   supported: () => boolean;

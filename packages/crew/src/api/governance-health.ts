@@ -488,8 +488,11 @@ export function governanceHealth(input: GovernanceHealthInputs): GovernanceHealt
 }
 
 /**
- * The emit queue beside `outboxPath` (the engine's `emit-queue.ndjson` and any `.draining.*` file an interrupted pass
- * left): the count of waiting records and the oldest one's stamp. A read of newline counts, bounded, never a parse of
+ * What waits to reach the team store beside `outboxPath`: the engine's emit queue (`emit-queue.ndjson` and any `.draining.*`
+ * file an interrupted pass left) and the live dead-letter outbox itself. Archives of an earlier replay are NOT counted: they
+ * hold copies of lines that landed or went back onto the live outbox, so counting them inflated the number and raised a
+ * false `governance.queued` warning.
+ * the count of waiting records and the oldest one's stamp. A read of newline counts, bounded, never a parse of
  * the records; a missing queue is the healthy empty answer.
  */
 export async function probeQueue(outboxPath: string): Promise<GovernanceQueue> {
@@ -498,7 +501,7 @@ export async function probeQueue(outboxPath: string): Promise<GovernanceQueue> {
   const outboxName = basename(outboxPath);
   let names: string[] = [];
   try {
-    names = (await fsp.readdir(dir)).filter((n) => n === name || n.startsWith(`${name}.draining.`) || n.startsWith(`${outboxName}.replayed-`));
+    names = (await fsp.readdir(dir)).filter((n) => n === name || n.startsWith(`${name}.draining.`) || n === outboxName);
   } catch {
     return { entries: 0, bytes: 0, oldestTs: null };
   }
