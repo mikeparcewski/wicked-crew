@@ -118,6 +118,18 @@ export interface AuditPage {
   entries: AuditEntry[];
 }
 
+/**
+ * `GET /team-audit/:kind` (admin only; the team profile) — one page of the team's shared audit trail, decision ledger or broker
+ * ledger. Query: `since`/`until` (unix millis; default the last 7 days, at most 400 days), `actor`, `run`, `limit` (1..500),
+ * `cursor` (the previous page's `next_cursor`). Records are the stored lines (engine-redacted), ordered by time then id.
+ */
+export interface TeamAuditPage {
+  kind: 'audit' | 'decisions' | 'broker';
+  records: unknown[];
+  /** Present when more records follow: pass it back as `?cursor=`. */
+  next_cursor?: string;
+}
+
 /** Run-level lifecycle status (`SessionStatus`, snake_case serde token). */
 export type SessionStatus =
   | 'planning'

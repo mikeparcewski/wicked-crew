@@ -758,6 +758,8 @@ export function requiredTrust(method: string, path: string, body: unknown): Trus
   if (path === '/ws/terminals' || path.startsWith('/ws/terminals/')) return 'operator';
   // Token management (a list names who may sign in): admin for every verb, GET included.
   if (path === `${API_PREFIX}/auth/tokens` || path.startsWith(`${API_PREFIX}/auth/tokens/`)) return 'admin';
+  // The team audit read (who did what, the decisions, the broker's calls): admin for every verb, GET included (crew#2155).
+  if (path === `${API_PREFIX}/team-audit` || path.startsWith(`${API_PREFIX}/team-audit/`)) return 'admin';
   if (method === 'GET' || method === 'HEAD') return 'observer';
   // A named query of an accepted app version is a read: the route itself checks the receipt.
   if (method === 'POST' && APP_QUERY_PATH.test(path)) return 'observer';

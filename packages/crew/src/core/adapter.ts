@@ -873,6 +873,7 @@ interface CoreConstructor {
   /** Ingest a directory of local records (a run's QE ledger) onto the team store as append-only `team_record` nodes,
    *  read-only on the source (crew#2155; wicked-core-ts >= the release carrying it). Resolves to a JSON report. */
   appendTeamRecords?(toDb: string, kind: string, recordsJson: string, dryRun: boolean): Promise<string>;
+  listTeamRecords?(toDb: string, kind: string, filterJson: string): Promise<string>;
   countTeamRecords?(toDb: string, kind: string): Promise<string>;
   ingestTeamRecords?(root: string, label: string, scope: string, toDb: string, dryRun: boolean): Promise<string>;
   /** The state-home PREFLIGHT (wicked-core#411 / crew#497; wicked-core-ts ≥ the release carrying
@@ -1928,6 +1929,20 @@ export class CoreAdapter {
   /** Whether the engine can append audit/decision/broker records to the team store (`Core.appendTeamRecords`, crew#2155). */
   static appendTeamRecordsSupported(): boolean {
     return typeof Core.appendTeamRecords === 'function';
+  }
+
+  /** Whether the engine can read team records back (`Core.listTeamRecords`, crew#2155 slice C). */
+  static listTeamRecordsSupported(): boolean {
+    return typeof Core.listTeamRecords === 'function';
+  }
+
+  /** One page of audit/decision/broker records from the team store, as the engine answers it (`{records, next?}`). */
+  static async listTeamRecords(toDb: string, kind: string, filter: Record<string, unknown>): Promise<{ records: unknown[]; next?: [number, string] }> {
+    const fn = Core.listTeamRecords;
+    if (typeof fn !== 'function') throw new GovernanceReplayUnsupportedError('Reading audit records from the team store');
+    const parsed = JSON.parse(await fn.call(Core, toDb, kind, JSON.stringify(filter))) as { records?: unknown; next?: unknown };
+    if (!Array.isArray(parsed.records)) throw new Error('listTeamRecords answered an unexpected page');
+    return { records: parsed.records, ...(Array.isArray(parsed.next) ? { next: parsed.next as [number, string] } : {}) };
   }
 
   /** Append records to the team audit store (one transaction, idempotent by id; see wicked-core's `team_records`). */
