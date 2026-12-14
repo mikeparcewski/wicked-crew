@@ -87,7 +87,7 @@ export interface IndexBudget {
 export const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set(['completed', 'cancelled', 'failed']);
 const ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set(['planning', 'distributing', 'executing']);
 import { resolveProjectGraphBinding, type ProjectGraphBinding } from '../projects/graph.js';
-import { applyGovernanceStoreEnv, estateRepoKey, isStoreSpec, isUrlSpec, type GovernanceStoreLocation } from './governance-store.js';
+import { applyGovernanceStoreEnv, QE_TEAM_DB_ENV, qeTeamDbSpec, estateRepoKey, isStoreSpec, isUrlSpec, type GovernanceStoreLocation } from './governance-store.js';
 import { checkoutRemote } from './repo-origin.js';
 import { TeamGraphUnsupportedError } from './repoPaths.js';
 import { isCouncilSize, isCouncilStaggerMs } from './council-settings.js';
@@ -876,6 +876,7 @@ interface CoreConstructor {
   listTeamRecords?(toDb: string, kind: string, filterJson: string): Promise<string>;
   teamRecordIds?(toDb: string, kind: string): Promise<string>;
   countTeamRecords?(toDb: string, kind: string): Promise<string>;
+  liveQeIngestSupported?(): boolean;
   ingestTeamRecords?(root: string, label: string, scope: string, toDb: string, dryRun: boolean): Promise<string>;
   /** The state-home PREFLIGHT (wicked-core#411 / crew#497; wicked-core-ts ≥ the release carrying
    *  it): survey the state home the worker Read fence classifies and report every entry its
@@ -1693,6 +1694,9 @@ export class CoreAdapter {
     // HOME — silently, on every default install.
     this.governanceStore = opts.governanceStore ?? null;
     if (this.governanceStore !== null) applyGovernanceStoreEnv(this.governanceStore);
+    // (crew#2155) A settled QE ledger lands on the team store by itself, when this engine can and the profile is team.
+    const qeSpec = qeTeamDbSpec(process.env, CoreAdapter.liveQeIngestSupported());
+    if (qeSpec !== null) process.env[QE_TEAM_DB_ENV] = qeSpec;
 
     this.stub = opts.stub === true;
     this.dbPath = opts.dbPath;
@@ -1976,6 +1980,11 @@ export class CoreAdapter {
       rejected: parsed.rejected,
       ...(parsed.target_missing === true ? { target_missing: true } : {}),
     };
+  }
+
+  /** Whether the engine lands a settled QE ledger on the team store by itself (`Core.liveQeIngestSupported`, crew#2155). */
+  static liveQeIngestSupported(): boolean {
+    return typeof Core.liveQeIngestSupported === 'function' && Core.liveQeIngestSupported() === true;
   }
 
   /** Whether the installed addon can ingest local record trees onto a team store (`Core.ingestTeamRecords`, crew#2155). */
