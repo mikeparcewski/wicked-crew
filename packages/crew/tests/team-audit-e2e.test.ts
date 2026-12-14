@@ -14,6 +14,7 @@ import { CoreAdapter } from '../src/core/adapter.js';
 import { deriveTeamDomainSpec } from '../src/core/governance-store.js';
 import { McpCallRecordFile } from '../src/mcp/call-records.js';
 import { createServer } from '../src/api/server.js';
+import type { Actor } from '../src/core/types.js';
 import { AuditShipper } from '../src/team/shipper.js';
 
 const pg = process.env['TEST_POSTGRES_URL'];
@@ -75,7 +76,7 @@ describe.skipIf(!run)('audit shipper -> engine -> Postgres -> prove -> read', ()
       agent: { id: 'seat-1', kind: 'agent', trust: 'operator' },
     } as const;
     const app = await createServer({ stub: true, projectsSupported: () => false, getSettings: async () => ({}), onLaunch: () => () => undefined, onEvent: () => () => {} } as unknown as CoreAdapter, {
-      auth: { mode: 'required', verifiers: [{ name: 'e2e', verify: async (t: string) => (ACTORS as Record<string, never>)[t] ?? null }], allowedOrigins: null },
+      auth: { mode: 'required', verifiers: [{ name: 'e2e', verify: async (t: string) => (ACTORS as unknown as Record<string, Actor>)[t] ?? null }] },
       auditPath: join(home, 'route-audit.log'), projectEvents: { disabled: true }, interactiveWsRelay: { disabled: true }, stallWatchdog: { enabled: false }, studioRoot: join(home, 'no-studio'),
     });
     try {
