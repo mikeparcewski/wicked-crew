@@ -30,6 +30,8 @@ const servers: Server[] = [];
 let failAfterCrumb = false;
 let docsRoot = '';
 const bridgeSaw: string[] = [];
+let stopped = false; // the test ended: a stand-in bridge still mid-create stops calling the daemon
+const received: string[] = []; // creates that reached the bridge, by delay header
 
 /** The bridge, as wicked-interactive 0.17 does it: GET the project, then (if 200) attach, no headers. */
 async function standInBridge(root: string, crewApi: string, spawnToken: string): Promise<void> {
@@ -37,9 +39,11 @@ async function standInBridge(root: string, crewApi: string, spawnToken: string):
     const json = (status: number, body: unknown): void => void res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
     if (req.url === '/api/health') return json(200, { ok: true, root, pid: process.pid });
     if (req.method === 'POST' && req.url === '/api/docs') {
+      received.push(req.headers['x-test-delay'] as string);
       void (async () => {
         const base = crewApi.replace(/\/$/, '');
         if (req.headers['x-test-delay'] !== undefined) await new Promise((r) => setTimeout(r, Number(req.headers['x-test-delay'])));
+    if (stopped) return;
     const read = await fetch(`${base}/api/v1/projects/${String(req.headers['x-test-project'] ?? PROJECT)}`);
         bridgeSaw.push(`read ${read.status}`);
         if (read.status !== 200) return json(502, { error: `crew daemon rejected the project read (${read.status}): ${((await read.json()) as { error?: string }).error}; was dialling ${base}` });
@@ -114,8 +118,10 @@ beforeEach(() => {
   process.env['LOG_LEVEL'] = 'silent';
   bridgeSaw.length = 0;
   failAfterCrumb = false;
+  stopped = false;
 });
 afterEach(async () => {
+  stopped = true;
   await daemon.close();
   for (const s of servers.splice(0)) s.close();
   if (savedLogLevel === undefined) delete process.env['LOG_LEVEL'];
@@ -177,19 +183,27 @@ describe('creating a document on an auth-required daemon (crew#2206)', () => {
   it('a create the client drops while the bridge is still acting keeps its grant: the next user cannot inherit it', async () => {
     await start('required');
     expect((await createDoc('admin-token')).status).toBe(200); // warm: the bridge is up before the timed part
+    received.length = 0;
     const ctl = new AbortController();
     const dropped = fetch(`http://127.0.0.1:${port}/api/v1/projects/${PROJECT}/interactive/api/docs`, {
       method: 'POST',
       signal: ctl.signal,
-      headers: { 'content-type': 'application/json', authorization: 'Bearer admin-token', 'x-test-delay': '700' },
+      headers: { 'content-type': 'application/json', authorization: 'Bearer admin-token', 'x-test-delay': '1500' },
       body: JSON.stringify({ name: 'repro-doc', title: 'repro', kind: 'doc' }),
     }).catch(() => null);
-    await new Promise((r) => setTimeout(r, 250));
+    for (let i = 0; i < 100 && received.length === 0; i++) await new Promise((r) => setTimeout(r, 50)); // the bridge has the create
+    expect(received).toEqual(['1500']);
     ctl.abort(); // the browser goes away; the bridge is still mid-create
     await dropped;
-    await new Promise((r) => setTimeout(r, 150));
-    expect((await createDoc('bob-token')).status).toBe(409); // the dropped create's grant is still its own
-  });
+    await new Promise((r) => setTimeout(r, 200));
+    const next = await fetch(`http://127.0.0.1:${port}/api/v1/projects/${PROJECT}/interactive/api/docs`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(10_000),
+      headers: { 'content-type': 'application/json', authorization: 'Bearer bob-token' },
+      body: JSON.stringify({ name: 'repro-doc-2', title: 'repro', kind: 'doc' }),
+    });
+    expect(next.status).toBe(409); // the dropped create's grant is still its own
+  }, 20_000);
 
   it('NEGATIVE: the front door still needs a bearer', async () => {
     await start('required');
