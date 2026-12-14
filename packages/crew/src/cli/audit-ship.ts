@@ -12,7 +12,7 @@ import { join, resolve } from 'node:path';
 import { crewStateHome } from '../projects/state-home.js';
 import { CoreAdapter } from '../core/adapter.js';
 import { auditTeamDbSpec } from '../core/governance-store.js';
-import { expectedIdsByFile, shipSources, type TeamRecordKind } from '../team/shipper.js';
+import { decisionsCoverage, expectedIdsByFile, shipSources, type TeamRecordKind } from '../team/shipper.js';
 
 export const AUDIT_USAGE =
   'Usage: wicked-crew audit ship --dry-run [--state-home <dir>]\n' +
@@ -66,21 +66,30 @@ export interface ProveRow {
  * stored ids of a kind. `shared_origin_files_proven` is the list the E6 inventory takes as its `--proof` (a file is proven when EVERY
  * one of its lines has its id stored). A line a poison record kept out is counted missing; it is in the dead-letter file with its reason.
  */
-export async function auditProve(stateHome: string, fetchIds: (kind: TeamRecordKind) => Promise<string[]>): Promise<{ ok: boolean; kinds: ProveRow[]; deadLetters: number; shared_origin_files_proven: string[] } | { error: string }> {
+export async function auditProve(stateHome: string, fetchIds: (kind: TeamRecordKind) => Promise<string[]>): Promise<{ ok: boolean; kinds: ProveRow[]; deadLetters: number; shared_origin_files_proven: string[]; not_covered: Array<{ file: string; reason: string }> } | { error: string }> {
   let files: ReturnType<typeof expectedIdsByFile>;
   try {
     files = expectedIdsByFile(stateHome);
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) };
   }
+  const coverage = decisionsCoverage(stateHome);
+  // A decisions directory that cannot be read is a set of ledgers that cannot be proven: fail, never drop them into an ok.
+  if (coverage.unreadable !== null) return { error: `cannot read decisions/ to prove the decision ledgers (${coverage.unreadable})` };
   if (files === null) return { error: 'this state home has no shipper source id: the audit shipper has never run here (nothing was shipped)' };
   const kinds: ProveRow[] = [];
   const proven: string[] = [];
+  const notCovered: Array<{ file: string; reason: string }> = [
+    ...coverage.outside.map((n) => ({ file: `decisions/${n}`, reason: "its name is outside the shipper's pattern: it is neither shipped nor proven" })),
+    ...files.filter((f) => f.unknownEpoch === true).map((f) => ({ file: f.file, reason: 'the shipper cursor file is missing or corrupt, so the epoch of what is stored is unknown: unproven' })),
+  ];
+  const unknown = new Set(files.filter((f) => f.unknownEpoch === true).map((f) => f.file));
   for (const kind of ['audit_record', 'decision_line', 'broker_call'] as const) {
     const held = new Set(await fetchIds(kind));
     const mine = files.filter((f) => f.kind === kind);
-    const missing = mine.flatMap((f) => f.ids).filter((id) => !held.has(id));
-    for (const f of mine) if (f.ids.every((id) => held.has(id))) proven.push(f.file);
+    // A file whose cursor is unknown counts every line as missing: matching old epoch-0 ids would prove nothing.
+    const missing = mine.flatMap((f) => (unknown.has(f.file) ? f.ids : f.ids.filter((id) => !held.has(id))));
+    for (const f of mine) if (!unknown.has(f.file) && f.ids.every((id) => held.has(id))) proven.push(f.file);
     kinds.push({ kind, local: mine.reduce((n, f) => n + f.ids.length, 0), team: held.size, missing: missing.length, missingSample: missing.slice(0, 5) });
   }
   let deadLetters = 0;
@@ -89,7 +98,7 @@ export async function auditProve(stateHome: string, fetchIds: (kind: TeamRecordK
   } catch {
     /* none */
   }
-  return { ok: kinds.every((k) => k.missing === 0), kinds, deadLetters, shared_origin_files_proven: proven };
+  return { ok: kinds.every((k) => k.missing === 0) && notCovered.length === 0, kinds, deadLetters, shared_origin_files_proven: proven, not_covered: notCovered };
 }
 
 export async function runAudit(argv: string[]): Promise<number> {
@@ -109,8 +118,9 @@ export async function runAudit(argv: string[]): Promise<number> {
     let result: Awaited<ReturnType<typeof auditProve>>;
     try {
       result = await auditProve(home !== undefined ? resolve(home) : crewStateHome(), (kind) => CoreAdapter.teamRecordIds(spec, kind));
-    } catch (err) {
-      console.error(`audit prove could not read the team store: ${(err instanceof Error ? err.message : String(err)).replace(/[a-z]+:\/\/\S+/gi, '<url>')}`);
+    } catch {
+      // A fixed message: the engine's text can carry a connection string in forms no scrub covers (libpq `host= password=`).
+      console.error('audit prove could not read the team store (it is unreachable or refused the connection). Nothing was proven; the engine\'s error is not printed because it can carry the connection string.');
       return 1;
     }
     console.log(JSON.stringify(result, null, 2));

@@ -84,7 +84,7 @@ export function shipSources(stateHome: string): ShipSource[] {
   const out: ShipSource[] = [{ file: 'audit.log', kind: 'audit_record' }];
   try {
     for (const n of readdirSync(join(stateHome, 'decisions')).sort()) {
-      if (/^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\.jsonl$/.test(n)) out.push({ file: `decisions/${n}`, kind: 'decision_line' });
+      if (DECISION_FILE.test(n)) out.push({ file: `decisions/${n}`, kind: 'decision_line' });
     }
   } catch {
     /* no decisions yet */
@@ -93,6 +93,21 @@ export function shipSources(stateHome: string): ShipSource[] {
   return out;
 }
 
+/**
+ * What the shipper cannot ship from `decisions/`: a directory it cannot read (`unreadable`, the error code), and ledger-looking files
+ * (`*.jsonl`) whose name is outside the shipper's pattern (`outside`: they are neither shipped nor proven, so the proof says so).
+ */
+export function decisionsCoverage(stateHome: string): { unreadable: string | null; outside: string[] } {
+  try {
+    const names = readdirSync(join(stateHome, 'decisions')).sort();
+    return { unreadable: null, outside: names.filter((n) => n.endsWith('.jsonl') && !DECISION_FILE.test(n)) };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return { unreadable: code === 'ENOENT' || code === 'ENOTDIR' ? null : (code ?? 'error'), outside: [] };
+  }
+}
+
+const DECISION_FILE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\.jsonl$/;
 const MAX_BATCH_LINES = 500;
 const MAX_BATCH_BYTES = 1024 * 1024;
 const CURSOR_FILE = 'daemon-shipper-cursors.json';
@@ -133,7 +148,7 @@ export function expectedIds(stateHome: string): Record<TeamRecordKind, string[]>
 }
 
 /** {@link expectedIds} per file (the key every id carries), for the proof's per-file verdict. */
-export function expectedIdsByFile(stateHome: string): Array<{ file: string; kind: TeamRecordKind; ids: string[] }> | null {
+export function expectedIdsByFile(stateHome: string): Array<{ file: string; kind: TeamRecordKind; ids: string[]; unknownEpoch?: true }> | null {
   let source: string;
   try {
     const v = (JSON.parse(readFileSync(join(stateHome, SOURCE_FILE), 'utf8')) as { source?: unknown }).source;
@@ -142,13 +157,18 @@ export function expectedIdsByFile(stateHome: string): Array<{ file: string; kind
   } catch {
     return null;
   }
+  // A missing or corrupt cursor file is NOT "nothing shipped": the epochs of the records already stored are unknown, so a replaced
+  // file's old epoch-0 ids could certify it. Such a file is returned with `unknownEpoch` and the proof will not certify it.
   let cursors: Record<string, Cursor> = {};
+  let cursorsKnown = true;
   try {
-    cursors = (JSON.parse(readFileSync(join(stateHome, CURSOR_FILE), 'utf8')) as CursorFile).files ?? {};
+    const parsed = JSON.parse(readFileSync(join(stateHome, CURSOR_FILE), 'utf8')) as CursorFile;
+    if (typeof parsed.files !== 'object' || parsed.files === null) throw new Error('no files');
+    cursors = parsed.files;
   } catch {
-    /* nothing shipped yet: every id is expected at epoch 0 */
+    cursorsKnown = false;
   }
-  const out: Array<{ file: string; kind: TeamRecordKind; ids: string[] }> = [];
+  const out: Array<{ file: string; kind: TeamRecordKind; ids: string[]; unknownEpoch?: true }> = [];
   for (const src of shipSources(stateHome)) {
     let bytes: Buffer;
     try {
@@ -171,7 +191,7 @@ export function expectedIdsByFile(stateHome: string): Array<{ file: string; kind
       if (line.toString('utf8').trim() === '') continue;
       ids.push(recordId(source, src.file, epoch, start, src.kind === 'broker_call' ? sha256(line) : undefined));
     }
-    out.push({ file: src.file, kind: src.kind, ids });
+    out.push({ file: src.file, kind: src.kind, ids, ...(!cursorsKnown && src.kind !== 'broker_call' && ids.length > 0 ? { unknownEpoch: true as const } : {}) });
   }
   return out;
 }

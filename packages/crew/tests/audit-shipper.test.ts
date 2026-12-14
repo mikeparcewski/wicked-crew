@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { auditDryRun, auditProve, runAudit } from '../src/cli/audit-ship.js';
 import { AuditShipper, activeShipperStatus, setActiveShipper, shipSources, type AppendFn, type AppendReport } from '../src/team/shipper.js';
+import { CoreAdapter } from '../src/core/adapter.js';
 import { auditTeamDbSpec } from '../src/core/governance-store.js';
 import { governanceHealth } from '../src/api/governance-health.js';
 import { emptyDeadletterFold } from '../src/api/governance-health.js';
@@ -327,6 +328,66 @@ describe('audit ship --dry-run, the spec and the diagnostics', () => {
         expect(await auditProve(home, async () => [])).toEqual({ error: expect.stringMatching(/cannot read audit\.log/) });
       } finally {
         chmodSync(join(home, 'audit.log'), 0o600);
+      }
+    });
+
+    it('an unreadable decisions directory fails the proof; a ledger file outside the shipper pattern is reported as not covered', async () => {
+      writeFileSync(join(home, 'audit.log'), audit(1, 'a.b'));
+      mkdirSync(join(home, 'decisions'));
+      writeFileSync(join(home, 'decisions', 'run-1.jsonl'), '{"op":"outcome","id":"d","at":1}\n');
+      const f = fake();
+      await new AuditShipper({ stateHome: home, append: f.append }).tick();
+      const stored = (k: string): string[] => f.calls.filter((c) => c.kind === k).flatMap((c) => c.records.map((r) => r.id));
+      expect(await auditProve(home, async (k) => stored(k))).toMatchObject({ ok: true, not_covered: [] });
+      writeFileSync(join(home, 'decisions', 'weird name.jsonl'), '{"op":"outcome","id":"e","at":2}\n');
+      const odd = await auditProve(home, async (k) => stored(k));
+      expect(odd).toMatchObject({ ok: false, not_covered: [{ file: 'decisions/weird name.jsonl' }] });
+      rmSync(join(home, 'decisions', 'weird name.jsonl'));
+      if (process.getuid?.() === 0) return;
+      chmodSync(join(home, 'decisions'), 0o000);
+      try {
+        expect(await auditProve(home, async (k) => stored(k))).toEqual({ error: expect.stringMatching(/cannot read decisions\//) });
+      } finally {
+        chmodSync(join(home, 'decisions'), 0o700);
+      }
+    });
+
+    it('a missing or corrupt cursor file is "unknown", never epoch 0: a replaced file is not certified by its old epoch-0 ids', async () => {
+      writeFileSync(join(home, 'audit.log'), audit(1, 'a.b') + audit(2, 'c.d'));
+      const f = fake();
+      const s = new AuditShipper({ stateHome: home, append: f.append, log: () => undefined });
+      await s.tick();
+      const stored = (): string[] => f.calls.flatMap((c) => c.records.map((r) => r.id));
+      const prove = (): ReturnType<typeof auditProve> => auditProve(home, async (k) => (k === 'audit_record' ? stored() : []));
+      expect(await prove()).toMatchObject({ ok: true });
+      writeFileSync(join(home, 'audit.log'), audit(1, 'a.b') + audit(2, 'c.d')); // same offsets, as if replaced by an equal-length file
+      writeFileSync(join(home, 'daemon-shipper-cursors.json'), '{not json');
+      const corrupt = await prove();
+      expect(corrupt).toMatchObject({ ok: false, shared_origin_files_proven: [] });
+      expect('not_covered' in corrupt && corrupt.not_covered[0]).toMatchObject({ file: 'audit.log', reason: expect.stringMatching(/missing or corrupt/) });
+      rmSync(join(home, 'daemon-shipper-cursors.json'));
+      expect(await prove()).toMatchObject({ ok: false });
+    });
+
+    it('the CLI prints a fixed message when the store cannot be read: no engine text, no libpq password', async () => {
+      writeFileSync(join(home, 'audit.log'), audit(1, 'a.b'));
+      await new AuditShipper({ stateHome: home, append: fake().append }).tick();
+      const saved = { rt: process.env['WICKED_RUNTIME'], url: process.env['WICKED_STORE_URL'] };
+      process.env['WICKED_RUNTIME'] = 'team';
+      process.env['WICKED_STORE_URL'] = 'postgres://u:pw@db.example:5432/w?schema=team_x';
+      vi.spyOn(CoreAdapter, 'teamRecordIdsSupported').mockReturnValue(true);
+      vi.spyOn(CoreAdapter, 'teamRecordIds').mockRejectedValue(new Error('connection to server failed: host=db.example user=u password=hunter2 dbname=w'));
+      const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        expect(await runAudit(['prove', '--state-home', home])).toBe(1);
+        const text = err.mock.calls.flat().join('\n');
+        expect(text).toMatch(/could not read the team store/);
+        expect(text).not.toMatch(/hunter2|db\.example|host=/);
+      } finally {
+        for (const [k, v] of [['WICKED_RUNTIME', saved.rt], ['WICKED_STORE_URL', saved.url]] as const) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
       }
     });
 
