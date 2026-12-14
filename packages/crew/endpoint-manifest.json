@@ -793,6 +793,17 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/editors/:id/:version/entry-grant",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": [
+        200,
+        400,
+        404
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/editors/:id/enabled",
       "requestType": null,
       "responseType": "EditorView",
