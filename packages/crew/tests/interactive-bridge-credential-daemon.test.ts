@@ -131,7 +131,16 @@ describe('creating a document on an auth-required daemon (crew#2206)', () => {
     expect(res.status).toBe(200);
     expect(bridgeSaw).toEqual(['read 200', 'attach 201']);
     // the audit trail records the signed-in user, with the bridge as the party acting for them
-    const rows = readFileSync(join(scratch, 'audit.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { action: string; actor: { id: string }; detail?: { via?: string } });
+    type Row = { action: string; actor: { id: string }; detail?: { via?: string } };
+    const readRows = (): Row[] => {
+      try {
+        return readFileSync(join(scratch, 'audit.log'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as Row);
+      } catch {
+        return [];
+      }
+    };
+    for (let i = 0; i < 60 && readRows().filter((r) => r.action === 'delegation.used').length < 2; i++) await new Promise((r) => setTimeout(r, 100)); // the audit log writes behind
+    const rows = readRows();
     const used = rows.filter((r) => r.action === 'delegation.used');
     expect(used).toHaveLength(2);
     expect(used.every((r) => r.actor.id === ADMIN.id && r.detail?.via === 'bridge')).toBe(true);
