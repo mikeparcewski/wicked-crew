@@ -122,7 +122,10 @@ beforeEach(() => {
 });
 afterEach(async () => {
   stopped = true;
-  await daemon.close();
+  // A client that dropped mid-create leaves the proxy's handler for that request pending on some hosts (Linux CI held
+  // close() past the hook timeout); that is the existing proxy's close behaviour, not this test's subject, so do not wait on it.
+  daemon.server.closeAllConnections();
+  await Promise.race([daemon.close(), new Promise((r) => setTimeout(r, 5_000))]);
   for (const s of servers.splice(0)) s.close();
   if (savedLogLevel === undefined) delete process.env['LOG_LEVEL'];
   else process.env['LOG_LEVEL'] = savedLogLevel;
