@@ -58,6 +58,9 @@ interface Cursor {
   epoch: number;
   /** The last shipped line: its byte length (newline included) and sha256. Checked for the rewritten broker ledger. */
   anchor?: { len: number; sha: string };
+  /** The first up-to-4096 bytes of the file when the cursor last moved (length and sha256): a longer file that REPLACED this one
+   *  (same size or larger than the offset) no longer starts with them, and is shipped again as a new epoch. */
+  head?: { len: number; sha: string };
 }
 
 interface CursorFile {
@@ -150,10 +153,17 @@ export function expectedIdsByFile(stateHome: string): Array<{ file: string; kind
     let bytes: Buffer;
     try {
       bytes = readFileSync(join(stateHome, src.file));
-    } catch {
-      continue;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') continue; // no such file: nothing to prove
+      // A file that cannot be read cannot be proven: say so, never skip it into a clean "ok".
+      throw new Error(`cannot read ${src.file} to prove it (${code ?? 'error'})`);
     }
-    const epoch = cursors[src.file]?.epoch ?? 0;
+    const cur = cursors[src.file];
+    let epoch = cur?.epoch ?? 0;
+    // A file replaced since the shipper last looked is shipped again as the NEXT epoch: its records are not on the team store
+    // until then, and the proof must not certify the old epoch's ids that happen to share its offsets.
+    if (src.kind !== 'broker_call' && cur !== undefined && replacedUnderCursor(join(stateHome, src.file), cur, bytes.length)) epoch += 1;
     const ids: string[] = [];
     let start = 0;
     for (let i = bytes.indexOf(0x0a); i !== -1; start = i + 1, i = bytes.indexOf(0x0a, start)) {
@@ -265,12 +275,13 @@ export class AuditShipper {
             this.log(`${src.file} was rewritten under its cursor: continuing from the last shipped call (content ids make a re-send a no-op)`);
             this.saveCursors();
           }
-        } else if (size < cur.offset) {
-          // Replaced or truncated: a new epoch, never an overwrite of what the team store holds.
+        } else if (replacedUnderCursor(abs, cur, size)) {
+          // Replaced or truncated: a new epoch, never an overwrite of what the team store holds. (A replacement as long as the old
+          // file or longer is told by its first bytes no longer being the ones the cursor saw.)
           cur = { offset: 0, epoch: cur.epoch + 1 };
           this.cursors.files[src.file] = cur;
           this.status.epochs += 1;
-          this.log(`${src.file} is shorter than its shipped offset: shipping it again as epoch ${cur.epoch} (the team store keeps the earlier records)`);
+          this.log(`${src.file} was replaced under its cursor (shorter, or no longer starts as it did): shipping it again as epoch ${cur.epoch} (the team store keeps the earlier records)`);
           this.saveCursors();
         }
         // Drain this file, a batch at a time, until it is caught up or a batch fails.
@@ -296,7 +307,7 @@ export class AuditShipper {
             return 'failed';
           }
           const last = batch.lines[batch.lines.length - 1];
-          cur = { offset: batch.end, epoch: cur.epoch, ...(last !== undefined ? { anchor: { len: last.len, sha: last.sha } } : {}) };
+          cur = { offset: batch.end, epoch: cur.epoch, ...(last !== undefined ? { anchor: { len: last.len, sha: last.sha } } : {}), ...headOf(abs, batch.end) };
           this.cursors.files[src.file] = cur;
           this.saveCursors();
           this.status.lastAckAt = this.now();
@@ -447,6 +458,48 @@ interface BatchLine {
   sha: string;
   value: unknown;
   ts?: number;
+}
+
+const HEAD_BYTES = 4096;
+
+/** The head fingerprint to store with a cursor at `offset` (`{}` when the file cannot be read). */
+function headOf(abs: string, offset: number): { head?: { len: number; sha: string } } {
+  const len = Math.min(HEAD_BYTES, offset);
+  if (len <= 0) return {};
+  let fd: number;
+  try {
+    fd = openSync(abs, 'r');
+  } catch {
+    return {};
+  }
+  try {
+    const buf = Buffer.alloc(len);
+    return readSync(fd, buf, 0, len, 0) === len ? { head: { len, sha: sha256(buf) } } : {};
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Whether the file still starts with the bytes the cursor saw (a cursor without a fingerprint, from an older daemon, holds). */
+function headHolds(abs: string, cur: Cursor): boolean {
+  if (cur.head === undefined) return true;
+  let fd: number;
+  try {
+    fd = openSync(abs, 'r');
+  } catch {
+    return true;
+  }
+  try {
+    const buf = Buffer.alloc(cur.head.len);
+    return readSync(fd, buf, 0, buf.length, 0) === buf.length && sha256(buf) === cur.head.sha;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** A non-broker file that is shorter than its cursor, or no longer starts as it did, is a replacement. */
+function replacedUnderCursor(abs: string, cur: Cursor, size: number): boolean {
+  return size < cur.offset || (cur.offset > 0 && !headHolds(abs, cur));
 }
 
 function sha256(bytes: Buffer): string {

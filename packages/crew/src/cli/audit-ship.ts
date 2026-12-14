@@ -67,7 +67,12 @@ export interface ProveRow {
  * one of its lines has its id stored). A line a poison record kept out is counted missing; it is in the dead-letter file with its reason.
  */
 export async function auditProve(stateHome: string, fetchIds: (kind: TeamRecordKind) => Promise<string[]>): Promise<{ ok: boolean; kinds: ProveRow[]; deadLetters: number; shared_origin_files_proven: string[] } | { error: string }> {
-  const files = expectedIdsByFile(stateHome);
+  let files: ReturnType<typeof expectedIdsByFile>;
+  try {
+    files = expectedIdsByFile(stateHome);
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
   if (files === null) return { error: 'this state home has no shipper source id: the audit shipper has never run here (nothing was shipped)' };
   const kinds: ProveRow[] = [];
   const proven: string[] = [];

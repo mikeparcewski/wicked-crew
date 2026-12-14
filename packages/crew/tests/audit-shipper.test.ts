@@ -2,7 +2,7 @@
 // cover the append: one transaction, idempotent, append-only). The record shapes below are the ones crew's own writers produce:
 // src/api/audit.ts entryOf ({ts, action, actor, runId?, detail?}), src/decisions/ledger.ts (record/outcome lines), the broker ledger.
 
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -299,6 +299,35 @@ describe('audit ship --dry-run, the spec and the diagnostics', () => {
       const bad = await auditProve(home, async (k) => (k === 'audit_record' ? byKind(k).slice(1) : byKind(k)));
       expect(bad).toMatchObject({ ok: false, shared_origin_files_proven: ['mcp/calls.ndjson'] });
       expect('kinds' in bad && bad.kinds[0]).toMatchObject({ local: 3, team: 1, missing: 2 });
+    });
+
+    it('does NOT certify a file that was replaced since the shipper last looked (same offsets, other content): the new records are missing until they ship as the next epoch', async () => {
+      writeFileSync(join(home, 'audit.log'), audit(1, 'a.b') + audit(2, 'c.d'));
+      const f = fake();
+      const s = new AuditShipper({ stateHome: home, append: f.append, log: () => undefined });
+      await s.tick();
+      const stored = (): string[] => f.calls.flatMap((c) => c.records.map((r) => r.id));
+      expect(await auditProve(home, async (k) => (k === 'audit_record' ? stored() : []))).toMatchObject({ ok: true });
+      // Replaced by a same-or-longer file BEFORE the shipper's next tick: the old epoch's ids still match its offsets.
+      writeFileSync(join(home, 'audit.log'), audit(10, 'x.y') + audit(11, 'z.w') + audit(12, 'v.u'));
+      const proof = await auditProve(home, async (k) => (k === 'audit_record' ? stored() : []));
+      expect(proof).toMatchObject({ ok: false });
+      expect('kinds' in proof && proof.kinds[0]).toMatchObject({ local: 3, missing: 3 });
+      // After the shipper ships it as epoch 1, the proof passes.
+      await s.tick();
+      expect(await auditProve(home, async (k) => (k === 'audit_record' ? stored() : []))).toMatchObject({ ok: true });
+    });
+
+    it('a file that cannot be read fails the proof loudly instead of being skipped into an ok', async () => {
+      writeFileSync(join(home, 'audit.log'), audit(1, 'a.b'));
+      await new AuditShipper({ stateHome: home, append: fake().append }).tick();
+      if (process.getuid?.() === 0) return;
+      chmodSync(join(home, 'audit.log'), 0o000);
+      try {
+        expect(await auditProve(home, async () => [])).toEqual({ error: expect.stringMatching(/cannot read audit\.log/) });
+      } finally {
+        chmodSync(join(home, 'audit.log'), 0o600);
+      }
     });
 
     it('says so when the shipper never ran here', async () => {
