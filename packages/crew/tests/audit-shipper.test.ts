@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { auditDryRun, runAudit } from '../src/cli/audit-ship.js';
+import { auditDryRun, auditProve, runAudit } from '../src/cli/audit-ship.js';
 import { AuditShipper, activeShipperStatus, setActiveShipper, shipSources, type AppendFn, type AppendReport } from '../src/team/shipper.js';
 import { auditTeamDbSpec } from '../src/core/governance-store.js';
 import { governanceHealth } from '../src/api/governance-health.js';
@@ -272,6 +272,38 @@ describe('audit ship --dry-run, the spec and the diagnostics', () => {
       clearInterval(t);
       expect(f.calls.length).toBeGreaterThan(1);
       expect(ticks).toBeGreaterThan(0);
+    });
+  });
+
+  describe('audit prove (the local files are not the system of record)', () => {
+    const call = (n: number): string => `${JSON.stringify({ traceId: 'r', spanId: `s${n}`, start: new Date(n).toISOString(), name: 'mcp.tool.call' })}\n`;
+
+    it('passes when every id the files should have is stored, and names the ones that are not', async () => {
+      writeFileSync(join(home, 'audit.log'), audit(1, 'a.b') + audit(2, 'c.d'));
+      mkdirSync(join(home, 'mcp'));
+      writeFileSync(join(home, 'mcp', 'calls.ndjson'), call(1) + call(2));
+      const f = fake();
+      const s = new AuditShipper({ stateHome: home, append: f.append });
+      await s.tick();
+      const byKind = (k: string): string[] => f.calls.filter((c) => c.kind === k).flatMap((c) => c.records.map((r) => r.id));
+      const fetch = async (k: string): Promise<string[]> => byKind(k);
+      const ok = await auditProve(home, fetch);
+      expect(ok).toMatchObject({ ok: true, deadLetters: 0 });
+      expect('kinds' in ok && ok.kinds.map((k) => [k.kind, k.local, k.team, k.missing])).toEqual([
+        ['audit_record', 2, 2, 0],
+        ['decision_line', 0, 0, 0],
+        ['broker_call', 2, 2, 0],
+      ]);
+      // A line written after the last ship, or one the store lost: not stored, so the proof fails and names it.
+      appendFileSync(join(home, 'audit.log'), audit(3, 'e.f'));
+      const bad = await auditProve(home, async (k) => (k === 'audit_record' ? byKind(k).slice(1) : byKind(k)));
+      expect(bad).toMatchObject({ ok: false });
+      expect('kinds' in bad && bad.kinds[0]).toMatchObject({ local: 3, team: 1, missing: 2 });
+    });
+
+    it('says so when the shipper never ran here', async () => {
+      writeFileSync(join(home, 'audit.log'), audit(1, 'a.b'));
+      expect(await auditProve(home, async () => [])).toEqual({ error: expect.stringMatching(/never run/) });
     });
   });
 });

@@ -874,6 +874,7 @@ interface CoreConstructor {
    *  read-only on the source (crew#2155; wicked-core-ts >= the release carrying it). Resolves to a JSON report. */
   appendTeamRecords?(toDb: string, kind: string, recordsJson: string, dryRun: boolean): Promise<string>;
   listTeamRecords?(toDb: string, kind: string, filterJson: string): Promise<string>;
+  teamRecordIds?(toDb: string, kind: string): Promise<string>;
   countTeamRecords?(toDb: string, kind: string): Promise<string>;
   ingestTeamRecords?(root: string, label: string, scope: string, toDb: string, dryRun: boolean): Promise<string>;
   /** The state-home PREFLIGHT (wicked-core#411 / crew#497; wicked-core-ts ≥ the release carrying
@@ -1943,6 +1944,20 @@ export class CoreAdapter {
     const parsed = JSON.parse(await fn.call(Core, toDb, kind, JSON.stringify(filter))) as { records?: unknown; next?: unknown };
     if (!Array.isArray(parsed.records)) throw new Error('listTeamRecords answered an unexpected page');
     return { records: parsed.records, ...(Array.isArray(parsed.next) ? { next: parsed.next as [number, string] } : {}) };
+  }
+
+  /** Whether the engine can list the ids stored in the team audit store (`Core.teamRecordIds`, the proof step). */
+  static teamRecordIdsSupported(): boolean {
+    return typeof Core.teamRecordIds === 'function';
+  }
+
+  /** Every stored record id of `kind` in the team audit store, sorted. */
+  static async teamRecordIds(toDb: string, kind: string): Promise<string[]> {
+    const fn = Core.teamRecordIds;
+    if (typeof fn !== 'function') throw new GovernanceReplayUnsupportedError('Listing the team audit store');
+    const parsed = JSON.parse(await fn.call(Core, toDb, kind)) as unknown;
+    if (!Array.isArray(parsed) || parsed.some((x) => typeof x !== 'string')) throw new Error('teamRecordIds answered an unexpected list');
+    return parsed as string[];
   }
 
   /** Append records to the team audit store (one transaction, idempotent by id; see wicked-core's `team_records`). */

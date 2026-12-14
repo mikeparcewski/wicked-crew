@@ -106,6 +106,51 @@ function writeAtomic(path: string, text: string): void {
   renameSync(tmp, path);
 }
 
+/** The id of a shipped line: by content for the rewritten broker ledger, else by epoch and byte offset. */
+export function recordId(source: string, file: string, epoch: number, offset: number, contentSha?: string): string {
+  if (contentSha !== undefined) return `${source}/${file}/h${contentSha.slice(0, 32)}`;
+  return `${source}${epoch > 0 ? `.e${epoch}` : ''}/${file}/${offset}`;
+}
+
+/**
+ * The ids the files in the state home should have in the team store (every complete, non-blank line of the CURRENT file of each
+ * source, under the id the shipper gives it), by record kind. Reads only. `null` when this install's shipper never ran (no source id).
+ * The proof step (`wicked-crew audit prove`) checks that every one of them is stored.
+ */
+export function expectedIds(stateHome: string): Record<TeamRecordKind, string[]> | null {
+  let source: string;
+  try {
+    const v = (JSON.parse(readFileSync(join(stateHome, SOURCE_FILE), 'utf8')) as { source?: unknown }).source;
+    if (typeof v !== 'string' || !/^[0-9a-f]{16,64}$/.test(v)) return null;
+    source = v;
+  } catch {
+    return null;
+  }
+  let cursors: Record<string, Cursor> = {};
+  try {
+    cursors = (JSON.parse(readFileSync(join(stateHome, CURSOR_FILE), 'utf8')) as CursorFile).files ?? {};
+  } catch {
+    /* nothing shipped yet: every id is expected at epoch 0 */
+  }
+  const out: Record<TeamRecordKind, string[]> = { audit_record: [], decision_line: [], broker_call: [] };
+  for (const src of shipSources(stateHome)) {
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(join(stateHome, src.file));
+    } catch {
+      continue;
+    }
+    const epoch = cursors[src.file]?.epoch ?? 0;
+    let start = 0;
+    for (let i = bytes.indexOf(0x0a); i !== -1; start = i + 1, i = bytes.indexOf(0x0a, start)) {
+      const line = bytes.subarray(start, i);
+      if (line.toString('utf8').trim() === '') continue;
+      out[src.kind].push(recordId(source, src.file, epoch, start, src.kind === 'broker_call' ? sha256(line) : undefined));
+    }
+  }
+  return out;
+}
+
 export class AuditShipper {
   private readonly now: () => number;
   private readonly log: (m: string) => void;
@@ -161,8 +206,7 @@ export class AuditShipper {
 
   /** The id of the record at `offset` of `file` in this cursor's epoch. */
   idOf(file: string, epoch: number, offset: number, contentSha?: string): string {
-    if (contentSha !== undefined) return `${this.source}/${file}/h${contentSha.slice(0, 32)}`;
-    return `${this.source}${epoch > 0 ? `.e${epoch}` : ''}/${file}/${offset}`;
+    return recordId(this.source, file, epoch, offset, contentSha);
   }
 
   /**
