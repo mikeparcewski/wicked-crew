@@ -37,7 +37,7 @@ import {
 import { probeLegacyOutbox, replayCommand } from '../api/governance-health.js';
 import { crewPackageVersion, runGovernance } from './governance.js';
 import { runQe } from './qe-migrate.js';
-import { guardDecision, liveMessage, type DaemonClaimAnswer } from '../core/team-daemon-guard.js';
+import { bootTeamGuard } from '../core/team-daemon-guard.js';
 import { runMcpServer } from './mcp.js';
 import { runToken } from './token.js';
 import { runAppsCheck } from './apps-check.js';
@@ -383,21 +383,14 @@ async function bootstrap(opts: BootstrapOpts, bootStartedAt: number = performanc
   // WICKED_INTERACTIVE_SPEC when it is a semver range — an invalid value is named and ignored.
   // (crew#2155, O1) One daemon per team store: claim it, or refuse to start.
   if (process.env['WICKED_RUNTIME']?.trim().toLowerCase() === 'team') {
-    const answer = await CoreAdapter.claimTeamDaemon();
-    if (answer !== null) {
-      const decision = guardDecision(answer as DaemonClaimAnswer, process.env);
-      if (decision.message !== null) console.error(decision.message);
-      if (decision.refuse) process.exit(1);
-      if (answer === 'claimed') {
-        const timer = setInterval(() => {
-          void CoreAdapter.teamDaemonLive().then((live) => {
-            const m = live === null ? null : liveMessage(live);
-            if (m !== null) console.error(m);
-          }).catch(() => undefined);
-        }, 30_000);
-        timer.unref();
-      }
-    }
+    const go = await bootTeamGuard({
+      claim: () => CoreAdapter.claimTeamDaemon(),
+      live: () => CoreAdapter.teamDaemonLive(),
+      env: process.env,
+      log: (l) => console.error(l),
+      exit: (c) => process.exit(c),
+    });
+    if (!go) process.exit(1); // a refusal already exited; this only keeps the control flow honest
   }
   const interactive = resolveInteractiveSpec();
   console.error(

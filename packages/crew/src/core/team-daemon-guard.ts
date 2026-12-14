@@ -32,7 +32,8 @@ export function guardDecision(answer: DaemonClaimAnswer, env: NodeJS.ProcessEnv)
           refuse: true,
           message:
             '[crew] another daemon already runs on this team store. This release supports ONE daemon per team store (shared stores give every teammate visibility and recovery, not a second writer), so this one will not start. ' +
-            `Stop the other daemon, or set ${ALLOW_SECOND_DAEMON_ENV}=1 to run this one anyway (it will split state).`,
+            `Stop the other daemon, or set ${ALLOW_SECOND_DAEMON_ENV}=1 to run this one anyway (it will split state). ` +
+            "If you are sure no other daemon runs (a power loss can leave the database holding the dead daemon's session): look at the database's backend holding the advisory lock (pg_locks joined to pg_stat_activity), confirm it is the dead daemon's, and terminate that one backend pid. Never terminate a session you have not confirmed is dead.",
         };
   }
   // The store could not be asked (down at boot): fail open, loudly, since refusing to start on an unreachable store would
@@ -48,4 +49,61 @@ export function liveMessage(live: string): string | null {
   return live === 'false'
     ? '[crew] WARNING: this daemon lost its claim on the team store (the database session ended or the server restarted), so another daemon may now run on it. Restart this daemon, or stop the other one.'
     : null;
+}
+
+export const GUARD_CHECK_MS = 30_000;
+
+export interface BootGuardDeps {
+  /** `Core.claimTeamDaemon`; `null` on an engine without it. */
+  claim: () => Promise<string | null>;
+  /** `Core.teamDaemonLive`. */
+  live: () => Promise<string | null>;
+  env: NodeJS.ProcessEnv;
+  log: (line: string) => void;
+  exit: (code: number) => void;
+  every?: (fn: () => void, ms: number) => { unref(): unknown };
+}
+
+/**
+ * The boot wiring: claim the team store BEFORE the daemon serves (a refusal exits there), then check every 30 s. After a
+ * `claimed` the check reports a lost claim; after `unknown` (the store was down at boot) it tries the claim again, so the
+ * guard comes on when the store is back, and says so once. Returns `true` when the daemon should go on starting.
+ */
+export async function bootTeamGuard(d: BootGuardDeps): Promise<boolean> {
+  const answer = await d.claim();
+  if (answer === null) return true;
+  const decision = guardDecision(answer as DaemonClaimAnswer, d.env);
+  if (decision.message !== null) d.log(decision.message);
+  if (decision.refuse) {
+    d.exit(1);
+    return false;
+  }
+  if (answer === 'not-team') return true;
+  let state: 'claimed' | 'unknown' | 'held' = answer === 'claimed' ? 'claimed' : answer === 'held-elsewhere' ? 'held' : 'unknown';
+  if (state === 'held') return true; // allowed override: warned once above; nothing to re-check
+  let busy = false;
+  const tick = (): void => {
+    if (busy) return;
+    busy = true;
+    const run = async (): Promise<void> => {
+      if (state === 'claimed') {
+        const live = await d.live();
+        const m = live === null ? null : liveMessage(live);
+        if (m !== null) d.log(m);
+        return;
+      }
+      const again = await d.claim();
+      if (again === 'claimed') {
+        state = 'claimed';
+        d.log('[crew] the team store is reachable now: this daemon holds the one-daemon claim');
+      } else if (again === 'held-elsewhere') {
+        state = 'held';
+        d.log('[crew] WARNING: another daemon runs on this team store (found when the store came back); this release supports ONE daemon per team store, so they split state. Stop one of the two.');
+      }
+    };
+    void run().catch(() => undefined).finally(() => { busy = false; });
+  };
+  const timer = (d.every ?? ((fn, ms) => setInterval(fn, ms)))(tick, GUARD_CHECK_MS);
+  timer.unref();
+  return true;
 }
