@@ -362,9 +362,9 @@ export async function replayOutboxInto(
      *  fails back onto `liveOutbox`. The caller removes the archive when everything it held is accounted for. */
     inPlace?: boolean;
     liveOutbox?: string;
-    /** Called with the lines that failed to land; returns the ones to put back onto the live outbox (the daemon parks a
+    /** Called with the records that failed to land (line + the engine's reason); returns the ones to put back onto the live outbox (the daemon parks a
      *  line that failed again and again elsewhere, so one poison line is not rewritten every tick forever). */
-    retainFailed?: (lines: string[]) => string[];
+    retainFailed?: (failed: Array<{ line: string; reason: string }>) => string[];
   },
 ): Promise<{ outcome: ReplayOutcome; exitCode: 0 | 1; accounted: boolean }> {
   if (dryRun) {
@@ -421,8 +421,7 @@ export async function replayOutboxInto(
   //    started a fresh file already — and may be mid-record on it, hence the boundary-safe append);
   //    a failed write-back names the archive the lines are still in.
   if (report.failed.length > 0) {
-    const failedLines = report.failed.map((f) => f.line);
-    const keep = retainFailed === undefined ? failedLines : retainFailed(failedLines);
+    const keep = retainFailed === undefined ? report.failed.map((f) => f.line) : retainFailed(report.failed);
     if (keep.length > 0) appendFailedLines(liveOutbox, archive, keep);
   }
   const alreadyPresent = report.already_present ?? null;

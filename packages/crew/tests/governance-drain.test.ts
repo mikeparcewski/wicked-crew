@@ -91,4 +91,34 @@ describe('the team store drain', () => {
     expect(readFileSync(queue, 'utf8')).toBe('{"type":"q"}\n');
     expect(names().filter((n) => n.includes('.replayed-'))).toEqual([]);
   });
+
+  it('an OUTAGE the engine reports per record (it opened the store but every read/write failed) parks nothing, however many ticks pass, and the records land when the store is back', async () => {
+    let down = true;
+    vi.spyOn(CoreAdapter, 'replayEmitOutbox').mockImplementation(async (file: string): Promise<EmitOutboxReplayReport> => {
+      const lines = readFileSync(file, 'utf8').split('\n').filter((l) => l !== '');
+      if (down) return { read: lines.length, replayed: 0, failed: lines.map((line, i) => ({ line, reason: i === 0 ? 'store write failed: connection refused' : 'store not attempted: an earlier record failed' })), already_present: 0 };
+      return { read: lines.length, replayed: lines.length, failed: [], already_present: 0 };
+    });
+    writeFileSync(outbox, '{"type":"a","ts":1}\n{"type":"b","ts":2}\n');
+    const parked = vi.fn();
+    const sd = createStoreDrain(store, { onParked: parked });
+    for (let i = 0; i < 12; i++) for (const f of sd.files()) if (existsSync(f) && readFileSync(f).length > 0) await sd.drain(f);
+    expect(parked).not.toHaveBeenCalled();
+    expect(existsSync(`${outbox}.poison`)).toBe(false);
+    expect(readFileSync(outbox, 'utf8').split('\n').filter((l) => l !== '')).toEqual(['{"type":"a","ts":1}', '{"type":"b","ts":2}']);
+    expect(names().filter((n) => n.includes('.replayed-'))).toEqual([]);
+    down = false;
+    await sd.drain(outbox);
+    expect(existsSync(outbox) ? readFileSync(outbox, 'utf8').trim() : '').toBe('');
+  });
+
+  it('lines an earlier run parked are offered for replay again at the next boot (an engine upgrade gets another go)', async () => {
+    engine();
+    writeFileSync(`${outbox}.poison`, `${POISON}\n`);
+    writeFileSync(outbox, '{"type":"ok","ts":2}\n');
+    const sd = createStoreDrain(store);
+    expect(existsSync(`${outbox}.poison`)).toBe(false);
+    expect(readFileSync(outbox, 'utf8')).toBe(`{"type":"ok","ts":2}\n${POISON}\n`);
+    expect(sd.files()).toEqual([outbox]);
+  });
 });
