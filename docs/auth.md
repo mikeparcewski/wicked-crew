@@ -17,6 +17,41 @@ model is the loopback bind. What changed is only that every request now
 gate decisions, and bus events downstream have ONE shape whether or not auth
 is on.
 
+## Reaching the daemon from another machine (`--host`)
+
+By default the daemon binds `127.0.0.1`: only this machine can reach it, and nothing below applies. A teammate's
+machine reaches it only if you opt in with `wicked-crew serve --host 0.0.0.0` (or `--host ::`): every interface. Write the
+address after a space (`--host=0.0.0.0` is refused, not guessed at). There is no environment variable for it, so a daemon
+never starts exposed by accident.
+
+**Only loopback or a wildcard.** A bind to one specific interface address is refused: it is not served on `127.0.0.1`,
+which the daemon's own `wicked-crew status`, `gate` and `mcp` and its install workers (and their consent check, which
+needs a loopback peer) dial, so they would stop working. Bind the wildcard and restrict who can reach the port with a
+firewall, or put a TLS reverse proxy in front.
+
+A wildcard bind is **refused at boot**, with the fix named, unless both hold:
+
+1. authentication is required (`WICKED_CREW_AUTH=required`, or `WICKED_RUNTIME=team`), and
+2. at least one token is registered (`wicked-crew token create` where your build has it; see "Workload tokens").
+
+The daemon speaks plain HTTP, so a bearer token crosses the network in the clear: put TLS in front (a reverse proxy)
+before exposing it beyond a trusted network. Boot prints a warning on every network bind.
+
+What changes with a network bind, and what does not:
+
+- **Not every route checks the bearer.** In required mode these skip it by design and are guarded by their own
+  credential: the unit-token routes (`/mcp/call`, `/mcp/tools`, `/mcp/ask`, `/apps/check`, `/apps/produce`, `/insights/facts`, `/deliver/text`) and the install-consent
+  path (a loopback peer plus a capability); the studio's public assets and CORS preflights are open too. They are reachable
+  over the network, so the firewall or proxy is part of the protection.
+- **Host and Origin.** The loopback-only Host/Origin guard (which exists to stop a web page on the same machine, or a
+  DNS-rebinding page, from reaching an unauthenticated daemon) applies only with auth off, which a network bind refuses.
+  With auth required, the API needs a bearer token, so a foreign page holds nothing; cross-origin browsers are governed
+  by `WICKED_CREW_ALLOWED_ORIGINS` (see "CORS pairing").
+- **Studio's auth proxy.** It adds the bearer token for whoever reaches it. Run it on the daemon's machine (loopback)
+  or behind your own login; **never expose the proxy itself on a network**, or anyone who reaches it holds the token.
+- **Tokens.** The boot check reads `tokens.json` once to see that a token exists (the daemon then loads it itself). After that a change is picked up with no restart, at the next authenticated request, so a token removed by hand stays live until something next touches the daemon; use `DELETE /auth/tokens/:id` for an immediate revoke (see "Workload tokens").
+- **Loopback is IPv4 only.** `--host` takes `127.0.0.1` or a wildcard; `::1` and names are refused like any specific address.
+
 ## Authentication and Estate stores
 
 `WICKED_RUNTIME=team` requires authentication in Crew. It does not select an
@@ -231,7 +266,27 @@ Static bearer tokens, mapped to actors in
 }
 ```
 
-Minting one:
+Minting one, without hashing by hand:
+
+- **API (a human admin only):** `POST /api/v1/auth/tokens {label, trust?, kind?, actor?}` answers the bearer ONCE (201,
+  `Cache-Control: no-store`); `GET /api/v1/auth/tokens` lists label, actor, created and last used (never a hash or bearer);
+  `DELETE /api/v1/auth/tokens/:id` revokes. The daemon writes `tokens.json` atomically at 0600 and picks any change up with
+  no restart (a hand edit too: an unreadable edit keeps the previous set and refuses API changes). The last admin token
+  cannot be revoked (409 `last_admin`). An agent token is never `admin`. At most 200 tokens and 10 mints a minute.
+- **CLI, the headless first token:** `TOKEN=$(wicked-crew token create --label "first admin")` prints the bearer alone on
+  stdout. A running team daemon accepts it on its next request.
+- **Revoking ends live sessions.** A revoked token (the API, or a hand edit the daemon reloads) closes every `/ws` and terminal
+  socket it opened (close code 1008, then the connection is destroyed at once, so a client that never answers the close cannot keep typing); another token cannot attach a terminal a token already holds. OIDC sessions are not covered.
+- **A hand edit takes effect at the next authenticated request** (there is no file watcher): a token removed by hand stays live, and its sockets stay open, until something next touches the daemon. Use `DELETE` for an immediate revoke.
+- **A broken file is visible, not silent.** If `tokens.json` cannot be re-read (malformed hand edit, bad permissions), the
+  daemon keeps the previous set in force, so a token you removed by that edit is STILL valid until the file is fixed.
+  `GET /auth/tokens` and `GET /diagnostics` (`authTokens.reload_error`) say why; the API refuses changes meanwhile.
+- **Rewrites:** the API rewrites the file formatted, keeps unknown top-level keys and per-entry fields, and refuses a symlinked
+  file. A hand-written entry can be revoked through the API (shown as `managedOutside`); config management that owns the file will
+  put it back. Run `wicked-crew token create` as the daemon's user (it refuses a file owned by another user).
+- **Local mode is untouched:** with auth off the daemon does not create or demand `tokens.json`, and no request needs a token, until you mint one. `GET /auth/tokens` and `GET /diagnostics` may READ an existing file (to list it, or to report `reload_error`); they never write it.
+
+By hand:
 
 ```bash
 TOKEN=$(openssl rand -hex 32)          # give this to the client
@@ -249,7 +304,7 @@ Rules the loader enforces:
 - Duplicate hashes are rejected (two actors behind one token is ambiguity).
 - The file should be `chmod 600`; the daemon warns when it is group/world
   accessible.
-- The file is read once at boot — restart the daemon after editing it.
+- No restart is needed after editing the file: the daemon re-reads it when it changes, and the next authenticated request picks the edit up (a malformed edit keeps the previous set, see above). A restart is only for what is read at boot: the bind, and the auth mode (`WICKED_RUNTIME`, `WICKED_CREW_AUTH`).
 
 ## The OIDC seam
 

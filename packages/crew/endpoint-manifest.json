@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "apiTypesVersion": "0.242.0",
+  "apiTypesVersion": "0.243.0",
   "endpoints": [
     {
       "method": "GET",
@@ -343,6 +343,27 @@
         400,
         500
       ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/auth/tokens",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/auth/tokens",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": []
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/auth/tokens/:id",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": []
     },
     {
       "method": "GET",
@@ -3662,12 +3683,49 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/system/cluster/install",
+      "requestType": "ClusterInstallRequest",
+      "responseType": "ClusterInstallResponse",
+      "statusCodes": [
+        202,
+        400,
+        403,
+        409,
+        503
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/restart",
+      "requestType": null,
+      "responseType": "SystemRestartResponse",
+      "statusCodes": [
+        202,
+        403,
+        409
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/system/seat-images/rebuild",
       "requestType": null,
       "responseType": "RebuildSeatImagesResponse",
       "statusCodes": [
         202,
         403,
+        409,
+        503
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/team-audit/:kind",
+      "requestType": null,
+      "responseType": "TeamAuditPage",
+      "statusCodes": [
+        200,
+        400,
+        404,
         409,
         503
       ]

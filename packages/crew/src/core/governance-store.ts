@@ -83,6 +83,34 @@ export const EMIT_DEADLETTER_ENGINE_ENV = 'WICKED_APPS_EMIT_DEADLETTER';
  *  engine ignores it — entries then carry no timestamp, which the fold reports honestly. */
 export const EMIT_ORIGIN_ENGINE_ENV = 'WICKED_APPS_EMIT_ORIGIN';
 
+/** The ENGINE's variable naming the team store the audit shipper appends to (`wicked_apps_core::team_records::AUDIT_TEAM_DB_ENV`).
+ *  It carries the database credential: this process's environment only (core strips it from every spawn). */
+export const AUDIT_TEAM_DB_ENV = 'WICKED_AUDIT_TEAM_DB';
+
+/** (crew#2155) The `<prefix>_audit` spec of the team store, only in the team profile and only for an engine that can append team
+ *  records. `null` otherwise: a local daemon is unchanged and no shipper runs. */
+export function auditTeamDbSpec(env: NodeJS.ProcessEnv, engineSupportsAppend: boolean): string | null {
+  if (!engineSupportsAppend) return null;
+  if (envValue(env, 'WICKED_RUNTIME')?.trim().toLowerCase() !== 'team') return null;
+  const url = envValue(env, 'WICKED_STORE_URL')?.trim();
+  return url === undefined || url === '' ? null : deriveTeamDomainSpec(url, 'audit');
+}
+
+/** The ENGINE's variable naming the team store a settled QE ledger lands on (`wicked_apps_core::team_ingest_queue::QE_TEAM_DB_ENV`).
+ *  It carries the database credential, so it lives only in this process's environment (core strips it from every spawn). */
+export const QE_TEAM_DB_ENV = 'WICKED_QE_TEAM_DB';
+
+/**
+ * (crew#2155) The value to export as {@link QE_TEAM_DB_ENV}: the `<prefix>_qe` schema of the team store, only in the team
+ * profile and only for an engine that lands settled ledgers by itself. `null` otherwise (a local daemon is unchanged).
+ */
+export function qeTeamDbSpec(env: NodeJS.ProcessEnv, engineSupportsLiveIngest: boolean): string | null {
+  if (!engineSupportsLiveIngest) return null;
+  if (envValue(env, 'WICKED_RUNTIME')?.trim().toLowerCase() !== 'team') return null;
+  const url = envValue(env, 'WICKED_STORE_URL')?.trim();
+  return url === undefined || url === '' ? null : deriveTeamDomainSpec(url, 'qe');
+}
+
 /** The sidecar directory's suffix and the two files it holds. */
 export const GOVERNANCE_SIDECAR_SUFFIX = '.governance';
 export const GOVERNANCE_DB_FILENAME = 'governance.db';
@@ -375,28 +403,39 @@ export function isValidPgSchema(name: string): boolean {
 
 const GOVERNANCE_SCHEMA_SUFFIX = '_governance';
 
-/** The schema of the governance store derived from a team store whose own schema is `schema` (crew#2155):
- *  `e6pg_store` -> `e6pg_governance`, no schema -> `wicked_governance`. The prefix is cut so the suffix always
- *  fits in 63 bytes. `null` when no valid schema other than the daemon's own can be made. */
-export function teamGovernanceSchema(schema: string | null): string | null {
+/** The schema of a team domain store derived from a team store whose own schema is `schema` (crew#2155): the daemon's
+ *  schema without its `_store` ending, plus `_<domain>` (`e6pg_store` + `governance` -> `e6pg_governance`, `qe` ->
+ *  `e6pg_qe`); no schema -> `wicked_<domain>`. The prefix is cut so the suffix always fits in 63 bytes. `null` when no
+ *  valid schema other than the daemon's own can be made. */
+export function teamDomainSchema(schema: string | null, domain: string): string | null {
+  const suffix = `_${domain}`;
   const stem = schema === null ? 'wicked' : schema.replace(/_?store$/, '') || 'wicked';
-  const prefix = stem.slice(0, 63 - GOVERNANCE_SCHEMA_SUFFIX.length).replace(/_+$/, '') || 'wicked';
-  const derived = `${prefix}${GOVERNANCE_SCHEMA_SUFFIX}`;
+  const prefix = stem.slice(0, 63 - suffix.length).replace(/_+$/, '') || 'wicked';
+  const derived = `${prefix}${suffix}`;
   return isValidPgSchema(derived) && derived !== schema ? derived : null;
 }
 
-/** `raw` (a team store URL, password and all) with its `schema` replaced by the governance schema, or `null`
- *  when it does not parse as a team store or no governance schema can be derived. The credential stays in the
- *  URL: it is the engine's own channel (`WICKED_ESTATE_DB`, read in this process, stripped from every spawn) and
- *  is redacted at every display. */
-export function deriveTeamGovernanceSpec(raw: string): string | null {
+/** {@link teamDomainSchema} for the governance store. */
+export function teamGovernanceSchema(schema: string | null): string | null {
+  return teamDomainSchema(schema, GOVERNANCE_SCHEMA_SUFFIX.slice(1));
+}
+
+/** `raw` (a team store URL, password and all) with its `schema` replaced by the `domain` schema, or `null` when it
+ *  does not parse as a team store or no schema can be derived. The credential stays in the URL: it is the engine's own
+ *  channel (read in this process, stripped from every spawn) and is redacted at every display. */
+export function deriveTeamDomainSpec(raw: string, domain: string): string | null {
   const parsed = parseStoreUrl(raw.trim(), null);
   if (parsed === null) return null;
-  const schema = teamGovernanceSchema(parsed.schema);
+  const schema = teamDomainSchema(parsed.schema, domain);
   if (schema === null) return null;
   const [head, query] = raw.trim().split('?', 2) as [string, string | undefined];
   const kept = (query ?? '').split('&').filter((p) => p !== '' && !p.startsWith('schema='));
   return `${head}?${[...kept, `schema=${schema}`].join('&')}`;
+}
+
+/** {@link deriveTeamDomainSpec} for the governance store. */
+export function deriveTeamGovernanceSpec(raw: string): string | null {
+  return deriveTeamDomainSpec(raw, 'governance');
 }
 
 /** Why `raw` cannot be this team daemon's governance store, or `null` when it can: it must parse as a
@@ -474,6 +513,8 @@ export function childEnvWithBootEstateDb(
   if (bootValue === undefined || isUrlSpec(bootValue)) delete out[ESTATE_DB_ENGINE_ENV];
   else out[ESTATE_DB_ENGINE_ENV] = bootValue;
   delete out[GOVERNANCE_DB_ENV];
+  delete out[AUDIT_TEAM_DB_ENV];
+  delete out[QE_TEAM_DB_ENV];
   // (core#2204) The keys of the local model servers, resolved into this process for the in-process engine, reach no crew child.
   for (const k of Object.keys(out)) if (k.startsWith('WICKED_LOCAL_KEY_')) delete out[k];
   // (crew#1843) Nor the daemon's raw Azure DevOps credential: the engine in this process reads it, no crew child does but

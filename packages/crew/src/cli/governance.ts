@@ -351,8 +351,22 @@ export async function replayOutbox(
 export async function replayOutboxInto(
   outbox: string,
   store: GovernanceStoreLocation,
-  { dryRun }: { dryRun: boolean },
-): Promise<{ outcome: ReplayOutcome; exitCode: 0 | 1 }> {
+  {
+    dryRun,
+    inPlace = false,
+    liveOutbox = outbox,
+    retainFailed,
+  }: {
+    dryRun: boolean;
+    /** `outbox` is an ARCHIVE an interrupted replay left: replay it where it is (no rename, so no new archive), and put what
+     *  fails back onto `liveOutbox`. The caller removes the archive when everything it held is accounted for. */
+    inPlace?: boolean;
+    liveOutbox?: string;
+    /** Called with the records that failed to land (line + the engine's reason); returns the ones to put back onto the live outbox (the daemon parks a
+     *  line that failed again and again elsewhere, so one poison line is not rewritten every tick forever). */
+    retainFailed?: (failed: Array<{ line: string; reason: string }>) => string[];
+  },
+): Promise<{ outcome: ReplayOutcome; exitCode: 0 | 1; accounted: boolean }> {
   if (dryRun) {
     // A dry run folds the FILE and touches no store — so the same target configuration a daemon
     // runs with (`:memory:` included) is inspectable; the refusal below guards only a real replay.
@@ -371,6 +385,7 @@ export async function replayOutboxInto(
         fold,
       },
       exitCode: 0,
+      accounted: false,
     };
   }
 
@@ -386,8 +401,8 @@ export async function replayOutboxInto(
 
   // 1. Archive first — atomic, so nothing the daemon appends from here on is lost; the name is
   //    fresh (timestamp + pid + nonce, checked), so no earlier archive is ever renamed over.
-  const archive = reserveArchiveName(outbox);
-  renameSync(outbox, archive);
+  const archive = inPlace ? outbox : reserveArchiveName(outbox);
+  if (!inPlace) renameSync(outbox, archive);
   // 2. Replay from the archive. If the engine THROWS (a store it cannot open, an I/O error
   //    mid-file, a permission problem) the archive goes back where the daemon spools and
   //    `/diagnostics` looks — an exception must never turn "not replayed" into "0 dead letters".
@@ -398,7 +413,7 @@ export async function replayOutboxInto(
   try {
     report = await CoreAdapter.replayEmitOutbox(archive, store.dbPath);
   } catch (err) {
-    await restoreOutbox(outbox, archive);
+    if (!inPlace) await restoreOutbox(outbox, archive);
     const reason = err instanceof Error ? err.message : String(err);
     throw new Error(`replay failed and the outbox was restored to ${outbox} (nothing is lost): ${reason}`);
   }
@@ -406,11 +421,8 @@ export async function replayOutboxInto(
   //    started a fresh file already — and may be mid-record on it, hence the boundary-safe append);
   //    a failed write-back names the archive the lines are still in.
   if (report.failed.length > 0) {
-    appendFailedLines(
-      outbox,
-      archive,
-      report.failed.map((f) => f.line),
-    );
+    const keep = retainFailed === undefined ? report.failed.map((f) => f.line) : retainFailed(report.failed);
+    if (keep.length > 0) appendFailedLines(liveOutbox, archive, keep);
   }
   const alreadyPresent = report.already_present ?? null;
   const note = alreadyPresent !== null && alreadyPresent > 0 ? conflationNote(alreadyPresent, await foldDeadletters(archive)) : null;
@@ -427,6 +439,9 @@ export async function replayOutboxInto(
       note,
     },
     exitCode: report.failed.length > 0 ? 1 : 0,
+    // Every line the archive held either landed, was already there, or is back on the live outbox (or parked): nothing in the
+    // archive is needed any more. A line the engine skipped (neither landed nor failed) is NOT accounted for.
+    accounted: report.read > 0 && report.replayed + (report.already_present ?? 0) + report.failed.length === report.read,
   };
 }
 

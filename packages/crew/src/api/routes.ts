@@ -101,6 +101,8 @@ import type {
   ListMemoriesResponse,
   ListProposalsResponse,
   RebuildSeatImagesResponse,
+  SystemRestartResponse,
+  ClusterInstallResponse,
   ResolveRunResponse,
   MemoryCoverageResponse,
   MemoryItem,
@@ -221,6 +223,7 @@ import { registerSourceRoutes } from '../sources/routes.js';
 import { seatTurn } from '../standing-orders/parse.js';
 import { registerMcpRoutes } from './mcp.js';
 import { registerLocalModelsRoutes } from './local-models.js';
+import { registerAuthTokenRoutes } from './auth-tokens.js';
 import { LocalModelsStore } from '../local-models/store.js';
 import { platformSecretStore } from '../mcp/secrets.js';
 import { chatKnowledgeFor, chatMcpToolsFor } from './chat-mcp.js';
@@ -418,14 +421,19 @@ import {
   type RosterSeatLike,
   type RunEvidence,
 } from './system-snapshot.js';
-import { CLUSTER_TIMEOUT_MS, ClusterStatusReader, clusterDiagnostics, clusterRows } from './cluster-status.js';
+import { CLUSTER_TIMEOUT_MS, RANCHER_CONTEXT, ClusterStatusReader, clusterDiagnostics, clusterRows } from './cluster-status.js';
 import { deliveryRow, readDeliveryReadiness } from '../setup/delivery-readiness.js';
 import { idleClis, probeSeatImages, SeatImageRebuilder, seatImageStatusVia, type SeatImageStatus } from './seat-images.js';
 import { RunCostCache } from './needs.js';
-import { governanceStoreFix, isPostgresStore, legacyHomeOutboxPath } from '../core/governance-store.js';
+import { auditTeamDbSpec, governanceStoreFix, isPostgresStore, isUrlSpec, legacyHomeOutboxPath } from '../core/governance-store.js';
 import { UsageError, replayOutboxInto } from '../cli/governance.js';
+import { TEAM_KIND_BY_NAME, type TeamKindName } from '../team/shipper.js';
+import { classifyTeamAuditError } from './team-audit-errors.js';
+import { POISON_AFTER, createStoreDrain } from './governance-drain.js';
+import { createGovernanceAutoDrain } from './governance-autodrain.js';
 import { DEFAULT_DAEMON_PORT } from '../cli/port.js';
 import type { ServicePlatform } from '../cli/service.js';
+import { ClusterInstaller, detectSupervisor, manualRestartHelp, restartHook, validContext, type SupervisorKind } from './system-actions.js';
 import { startOnLoginStatus } from './start-on-login.js';
 import { foldDeadletters } from './governance-health.js';
 import { RetryIndex } from './retry-index.js';
@@ -1462,6 +1470,8 @@ const STUDIO_SETTINGS_MAX_BYTES = 512 * 1024;
 export interface SecurityDeps {
   audit: AuditLog;
   authMode: AuthMode;
+  /** The token file's owner (`auth.tokens`); absent for an embedder that brings its own identity source. */
+  tokens?: import('./auth-tokens.js').TokenStore | null;
 }
 
 /**
@@ -1574,6 +1584,10 @@ interface RuntimeServices {
   seatImageStatus?: () => Promise<SeatImageStatus | null>;
   /** The "Rebuild seat images" runner; tests inject it. */
   seatImageRebuilder?: SeatImageRebuilder;
+  /** The cluster install runner, the supervisor reading and the restart request; tests inject them. */
+  clusterInstaller?: ClusterInstaller;
+  supervisor?: (port: number) => SupervisorKind | null;
+  requestRestart?: () => void;
   /** Freeze deliveries (studio idea 15) — `createServer` hydrates one from the audit trail so a
    *  restart keeps the freeze; a directly-driven route set gets a fresh (thawed) switch. */
   deliveryFreeze?: DeliveryFreeze;
@@ -3003,6 +3017,8 @@ export function registerRoutes(
         floorCache,
         // crew-0183: the repo watcher's standing and loop numbers; null on a route set without it.
         repoWatch: runtime.repoWatch?.diagnostics() ?? null,
+        // Settings C3: why the token file's last reload failed (the previous set is in force); null when fine, absent without a store.
+        ...(security.tokens != null ? { authTokens: { reload_error: security.tokens.reloadError() } } : {}),
         // wicked-crew#1481: every project graph refresh since boot — running (with its budget) or idle, and its last failure.
         projectGraphRefresh: projectGraphRefreshDiagnostics(),
         // The daemon's Kubernetes cluster (k8s runner), on the container floor only.
@@ -10005,6 +10021,42 @@ export function registerRoutes(
     return { claims };
   });
 
+  // (crew#2155 slice C) The team's shared audit trail, decision ledger and broker ledger, read back from the team store.
+  // Admin only (auth.ts: `team-audit` is an admin path for GET too): these name who did what. Bounded by the engine: a
+  // window of at most 400 days (default the last 7), a page of at most 500, keyset paging by `cursor`.
+  app.get(`${V}/team-audit/:kind`, { config: { manifest: { responseType: 'TeamAuditPage', statusCodes: [200, 400, 404, 409, 503] } } }, async (req, reply) => {
+    const kind = (req.params as { kind: string }).kind;
+    if (!Object.prototype.hasOwnProperty.call(TEAM_KIND_BY_NAME, kind)) return reply.code(404).send({ error: 'kind must be audit, decisions or broker' });
+    const spec = auditTeamDbSpec(process.env, CoreAdapter.listTeamRecordsSupported());
+    if (spec === null) return reply.code(409).send({ error: 'this daemon is not in the team profile (or its engine cannot read team records): there is no shared audit store to read' });
+    const q = z.strictObject({
+      since: z.coerce.number().int().nonnegative().optional(),
+      until: z.coerce.number().int().nonnegative().optional(),
+      actor: z.string().min(1).max(200).optional(),
+      run: z.string().min(1).max(200).optional(),
+      limit: z.coerce.number().int().min(1).max(500).optional(),
+      cursor: z.string().regex(/^\d{1,15}:[^\s]{1,300}$/).optional(),
+    }).safeParse(req.query ?? {});
+    if (!q.success) return reply.code(400).send({ error: q.error.message });
+    const filter: Record<string, unknown> = {};
+    if (q.data.since !== undefined) filter.since_ms = q.data.since;
+    if (q.data.until !== undefined) filter.until_ms = q.data.until;
+    if (q.data.actor !== undefined) filter.actor = q.data.actor;
+    if (q.data.run !== undefined) filter.run_id = q.data.run;
+    if (q.data.limit !== undefined) filter.limit = q.data.limit;
+    if (q.data.cursor !== undefined) {
+      const i = q.data.cursor.indexOf(':');
+      filter.after = [Number(q.data.cursor.slice(0, i)), q.data.cursor.slice(i + 1)];
+    }
+    try {
+      const page = await CoreAdapter.listTeamRecords(spec, TEAM_KIND_BY_NAME[kind as TeamKindName], filter);
+      return { kind, records: page.records, ...(page.next !== undefined ? { next_cursor: `${page.next[0]}:${page.next[1]}` } : {}) };
+    } catch (err) {
+      const e = classifyTeamAuditError(err);
+      return reply.code(e.status).send({ error: e.message });
+    }
+  });
+
   // Replay THIS daemon's governance dead-letter outbox into its own store — the
   // `wicked-crew governance replay` CLI (crew#495) as a route, so a skin can offer the repair
   // beside the count it shows (`/diagnostics.governance.deadletters`). `dryRun: true` folds the
@@ -10012,6 +10064,29 @@ export function registerRoutes(
   // (`blocker`); a real replay drains exactly as the CLI does (archive first, entries that fail
   // go back onto the live outbox and stay dead letters). One replay at a time per daemon.
   let deadletterReplayInFlight = false;
+  // (crew#2155) In the team profile the outbox is the write buffer for the shared store: the daemon drains
+  // it itself (a boot drain, then a tick that backs off while the store is out of reach). Same replay as
+  // the route below, same one-at-a-time flag.
+  const teamStore = adapter.governanceStore ?? null;
+  if (teamStore !== null && isUrlSpec(teamStore.dbPath)) {
+    const storeDrain = createStoreDrain(teamStore, {
+      onParked: (n, where) => console.warn(`[crew] ${n} governance record(s) failed ${POISON_AFTER} times and were parked in ${where} (not retried; inspect or replay them by hand)`),
+    });
+    const drain = createGovernanceAutoDrain({
+      // The live outbox and any archive an interrupted replay left (governance-drain.ts): the engine owns the emit queue.
+      files: () => storeDrain.files(),
+      supported: () => CoreAdapter.replayEmitOutboxSupported(),
+      drain: (file) => storeDrain.drain(file),
+      busy: () => deadletterReplayInFlight,
+      setBusy: (v) => {
+        deadletterReplayInFlight = v;
+      },
+      onDrained: (c) => audit.record('governance.deadletters.drained', { id: 'daemon', kind: 'system', trust: 'admin' }, { detail: c }),
+      onFailure: (m) => console.warn(`[crew] ${m}`),
+    });
+    drain.start();
+    app.addHook('onClose', async () => drain.stop());
+  }
   app.post(
     `${V}/governance/deadletters/replay`,
     {
@@ -12826,6 +12901,7 @@ export function registerRoutes(
   const localModelsSecrets = platformSecretStore();
   const localModels = new LocalModelsStore(localModelsSecrets);
   registerLocalModelsRoutes(app, { store: localModels, secrets: localModelsSecrets, audit, actorOf });
+  registerAuthTokenRoutes(app, { store: security.tokens ?? null, audit, actorOf, mode: security.authMode });
   // Apps data sources (DES-APPS-001 §5): the source sheet's routes over the same registry. "Ask a
   // question of this data" drafts through the standing-order parse's one-shot seat turn (one seat, one
   // `understand` step, never the warm chat pool).
@@ -12960,6 +13036,12 @@ export function registerRoutes(
   // per request, and one background `seat-image build` at a time.
   const coreExe = (): string | null => process.env['WICKED_CORE_EXE'] || null;
   const seatImageRebuilder = runtime.seatImageRebuilder ?? new SeatImageRebuilder(coreExe);
+  const clusterInstaller = runtime.clusterInstaller ?? new ClusterInstaller();
+  // The restart LATCH: set in the same tick as restart's busy check (before any await), never cleared (the process is about
+  // to exit). From then on neither the install nor the seat image rebuild may start, so no subprocess is ever started
+  // into a daemon that is leaving, and the busy check below stays true up to the exit.
+  let restarting = false;
+  const RESTARTING = 'the daemon is restarting; try again once it is back';
   const seatImageStatus = runtime.seatImageStatus ?? seatImageStatusVia(coreExe);
   // The roster's seats (on the container floor every seat runs in an image); `null` when unreadable.
   const rosterSeatsNow = (): RosterSeatLike[] => {
@@ -12989,6 +13071,10 @@ export function registerRoutes(
         const out: RebuildSeatImagesResponse = { started: false, reason: 'seats run on the host floor: there are no seat images to rebuild', rebuild: null };
         return reply.code(503).send(out);
       }
+      if (restarting || clusterInstaller.current()?.running === true) {
+        const out: RebuildSeatImagesResponse = { started: false, reason: restarting ? RESTARTING : 'a cluster install is running; rebuild when it has finished', rebuild: seatImageRebuilder.current() };
+        return reply.code(409).send(out);
+      }
       // A rebuild already running is 409 before anything else is asked of a busy runtime.
       const active = seatImageRebuilder.current();
       if (active?.running === true) {
@@ -13008,6 +13094,11 @@ export function registerRoutes(
         return reply.code(503).send(out);
       }
       const known = new Set(st.value.seats.map((x) => x.cli));
+      // Re-checked after the awaits above: a restart (or an install) that latched meanwhile wins.
+      if (restarting || clusterInstaller.current()?.running === true) {
+        const out: RebuildSeatImagesResponse = { started: false, reason: restarting ? RESTARTING : 'a cluster install is running; rebuild when it has finished', rebuild: seatImageRebuilder.current() };
+        return reply.code(409).send(out);
+      }
       const r = await seatImageRebuilder.start(roster.filter((c) => known.has(c)));
       if (r.started) {
         audit.record('system.seat_images.rebuild', actorOf(req), { detail: { clis: r.state.clis } });
@@ -13016,6 +13107,72 @@ export function registerRoutes(
       }
       const out: RebuildSeatImagesResponse = { started: false, reason: r.reason, rebuild: r.state };
       return reply.code(r.state?.running === true ? 409 : 503).send(out);
+    },
+  );
+
+  // ── POST /system/restart and POST /system/cluster/install — Settings' system actions (settings design C4) ──
+  // A person's, an admin's, audited, and optional: nothing on the default local start path needs either.
+  const boundPort = (): number => {
+    const bound = app.server.address();
+    return bound !== null && typeof bound === 'object' ? bound.port : DEFAULT_DAEMON_PORT;
+  };
+  app.post(
+    `${V}/system/restart`,
+    { config: { manifest: { responseType: 'SystemRestartResponse', statusCodes: [202, 403, 409] } } },
+    async (req, reply) => {
+      const actor = actorOf(req);
+      if (!isHumanOperator(actor) || !trustAtLeast(actor, 'admin')) return reply.code(403).send({ error: 'Only an admin person can restart the daemon' });
+      const port = boundPort();
+      const supervisor = (runtime.supervisor ?? detectSupervisor)(port);
+      const request = runtime.requestRestart ?? restartHook.request;
+      if (supervisor === null || request === null) {
+        const out: SystemRestartResponse = { restarting: false, reason: manualRestartHelp(port, typeof adapter.dbPath === 'string' && adapter.dbPath !== '' && adapter.dbPath !== ':memory:' ? adapter.dbPath : null), supervisor: null };
+        return reply.code(409).send(out);
+      }
+      // Not while the engine is mid-install or mid-rebuild, and not twice: checked and latched with NO await between them.
+      if (restarting || clusterInstaller.current()?.running === true || seatImageRebuilder.current()?.running === true) {
+        const out: SystemRestartResponse = { restarting: restarting, reason: restarting ? 'a restart is already under way' : 'a cluster install or seat image rebuild is running; restart when it has finished', supervisor };
+        return reply.code(409).send(out);
+      }
+      restarting = true;
+      // On disk before the answer: the daemon exits soon after, and a queued append could be lost with it.
+      try {
+        await audit.recordDurable('system.restart', actor, { detail: { supervisor } });
+      } catch {
+        audit.record('system.restart', actor, { detail: { supervisor } });
+      }
+      const out: SystemRestartResponse = { restarting: true, supervisor };
+      // The answer leaves first; the graceful exit follows.
+      reply.code(202).send(out);
+      setTimeout(request, 250).unref?.();
+      return reply;
+    },
+  );
+  app.post(
+    `${V}/system/cluster/install`,
+    { config: { manifest: { requestType: 'ClusterInstallRequest', responseType: 'ClusterInstallResponse', statusCodes: [202, 400, 403, 409, 503] } } },
+    async (req, reply) => {
+      const actor = actorOf(req);
+      if (!isHumanOperator(actor) || !trustAtLeast(actor, 'admin')) return reply.code(403).send({ error: 'Only an admin person can install the cluster' });
+      const body = (req.body ?? {}) as { context?: unknown };
+      if (typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some((k) => k !== 'context')) return reply.code(400).send({ error: 'Invalid request body: only "context" is accepted' });
+      const context = body.context === undefined ? RANCHER_CONTEXT : body.context;
+      if (!validContext(context)) return reply.code(400).send({ error: 'Invalid request body: "context" is not a cluster context name' });
+      if (!isContainerSeatFloor()) {
+        const out: ClusterInstallResponse = { started: false, reason: 'seats run on the host floor: there is no cluster to install', install: null };
+        return reply.code(503).send(out);
+      }
+      const db = typeof adapter.dbPath === 'string' && adapter.dbPath !== '' && adapter.dbPath !== ':memory:' ? adapter.dbPath : null;
+      if (restarting) return reply.code(409).send({ started: false, reason: RESTARTING, install: clusterInstaller.current() } satisfies ClusterInstallResponse);
+      if (seatImageRebuilder.current()?.running === true) return reply.code(409).send({ started: false, reason: 'a seat image rebuild is running; install when it has finished', install: clusterInstaller.current() } satisfies ClusterInstallResponse);
+      const r = await clusterInstaller.start(coreExe(), db !== null ? stateHomeOfDb(db) : null, context);
+      if (r.started) {
+        audit.record('system.cluster.install', actor, { detail: { context } });
+        const out: ClusterInstallResponse = { started: true, install: r.state };
+        return reply.code(202).send(out);
+      }
+      const out: ClusterInstallResponse = { started: false, reason: r.reason, install: r.state };
+      return reply.code(r.busy ? 409 : 503).send(out);
     },
   );
 
@@ -13137,7 +13294,10 @@ export function registerRoutes(
           status: seatImageStatus,
           rebuild: () => seatImageRebuilder.current(),
         }),
-        clusterP.then((rows) => rows.cluster),
+        clusterP.then((rows) => {
+          const install = clusterInstaller.current();
+          return install === null ? rows.cluster : { ...rows.cluster, details: { ...(rows.cluster.details as Record<string, unknown>), install } };
+        }),
         // crew#1527: whether a pull request can be opened — the setup steps' answer, through the same bounded reader.
         (async () => {
           const started = Date.now();

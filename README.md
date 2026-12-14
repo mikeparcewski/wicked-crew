@@ -261,9 +261,9 @@ answers that start work (503 `maintenance_drain`); rejects and power-pause Stop 
 `active` lists runs still planning, distributing or executing. Restart or upgrade once idle; drain
 state is in memory and clears on restart. To cancel maintenance, post `{"drain":false}`.
 
-The CLI surface is `wicked-crew serve|start|resume|gate|status|mcp|governance|version` — `mcp` runs a
+The CLI surface is `wicked-crew serve|start|resume|gate|status|mcp|governance|qe|version` — `mcp` runs a
 stdio MCP server (crew-as-a-tool for coding agents), `gate` answers a pending human gate from the
-terminal, `governance replay <outbox>` drains governance events the engine could not store.
+terminal, `governance replay <outbox>` drains governance events the engine could not store, `qe migrate --to-team` lands a machine's QE acceptance ledgers on the team database.
 
 Governance evidence (conformance claims, phase transitions, rule lifecycle) lands in a store
 beside the core db — `<core db>.governance/governance.db` (`--governance-db` /

@@ -30,7 +30,8 @@
 
 import { createReadStream } from 'node:fs';
 import { promises as fsp } from 'node:fs';
-import { dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { activeShipperStatus, SHIPPER_LAG_WARN_MS } from '../team/shipper.js';
 import { createInterface } from 'node:readline';
 
 import {
@@ -79,7 +80,27 @@ export interface LegacyOutbox {
   scope: LegacyOutboxScope;
 }
 
-export type GovernanceFindingKind = 'governance.store' | 'governance.deadletter' | 'governance.legacy-outbox' | 'governance.local-store';
+export type GovernanceFindingKind =
+  | 'governance.store'
+  | 'governance.deadletter'
+  | 'governance.legacy-outbox'
+  | 'governance.local-store'
+  | 'governance.queued'
+  | 'governance.audit-lag';
+
+/** (crew#2155) The engine's emit queue for a team store: records written by this daemon and not yet landed on the
+ *  team database. Empty is the healthy state; a queue that stays non-empty means the team store is out of reach. */
+export interface GovernanceQueue {
+  /** Records waiting (lines, across the queue and any file an interrupted drain left). */
+  entries: number;
+  bytes: number;
+  /** The `ts` (epoch ms) of the oldest waiting record, or `null` when none carries one. */
+  oldestTs: number | null;
+}
+
+/** How long a record may wait before the queue is reported: the drain normally lands it in well under a second. */
+export const GOVERNANCE_QUEUE_STALE_MS = 2 * 60_000;
+const QUEUE_COUNT_MAX_BYTES = 64 * 1024 * 1024;
 
 export interface GovernanceFinding {
   kind: GovernanceFindingKind;
@@ -88,10 +109,24 @@ export interface GovernanceFinding {
   message: string;
 }
 
+/** The audit shipper's state (crew#2155, api-types next): what the team store does not have yet of audit.log, decisions and the broker ledger. */
+export interface GovernanceAudit {
+  unshippedBytes: number;
+  oldestUnshippedTs: number | null;
+  lastAckAt: number | null;
+  lastError: string | null;
+  deadLetters: number;
+  epochs: number;
+}
+
 export interface GovernanceHealth {
   store: GovernanceStoreInfo | null;
   records: GovernanceRecords;
   deadletters: GovernanceDeadletters;
+  /** `null` when no audit shipper runs (a local daemon, or an engine that cannot append team records). */
+  audit: GovernanceAudit | null;
+  /** `null` unless the governance store is a team (Postgres) store. */
+  queue: GovernanceQueue | null;
   findings: GovernanceFinding[];
 }
 
@@ -362,10 +397,43 @@ export interface GovernanceHealthInputs {
   /** (crew#2155) The daemon runs the team profile but its governance records are on this machine's disk (no usable
    *  team store URL, or an engine that cannot write to Postgres): the team cannot see them. */
   teamProfileLocal?: boolean;
+  /** (crew#2155) The audit shipper's state, or `null` when none runs. */
+  audit?: GovernanceAudit | null;
+  /** (crew#2155) The emit queue of a team store, or `null` for any other store. */
+  queue?: GovernanceQueue | null;
+  /** Injectable clock for the lag and stale checks. */
+  now?: number;
 }
 
 export function governanceHealth(input: GovernanceHealthInputs): GovernanceHealth {
   const findings: GovernanceFinding[] = [];
+  const audit = input.audit ?? null;
+  if (audit !== null && audit.lastError !== null) {
+    const waited = audit.oldestUnshippedTs !== null ? (input.now ?? Date.now()) - audit.oldestUnshippedTs : null;
+    if (waited === null || waited > SHIPPER_LAG_WARN_MS) {
+      findings.push({
+        kind: 'governance.audit-lag',
+        severity: 'warning',
+        message:
+          `${audit.unshippedBytes} byte(s) of the audit trail, decisions or broker ledger are not on the team store yet (${audit.lastError}); ` +
+          'the daemon keeps retrying and nothing is lost: the local files hold every record',
+      });
+    }
+  }
+  const queue = input.queue ?? null;
+  if (queue !== null && queue.entries > 0) {
+    const waited = queue.oldestTs !== null ? (input.now ?? Date.now()) - queue.oldestTs : null;
+    if (waited === null || waited > GOVERNANCE_QUEUE_STALE_MS) {
+      findings.push({
+        kind: 'governance.queued',
+        severity: 'warning',
+        message:
+          `${queue.entries} governance record(s) are waiting on this machine for the team store` +
+          (waited !== null ? ` (the oldest for ${Math.round(waited / 1000)} s)` : '') +
+          ': the team database is out of reach or refusing them, so teammates do not see them yet. The daemon keeps retrying and nothing is lost; check the database connection',
+      });
+    }
+  }
   if (input.teamProfileLocal === true) {
     findings.push({
       kind: 'governance.local-store',
@@ -443,8 +511,71 @@ export function governanceHealth(input: GovernanceHealthInputs): GovernanceHealt
     store,
     records: input.records,
     deadletters: { ...input.fold, legacyOutbox: input.legacyOutbox },
+    audit,
+    queue,
     findings,
   };
+}
+
+/**
+ * What waits to reach the team store beside `outboxPath`: the engine's emit queue (`emit-queue.ndjson` and any `.draining.*`
+ * file an interrupted pass left) and the live dead-letter outbox itself. Archives of an earlier replay are NOT counted: they
+ * hold copies of lines that landed or went back onto the live outbox, so counting them inflated the number and raised a
+ * false `governance.queued` warning.
+ * the count of waiting records and the oldest one's stamp. A read of newline counts, bounded, never a parse of
+ * the records; a missing queue is the healthy empty answer.
+ */
+export async function probeQueue(outboxPath: string): Promise<GovernanceQueue> {
+  const dir = dirname(outboxPath);
+  const name = 'emit-queue.ndjson';
+  const outboxName = basename(outboxPath);
+  let names: string[] = [];
+  try {
+    names = (await fsp.readdir(dir)).filter((n) => n === name || n.startsWith(`${name}.draining.`) || n === outboxName);
+  } catch {
+    return { entries: 0, bytes: 0, oldestTs: null };
+  }
+  let entries = 0;
+  let bytes = 0;
+  let oldestTs: number | null = null;
+  for (const n of names.sort()) {
+    const file = join(dir, n);
+    try {
+      const st = await fsp.stat(file);
+      if (!st.isFile() || st.size === 0) continue;
+      bytes += st.size;
+      const handle = await fsp.open(file, 'r');
+      try {
+        // Counted in 64 KiB chunks up to a cap: never one allocation the size of the file.
+        const chunk = Buffer.alloc(64 * 1024);
+        let pos = 0;
+        let lines = 0;
+        let last = 0x0a;
+        let firstChunk = Buffer.alloc(0);
+        while (pos < Math.min(st.size, QUEUE_COUNT_MAX_BYTES)) {
+          const { bytesRead } = await handle.read(chunk, 0, chunk.length, pos);
+          if (bytesRead === 0) break;
+          if (pos === 0) firstChunk = Buffer.from(chunk.subarray(0, bytesRead));
+          for (let i = 0; i < bytesRead; i++) if (chunk[i] === 0x0a) lines++;
+          last = chunk[bytesRead - 1] as number;
+          pos += bytesRead;
+        }
+        // A final line without its newline is still a record.
+        if (pos > 0 && last !== 0x0a) lines++;
+        entries += lines;
+        const first = firstChunk.toString('utf8').split('\n', 1)[0] ?? '';
+        const ts = (JSON.parse(first) as { ts?: unknown }).ts;
+        if (typeof ts === 'number' && (oldestTs === null || ts < oldestTs)) oldestTs = ts;
+      } catch {
+        /* a torn first line: counted, no stamp */
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      /* the drain removed it between readdir and stat: gone is delivered */
+    }
+  }
+  return { entries, bytes, oldestTs };
 }
 
 /**
@@ -501,8 +632,9 @@ export class GovernanceDiagnostics {
         this.location?.coreDbPath ?? null,
       ),
     ]);
+    const queue = this.location !== null && isUrlSpec(this.location.dbPath) ? await probeQueue(this.location.outboxPath) : null;
     const teamProfileLocal =
       process.env['WICKED_RUNTIME']?.trim().toLowerCase() === 'team' && this.location !== null && this.location.source === 'core-db-sidecar';
-    return governanceHealth({ location: this.location, records, fold, legacyOutbox, teamProfileLocal });
+    return governanceHealth({ location: this.location, records, fold, legacyOutbox, teamProfileLocal, queue, audit: activeShipperStatus() });
   }
 }

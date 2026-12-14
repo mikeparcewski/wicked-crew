@@ -52,7 +52,7 @@ jobs:
       # the v0.4.0 tag that meant one guard hard-failed (blocking the publish) while two others
       # silently skipped. Fetch the checkout so the release gates on the same evidence CI does
       # (FINDING-094). `tests/core-checkout-policy.test.ts` fails loudly if this ever stops working.
-      install_cmd: 'WICKED_CORE_REF=core-ts-v0.19.0-rc.2 node scripts/fetch-core-checkout.mjs && npm install'
+      install_cmd: 'WICKED_CORE_REF=core-ts-v0.19.0-rc.3 node scripts/fetch-core-checkout.mjs && npm install'
       # wicked-core#433 raised the evidence floor: before deliver pushes, the engine re-runs the repo's
       # checks INSIDE an OS write boundary (Linux: bwrap) and fails closed without one — the v0.7.29 tag's
       # first release run (34582106702) went red on deliver-e2e for want of it while PR CI (ci.yml, #527)

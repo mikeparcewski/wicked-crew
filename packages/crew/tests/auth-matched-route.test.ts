@@ -33,6 +33,7 @@ async function serve(mode: 'required' | 'off'): Promise<FastifyInstance> {
   a.get('/api/v1/runs', who);
   a.post('/api/v1/governance/rules', who);
   a.put('/api/v1/settings', who);
+  a.get('/api/v1/team-audit/:kind', who);
   a.patch('/api/v1/projects/:id', who);
   a.get('/api/v1/sources/:name/catalog', who);
   a.post('/api/v1/mcp/call', async (req) => ({ unit: true, actor: (req as { actor?: Actor | null }).actor ?? null }));
@@ -206,6 +207,12 @@ describe('auth: a request target in absolute form is judged on the route it matc
     expect((await send(port, 'PATCH', abs('/api/v1/projects/p1'), op, { name: 'n' })).status).toBe(200);
     const admin = { authorization: 'Bearer admin' };
     expect((await send(port, 'PUT', abs('/api/v1/settings'), admin, {})).status).toBe(200);
+    // (crew#2155) The team audit read names who did what: admin for GET too, so an operator is refused before the route runs.
+    for (const kind of ['audit', 'decisions', 'broker']) {
+      expect((await send(port, 'GET', abs(`/api/v1/team-audit/${kind}`), op)).status).toBe(403);
+      expect((await send(port, 'GET', abs(`/api/v1/team-audit/${kind}`), { authorization: 'Bearer agent' })).status).toBe(403);
+    }
+    expect((await send(port, 'GET', abs('/api/v1/team-audit/audit'), admin)).status).toBe(200);
     expect(JSON.parse((await send(port, 'GET', abs('/api/v1/runs'), { authorization: 'Bearer agent' })).body)).toEqual({ actor: AGENT });
   });
 

@@ -87,7 +87,7 @@ export interface IndexBudget {
 export const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set(['completed', 'cancelled', 'failed']);
 const ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set(['planning', 'distributing', 'executing']);
 import { resolveProjectGraphBinding, type ProjectGraphBinding } from '../projects/graph.js';
-import { applyGovernanceStoreEnv, estateRepoKey, isStoreSpec, isUrlSpec, type GovernanceStoreLocation } from './governance-store.js';
+import { applyGovernanceStoreEnv, QE_TEAM_DB_ENV, qeTeamDbSpec, estateRepoKey, isStoreSpec, isUrlSpec, type GovernanceStoreLocation } from './governance-store.js';
 import { checkoutRemote } from './repo-origin.js';
 import { TeamGraphUnsupportedError } from './repoPaths.js';
 import { isCouncilSize, isCouncilStaggerMs } from './council-settings.js';
@@ -870,6 +870,16 @@ interface CoreConstructor {
    *  ids (crew#2155; wicked-core-ts >= the release carrying it). Idempotent; `dryRun` writes nothing.
    *  Resolves to a JSON `{ read, already_present, copied, dry_run, by_type, failed }` report. */
   copyGovernanceEvents?(fromDb: string, toDb: string, dryRun: boolean): Promise<string>;
+  /** Ingest a directory of local records (a run's QE ledger) onto the team store as append-only `team_record` nodes,
+   *  read-only on the source (crew#2155; wicked-core-ts >= the release carrying it). Resolves to a JSON report. */
+  appendTeamRecords?(toDb: string, kind: string, recordsJson: string, dryRun: boolean): Promise<string>;
+  listTeamRecords?(toDb: string, kind: string, filterJson: string): Promise<string>;
+  teamRecordIds?(toDb: string, kind: string): Promise<string>;
+  countTeamRecords?(toDb: string, kind: string): Promise<string>;
+  liveQeIngestSupported?(): boolean;
+  claimTeamDaemon?(): Promise<string>;
+  teamDaemonLive?(): Promise<string>;
+  ingestTeamRecords?(root: string, label: string, scope: string, toDb: string, dryRun: boolean): Promise<string>;
   /** The state-home PREFLIGHT (wicked-core#411 / crew#497; wicked-core-ts ≥ the release carrying
    *  it): survey the state home the worker Read fence classifies and report every entry its
    *  registry cannot classify — resolves to the JSON `{ stateHome, derivedFrom, unregistered,
@@ -955,6 +965,31 @@ export interface GovernanceCopyReport {
   by_type: Record<string, [number, number]>;
   /** `[id, reason]` of each node whose write failed; the rest still landed. */
   failed: Array<[string, string]>;
+}
+
+/** The engine's append report (`Core.appendTeamRecords`), parsed (crew#2155). */
+export interface TeamAppendReport {
+  received: number;
+  appended: number;
+  already_present: number;
+  dry_run: boolean;
+  /** `[index in the batch, reason]`; a call with any rejection wrote nothing. */
+  rejected: Array<[number, string]>;
+  target_missing?: boolean;
+}
+
+/** The engine's team-record ingest report (`Core.ingestTeamRecords`), parsed (crew#2155). */
+export interface TeamIngestReport {
+  files: number;
+  already_present: number;
+  ingested: number;
+  dry_run: boolean;
+  skipped_links: number;
+  by_source: Record<string, [number, number]>;
+  /** `[relative path, reason]` of each file that did not land; the rest still did. */
+  failed: Array<[string, string]>;
+  truncated: boolean;
+  target_missing?: boolean;
 }
 
 /** The engine's replay report (`Core.replayEmitOutbox`), parsed. */
@@ -1661,6 +1696,9 @@ export class CoreAdapter {
     // HOME — silently, on every default install.
     this.governanceStore = opts.governanceStore ?? null;
     if (this.governanceStore !== null) applyGovernanceStoreEnv(this.governanceStore);
+    // (crew#2155) A settled QE ledger lands on the team store by itself, when this engine can and the profile is team.
+    const qeSpec = qeTeamDbSpec(process.env, CoreAdapter.liveQeIngestSupported());
+    if (qeSpec !== null) process.env[QE_TEAM_DB_ENV] = qeSpec;
 
     this.stub = opts.stub === true;
     this.dbPath = opts.dbPath;
@@ -1892,6 +1930,101 @@ export class CoreAdapter {
       replayed: parsed.replayed,
       failed: parsed.failed,
       ...(typeof parsed.already_present === 'number' ? { already_present: parsed.already_present } : {}),
+    };
+  }
+
+  /** Whether the engine can append audit/decision/broker records to the team store (`Core.appendTeamRecords`, crew#2155). */
+  static appendTeamRecordsSupported(): boolean {
+    return typeof Core.appendTeamRecords === 'function';
+  }
+
+  /** Whether the engine can read team records back (`Core.listTeamRecords`, crew#2155 slice C). */
+  static listTeamRecordsSupported(): boolean {
+    return typeof Core.listTeamRecords === 'function';
+  }
+
+  /** One page of audit/decision/broker records from the team store, as the engine answers it (`{records, next?}`). */
+  static async listTeamRecords(toDb: string, kind: string, filter: Record<string, unknown>): Promise<{ records: unknown[]; next?: [number, string] }> {
+    const fn = Core.listTeamRecords;
+    if (typeof fn !== 'function') throw new GovernanceReplayUnsupportedError('Reading audit records from the team store');
+    const parsed = JSON.parse(await fn.call(Core, toDb, kind, JSON.stringify(filter))) as { records?: unknown; next?: unknown };
+    if (!Array.isArray(parsed.records)) throw new Error('listTeamRecords answered an unexpected page');
+    return { records: parsed.records, ...(Array.isArray(parsed.next) ? { next: parsed.next as [number, string] } : {}) };
+  }
+
+  /** Whether the engine can list the ids stored in the team audit store (`Core.teamRecordIds`, the proof step). */
+  static teamRecordIdsSupported(): boolean {
+    return typeof Core.teamRecordIds === 'function';
+  }
+
+  /** Every stored record id of `kind` in the team audit store, sorted. */
+  static async teamRecordIds(toDb: string, kind: string): Promise<string[]> {
+    const fn = Core.teamRecordIds;
+    if (typeof fn !== 'function') throw new GovernanceReplayUnsupportedError('Listing the team audit store');
+    const parsed = JSON.parse(await fn.call(Core, toDb, kind)) as unknown;
+    if (!Array.isArray(parsed) || parsed.some((x) => typeof x !== 'string')) throw new Error('teamRecordIds answered an unexpected list');
+    return parsed as string[];
+  }
+
+  /** Append records to the team audit store (one transaction, idempotent by id; see wicked-core's `team_records`). */
+  static async appendTeamRecords(toDb: string, kind: string, recordsJson: string, dryRun: boolean): Promise<TeamAppendReport> {
+    const fn = Core.appendTeamRecords;
+    if (typeof fn !== 'function') throw new GovernanceReplayUnsupportedError('Appending audit records to the team store');
+    const parsed = JSON.parse(await fn.call(Core, toDb, kind, recordsJson, dryRun)) as Partial<TeamAppendReport>;
+    if (typeof parsed.received !== 'number' || typeof parsed.appended !== 'number' || !Array.isArray(parsed.rejected)) {
+      throw new Error('appendTeamRecords answered an unexpected report');
+    }
+    return {
+      received: parsed.received,
+      appended: parsed.appended,
+      already_present: typeof parsed.already_present === 'number' ? parsed.already_present : 0,
+      dry_run: parsed.dry_run === true,
+      rejected: parsed.rejected,
+      ...(parsed.target_missing === true ? { target_missing: true } : {}),
+    };
+  }
+
+  /** Claim the team store for this process (one daemon per team store; crew#2155). `null` on an engine without it. */
+  static async claimTeamDaemon(): Promise<string | null> {
+    const fn = Core.claimTeamDaemon;
+    return typeof fn === 'function' ? fn.call(Core) : null;
+  }
+
+  /** Whether this process still holds its claim: `'true'`, `'false'` or `'null'`; `null` on an engine without it. */
+  static async teamDaemonLive(): Promise<string | null> {
+    const fn = Core.teamDaemonLive;
+    return typeof fn === 'function' ? fn.call(Core) : null;
+  }
+
+  /** Whether the engine lands a settled QE ledger on the team store by itself (`Core.liveQeIngestSupported`, crew#2155). */
+  static liveQeIngestSupported(): boolean {
+    return typeof Core.liveQeIngestSupported === 'function' && Core.liveQeIngestSupported() === true;
+  }
+
+  /** Whether the installed addon can ingest local record trees onto a team store (`Core.ingestTeamRecords`, crew#2155). */
+  static ingestTeamRecordsSupported(): boolean {
+    return typeof Core.ingestTeamRecords === 'function';
+  }
+
+  /** Ingest a directory of local records onto the team store (idempotent, read-only on the source). */
+  static async ingestTeamRecords(root: string, label: string, scope: string, toDb: string, dryRun: boolean): Promise<TeamIngestReport> {
+    const fn = Core.ingestTeamRecords;
+    if (typeof fn !== 'function') throw new GovernanceReplayUnsupportedError('Ingesting local records into the team store');
+    const raw = await fn.call(Core, root, label, scope, toDb, dryRun);
+    const parsed = JSON.parse(raw) as Partial<TeamIngestReport>;
+    if (typeof parsed.files !== 'number' || typeof parsed.ingested !== 'number' || typeof parsed.already_present !== 'number' || !Array.isArray(parsed.failed)) {
+      throw new Error(`ingestTeamRecords answered an unexpected report: ${raw.slice(0, 200)}`);
+    }
+    return {
+      files: parsed.files,
+      already_present: parsed.already_present,
+      ingested: parsed.ingested,
+      dry_run: parsed.dry_run === true,
+      skipped_links: typeof parsed.skipped_links === 'number' ? parsed.skipped_links : 0,
+      by_source: parsed.by_source ?? {},
+      failed: parsed.failed,
+      truncated: parsed.truncated === true,
+      ...(parsed.target_missing === true ? { target_missing: true } : {}),
     };
   }
 

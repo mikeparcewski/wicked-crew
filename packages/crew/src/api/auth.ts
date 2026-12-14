@@ -23,6 +23,7 @@
  * documented (docs/auth.md), not a per-route registry.
  */
 
+import { BRIDGE_ACTOR, bridgeKeyOf, judgeBridgeCall, type BridgeGate } from '../interactive/bridge-credential.js';
 import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -32,6 +33,7 @@ import type { Actor, ActorKind, TrustLevel } from '../core/types.js';
 import { type AddressPolicy, dialFetch, type DialOptions, exactRangesFor, validateAllowRanges } from '../sources/dialer.js';
 import { API_PREFIX } from './api-prefix.js';
 import type { InstallConsent } from './install-consent.js';
+import { TokenStore } from './auth-tokens.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -114,6 +116,12 @@ export interface TokenFileEntry {
   actor: Actor;
   /** Operator note ("ci runner", "maria's laptop"); never used for decisions. */
   label?: string;
+}
+
+/** The sha256 of the static token a request authenticated with (never the token). Read when a WebSocket binds. */
+const BEARER_HASH = new WeakMap<object, string>();
+export function bearerHashOf(req: object): string | null {
+  return BEARER_HASH.get(req) ?? null;
 }
 
 /** `sha256` hex of a presented token — the only form the daemon stores or compares. */
@@ -596,6 +604,8 @@ export interface ResolvedAuth {
   verifiers: TokenVerifier[];
   /** `null` = any origin (required mode's default); else an allowlist. Studio's dev origin always passes (origin-guard.ts). */
   allowedOrigins: string[] | null;
+  /** The token file's owner (null when the embedder replaced the verifiers). Idle in local mode: no file is read or created. */
+  tokens?: TokenStore | null;
 }
 
 /** Resolve mode + verifier chain. Reads files ONLY in required mode. */
@@ -609,14 +619,15 @@ export function resolveAuth(options: AuthOptions | undefined, warn: (msg: string
       : null);
   if (mode === 'off') {
     // Local default: no verifier exists, no file is read, no request is denied.
-    return { mode, verifiers: [], allowedOrigins };
+    return { mode, verifiers: [], allowedOrigins, tokens: new TokenStore(options?.tokensPath ?? defaultTokensPath(), warn) };
   }
   if (options?.verifiers !== undefined) {
-    return { mode, verifiers: options.verifiers, allowedOrigins };
+    return { mode, verifiers: options.verifiers, allowedOrigins, tokens: null };
   }
-  const verifiers: TokenVerifier[] = [
-    createStaticVerifier(loadTokenFile(options?.tokensPath ?? defaultTokensPath(), warn)),
-  ];
+  const tokens = new TokenStore(options?.tokensPath ?? defaultTokensPath(), warn);
+  tokens.loadAtBoot();
+  // The store re-reads the file when it changes, so a minted or revoked token is live with no restart.
+  const verifiers: TokenVerifier[] = [{ name: 'static-tokens', verify: (t) => Promise.resolve(tokens.verify(t)) }];
   // The OIDC verifier is optional: an `auth.json` with an `oidc` block registers it, and a
   // malformed one fails the boot loudly rather than being silently skipped.
   const configPath = options?.configPath ?? defaultAuthConfigPath();
@@ -646,7 +657,7 @@ export function resolveAuth(options: AuthOptions | undefined, warn: (msg: string
       verifiers.push(createOidcVerifier(parsed.oidc)); // throws only on a malformed config
     }
   }
-  return { mode, verifiers, allowedOrigins };
+  return { mode, verifiers, allowedOrigins, tokens };
 }
 
 // ── The trust ladder over routes ─────────────────────────────────────────────
@@ -670,6 +681,16 @@ const SOURCE_MANAGEMENT_READ = new RegExp(`^${API_PREFIX}/sources/[^/]+/(?:catal
 const SOURCE_MANAGEMENT_ROUTES: ReadonlySet<string> = new Set(['catalog', 'describe', 'privileges', 'check', 'safety', 'test'].map((r) => `${API_PREFIX}/sources/:name/${r}`));
 
 const HUMAN_ONLY_RULES = [
+  {
+    routes: new Set([`${API_PREFIX}/system/restart`, `${API_PREFIX}/system/cluster/install`]),
+    path: new RegExp(`^${API_PREFIX}/system/(?:restart|cluster/install)$`),
+    reason: "restarting the daemon or installing its cluster is a human admin's only",
+  },
+  {
+    routes: new Set([`${API_PREFIX}/auth/tokens`, `${API_PREFIX}/auth/tokens/:id`]),
+    path: new RegExp(`^${API_PREFIX}/auth/tokens(?:/|$)`),
+    reason: 'tokens are managed by a human admin only',
+  },
   {
     routes: SOURCE_MANAGEMENT_ROUTES,
     path: SOURCE_MANAGEMENT_READ,
@@ -736,11 +757,17 @@ export function requiredTrust(method: string, path: string, body: unknown): Trus
   // channels — inbound frames are raw PTY stdin. The HTTP upgrade uses GET but the
   // socket carries operator-level writes. Guard both with and without trailing slash.
   if (path === '/ws/terminals' || path.startsWith('/ws/terminals/')) return 'operator';
+  // Token management (a list names who may sign in): admin for every verb, GET included.
+  if (path === `${API_PREFIX}/auth/tokens` || path.startsWith(`${API_PREFIX}/auth/tokens/`)) return 'admin';
+  // The team audit read (who did what, the decisions, the broker's calls): admin for every verb, GET included (crew#2155).
+  if (path === `${API_PREFIX}/team-audit` || path.startsWith(`${API_PREFIX}/team-audit/`)) return 'admin';
   if (method === 'GET' || method === 'HEAD') return 'observer';
   // A named query of an accepted app version is a read: the route itself checks the receipt.
   if (method === 'POST' && APP_QUERY_PATH.test(path)) return 'observer';
   if (path.startsWith(`${API_PREFIX}/governance/`)) return 'admin';
   if (path === `${API_PREFIX}/settings`) return 'admin';
+  // Settings' system actions (restart the daemon, install its cluster) are an admin's.
+  if (path === `${API_PREFIX}/system/restart` || path === `${API_PREFIX}/system/cluster/install`) return 'admin';
   if (
     method === 'PATCH' &&
     PROJECT_DETAIL_PATH.test(path) &&
@@ -902,7 +929,7 @@ async function deny401(reply: FastifyReply, error: string): Promise<void> {
  * {@link isProtectedPath}; the SPA shell and its assets stay public so a hosted
  * skin can load and ASK for a token.
  */
-export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, consent?: InstallConsent): void {
+export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, consent?: InstallConsent, bridge?: BridgeGate): void {
   app.decorateRequest('actor', null as unknown as Actor);
 
   app.addHook('onRequest', async (req, reply) => {
@@ -911,6 +938,25 @@ export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, cons
     if (path === null) return reply.code(400).send({ error: 'Malformed request path' });
     // The engine verifies the capability token, including /mcp/ask's Authorization header.
     if (isUnitTokenRoute(req.method, path)) return;
+    // crew#2206: the interactive bridge arrives under its per-spawn `/_bridge/<key>` base, not a bearer. Only an
+    // auth-required daemon has a gate; the key alone decides, whatever else the request carries.
+    const bridgeKey = bridge === undefined ? undefined : bridgeKeyOf(req.raw);
+    if (bridge !== undefined && bridgeKey !== undefined && auth.mode !== 'off') {
+      const verdict = await judgeBridgeCall(bridge, {
+        key: bridgeKey,
+        method: req.method,
+        route: path,
+        projectId: (req.params as { id?: string } | undefined)?.id ?? '',
+        peer: req.socket.remoteAddress ?? '',
+      });
+      if (!verdict.ok) {
+        if (verdict.status === 401) return deny401(reply, verdict.error);
+        return reply.code(403).send({ error: verdict.error });
+      }
+      bridge.audit?.(verdict.user, { via: 'bridge', bridge: BRIDGE_ACTOR.id, spawn: verdict.spawn, call: `${req.method} ${path}`, projectId: (req.params as { id?: string } | undefined)?.id });
+      req.actor = BRIDGE_ACTOR as unknown as Actor;
+      return;
+    }
     if (auth.mode === 'off') {
       req.actor = LOCAL_ACTOR;
       return;
@@ -932,6 +978,8 @@ export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, cons
       const actor = await verifier.verify(token);
       if (actor !== null) {
         req.actor = actor;
+        // A socket opened with this bearer is closed if the token is revoked (auth-tokens.ts `bind`).
+        if (verifier.name === 'static-tokens') BEARER_HASH.set(req, tokenHash(token));
         return;
       }
     }
@@ -951,6 +999,11 @@ export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, cons
     // Spike 3: a plugin actor (observer) writes its OWN working-document lines; the route checks that it writes only
     // as itself and only its own section. Nothing else a plugin sends passes this boundary.
     if (req.actor?.kind === 'plugin' && req.method === 'POST' && WORKING_DOC_VERSIONS_PATH.test(path)) return;
+    // The bridge may attach a document only; any other member kind is a person's (a repo, a run).
+    if (req.actor === (BRIDGE_ACTOR as unknown as Actor) && req.method === 'POST') {
+      const kind = (req.body as { kind?: unknown } | null | undefined)?.kind;
+      if (kind !== 'interactive.doc') return reply.code(403).send({ error: 'the interactive bridge may only attach interactive.doc members' });
+    }
     const humanOnly = humanOnlyReason(req.routeOptions?.url, path);
     if (humanOnly !== null && req.actor?.kind !== 'human') {
       return reply.code(403).send({ error: `${humanOnly}; you are ${req.actor?.kind ?? 'unknown'}/${req.actor?.trust ?? 'none'}`, code: 'human_only' });

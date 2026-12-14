@@ -13,15 +13,18 @@ import { DISABLE_BACKGROUND_TASKS_ENV, ensureForegroundOnlyWorkers } from '../co
 import { bridgeReaper, reapOrphansAtBoot, startOrphanSweep } from '../core/bridge-reaper.js';
 import { defaultSeatFloor } from '../api/seat-container-login.js';
 import { daemonSignalLog } from '../core/daemon-signal-log.js';
+import { restartHook } from '../api/system-actions.js';
 import { installDaemonShutdown, type ConformanceStopper } from '../core/shutdown.js';
 import { describeThrown, installProcessGuards, type ProcessGuards } from '../core/process-guards.js';
 import { startServer, type BootStages } from '../api/server.js';
-import { resolveAuthMode } from '../api/auth.js';
+import { defaultTokensPath, loadTokenFile, resolveAuthMode } from '../api/auth.js';
+import { hostOption, isLoopbackBind, resolveBindHost } from './bind-host.js';
 import { crewStateHome, setCrewStateHome, stateHomeOfDb } from '../projects/state-home.js';
 import { assertWickedRootsOutsideStateHome, StateHomePlacementError } from '../projects/state-home-preflight.js';
 import { CrewBusError, resolveCrewBus, type CrewBusLocation } from '../interactive/bus-location.js';
 import {
   applyEmitOrigin,
+  auditTeamDbSpec,
   emitOrigin,
   EMIT_DEADLETTER_ENGINE_ENV,
   ESTATE_DB_ENGINE_ENV,
@@ -34,7 +37,12 @@ import {
 } from '../core/governance-store.js';
 import { probeLegacyOutbox, replayCommand } from '../api/governance-health.js';
 import { crewPackageVersion, runGovernance } from './governance.js';
+import { runQe } from './qe-migrate.js';
+import { runAudit } from './audit-ship.js';
+import { AuditShipper, setActiveShipper, stopActiveShipper } from '../team/shipper.js';
+import { bootTeamGuard } from '../core/team-daemon-guard.js';
 import { runMcpServer } from './mcp.js';
+import { runToken } from './token.js';
 import { runAppsCheck } from './apps-check.js';
 import { runAppsProduce } from './apps-produce.js';
 import { runInsightsFacts } from './insights-facts.js';
@@ -70,7 +78,7 @@ function hasFlag(args: string[], name: string): boolean {
 }
 
 /** The `start` options that take a value — the token after one is that value, never a flag. */
-const START_VALUE_FLAGS: ReadonlySet<string> = new Set(['--problem', '--human-confirm', '--workflow', '--repo', '--session', '--db', '--port', '--skip-qe-acceptance']);
+const START_VALUE_FLAGS: ReadonlySet<string> = new Set(['--problem', '--human-confirm', '--workflow', '--repo', '--session', '--db', '--port', '--host', '--bus-db', '--governance-db', '--skip-qe-acceptance']);
 
 /** `name` present AS AN OPTION: never the value of a preceding value-taking option, so
  *  `--problem --reduced-assurance` is a problem text, not an opt-in (codex r2 on crew#923). */
@@ -107,6 +115,8 @@ function isFalsy(val: string | undefined): boolean {
 interface BootstrapOpts {
   dbPath: string;
   port: number;
+  /** `--host`: the address to bind; `undefined` = the default loopback bind (see `bind-host.ts`). */
+  host: string | undefined;
   stub: boolean;
   engineExec: boolean;
   busDbPath: string;
@@ -145,6 +155,22 @@ function parseBootstrap(args: string[]): BootstrapOpts {
   const dbPath = flag(args, '--db') ?? join(stateHome(), 'core.db');
   // F-W1-101: the ONE daemon-port resolver — `status`/`gate` resolve the same way (cli/port.ts).
   const port = resolveDaemonPort(args);
+  const hostOpt = hostOption(args, START_VALUE_FLAGS);
+  if (hostOpt.equalsForm) {
+    console.error('[crew] write the bind address as `--host <addr>` (a space, not `=`): `--host=...` is not read, and the daemon would start where you did not ask.');
+    process.exit(1);
+  }
+  const bind = resolveBindHost(hostOpt.value, {
+    authMode: () => resolveAuthMode(),
+    tokenCount: () => loadTokenFile(defaultTokensPath(), () => undefined).size,
+  }, hostOpt.present);
+  if ('refusal' in bind) {
+    console.error(`[crew] ${bind.refusal}`);
+    process.exit(1);
+  }
+  if (bind.host !== undefined && !isLoopbackBind(bind.host)) {
+    console.error('[crew] listening beyond this machine over plain HTTP: bearer tokens cross the network in the clear. Put a TLS reverse proxy in front, or restrict the port with a firewall (docs/auth.md).');
+  }
   const stub = hasFlag(args, '--stub') || process.env['WICKED_CORE_STUB'] === '1';
   // OPT-IN: arm the event-driven execution-mediation seam (default OFF → in-process path).
   // `--engine-exec` flag or WICKED_BUS_EXEC env turns it on. It mediates over the daemon's ONE bus
@@ -271,7 +297,7 @@ function parseBootstrap(args: string[]): BootstrapOpts {
   // Remove with the fallback once crew's wicked-core-ts floor carries `Core.busConnectionStats`.
   const preRuleExecBusDbPath = flag(args, '--bus-db') ?? process.env['WICKED_BUS_DB'] ?? join(stateHomeOfDb(dbPath), 'bus.db');
   return {
-    dbPath, port, stub, engineExec, busDbPath, preRuleExecBusDbPath, crewBus, governanceStore,
+    dbPath, port, host: bind.host, stub, engineExec, busDbPath, preRuleExecBusDbPath, crewBus, governanceStore,
     interactiveDraftEvents, interactiveEditEvents, interactiveThemeEvents, interactiveReviewEvents, interactiveChatEvents,
     interactiveSeats,
   };
@@ -356,8 +382,35 @@ async function bootstrap(opts: BootstrapOpts, bootStartedAt: number = performanc
     `[crew] governance store: ${governanceStore.displayPath} (${governanceStore.source}); ` +
       `dead letters: ${governanceStore.outboxPath} (${governanceStore.outboxSource})`,
   );
+  // (crew#2155) The audit shipper: in the team profile, on an engine that can append team records, the audit trail, the decision
+  // ledger and the broker ledger reach the team store from their files (the files stay: they are the write-ahead buffer).
+  {
+    const spec = auditTeamDbSpec(process.env, CoreAdapter.appendTeamRecordsSupported());
+    if (spec !== null) {
+      const shipper = new AuditShipper({
+        stateHome: stateHomeOfDb(opts.dbPath),
+        append: (kind, json, dryRun) => CoreAdapter.appendTeamRecords(spec, kind, json, dryRun),
+      });
+      setActiveShipper(shipper);
+      shipper.start();
+      console.error('[crew] audit shipper: audit trail, decisions and broker ledger are shipped to the team store');
+    } else if (process.env['WICKED_RUNTIME']?.trim().toLowerCase() === 'team' && !CoreAdapter.appendTeamRecordsSupported()) {
+      console.warn('[crew] team profile: the audit trail, decisions and broker ledger stay on this machine because the linked wicked-core-ts cannot append team records yet (crew#2155)');
+    }
+  }
   // The interactive bridge crew will spawn (F-081): the default range, or the operator's
   // WICKED_INTERACTIVE_SPEC when it is a semver range — an invalid value is named and ignored.
+  // (crew#2155, O1) One daemon per team store: claim it, or refuse to start.
+  if (process.env['WICKED_RUNTIME']?.trim().toLowerCase() === 'team') {
+    const go = await bootTeamGuard({
+      claim: () => CoreAdapter.claimTeamDaemon(),
+      live: () => CoreAdapter.teamDaemonLive(),
+      env: process.env,
+      log: (l) => console.error(l),
+      exit: (c) => process.exit(c),
+    });
+    if (!go) process.exit(1); // a refusal already exited; this only keeps the control flow honest
+  }
   const interactive = resolveInteractiveSpec();
   console.error(
     `[crew] interactive bridge: npx ${interactive.spec} (${interactive.source === 'env' ? `${INTERACTIVE_SPEC_ENV} override` : 'default range'})` +
@@ -518,7 +571,7 @@ async function bootstrap(opts: BootstrapOpts, bootStartedAt: number = performanc
   const { port, stages: serverStages } = await startServer(
     adapter,
     opts.port,
-    undefined,
+    opts.host,
     Object.keys(serverOptions).length > 0 ? serverOptions : undefined,
   );
   // Now that the port is known, complete the origin stamp (the engine reads it at emit time).
@@ -537,7 +590,7 @@ async function bootstrap(opts: BootstrapOpts, bootStartedAt: number = performanc
 let processGuards: ProcessGuards | null = null;
 
 function installShutdownHandlers(): void {
-  installDaemonShutdown({
+  const { restart } = installDaemonShutdown({
     on: (event, fn) => { process.on(event, fn); },
     // crew#1835: the engine's install-time conformance harness runs in its own process group; stop it on the way out.
     core: Core as unknown as ConformanceStopper,
@@ -548,7 +601,10 @@ function installShutdownHandlers(): void {
     stopEngine: async () => adapterRef?.stopEngine(),
     canStopEngine: () => adapterRef?.canStopEngine() ?? false,
     sweepSync: () => bridgeReaper.sweepSync(),
-    close: () => adapterRef?.close(),
+    close: () => {
+      stopActiveShipper();
+      return adapterRef?.close();
+    },
     exit: (code) => process.exit(code),
     onSignal: (signal) => {
       const at = Date.now();
@@ -557,6 +613,7 @@ function installShutdownHandlers(): void {
       console.warn(`[daemon] received ${signal} at ${new Date(at).toISOString()} pid=${process.pid} (sender pid unavailable in Node signal callbacks) (crew#411)`);
     },
   });
+  restartHook.request = restart;
 }
 
 function printReady(fields: Record<string, unknown>): void {
@@ -583,6 +640,9 @@ async function main(): Promise<void> {
         '\n' +
         'Options:\n' +
         `  --port <n>                      Port to listen on (default: ${DEFAULT_DAEMON_PORT}, env: ${DAEMON_PORT_ENV})\n` +
+        '  --host <addr>                   Address to bind (default 127.0.0.1: this machine only). Opt-in: a non-loopback\n' +
+        '                                  address is refused unless WICKED_CREW_AUTH=required (or WICKED_RUNTIME=team) is on\n' +
+        '                                  and at least one token is registered (docs/auth.md, "Reaching the daemon")\n' +
         '  --db <path>                     Core database path (default: ~/.wicked-crew/core.db)\n' +
         '  --bus-db <path>                 The daemon\'s ONE bus (env: WICKED_BUS_DB): the engine, --engine-exec, the\n' +
         '                                  interactive/project seams, the /ws relay and the bridge crew spawns\n' +
@@ -774,8 +834,14 @@ async function main(): Promise<void> {
       process.exit(1);
     }
     await runMcpServer(port);
+  } else if (command === 'token') {
+    process.exitCode = await runToken(argv, { env: process.env, out: (l) => console.log(l), err: (l) => console.error(l) });
   } else if (command === 'governance') {
     process.exitCode = await runGovernance(argv);
+  } else if (command === 'qe') {
+    process.exitCode = await runQe(argv);
+  } else if (command === 'audit') {
+    process.exitCode = await runAudit(argv);
   } else if (command === 'apps-check') {
     // (DES-APPS-001 §9.2, K5) The `apps-turn` check step: the engine's Tool command, never a person's.
     process.exitCode = await runAppsCheck(argv, { env: process.env, cwd: process.cwd(), out: (l) => console.log(l), err: (l) => console.error(l) });
@@ -786,7 +852,7 @@ async function main(): Promise<void> {
     process.exitCode = await runInsightsFacts({ env: process.env, out: (l) => process.stdout.write(l), err: (l) => console.error(l) });
   } else {
     console.error(`Unknown command: ${command ?? '(none)'}`);
-    console.error('Usage: wicked-crew serve|start|resume|gate|status|mcp|governance|apps-check|apps-produce|insights-facts|version');
+    console.error('Usage: wicked-crew serve|start|resume|gate|status|mcp|token|governance|apps-check|apps-produce|insights-facts|version');
     console.error(
       '  version | --version | -V   the versions of THIS install (wicked-crew, wicked-core-ts, bundled studio);\n' +
         '                             for the daemon running on a port, GET http://127.0.0.1:<port>/api/v1/diagnostics',

@@ -118,6 +118,18 @@ export interface AuditPage {
   entries: AuditEntry[];
 }
 
+/**
+ * `GET /team-audit/:kind` (admin only; the team profile) — one page of the team's shared audit trail, decision ledger or broker
+ * ledger. Query: `since`/`until` (unix millis; default the last 7 days, at most 400 days), `actor`, `run`, `limit` (1..500),
+ * `cursor` (the previous page's `next_cursor`). Records are the stored lines (engine-redacted), ordered by time then id.
+ */
+export interface TeamAuditPage {
+  kind: 'audit' | 'decisions' | 'broker';
+  records: unknown[];
+  /** Present when more records follow: pass it back as `?cursor=`. */
+  next_cursor?: string;
+}
+
 /** Run-level lifecycle status (`SessionStatus`, snake_case serde token). */
 export type SessionStatus =
   | 'planning'
@@ -12373,6 +12385,8 @@ export type DiagnosticsCluster =
   | { read: 'timeout' | 'error'; detail: string };
 
 export interface DiagnosticsResponse {
+  /** (api-types 0.243.0) The token file's reload state: `reload_error` is why the last reload failed (the previous set stays in force), else null. */
+  authTokens?: { reload_error: string | null };
   components: DiagnosticsComponents;
   daemon: DiagnosticsDaemon;
   /** `core.db` + sidecars + the events dir (as a total), sorted by name, followed by one entry per
@@ -12554,9 +12568,11 @@ export interface DiagnosticsGovernanceDeadletters {
  *  `governance.deadletter` (error) = the outbox holds entries; `governance.legacy-outbox` = the pre-fix
  *  HOME outbox exists — `warning` with the replay command when it is this daemon's own, `info` with none
  *  when it is shared across the host's daemons and not this one's (api-types 0.35.0); `governance.local-store`
- *  (warning) = the team profile is on but the records stay on this machine (crew#2155, api-types next). */
+ *  (warning) = the team profile is on but the records stay on this machine (crew#2155, api-types next);
+ *  `governance.queued` (warning) = records have waited over two minutes in the emit queue for the team store
+ *  (crew#2155, api-types next); `governance.audit-lag` (warning) = the audit shipper cannot reach the team store and records wait locally (crew#2155, api-types next). */
 export interface DiagnosticsGovernanceFinding {
-  kind: 'governance.store' | 'governance.deadletter' | 'governance.legacy-outbox' | 'governance.local-store';
+  kind: 'governance.store' | 'governance.deadletter' | 'governance.legacy-outbox' | 'governance.local-store' | 'governance.queued' | 'governance.audit-lag';
   severity: 'info' | 'warning' | 'error';
   message: string;
 }
@@ -12566,6 +12582,20 @@ export interface DiagnosticsGovernance {
   store: DiagnosticsGovernanceStore | null;
   records: DiagnosticsGovernanceRecords;
   deadletters: DiagnosticsGovernanceDeadletters;
+  /** The engine's emit queue for a team (Postgres) governance store: records written here and not yet landed on the
+   *  team database (crew#2155, api-types next). `null` for any other store; a client of an older daemon sees the
+   *  field absent. */
+  queue: { entries: number; bytes: number; oldestTs: number | null } | null;
+  /** The audit shipper: what the team store does not have yet of audit.log, decisions and the broker ledger (crew#2155, api-types next).
+   *  `null` when no shipper runs (a local daemon, or an engine that cannot append team records). */
+  audit: {
+    unshippedBytes: number;
+    oldestUnshippedTs: number | null;
+    lastAckAt: number | null;
+    lastError: string | null;
+    deadLetters: number;
+    epochs: number;
+  } | null;
   findings: DiagnosticsGovernanceFinding[];
 }
 
@@ -12906,7 +12936,37 @@ export type SystemLevel = 'green' | 'yellow' | 'red';
  *  `open_run` — the run. (0.162.0) `rebuild_seat_images` — `POST /system/seat-images/rebuild`
  *  (the `seat_images` row: missing or unheld seat images); a skin that does not know a kind shows
  *  the item without its button. */
-export type SystemActionKind = 'sign_in' | 'recheck' | 'open_gate' | 'open_run' | 'rebuild_seat_images';
+export type SystemActionKind = 'sign_in' | 'recheck' | 'open_gate' | 'open_run' | 'rebuild_seat_images' | 'install_cluster' | 'restart_daemon';
+
+/** `POST /api/v1/system/restart` (a human admin only: 403; 409 with the exact manual command when nothing supervises the
+ *  daemon, 202 when it will exit gracefully and be started again by its supervisor). `restart_daemon` is its action. */
+export interface SystemRestartResponse {
+  restarting: boolean;
+  reason?: string;
+  supervisor: 'launchd' | 'systemd' | 'declared' | null;
+}
+
+/** `POST /api/v1/system/cluster/install` body: the kube context (default `rancher-desktop`). */
+export interface ClusterInstallRequest {
+  context?: string;
+}
+
+/** `POST /api/v1/system/cluster/install` (a human admin only) → 202 once `wicked-core cluster install` started (progress on
+ *  the `cluster` row, `details.install`); 409 while one runs; 503 on the host floor or when the engine cannot be started;
+ *  400 for a bad context. `install_cluster` is its action. */
+export interface ClusterInstallResponse {
+  started: boolean;
+  reason?: string;
+  install: {
+    running: boolean;
+    startedAt: string;
+    finishedAt: string | null;
+    rc: number | null;
+    context: string;
+    tail: string[];
+    error: string | null;
+  } | null;
+}
 
 /** (0.162.0) `POST /api/v1/system/seat-images/rebuild` (a person only: 403 `{ error }` for an agent
  *  or plugin bearer) → 202 once the engine process started; 409 while a rebuild runs; 503 on the
@@ -20685,4 +20745,48 @@ export interface AppSiteHealth {
   version: number;
   refused: Array<{ kind: 'query' | 'action'; id: string; code: string }>;
   actions: boolean;
+}
+
+/** One token of `GET /api/v1/auth/tokens` (an admin human's only). Never carries a hash or the bearer. */
+export interface AuthTokenView {
+  /** Names one entry for `DELETE /auth/tokens/:id` (a prefix of its stored hash; not a credential). */
+  id: string;
+  label: string;
+  actor: { id: string; kind: 'human' | 'agent' | 'system' | 'plugin'; trust: 'observer' | 'operator' | 'admin' };
+  /** ISO time the API minted it; null for an entry written by hand. */
+  created: string | null;
+  /** ISO time of its last use since this daemon started (not persisted); null when unused. */
+  lastUsed: string | null;
+  /** In `tokens.json` without a `created` stamp: not managed by this API. */
+  managedOutside: boolean;
+  /** This is the token that made the request. */
+  current: boolean;
+}
+
+/** `GET /api/v1/auth/tokens`. */
+export interface AuthTokenList {
+  tokens: AuthTokenView[];
+  /** Why the token file could not be reloaded (the previous set is in force and changes are refused); null when fine. */
+  reload_error: string | null;
+  /** The most tokens the file may hold. */
+  max: number;
+  authMode: 'required' | 'off';
+}
+
+/** `POST /api/v1/auth/tokens` body. `actor` defaults to a slug of `label`; an agent is never `admin`. */
+export interface AuthTokenMintRequest {
+  label: string;
+  trust?: 'observer' | 'operator' | 'admin';
+  kind?: 'human' | 'agent';
+  actor?: string;
+}
+
+/**
+ * `POST /api/v1/auth/tokens` 201: the bearer, shown ONCE (only its sha256 is stored). Errors carry `code`:
+ * `invalid`, `agent_admin`, `token_limit`, `rate_limited` (429), `tokens_unreadable`, `write_failed`, `tokens_unmanaged`.
+ * `DELETE /auth/tokens/:id` answers `{revoked: AuthTokenView-like}` or 409 `last_admin` / 404 `not_found`.
+ */
+export interface AuthTokenMinted {
+  token: string;
+  entry: Omit<AuthTokenView, 'current'>;
 }
