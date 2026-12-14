@@ -59,7 +59,7 @@ export const requestLogSerializers = {
  * handler logs `Route GET:/ws?access_token=... not found` as plain message text, which no serializer sees), an error
  * message, a URL inside any field. The value ends at `&`, a quote, whitespace or a backslash (JSON escaping).
  */
-const PAIR = /\b(access_token|id_token|refresh_token|token|api_key|apikey|password|secret)=([^&\s"\\]+)/gi;
+const PAIR = /\b(access_token|grant|id_token|refresh_token|token|api_key|apikey|password|secret)=([^&\s"\\]+)/gi;
 export function redactLogLine(line: string): string {
   return scrubBridgeKey(line.replace(PAIR, (_m, name: string) => `${name}=${MASK}`));
 }

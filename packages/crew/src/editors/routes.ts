@@ -50,6 +50,7 @@ import { z } from '../zod.js';
 import { LOCAL_ACTOR, trustAtLeast } from '../api/auth.js';
 import { seatTokenClear, type UnitTokenProbe } from '../api/seat-token.js';
 import type { Actor, ConformanceRule, CoreEvent, EditorGrantsChangedFrame, EditorGrantsResponse, EditorView, ListEditorsResponse } from '../core/types.js';
+import { ENTRY_GRANT_TTL_MS, mintEntryGrant } from './entry-grant.js';
 import { bundleHeaders } from './csp.js';
 import { withdrawPackExtras } from './pack-extras.js';
 import { installPack, PackInstallError, type ConformanceRunner, type PackCheckRunner, type PackPresetsPort, type PackSkillsPort } from './pack-install.js';
@@ -505,6 +506,22 @@ export function registerEditorRoutes(app: FastifyInstance, deps: EditorRoutesDep
         deps.broadcast?.({ type: 'editorGrantsChanged', id, version: record.manifest.version, sha256: record.sha256, reason: 'grant' } satisfies EditorGrantsChangedFrame);
         return decide(record, projectOf(parsed.data.project), reply);
       });
+    },
+  );
+
+  // crew#2213: the iframe's entry URL, carrying a one-editor, one-build, one-minute grant (see entry-grant.ts).
+  app.post(
+    `${V}/editors/:id/:version/entry-grant`,
+    { config: { manifest: { statusCodes: [200, 400, 404] } } },
+    async (req, reply) => {
+      const { id, version } = req.params as { id: string; version: string };
+      if (!EDITOR_ID.test(id) || !EDITOR_VERSION.test(version)) return reply.code(404).send({ error: 'no such editor bundle' });
+      const record = registry.get(id);
+      if (record === null || record.manifest.version !== version || !record.enabled) return reply.code(404).send({ error: 'no such editor bundle' });
+      const sha = (req.body as { sha?: unknown } | null | undefined)?.sha;
+      if (typeof sha !== 'string' || sha !== record.sha256) return reply.code(400).send({ error: 'sha does not name the installed bundle' });
+      const grant = mintEntryGrant(id, version, sha);
+      return reply.send({ url: `${V}/editors/${encodeURIComponent(id)}/${encodeURIComponent(version)}/entry?sha=${encodeURIComponent(sha)}&grant=${encodeURIComponent(grant)}`, expires_in: ENTRY_GRANT_TTL_MS / 1000 });
     },
   );
 

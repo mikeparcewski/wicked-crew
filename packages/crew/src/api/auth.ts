@@ -23,6 +23,7 @@
  * documented (docs/auth.md), not a per-route registry.
  */
 
+import { ENTRY_ROUTE_SHAPE, verifyEntryGrant } from '../editors/entry-grant.js';
 import { BRIDGE_ACTOR, bridgeKeyOf, judgeBridgeCall, type BridgeGate } from '../interactive/bridge-credential.js';
 import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -61,6 +62,9 @@ export const LOCAL_ACTOR: Actor = Object.freeze({
   kind: 'human',
   trust: 'admin',
 }) as Actor;
+
+/** The caller an editor entry grant stands for: it may read that one bundle and nothing else. */
+const ENTRY_GRANT_ACTOR: Actor = Object.freeze({ id: 'editor-entry-grant', kind: 'system', trust: 'observer' }) as Actor;
 
 const TRUST_RANK: Record<TrustLevel, number> = { observer: 0, operator: 1, admin: 2 };
 const KINDS: ReadonlySet<string> = new Set<ActorKind>(['human', 'agent', 'system', 'plugin']);
@@ -666,6 +670,8 @@ export function resolveAuth(options: AuthOptions | undefined, warn: (msg: string
 const WORKING_DOC_VERSIONS_PATH = new RegExp(`^${API_PREFIX}/runs/[^/]+/working-doc/versions$`);
 
 /** `POST /apps/:app/query` (DES-APPS-001 §7.2): a read of live data, so an observer may make it. */
+/** Minting an editor entry grant (crew#2213) is a read: an observer may open an editor to look. */
+const ENTRY_GRANT_PATH = new RegExp(`^${API_PREFIX}/editors/[^/]+/[^/]+/entry-grant$`);
 const APP_QUERY_PATH = new RegExp(`^${API_PREFIX}/apps/[^/]+/query$`);
 
 /** `PATCH /projects/:id` (exactly one segment after /projects) — see {@link requiredTrust}. */
@@ -764,6 +770,7 @@ export function requiredTrust(method: string, path: string, body: unknown): Trus
   if (method === 'GET' || method === 'HEAD') return 'observer';
   // A named query of an accepted app version is a read: the route itself checks the receipt.
   if (method === 'POST' && APP_QUERY_PATH.test(path)) return 'observer';
+  if (method === 'POST' && (ENTRY_GRANT_PATH.test(path) || path === `${API_PREFIX}/editors/x/x/entry-grant`)) return 'observer';
   if (path.startsWith(`${API_PREFIX}/governance/`)) return 'admin';
   if (path === `${API_PREFIX}/settings`) return 'admin';
   // Settings' system actions (restart the daemon, install its cluster) are an admin's.
@@ -971,6 +978,15 @@ export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, cons
           return;
         }
         return reply.code(403).send({ code: 'install_consent_refused', error: verdict.refused });
+      }
+      // crew#2213: an editor's iframe cannot send a header; its entry URL carries a grant for that one editor build.
+      if (req.method === 'GET' && path === ENTRY_ROUTE_SHAPE) {
+        const q = req.query as { grant?: unknown; sha?: unknown } | undefined;
+        const p = req.params as { id?: string; version?: string } | undefined;
+        if (q?.grant !== undefined && verifyEntryGrant(q.grant, p?.id ?? '', p?.version ?? '', q.sha)) {
+          req.actor = ENTRY_GRANT_ACTOR;
+          return;
+        }
       }
       return deny401(reply, 'Authentication required: send Authorization: Bearer <token>');
     }

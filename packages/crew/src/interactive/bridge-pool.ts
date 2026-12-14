@@ -1082,7 +1082,7 @@ export class InteractiveBridgePool {
     const exported: BridgeEnv = { ...bridgeEnv };
     delete exported.credId; // recorded in the sidecar, never exported
     const env: NodeJS.ProcessEnv = {
-      ...withoutAdoCredential(childEnvWithBootEstateDb()),
+      ...forBridge(withoutAdoCredential(childEnvWithBootEstateDb())),
       ...exported,
       // (crew#2206) the origin plus the per-spawn credential, in the path: the bridge appends `/api/v1/...` to it.
       ...(key !== undefined && exported.WICKED_CREW_API !== undefined ? { WICKED_CREW_API: `${exported.WICKED_CREW_API}${BRIDGE_PATH_PREFIX}${key}` } : {}),
@@ -1234,6 +1234,18 @@ export class InteractiveBridgePool {
   }
 }
 
+/**
+ * The daemon's environment as the bridge may hold it. On top of the engine-only store variables and the raw Azure DevOps
+ * credential, the team store's URL (a Postgres URL may carry a login) and the path to the token-hash file are the
+ * daemon's alone: the bridge reaches crew through its per-spawn `WICKED_CREW_API` key, never the store or the token file.
+ */
+export function forBridge(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out = { ...env };
+  delete out['WICKED_STORE_URL'];
+  delete out['WICKED_CREW_TOKENS'];
+  return out;
+}
+
 /** `npx wicked-interactive serve` in `<root>`, detached, stdio IGNORED (the bridge's own stdout/
  *  stderr — its `bus identity` and refusal lines — are discarded here; `GET /api/health` is the
  *  observable), with the env the pool computed (the daemon's own plus {@link BridgeEnv}). */
@@ -1242,7 +1254,7 @@ function defaultSpawn(root: string, env: NodeJS.ProcessEnv): ChildProcess {
   // version the installer put on the machine is the one that runs.
   const bin = resolveInteractiveBinary(env);
   if (bin !== null) {
-    return nodeSpawn(bin.path, ['serve', '--root', root], { cwd: root, detached: true, stdio: 'ignore', env: withoutAdoCredential(childEnvWithBootEstateDb(env)) });
+    return nodeSpawn(bin.path, ['serve', '--root', root], { cwd: root, detached: true, stdio: 'ignore', env: forBridge(withoutAdoCredential(childEnvWithBootEstateDb(env))) });
   }
   // The npx fallback resolves into the daemon's own cache under its state home, never the
   // operator's `~/.npm/_npx` (F-W4-110).
@@ -1255,6 +1267,6 @@ function defaultSpawn(root: string, env: NodeJS.ProcessEnv): ChildProcess {
     stdio: 'ignore',
     // The pool already restored the engine-only store variables; re-applied here so THIS spawn is
     // safe on its own terms too (idempotent — crew#495), the Azure DevOps credential with them (crew#1843).
-    env: withoutAdoCredential(childEnvWithBootEstateDb(env)),
+    env: forBridge(withoutAdoCredential(childEnvWithBootEstateDb(env))),
   });
 }
