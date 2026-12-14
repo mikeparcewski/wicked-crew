@@ -61,6 +61,8 @@
  * their daemon exited, were the finding.
  */
 
+import type { Actor } from '../core/types.js';
+import { BRIDGE_PATH_PREFIX, scrubRecentBreadcrumbs, type BridgeCredentials } from './bridge-credential.js';
 import { spawn as nodeSpawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { accessSync, constants as fsConstants, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -388,6 +390,10 @@ export interface BridgeEnv {
   /** Where the recorder's Playwright browser is provisioned AND looked for:
    *  `<state home>/interactive/recorder-browsers` (BC-50 / R-L7-d), never the global cache. */
   PLAYWRIGHT_BROWSERS_PATH?: string;
+  /** (crew#2206) Auth-required daemons only: the short non-secret id of the per-spawn credential the bridge's
+   *  `WICKED_CREW_API` carries. Recorded in the sidecar, never exported; a bridge whose id this daemon no longer
+   *  holds (an earlier daemon's) is recycled so it gets a live one. */
+  credId?: string;
 }
 
 /** What crew writes beside the lockfile after IT starts a bridge. */
@@ -452,17 +458,24 @@ export interface BridgePoolIo {
    * cannot be pointed at through a data dir, or wicked-bus is not importable at all.
    */
   busDataDir?: string | null;
+  /**
+   * (crew#2206) Present only when the daemon requires auth. The bridge calls back into the daemon without any
+   * Authorization header, so each bridge it starts gets a per-spawn credential carried in the path of its
+   * `WICKED_CREW_API` (see `bridge-credential.ts`). Absent (auth off): the bridge gets the bare origin, as before.
+   */
+  credentials?: BridgeCredentials;
 }
 
 /** The {@link BridgeEnv} this pool hands a bridge it starts, from its io. Only DEFINED values ride;
  *  the browsers path always does — it is crew's placement, under the daemon's own state home. */
-export function bridgeEnvFor(io: Pick<BridgePoolIo, 'studioOrigin' | 'busDataDir'>): BridgeEnv {
+export function bridgeEnvFor(io: Pick<BridgePoolIo, 'studioOrigin' | 'busDataDir' | 'credentials'>, root?: string): BridgeEnv {
   const origin = io.studioOrigin?.() ?? null;
   const busDir = io.busDataDir ?? null;
   return {
     ...(origin !== null ? { WICKED_CREW_API: origin } : {}),
     ...(busDir !== null ? { WICKED_BUS_DATA_DIR: busDir } : {}),
     PLAYWRIGHT_BROWSERS_PATH: recorderBrowsersPath(),
+    ...(io.credentials !== undefined && root !== undefined ? { credId: io.credentials.idFor(root) } : {}),
   };
 }
 
@@ -475,7 +488,8 @@ export function bridgeEnvMatches(a: BridgeEnv, b: BridgeEnv): boolean {
   return (
     a.WICKED_CREW_API === b.WICKED_CREW_API &&
     a.WICKED_BUS_DATA_DIR === b.WICKED_BUS_DATA_DIR &&
-    a.PLAYWRIGHT_BROWSERS_PATH === b.PLAYWRIGHT_BROWSERS_PATH
+    a.PLAYWRIGHT_BROWSERS_PATH === b.PLAYWRIGHT_BROWSERS_PATH &&
+    a.credId === b.credId
   );
 }
 
@@ -488,6 +502,7 @@ export function readCrewSidecar(root: string): CrewSidecar | null {
       ...(typeof raw.env.WICKED_CREW_API === 'string' ? { WICKED_CREW_API: raw.env.WICKED_CREW_API } : {}),
       ...(typeof raw.env.WICKED_BUS_DATA_DIR === 'string' ? { WICKED_BUS_DATA_DIR: raw.env.WICKED_BUS_DATA_DIR } : {}),
       ...(typeof raw.env.PLAYWRIGHT_BROWSERS_PATH === 'string' ? { PLAYWRIGHT_BROWSERS_PATH: raw.env.PLAYWRIGHT_BROWSERS_PATH } : {}),
+      ...(typeof raw.env.credId === 'string' ? { credId: raw.env.credId } : {}),
     };
     return {
       pid: raw.pid,
@@ -777,6 +792,11 @@ export class InteractiveBridgePool {
     // every proxied request would put a 1.5 s timeout budget in front of every asset fetch.
     const cached = this.live.get(root);
     if (cached && pidAlive(cached.bridge.pid)) return cached.bridge;
+    if (cached && this.io.credentials !== undefined) {
+      // the bridge that held its credential is gone (crew#2206): the key is dead, and any copy it left on disk goes
+      this.io.credentials.revoke(root);
+      scrubRecentBreadcrumbs(root, 0);
+    }
     this.live.delete(root);
 
     const pending = this.inflight.get(root);
@@ -791,6 +811,19 @@ export class InteractiveBridgePool {
     this.live.delete(root);
   }
 
+  /** True while the bridge this pool started or adopted for `root` is a live process (crew#2206: a crashed bridge's
+   *  credential is refused at once, not at the next `ensure`). */
+  holdsLive(root: string): boolean {
+    const c = this.live.get(root);
+    return c !== undefined && pidAlive(c.bridge.pid);
+  }
+
+  /** (crew#2206) Mark a create for `projectId` that came through the authenticated front door as in flight: only
+   *  then is the bridge's credential honoured for that project. Call the result when the create is answered. */
+  openCreate(projectId: string, user: Actor): (() => void) | null {
+    return this.io.credentials === undefined ? () => undefined : this.io.credentials.beginCreate(projectId, user);
+  }
+
   /** Live bridges, for tests and future operator introspection. */
   keys(): string[] {
     return [...this.live.keys()];
@@ -800,6 +833,9 @@ export class InteractiveBridgePool {
     // Adopt-or-start; either way the bridge just answered `/api/health` for this root, which is
     // exactly the moment #298 wants the studio origin recorded — fire-and-forget, so recording
     // can never delay (let alone fail) the proxied request that triggered the resolution.
+    // crew#2206: a key an earlier bridge or a failed cleanup left in this root's project.json goes before any bridge
+    // here serves a request (covers explicit per-project roots, which the boot sweep of the default root cannot know).
+    if (this.io.credentials !== undefined) scrubRecentBreadcrumbs(root, 0);
     const adopted = await this.healthy(root);
     const bridge = adopted !== null ? await this.adoptOrRecycle(root, adopted) : await this.start(root);
     const entry: PooledBridge = { bridge, originRecorded: false };
@@ -824,7 +860,7 @@ export class InteractiveBridgePool {
    *    and how to fix it. Killing a process crew did not start is not crew's call.
    */
   private async adoptOrRecycle(root: string, live: LiveBridge): Promise<LiveBridge> {
-    const expected = bridgeEnvFor(this.io);
+    const expected = bridgeEnvFor(this.io, root);
     const range = resolveInteractiveSpec().range;
     const versionMismatch = live.version != null && semver.valid(live.version) !== null && !semver.satisfies(live.version, range, { includePrerelease: true });
     const sidecar = readCrewSidecar(root);
@@ -1036,13 +1072,22 @@ export class InteractiveBridgePool {
     // F-042/F-043: the bridge gets THIS daemon's crew API and bus location on top of the daemon's
     // own env. The daemon's bound origin wins over an inherited WICKED_CREW_API — the bridge
     // validates project bindings against whatever it is told, and only this daemon has them.
-    const bridgeEnv = bridgeEnvFor(this.io);
+    const key = this.io.credentials?.mint(root);
+    const bridgeEnv = bridgeEnvFor(this.io, root);
     // …with the engine-only store variables restored to their boot values: the daemon's governance
     // store is the in-process engine's business, never the bridge's.
     // crew#509: a fresh token per spawn — the bridge's echo of it is the ownership proof.
     // (crew#1843) The daemon's raw Azure DevOps credential is not the bridge's: nothing it runs mints from it.
     const spawnToken = randomBytes(16).toString('hex');
-    const env: NodeJS.ProcessEnv = { ...withoutAdoCredential(childEnvWithBootEstateDb()), ...bridgeEnv, [SPAWN_TOKEN_ENV]: spawnToken };
+    const exported: BridgeEnv = { ...bridgeEnv };
+    delete exported.credId; // recorded in the sidecar, never exported
+    const env: NodeJS.ProcessEnv = {
+      ...withoutAdoCredential(childEnvWithBootEstateDb()),
+      ...exported,
+      // (crew#2206) the origin plus the per-spawn credential, in the path: the bridge appends `/api/v1/...` to it.
+      ...(key !== undefined && exported.WICKED_CREW_API !== undefined ? { WICKED_CREW_API: `${exported.WICKED_CREW_API}${BRIDGE_PATH_PREFIX}${key}` } : {}),
+      [SPAWN_TOKEN_ENV]: spawnToken,
+    };
     const child = (this.io.spawn ?? defaultSpawn)(root, env);
     const childPid = child.pid; // undefined when the spawn failed synchronously — its 'error' follows
     // Detached + unref: the bridge is keyed by root and adoptable through its lockfile, so the
@@ -1054,6 +1099,7 @@ export class InteractiveBridgePool {
     });
     child.unref?.();
     const abandon = (): void => {
+      this.io.credentials?.revoke(root);
       // Our own spawn, and only ever ours: whatever it was about to become is not wanted now.
       try {
         child.kill('SIGTERM');
