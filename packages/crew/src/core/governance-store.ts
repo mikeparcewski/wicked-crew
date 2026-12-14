@@ -83,6 +83,19 @@ export const EMIT_DEADLETTER_ENGINE_ENV = 'WICKED_APPS_EMIT_DEADLETTER';
  *  engine ignores it — entries then carry no timestamp, which the fold reports honestly. */
 export const EMIT_ORIGIN_ENGINE_ENV = 'WICKED_APPS_EMIT_ORIGIN';
 
+/** The ENGINE's variable naming the team store the audit shipper appends to (`wicked_apps_core::team_records::AUDIT_TEAM_DB_ENV`).
+ *  It carries the database credential: this process's environment only (core strips it from every spawn). */
+export const AUDIT_TEAM_DB_ENV = 'WICKED_AUDIT_TEAM_DB';
+
+/** (crew#2155) The `<prefix>_audit` spec of the team store, only in the team profile and only for an engine that can append team
+ *  records. `null` otherwise: a local daemon is unchanged and no shipper runs. */
+export function auditTeamDbSpec(env: NodeJS.ProcessEnv, engineSupportsAppend: boolean): string | null {
+  if (!engineSupportsAppend) return null;
+  if (envValue(env, 'WICKED_RUNTIME')?.trim().toLowerCase() !== 'team') return null;
+  const url = envValue(env, 'WICKED_STORE_URL')?.trim();
+  return url === undefined || url === '' ? null : deriveTeamDomainSpec(url, 'audit');
+}
+
 /** The ENGINE's variable naming the team store a settled QE ledger lands on (`wicked_apps_core::team_ingest_queue::QE_TEAM_DB_ENV`).
  *  It carries the database credential, so it lives only in this process's environment (core strips it from every spawn). */
 export const QE_TEAM_DB_ENV = 'WICKED_QE_TEAM_DB';
@@ -500,6 +513,7 @@ export function childEnvWithBootEstateDb(
   if (bootValue === undefined || isUrlSpec(bootValue)) delete out[ESTATE_DB_ENGINE_ENV];
   else out[ESTATE_DB_ENGINE_ENV] = bootValue;
   delete out[GOVERNANCE_DB_ENV];
+  delete out[AUDIT_TEAM_DB_ENV];
   delete out[QE_TEAM_DB_ENV];
   // (core#2204) The keys of the local model servers, resolved into this process for the in-process engine, reach no crew child.
   for (const k of Object.keys(out)) if (k.startsWith('WICKED_LOCAL_KEY_')) delete out[k];

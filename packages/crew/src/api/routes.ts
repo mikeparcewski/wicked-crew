@@ -425,8 +425,10 @@ import { CLUSTER_TIMEOUT_MS, RANCHER_CONTEXT, ClusterStatusReader, clusterDiagno
 import { deliveryRow, readDeliveryReadiness } from '../setup/delivery-readiness.js';
 import { idleClis, probeSeatImages, SeatImageRebuilder, seatImageStatusVia, type SeatImageStatus } from './seat-images.js';
 import { RunCostCache } from './needs.js';
-import { governanceStoreFix, isPostgresStore, isUrlSpec, legacyHomeOutboxPath } from '../core/governance-store.js';
+import { auditTeamDbSpec, governanceStoreFix, isPostgresStore, isUrlSpec, legacyHomeOutboxPath } from '../core/governance-store.js';
 import { UsageError, replayOutboxInto } from '../cli/governance.js';
+import { TEAM_KIND_BY_NAME, type TeamKindName } from '../team/shipper.js';
+import { classifyTeamAuditError } from './team-audit-errors.js';
 import { POISON_AFTER, createStoreDrain } from './governance-drain.js';
 import { createGovernanceAutoDrain } from './governance-autodrain.js';
 import { DEFAULT_DAEMON_PORT } from '../cli/port.js';
@@ -10017,6 +10019,42 @@ export function registerRoutes(
   app.get(`${V}/governance/claims`, async () => {
     const claims = await adapter.listConformanceClaims();
     return { claims };
+  });
+
+  // (crew#2155 slice C) The team's shared audit trail, decision ledger and broker ledger, read back from the team store.
+  // Admin only (auth.ts: `team-audit` is an admin path for GET too): these name who did what. Bounded by the engine: a
+  // window of at most 400 days (default the last 7), a page of at most 500, keyset paging by `cursor`.
+  app.get(`${V}/team-audit/:kind`, { config: { manifest: { responseType: 'TeamAuditPage', statusCodes: [200, 400, 404, 409, 503] } } }, async (req, reply) => {
+    const kind = (req.params as { kind: string }).kind;
+    if (!Object.prototype.hasOwnProperty.call(TEAM_KIND_BY_NAME, kind)) return reply.code(404).send({ error: 'kind must be audit, decisions or broker' });
+    const spec = auditTeamDbSpec(process.env, CoreAdapter.listTeamRecordsSupported());
+    if (spec === null) return reply.code(409).send({ error: 'this daemon is not in the team profile (or its engine cannot read team records): there is no shared audit store to read' });
+    const q = z.strictObject({
+      since: z.coerce.number().int().nonnegative().optional(),
+      until: z.coerce.number().int().nonnegative().optional(),
+      actor: z.string().min(1).max(200).optional(),
+      run: z.string().min(1).max(200).optional(),
+      limit: z.coerce.number().int().min(1).max(500).optional(),
+      cursor: z.string().regex(/^\d{1,15}:[^\s]{1,300}$/).optional(),
+    }).safeParse(req.query ?? {});
+    if (!q.success) return reply.code(400).send({ error: q.error.message });
+    const filter: Record<string, unknown> = {};
+    if (q.data.since !== undefined) filter.since_ms = q.data.since;
+    if (q.data.until !== undefined) filter.until_ms = q.data.until;
+    if (q.data.actor !== undefined) filter.actor = q.data.actor;
+    if (q.data.run !== undefined) filter.run_id = q.data.run;
+    if (q.data.limit !== undefined) filter.limit = q.data.limit;
+    if (q.data.cursor !== undefined) {
+      const i = q.data.cursor.indexOf(':');
+      filter.after = [Number(q.data.cursor.slice(0, i)), q.data.cursor.slice(i + 1)];
+    }
+    try {
+      const page = await CoreAdapter.listTeamRecords(spec, TEAM_KIND_BY_NAME[kind as TeamKindName], filter);
+      return { kind, records: page.records, ...(page.next !== undefined ? { next_cursor: `${page.next[0]}:${page.next[1]}` } : {}) };
+    } catch (err) {
+      const e = classifyTeamAuditError(err);
+      return reply.code(e.status).send({ error: e.message });
+    }
   });
 
   // Replay THIS daemon's governance dead-letter outbox into its own store — the

@@ -3718,6 +3718,19 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v1/team-audit/:kind",
+      "requestType": null,
+      "responseType": "TeamAuditPage",
+      "statusCodes": [
+        200,
+        400,
+        404,
+        409,
+        503
+      ]
+    },
+    {
       "method": "POST",
       "path": "/api/v1/team/outbox/replay",
       "requestType": null,

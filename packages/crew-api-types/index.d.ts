@@ -118,6 +118,18 @@ export interface AuditPage {
   entries: AuditEntry[];
 }
 
+/**
+ * `GET /team-audit/:kind` (admin only; the team profile) — one page of the team's shared audit trail, decision ledger or broker
+ * ledger. Query: `since`/`until` (unix millis; default the last 7 days, at most 400 days), `actor`, `run`, `limit` (1..500),
+ * `cursor` (the previous page's `next_cursor`). Records are the stored lines (engine-redacted), ordered by time then id.
+ */
+export interface TeamAuditPage {
+  kind: 'audit' | 'decisions' | 'broker';
+  records: unknown[];
+  /** Present when more records follow: pass it back as `?cursor=`. */
+  next_cursor?: string;
+}
+
 /** Run-level lifecycle status (`SessionStatus`, snake_case serde token). */
 export type SessionStatus =
   | 'planning'
@@ -12558,9 +12570,9 @@ export interface DiagnosticsGovernanceDeadletters {
  *  when it is shared across the host's daemons and not this one's (api-types 0.35.0); `governance.local-store`
  *  (warning) = the team profile is on but the records stay on this machine (crew#2155, api-types next);
  *  `governance.queued` (warning) = records have waited over two minutes in the emit queue for the team store
- *  (crew#2155, api-types next). */
+ *  (crew#2155, api-types next); `governance.audit-lag` (warning) = the audit shipper cannot reach the team store and records wait locally (crew#2155, api-types next). */
 export interface DiagnosticsGovernanceFinding {
-  kind: 'governance.store' | 'governance.deadletter' | 'governance.legacy-outbox' | 'governance.local-store' | 'governance.queued';
+  kind: 'governance.store' | 'governance.deadletter' | 'governance.legacy-outbox' | 'governance.local-store' | 'governance.queued' | 'governance.audit-lag';
   severity: 'info' | 'warning' | 'error';
   message: string;
 }
@@ -12574,6 +12586,16 @@ export interface DiagnosticsGovernance {
    *  team database (crew#2155, api-types next). `null` for any other store; a client of an older daemon sees the
    *  field absent. */
   queue: { entries: number; bytes: number; oldestTs: number | null } | null;
+  /** The audit shipper: what the team store does not have yet of audit.log, decisions and the broker ledger (crew#2155, api-types next).
+   *  `null` when no shipper runs (a local daemon, or an engine that cannot append team records). */
+  audit: {
+    unshippedBytes: number;
+    oldestUnshippedTs: number | null;
+    lastAckAt: number | null;
+    lastError: string | null;
+    deadLetters: number;
+    epochs: number;
+  } | null;
   findings: DiagnosticsGovernanceFinding[];
 }
 
