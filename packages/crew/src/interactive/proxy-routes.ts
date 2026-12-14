@@ -36,6 +36,8 @@
  * The create response is small JSON, so it is buffered — SSE never rides this route.
  */
 
+import type { Actor } from '../core/types.js';
+import { scrubBridgeKey, scrubRecentBreadcrumbs } from './bridge-credential.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { InteractiveDocCreateRequest } from 'wicked-crew-api-types';
 import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
@@ -61,6 +63,9 @@ import {
 import { projectDocsRoot } from './project-root.js';
 import { CHAT_POSTED, DEMO_DOC_MOVED_MESSAGE, WORKING_DOC_REFUSED_MESSAGE, isAnswerableDocKind, isIterationAsk, isWorkingDoc, readDocHead } from './chat-events.js';
 import { DOC_NAME } from './draft-events.js';
+
+/** Who a create is for when the daemon itself (not a signed-in person's request) opens the grant. */
+const DAEMON_ACTOR: Actor = { id: 'daemon', kind: 'system', trust: 'operator' };
 
 /** The bridge route whose request crew reads before forwarding (F-046) — exact path, any query. */
 export const DOC_CREATE_PATH = '/api/docs';
@@ -782,6 +787,9 @@ export function registerInteractiveProxy(app: FastifyInstance, adapter: CoreAdap
           ? forwardCreate(req, reply, b, target, prefix, buffered, create !== null ? grounding : undefined, root, deps.log)
           : forward(req, reply, b, target, prefix);
 
+      // crew#2206: the bridge's call back into an auth-required daemon is honoured only while this create is open.
+      const endCreate = isDocCreate(req.method, target) ? pool.openCreate(projectId, (req as { actor?: Actor }).actor ?? DAEMON_ACTOR) : undefined;
+      const createdAt = Date.now() - 2000;
       try {
         try {
           await send(bridge);
@@ -811,6 +819,11 @@ export function registerInteractiveProxy(app: FastifyInstance, adapter: CoreAdap
           await send(bridge);
         }
       } finally {
+        if (endCreate !== undefined) {
+          endCreate();
+          scrubRecentBreadcrumbs(root, createdAt); // a create that failed or dropped may have left the key behind
+          setTimeout(() => scrubRecentBreadcrumbs(root, createdAt), 5_000).unref(); // …or write it just after a drop
+        }
         if (createToken !== undefined) grounding?.settleCreate(createToken);
       }
       return reply;
@@ -854,6 +867,7 @@ function forwardCreate(
   docsRoot: string,
   log?: (msg: string) => void,
 ): Promise<void> {
+  const startedAt = Date.now() - 2000; // files the bridge touched from here on (a little slack for clock grain)
   return new Promise<void>((resolvePromise, rejectPromise) => {
     const headers = forwardableRequestHeaders(req.headers, bridge);
     headers['content-type'] = create.contentType;
@@ -910,6 +924,7 @@ function forwardCreate(
               );
             }
           }
+          scrubRecentBreadcrumbs(docsRoot, startedAt); // crew#2206: the bridge's base is not left in the doc's project.json
           reply.hijack();
           const out: Record<string, string | string[]> = {};
           for (const [name, value] of Object.entries(res.headers)) {
@@ -917,7 +932,9 @@ function forwardCreate(
             out[name] = name === 'location' && typeof value === 'string' ? rewriteLocation(value, bridge, prefix) : value;
           }
           // crew#1359: a hijacked reply skips the daemon's onSend hook, so an upstream 5xx is sanitized here.
-          const sent = upstreamErrorBody(req, status, body, false, out);
+          const answered = upstreamErrorBody(req, status, body, false, out);
+          // crew#2206: a refusal the bridge wrote may quote the base it dialled, which carries its credential.
+          const sent = status >= 400 ? Buffer.from(scrubBridgeKey(answered.toString('utf8')), 'utf8') : answered;
           out['content-length'] = String(sent.length);
           const createCsp = keepFrameGuard(reply.raw, out['content-security-policy']);
           if (createCsp !== undefined) out['content-security-policy'] = createCsp;
@@ -972,7 +989,16 @@ export async function createDocInProcess(
   const bridge = await deps.pool.ensure(root);
   const token = create.binding !== undefined ? deps.grounding?.beginCreate(projectId) : undefined;
   try {
-    const answer = await postToBridge(bridge, DOC_CREATE_PATH, create.body);
+    const endCreate = deps.pool.openCreate(projectId, { id: actorId, kind: 'human', trust: 'operator' }); // the person whose accepted proposal this is
+    let answer: { status: number; body: Buffer };
+    const startedAt = Date.now() - 2000;
+    try {
+      answer = await postToBridge(bridge, DOC_CREATE_PATH, create.body);
+    } finally {
+      endCreate();
+      scrubRecentBreadcrumbs(root, startedAt);
+      setTimeout(() => scrubRecentBreadcrumbs(root, startedAt), 5_000).unref(); // a write that lands after a drop
+    }
     let parsed: unknown = null;
     try {
       parsed = JSON.parse(answer.body.toString('utf8'));
@@ -990,7 +1016,8 @@ export async function createDocInProcess(
         ...(create.binding.actor !== undefined ? { actor: create.binding.actor } : {}),
       });
     }
-    return { status: answer.status, body: parsed };
+    // crew#2206: an error the bridge wrote may quote the base it dialled, which carries its credential.
+    return { status: answer.status, body: JSON.parse(scrubBridgeKey(JSON.stringify(parsed))) as unknown };
   } catch (err) {
     if ((err as CreateForwardError).createDispatched === true) return { status: 502, body: CREATE_UNDETERMINED };
     throw err;
