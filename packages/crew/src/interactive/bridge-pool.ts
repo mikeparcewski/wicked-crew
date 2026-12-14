@@ -62,7 +62,7 @@
  */
 
 import type { Actor } from '../core/types.js';
-import { BRIDGE_PATH_PREFIX, type BridgeCredentials } from './bridge-credential.js';
+import { BRIDGE_PATH_PREFIX, scrubRecentBreadcrumbs, type BridgeCredentials } from './bridge-credential.js';
 import { spawn as nodeSpawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { accessSync, constants as fsConstants, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -792,7 +792,11 @@ export class InteractiveBridgePool {
     // every proxied request would put a 1.5 s timeout budget in front of every asset fetch.
     const cached = this.live.get(root);
     if (cached && pidAlive(cached.bridge.pid)) return cached.bridge;
-    if (cached) this.io.credentials?.revoke(root); // the bridge that held its credential is gone (crew#2206)
+    if (cached && this.io.credentials !== undefined) {
+      // the bridge that held its credential is gone (crew#2206): the key is dead, and any copy it left on disk goes
+      this.io.credentials.revoke(root);
+      scrubRecentBreadcrumbs(root, 0);
+    }
     this.live.delete(root);
 
     const pending = this.inflight.get(root);
@@ -816,8 +820,8 @@ export class InteractiveBridgePool {
 
   /** (crew#2206) Mark a create for `projectId` that came through the authenticated front door as in flight: only
    *  then is the bridge's credential honoured for that project. Call the result when the create is answered. */
-  openCreate(projectId: string, user: Actor): () => void {
-    return this.io.credentials?.beginCreate(projectId, user) ?? (() => undefined);
+  openCreate(projectId: string, user: Actor): (() => void) | null {
+    return this.io.credentials === undefined ? () => undefined : this.io.credentials.beginCreate(projectId, user);
   }
 
   /** Live bridges, for tests and future operator introspection. */
@@ -829,6 +833,9 @@ export class InteractiveBridgePool {
     // Adopt-or-start; either way the bridge just answered `/api/health` for this root, which is
     // exactly the moment #298 wants the studio origin recorded — fire-and-forget, so recording
     // can never delay (let alone fail) the proxied request that triggered the resolution.
+    // crew#2206: a key an earlier bridge or a failed cleanup left in this root's project.json goes before any bridge
+    // here serves a request (covers explicit per-project roots, which the boot sweep of the default root cannot know).
+    if (this.io.credentials !== undefined) scrubRecentBreadcrumbs(root, 0);
     const adopted = await this.healthy(root);
     const bridge = adopted !== null ? await this.adoptOrRecycle(root, adopted) : await this.start(root);
     const entry: PooledBridge = { bridge, originRecorded: false };

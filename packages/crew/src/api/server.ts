@@ -1,4 +1,4 @@
-import { BridgeCredentials, bridgeRewriteUrl } from '../interactive/bridge-credential.js';
+import { BridgeCredentials, bridgeRewriteUrl, sweepStaleKeys } from '../interactive/bridge-credential.js';
 import Fastify from 'fastify';
 import fastifyWebsocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
@@ -99,7 +99,7 @@ import { REVIEWS_DIRNAME, removeDocReviews } from '../interactive/review-ledger.
 import { InteractiveBridgePool, boundOrigin, type BridgePoolIo } from '../interactive/bridge-pool.js';
 import { startInteractiveChatSubscriber } from '../interactive/chat-events.js';
 import { RunSkillGapIndex } from '../skills/phase-skill-gaps.js';
-import { resolveProjectInteractiveRoot } from '../interactive/bridge-root.js';
+import { defaultInteractiveRoot, resolveProjectInteractiveRoot } from '../interactive/bridge-root.js';
 import { sweepDocLedgers, type DocLedgerSource, type DocLedgerSweep } from '../interactive/doc-ledger-sweep.js';
 import { DocRunIndex } from '../interactive/doc-run-index.js';
 import { TestSetIndex, registerTestSetForRun } from '../qe/test-sets.js';
@@ -1928,6 +1928,8 @@ export async function createServer(
   // ONE interactive bridge pool per daemon (two pools over one docs root would race each other
   // into starting duplicate bridges): built here so the theme seam below and the proxy routes
   // share it. The origin is read LAZILY off the bound server (#298); the bus dir is the daemon's.
+  // crew#2206: a key a crashed run left in a document's project.json does not outlive the next boot.
+  if (bridgeCredentials !== undefined) sweepStaleKeys(defaultInteractiveRoot());
   const interactiveBridges = new InteractiveBridgePool({
     log: (m) => app.log.warn(m),
     debug: (m) => app.log.debug(m),

@@ -37,7 +37,7 @@
  */
 
 import type { Actor } from '../core/types.js';
-import { scrubBridgeKey, scrubRecentBreadcrumbs } from './bridge-credential.js';
+import { scrubBridgeKey, scrubWithRetries } from './bridge-credential.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { InteractiveDocCreateRequest } from 'wicked-crew-api-types';
 import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
@@ -63,6 +63,12 @@ import {
 import { projectDocsRoot } from './project-root.js';
 import { CHAT_POSTED, DEMO_DOC_MOVED_MESSAGE, WORKING_DOC_REFUSED_MESSAGE, isAnswerableDocKind, isIterationAsk, isWorkingDoc, readDocHead } from './chat-events.js';
 import { DOC_NAME } from './draft-events.js';
+
+/** Requests whose client left after the create reached the bridge: their grant is not released early. */
+const DROPPED_CREATES = new WeakSet<object>();
+
+/** The 409 text when a second create of one project arrives while the first is still being made. */
+const CREATE_IN_PROGRESS = 'another document is being created in this project right now; try again in a moment';
 
 /** Who a create is for when the daemon itself (not a signed-in person's request) opens the grant. */
 const DAEMON_ACTOR: Actor = { id: 'daemon', kind: 'system', trust: 'operator' };
@@ -789,7 +795,14 @@ export function registerInteractiveProxy(app: FastifyInstance, adapter: CoreAdap
 
       // crew#2206: the bridge's call back into an auth-required daemon is honoured only while this create is open.
       const endCreate = isDocCreate(req.method, target) ? pool.openCreate(projectId, (req as { actor?: Actor }).actor ?? DAEMON_ACTOR) : undefined;
+      if (endCreate === null) {
+        if (createToken !== undefined) grounding?.settleCreate(createToken);
+        return reply.code(409).send({ code: 'create_in_progress', error: CREATE_IN_PROGRESS });
+      }
       const createdAt = Date.now() - 2000;
+      // A create that reached the bridge and was then dropped may still be running there: its grant is not released
+      // for the next user's create to inherit, it runs out on its own (two minutes).
+      let holdGrant = false;
       try {
         try {
           await send(bridge);
@@ -798,6 +811,7 @@ export function registerInteractiveProxy(app: FastifyInstance, adapter: CoreAdap
           // bridge may have created and announced the doc before the connection dropped, and a
           // second POST would 409 (or mint a duplicate) while the first doc carries no sidecar.
           // Say what is known — the outcome is undetermined — and let the client look.
+          if ((err as CreateForwardError).createDispatched === true) holdGrant = true; // the bridge may still be acting on it
           if (create !== null && (err as CreateForwardError).createDispatched === true && !reply.raw.headersSent) {
             deps.log?.(`interactive create for project ${projectId} was dispatched but the bridge dropped the connection: ${(err as Error).message}`);
             return reply.code(502).send(CREATE_UNDETERMINED);
@@ -820,9 +834,8 @@ export function registerInteractiveProxy(app: FastifyInstance, adapter: CoreAdap
         }
       } finally {
         if (endCreate !== undefined) {
-          endCreate();
-          scrubRecentBreadcrumbs(root, createdAt); // a create that failed or dropped may have left the key behind
-          setTimeout(() => scrubRecentBreadcrumbs(root, createdAt), 5_000).unref(); // …or write it just after a drop
+          if (!holdGrant && !DROPPED_CREATES.has(req)) endCreate();
+          scrubWithRetries(root, createdAt); // a create that failed or dropped may have left the key behind
         }
         if (createToken !== undefined) grounding?.settleCreate(createToken);
       }
@@ -924,7 +937,7 @@ function forwardCreate(
               );
             }
           }
-          scrubRecentBreadcrumbs(docsRoot, startedAt); // crew#2206: the bridge's base is not left in the doc's project.json
+          scrubWithRetries(docsRoot, startedAt); // crew#2206: the bridge's base is not left in the doc's project.json
           reply.hijack();
           const out: Record<string, string | string[]> = {};
           for (const [name, value] of Object.entries(res.headers)) {
@@ -959,6 +972,7 @@ function forwardCreate(
     });
     reply.raw.on('close', () => {
       clientGone = true;
+      if (dispatched && !reply.raw.writableFinished) DROPPED_CREATES.add(req); // the bridge may still be acting on it
       upstream.destroy();
     });
     upstream.end(create.body);
@@ -990,14 +1004,18 @@ export async function createDocInProcess(
   const token = create.binding !== undefined ? deps.grounding?.beginCreate(projectId) : undefined;
   try {
     const endCreate = deps.pool.openCreate(projectId, { id: actorId, kind: 'human', trust: 'operator' }); // the person whose accepted proposal this is
+    if (endCreate === null) return { status: 409, body: { code: 'create_in_progress', error: CREATE_IN_PROGRESS } };
     let answer: { status: number; body: Buffer };
     const startedAt = Date.now() - 2000;
+    let hold = false;
     try {
       answer = await postToBridge(bridge, DOC_CREATE_PATH, create.body);
+    } catch (err) {
+      hold = (err as CreateForwardError).createDispatched === true; // still running there: the grant runs out on its own
+      throw err;
     } finally {
-      endCreate();
-      scrubRecentBreadcrumbs(root, startedAt);
-      setTimeout(() => scrubRecentBreadcrumbs(root, startedAt), 5_000).unref(); // a write that lands after a drop
+      if (!hold) endCreate();
+      scrubWithRetries(root, startedAt);
     }
     let parsed: unknown = null;
     try {

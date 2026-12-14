@@ -39,7 +39,8 @@ async function standInBridge(root: string, crewApi: string, spawnToken: string):
     if (req.method === 'POST' && req.url === '/api/docs') {
       void (async () => {
         const base = crewApi.replace(/\/$/, '');
-        const read = await fetch(`${base}/api/v1/projects/${String(req.headers['x-test-project'] ?? PROJECT)}`);
+        if (req.headers['x-test-delay'] !== undefined) await new Promise((r) => setTimeout(r, Number(req.headers['x-test-delay'])));
+    const read = await fetch(`${base}/api/v1/projects/${String(req.headers['x-test-project'] ?? PROJECT)}`);
         bridgeSaw.push(`read ${read.status}`);
         if (read.status !== 200) return json(502, { error: `crew daemon rejected the project read (${read.status}): ${((await read.json()) as { error?: string }).error}; was dialling ${base}` });
         const att = await fetch(`${base}/api/v1/projects/${PROJECT}/members`, {
@@ -53,7 +54,7 @@ async function standInBridge(root: string, crewApi: string, spawnToken: string):
         writeFileSync(join(root, 'repro-doc', 'project.json'), JSON.stringify({ project_id: PROJECT, crew_api: crewApi }));
         if (failAfterCrumb) return json(500, { error: 'the bridge failed after writing the breadcrumb' });
         return att.status === 200 || att.status === 201 ? json(200, { name: 'repro-doc' }) : json(502, { error: `refused ${att.status}` });
-      })();
+      })().catch(() => undefined); // a bridge still mid-create when the test ended must not fail the run
       return;
     }
     res.writeHead(404).end();
@@ -67,7 +68,7 @@ async function standInBridge(root: string, crewApi: string, spawnToken: string):
 
 async function start(mode: 'required' | 'off'): Promise<void> {
   const tokens = join(scratch, 'tokens.json');
-  writeFileSync(tokens, JSON.stringify({ tokens: [{ sha256: tokenHash('admin-token'), actor: ADMIN }] }));
+  writeFileSync(tokens, JSON.stringify({ tokens: [{ sha256: tokenHash('admin-token'), actor: ADMIN }, { sha256: tokenHash('bob-token'), actor: { id: 'op-2', kind: 'human', trust: 'operator' } }] }));
   const adapter = {
     stub: true,
     projectsSupported: () => true,
@@ -99,10 +100,10 @@ async function start(mode: 'required' | 'off'): Promise<void> {
   port = (daemon.server.address() as AddressInfo).port;
 }
 
-const createDoc = (bearer: string | null, project = PROJECT): Promise<Response> =>
+const createDoc = (bearer: string | null, project = PROJECT, delayMs = 0): Promise<Response> =>
   fetch(`http://127.0.0.1:${port}/api/v1/projects/${PROJECT}/interactive/api/docs`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-test-project': project, ...(bearer !== null ? { authorization: `Bearer ${bearer}` } : {}) },
+    headers: { 'content-type': 'application/json', 'x-test-project': project, 'x-test-delay': String(delayMs), ...(bearer !== null ? { authorization: `Bearer ${bearer}` } : {}) },
     body: JSON.stringify({ name: 'repro-doc', title: 'repro', kind: 'doc' }),
   });
 
@@ -156,6 +157,38 @@ describe('creating a document on an auth-required daemon (crew#2206)', () => {
     expect(res.status).toBeGreaterThanOrEqual(500);
     const crumb = JSON.parse(readFileSync(join(docsRoot, 'repro-doc', 'project.json'), 'utf8')) as { crew_api: string };
     expect(crumb.crew_api).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+  });
+
+  it('two creates at once in one project: the second is a clear 409, and the audit names only the first user', async () => {
+    await start('required');
+    const first = createDoc('admin-token', PROJECT, 700);
+    await new Promise((r) => setTimeout(r, 250)); // the first is now in the bridge, holding the project's one grant
+    const second = await createDoc('bob-token');
+    expect(second.status).toBe(409);
+    expect(((await second.json()) as { code: string }).code).toBe('create_in_progress');
+    expect((await first).status).toBe(200);
+    for (let i = 0; i < 60 && !readFileSync(join(scratch, 'audit.log'), 'utf8').includes('delegation.used'); i++) await new Promise((r) => setTimeout(r, 100));
+    const who = readFileSync(join(scratch, 'audit.log'), 'utf8').split('\n').filter((l) => l.includes('delegation.used')).map((l) => (JSON.parse(l) as { actor: { id: string } }).actor.id);
+    expect(who.length).toBeGreaterThan(0);
+    expect(new Set(who)).toEqual(new Set([ADMIN.id]));
+    expect((await createDoc('bob-token')).status).toBeLessThan(500); // once the first ended, the project takes another (here: the name is taken or made)
+  });
+
+  it('a create the client drops while the bridge is still acting keeps its grant: the next user cannot inherit it', async () => {
+    await start('required');
+    expect((await createDoc('admin-token')).status).toBe(200); // warm: the bridge is up before the timed part
+    const ctl = new AbortController();
+    const dropped = fetch(`http://127.0.0.1:${port}/api/v1/projects/${PROJECT}/interactive/api/docs`, {
+      method: 'POST',
+      signal: ctl.signal,
+      headers: { 'content-type': 'application/json', authorization: 'Bearer admin-token', 'x-test-delay': '700' },
+      body: JSON.stringify({ name: 'repro-doc', title: 'repro', kind: 'doc' }),
+    }).catch(() => null);
+    await new Promise((r) => setTimeout(r, 250));
+    ctl.abort(); // the browser goes away; the bridge is still mid-create
+    await dropped;
+    await new Promise((r) => setTimeout(r, 150));
+    expect((await createDoc('bob-token')).status).toBe(409); // the dropped create's grant is still its own
   });
 
   it('NEGATIVE: the front door still needs a bearer', async () => {

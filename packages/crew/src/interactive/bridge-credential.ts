@@ -128,35 +128,32 @@ export class BridgeCredentials {
   /** sha256(key) -> docs root. Only the hash is held; a lookup hashes what it was given. */
   private readonly byHash = new Map<string, string>();
   private readonly byRoot = new Map<string, string>();
-  /** projectId -> the creates in flight through the daemon's own (authenticated) front door, each with its budget. */
-  private readonly creating = new Map<string, Set<Grant>>();
-  constructor(private readonly now: () => number = Date.now, private readonly ttlMs = GRANT_TTL_MS) {}
+  /** projectId -> the ONE create in flight through the daemon's own (authenticated) front door, with its budget. */
+  private readonly creating = new Map<string, Grant>();
+  constructor(private readonly now: () => number = Date.now, private readonly ttlMs = GRANT_TTL_MS, private readonly reads = 3) {}
 
   /**
-   * An authenticated document create for `projectId` is now in flight; call the result when it is answered. It
-   * licenses what one create makes: a few project reads and ONE attach, each spent once across every window.
+   * An authenticated document create for `projectId` is now in flight; call the result when it is answered. At most ONE
+   * grant is live per project, so a callback is always the one create's and audit names one user. Null when a create
+   * of that project is already in flight (the caller answers 409). The grant licenses what one create makes: a few
+   * project reads and ONE attach. Once it ends (or expires) the key opens nothing, though the bridge lives on.
    */
-  beginCreate(projectId: string, user: Actor): () => void {
-    const w: Grant = { reads: 3, attaches: 1, user, expiresAt: this.now() + this.ttlMs };
-    const set = this.creating.get(projectId) ?? new Set();
-    set.add(w);
-    this.creating.set(projectId, set);
+  beginCreate(projectId: string, user: Actor): (() => void) | null {
+    const live = this.creating.get(projectId);
+    if (live !== undefined && live.expiresAt > this.now()) return null;
+    const w: Grant = { reads: this.reads, attaches: 1, user, expiresAt: this.now() + this.ttlMs };
+    this.creating.set(projectId, w);
     return () => {
-      set.delete(w);
-      if (set.size === 0 && this.creating.get(projectId) === set) this.creating.delete(projectId);
+      if (this.creating.get(projectId) === w) this.creating.delete(projectId);
     };
   }
 
   /** Spend one `read` or `attach` from an unexpired grant of `projectId`: the user it acts for, or null. */
   spend(projectId: string, what: 'reads' | 'attaches'): Actor | null {
-    for (const w of this.creating.get(projectId) ?? []) {
-      if (w.expiresAt <= this.now()) continue;
-      if (w[what] > 0) {
-        w[what] -= 1;
-        return w.user;
-      }
-    }
-    return null;
+    const w = this.creating.get(projectId);
+    if (w === undefined || w.expiresAt <= this.now() || w[what] <= 0) return null;
+    w[what] -= 1;
+    return w.user;
   }
 
   /** The short non-secret id of the spawn a key belongs to (what audit names as the bridge). */
@@ -199,28 +196,54 @@ export class BridgeCredentials {
 
 /**
  * `wicked-interactive` writes the base it dialled into a new document's `project.json` (`crew_api`), key included,
- * and nothing reads it back. When a create ends (answered, failed or dropped) the daemon rewrites that field, in every
- * document directory touched since the create began, to the bare origin, so the credential does not stay in the docs
- * root (a git checkout, an export). Keyed on time, not on the answered name: the bridge may have written the file and
- * then failed. Best-effort: what remains if it cannot run is a key that dies with the bridge.
+ * and nothing reads it back. The daemon rewrites that field to the bare origin, in every document directory under
+ * `docsRoot` modified since `sinceMs` (0 = all: a sweep). Keyed on time, not on an answered name, because the bridge
+ * may have written the file and then failed. Returns how many files still hold a key (a write that failed), so a
+ * caller can retry.
  */
-export function scrubRecentBreadcrumbs(docsRoot: string, sinceMs: number): void {
+export function scrubRecentBreadcrumbs(docsRoot: string, sinceMs: number): number {
   let entries: string[];
   try {
     entries = readdirSync(docsRoot);
   } catch {
-    return;
+    return 0;
   }
+  let left = 0;
   for (const dir of entries) {
     const file = join(docsRoot, dir, 'project.json');
+    let crumb: { crew_api?: unknown } | null;
     try {
       if (statSync(file).mtimeMs < sinceMs) continue;
-      const crumb = JSON.parse(readFileSync(file, 'utf8')) as { crew_api?: unknown };
-      if (typeof crumb.crew_api !== 'string' || !crumb.crew_api.includes(BRIDGE_PATH_PREFIX)) continue;
+      crumb = JSON.parse(readFileSync(file, 'utf8')) as { crew_api?: unknown } | null;
+    } catch {
+      continue; // no breadcrumb here (not a document, an unbound one) or unreadable: nothing to scrub
+    }
+    if (crumb === null || typeof crumb.crew_api !== 'string' || !crumb.crew_api.includes(BRIDGE_PATH_PREFIX)) continue;
+    try {
       crumb.crew_api = crumb.crew_api.slice(0, crumb.crew_api.indexOf(BRIDGE_PATH_PREFIX));
       writeFileSync(file, `${JSON.stringify(crumb, null, 2)}\n`, 'utf8');
     } catch {
-      /* no breadcrumb here (not a document, an unbound one) or unreadable: nothing to scrub */
+      left += 1;
     }
   }
+  return left;
+}
+
+/** Scrub now and again after 1, 5, 15, 60 s and past the longest grant (a dropped create's): a late write, a failed write. */
+export function scrubWithRetries(docsRoot: string, sinceMs: number): void {
+  scrubRecentBreadcrumbs(docsRoot, sinceMs);
+  for (const ms of [1_000, 5_000, 15_000, 60_000, GRANT_TTL_MS + 5_000]) setTimeout(() => void scrubRecentBreadcrumbs(docsRoot, sinceMs), ms).unref();
+}
+
+/** Every key left in a docs root: the root itself and each per-project partition under it. At boot, and whenever a
+ *  bridge starts or exits, so a crash or a failed cleanup never leaves a key behind for long. */
+export function sweepStaleKeys(defaultRoot: string): void {
+  scrubRecentBreadcrumbs(defaultRoot, 0);
+  let parts: string[] = [];
+  try {
+    parts = readdirSync(join(defaultRoot, 'projects'));
+  } catch {
+    /* no partitions */
+  }
+  for (const p of parts) scrubRecentBreadcrumbs(join(defaultRoot, 'projects', p), 0);
 }

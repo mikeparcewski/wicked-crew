@@ -2,7 +2,7 @@
 // its project and attach a document, through the per-spawn credential in the path of its WICKED_CREW_API, and through
 // nothing wider. Local single-person (auth off): the bridge gets the bare origin, as before.
 
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -17,7 +17,7 @@ import { redactLogLine } from '../src/api/log-redact.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import type { Actor } from '../src/core/types.js';
 import type { Project } from '../src/core/types.js';
-import { BridgeCredentials, bridgeRewriteUrl, scrubBridgeKey } from '../src/interactive/bridge-credential.js';
+import { BridgeCredentials, bridgeRewriteUrl, judgeBridgeCall, scrubBridgeKey, scrubRecentBreadcrumbs, sweepStaleKeys } from '../src/interactive/bridge-credential.js';
 import { InteractiveBridgePool, LOCK_NAME, boundOrigin } from '../src/interactive/bridge-pool.js';
 import { MembershipIndex } from '../src/projects/membership-index.js';
 import { registerProjectRoutes } from '../src/projects/routes.js';
@@ -113,27 +113,27 @@ afterEach(async () => {
 
 describe('the bridge on an auth-required daemon (crew#2206)', () => {
   it('without the credential the bridge is refused, as the report showed (bare origin, no Authorization)', async () => {
-    const creds = new BridgeCredentials();
+    const creds = new BridgeCredentials(Date.now, 120_000, 50);
     await daemon('required', creds);
-    for (let i = 0; i < 10; i++) creds.beginCreate('proj_a', USER); // creates that came through the authenticated front door
+    creds.beginCreate('proj_a', USER); // the one create that came through the authenticated front door
     const res = await bridgeCall(origin, '/api/v1/projects/proj_a');
     expect(res.status).toBe(401);
   });
 
   it('NEGATIVE: with no authenticated create in flight the key is refused (a local process dialling the bridge)', async () => {
-    const creds = new BridgeCredentials();
+    const creds = new BridgeCredentials(Date.now, 120_000, 50);
     await daemon('required', creds);
     const base = (await spawnEnv(rootOf['proj_a']!, creds))['WICKED_CREW_API']!;
     expect((await bridgeCall(base, '/api/v1/projects/proj_a')).status).toBe(403);
     const end = creds.beginCreate('proj_a', USER);
     expect((await bridgeCall(base, '/api/v1/projects/proj_a')).status).toBe(200);
-    end();
-    end(); // idempotent
+    end!();
+    end!(); // idempotent
     expect((await bridgeCall(base, '/api/v1/projects/proj_a')).status).toBe(403);
   });
 
   it('NEGATIVE: inside one create the key buys only what a create makes: one attach, then nothing more', async () => {
-    const creds = new BridgeCredentials();
+    const creds = new BridgeCredentials(Date.now, 120_000, 50);
     await daemon('required', creds);
     const base = (await spawnEnv(rootOf['proj_a']!, creds))['WICKED_CREW_API']!;
     creds.beginCreate('proj_a', USER);
@@ -156,7 +156,7 @@ describe('the bridge on an auth-required daemon (crew#2206)', () => {
   });
 
   it('audit names the user and the bridge acting for them as separate parties', async () => {
-    const creds = new BridgeCredentials();
+    const creds = new BridgeCredentials(Date.now, 120_000, 50);
     await daemon('required', creds);
     const base = (await spawnEnv(rootOf['proj_a']!, creds))['WICKED_CREW_API']!;
     creds.beginCreate('proj_a', USER);
@@ -169,9 +169,9 @@ describe('the bridge on an auth-required daemon (crew#2206)', () => {
   });
 
   it('creates a document: project read, then the interactive.doc attach, under the spawn credential', async () => {
-    const creds = new BridgeCredentials();
+    const creds = new BridgeCredentials(Date.now, 120_000, 50);
     await daemon('required', creds);
-    for (let i = 0; i < 10; i++) creds.beginCreate('proj_a', USER); // creates that came through the authenticated front door
+    creds.beginCreate('proj_a', USER); // the one create that came through the authenticated front door
     const env = await spawnEnv(rootOf['proj_a']!, creds);
     const base = env['WICKED_CREW_API']!;
     expect(base.startsWith(`${origin}/_bridge/`)).toBe(true);
@@ -189,9 +189,9 @@ describe('the bridge on an auth-required daemon (crew#2206)', () => {
   });
 
   it('NEGATIVE: a wrong key, no key, another project, another route or another member kind is refused', async () => {
-    const creds = new BridgeCredentials();
+    const creds = new BridgeCredentials(Date.now, 120_000, 50);
     await daemon('required', creds);
-    for (let i = 0; i < 10; i++) creds.beginCreate('proj_a', USER); // creates that came through the authenticated front door
+    creds.beginCreate('proj_a', USER); // the one create that came through the authenticated front door
     const base = (await spawnEnv(rootOf['proj_a']!, creds))['WICKED_CREW_API']!;
 
     expect((await bridgeCall(`${origin}/_bridge/${'0'.repeat(48)}`, '/api/v1/projects/proj_a')).status).toBe(401);
@@ -216,9 +216,9 @@ describe('the bridge on an auth-required daemon (crew#2206)', () => {
   });
 
   it('expires with the spawn: a recycled bridge\'s old key is dead, and a replaced spawn gets a new one', async () => {
-    const creds = new BridgeCredentials();
+    const creds = new BridgeCredentials(Date.now, 120_000, 50);
     await daemon('required', creds);
-    for (let i = 0; i < 10; i++) creds.beginCreate('proj_a', USER); // creates that came through the authenticated front door
+    creds.beginCreate('proj_a', USER); // the one create that came through the authenticated front door
     const first = (await spawnEnv(rootOf['proj_a']!, creds))['WICKED_CREW_API']!;
     expect((await bridgeCall(first, '/api/v1/projects/proj_a')).status).toBe(200);
     const second = (await spawnEnv(rootOf['proj_a']!, creds))['WICKED_CREW_API']!;
@@ -230,9 +230,9 @@ describe('the bridge on an auth-required daemon (crew#2206)', () => {
   });
 
   it('a crashed bridge\'s key is refused at once, without waiting for the pool to notice', async () => {
-    const creds = new BridgeCredentials();
+    const creds = new BridgeCredentials(Date.now, 120_000, 50);
     await daemon('required', creds);
-    for (let i = 0; i < 10; i++) creds.beginCreate('proj_a', USER); // creates that came through the authenticated front door
+    creds.beginCreate('proj_a', USER); // the one create that came through the authenticated front door
     const base = (await spawnEnv(rootOf['proj_a']!, creds))['WICKED_CREW_API']!;
     expect((await bridgeCall(base, '/api/v1/projects/proj_a')).status).toBe(200);
     alive = false;
@@ -242,9 +242,9 @@ describe('the bridge on an auth-required daemon (crew#2206)', () => {
   });
 
   it('the key is in no file and in no printed text', async () => {
-    const creds = new BridgeCredentials();
+    const creds = new BridgeCredentials(Date.now, 120_000, 50);
     await daemon('required', creds);
-    for (let i = 0; i < 10; i++) creds.beginCreate('proj_a', USER); // creates that came through the authenticated front door
+    creds.beginCreate('proj_a', USER); // the one create that came through the authenticated front door
     const base = (await spawnEnv(rootOf['proj_a']!, creds))['WICKED_CREW_API']!;
     const key = base.split('/_bridge/')[1]!;
     for (const f of readdirSync(rootOf['proj_a']!)) expect(readFileSync(join(rootOf['proj_a']!, f), 'utf8')).not.toContain(key);
@@ -254,6 +254,101 @@ describe('the bridge on an auth-required daemon (crew#2206)', () => {
     const quoted = `project proj_x not found on the crew daemon at ${base}`;
     expect(scrubBridgeKey(quoted)).not.toContain(key);
     expect(redactLogLine(`{"url":"/_bridge/${key}/api/v1/projects/p"}`)).not.toContain(key);
+  });
+});
+
+describe('one create per project, and a key left on disk never lasts (crew#2206 round 2)', () => {
+  it('exactly one grant is live per project: a second create is refused until the first ends', () => {
+    let t = 1_000;
+    const creds = new BridgeCredentials(() => t, 60_000);
+    const end = creds.beginCreate('proj_a', USER);
+    expect(end).not.toBeNull();
+    expect(creds.beginCreate('proj_a', { ...USER, id: 'bob' })).toBeNull(); // not a second party's grant
+    expect(creds.beginCreate('proj_b', { ...USER, id: 'bob' })).not.toBeNull(); // another project is independent
+    expect(creds.spend('proj_a', 'reads')).toEqual(USER); // attribution stays single-party
+    end!();
+    expect(creds.spend('proj_a', 'reads')).toBeNull(); // the key opens nothing once the create ends
+    expect(creds.beginCreate('proj_a', { ...USER, id: 'bob' })).not.toBeNull();
+    t += 61_000; // a stuck create's grant expires and is replaceable
+    expect(creds.beginCreate('proj_a', USER)).not.toBeNull();
+  });
+
+  it('adversarial paths and methods under a valid key never reach anything else', async () => {
+    const creds = new BridgeCredentials(Date.now, 120_000, 50);
+    await daemon('required', creds);
+    const base = (await spawnEnv(rootOf['proj_a']!, creds))['WICKED_CREW_API']!;
+    const key = base.split('/_bridge/')[1]!;
+    creds.beginCreate('proj_a', USER);
+    const refused = [401, 403, 404];
+    const paths = [
+      '/api/v1/projects%2Fproj_a',
+      '/api/v1/projects/proj_a%2Fmembers',
+      '/api/v1/projects/proj_a%2F..%2F..%2Fruns',
+      '//api/v1/projects/proj_a',
+      '/api/v1//projects/proj_a',
+      '/api/v1/projects/proj_a/extra',
+      '/api/v1/projects/proj_a/members/extra',
+      '/api/v1/projects/../runs',
+      '/%2e%2e/api/v1/runs',
+      '/api/v1/runs',
+    ];
+    for (const p of paths) expect(refused, p).toContain((await bridgeCall(base, p)).status);
+    for (const u of [`${origin}/_bridge/${key}`, `${origin}/_bridge/${key}/`, `${origin}/_bridge/${key}%2Fapi%2Fv1%2Fruns`, `${origin}/_bridge/${key}/../api/v1/runs`, `${origin}/_bridge//${key}/api/v1/projects/proj_a`, `${origin}/_bridge/`, `${origin}/_bridge`]) {
+      const res = await fetch(u);
+      expect(refused, u.replace(key, '<key>')).toContain(res.status);
+      expect(await res.text()).not.toContain('"runs"');
+    }
+    for (const method of ['PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD']) {
+      for (const p of ['/api/v1/projects/proj_a', '/api/v1/projects/proj_a/members', '/api/v1/projects/proj_a/members/pm_1']) {
+        expect(refused, `${method} ${p}`).toContain((await bridgeCall(base, p, { method })).status);
+      }
+    }
+    expect(attached).toEqual([]);
+    // and the allowed call still works afterwards: nothing above spent or broke the grant
+    expect((await bridgeCall(base, '/api/v1/projects/proj_a')).status).toBe(200);
+  });
+
+  it('who the peer is comes from the socket, never from X-Forwarded-For', async () => {
+    const creds = new BridgeCredentials(Date.now, 120_000, 50);
+    await daemon('required', creds);
+    const base = (await spawnEnv(rootOf['proj_a']!, creds))['WICKED_CREW_API']!;
+    creds.beginCreate('proj_a', USER);
+    // a loopback socket that CLAIMS to be elsewhere is still the loopback socket (the decision ignores the header)...
+    expect((await bridgeCall(base, '/api/v1/projects/proj_a', { headers: { 'x-forwarded-for': '203.0.113.9' } })).status).toBe(200);
+    // ...and a peer that is not loopback is refused whatever it sends.
+    const gate = { credentials: creds, isLive: () => true, rootFor: async (p: string) => rootOf[p] ?? null };
+    const key = base.split('/_bridge/')[1]!;
+    for (const peer of ['203.0.113.9', '10.0.0.5', '::ffff:10.0.0.5', '']) {
+      const v = await judgeBridgeCall(gate, { key, method: 'GET', route: '/api/v1/projects/x', projectId: 'proj_a', peer });
+      expect(v.ok, peer).toBe(false);
+    }
+  });
+
+  it('a key left in a project.json is swept: at bridge start, at boot, and a failed write is reported for retry', async () => {
+    const creds = new BridgeCredentials(Date.now, 120_000, 50);
+    await daemon('required', creds);
+    const stale = JSON.stringify({ project_id: 'proj_a', crew_api: `http://127.0.0.1:1/_bridge/${'f'.repeat(48)}` });
+    const doc = join(rootOf['proj_a']!, 'old-doc');
+    mkdirSync(doc, { recursive: true });
+    writeFileSync(join(doc, 'project.json'), stale);
+    await spawnEnv(rootOf['proj_a']!, creds); // starting a bridge sweeps its root first
+    expect(readFileSync(join(doc, 'project.json'), 'utf8')).not.toContain('_bridge');
+
+    const defaultRoot = join(work, 'state-docs');
+    const partition = join(defaultRoot, 'projects', 'proj_z', 'doc-z');
+    mkdirSync(partition, { recursive: true });
+    writeFileSync(join(partition, 'project.json'), stale);
+    sweepStaleKeys(defaultRoot); // what the daemon does at boot
+    expect(readFileSync(join(partition, 'project.json'), 'utf8')).not.toContain('_bridge');
+
+    writeFileSync(join(partition, 'project.json'), 'null'); // a breadcrumb that is JSON null must not stop a sweep
+    expect(() => sweepStaleKeys(defaultRoot)).not.toThrow();
+    writeFileSync(join(partition, 'project.json'), stale);
+    chmodSync(join(partition, 'project.json'), 0o444);
+    expect(scrubRecentBreadcrumbs(join(defaultRoot, 'projects', 'proj_z'), 0)).toBe(1); // the write failed: still there, and said so
+    chmodSync(join(partition, 'project.json'), 0o644);
+    expect(scrubRecentBreadcrumbs(join(defaultRoot, 'projects', 'proj_z'), 0)).toBe(0); // the retry cleans it
+    expect(readFileSync(join(partition, 'project.json'), 'utf8')).not.toContain('_bridge');
   });
 });
 
