@@ -105,6 +105,22 @@ describe('qe migrate --to-team', () => {
     await expect(migrateQe(['--to-team', '--root', root], env)).rejects.toThrow(/Ingesting the QE ledger/);
   });
 
+  it('a capped walk (truncated) is surfaced and exits 1; unknown flags and "=" forms are refused, not ignored', async () => {
+    ledger('run-a');
+    const spy = vi.spyOn(CoreAdapter, 'ingestTeamRecords').mockResolvedValue({
+      files: 2, already_present: 0, ingested: 2, dry_run: false, skipped_links: 0, by_source: {}, failed: [], truncated: true,
+    });
+    const r = await migrateQe(['--to-team', '--root', root], env);
+    expect(r.exitCode).toBe(1);
+    expect(r.outcome.truncated).toBe(true);
+    expect(r.outcome.note).toMatch(/NOT every file was looked at/);
+    spy.mockClear();
+    for (const bad of [['--dry-run=true'], ['--root=' + root], ['--force']]) {
+      await expect(migrateQe(['--to-team', ...bad], env)).rejects.toThrow(/unknown argument/);
+    }
+    expect(spy).not.toHaveBeenCalled();
+  });
+
   it('says there is nothing to move for a missing walkthrough directory and for runs with no ledger (no engine call)', async () => {
     const spy = vi.spyOn(CoreAdapter, 'ingestTeamRecords');
     const missing = await migrateQe(['--to-team', '--root', join(root, 'nope')], env);
