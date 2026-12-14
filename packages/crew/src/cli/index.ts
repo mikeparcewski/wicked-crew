@@ -36,6 +36,7 @@ import {
 } from '../core/governance-store.js';
 import { probeLegacyOutbox, replayCommand } from '../api/governance-health.js';
 import { crewPackageVersion, runGovernance } from './governance.js';
+import { runQe } from './qe-migrate.js';
 import { runMcpServer } from './mcp.js';
 import { runToken } from './token.js';
 import { runAppsCheck } from './apps-check.js';
@@ -803,6 +804,8 @@ async function main(): Promise<void> {
     process.exitCode = await runToken(argv, { env: process.env, out: (l) => console.log(l), err: (l) => console.error(l) });
   } else if (command === 'governance') {
     process.exitCode = await runGovernance(argv);
+  } else if (command === 'qe') {
+    process.exitCode = await runQe(argv);
   } else if (command === 'apps-check') {
     // (DES-APPS-001 §9.2, K5) The `apps-turn` check step: the engine's Tool command, never a person's.
     process.exitCode = await runAppsCheck(argv, { env: process.env, cwd: process.cwd(), out: (l) => console.log(l), err: (l) => console.error(l) });
