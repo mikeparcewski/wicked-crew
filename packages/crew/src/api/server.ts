@@ -1,3 +1,4 @@
+import { BridgeCredentials, bridgeRewriteUrl, sweepStaleKeys } from '../interactive/bridge-credential.js';
 import Fastify from 'fastify';
 import fastifyWebsocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
@@ -95,10 +96,10 @@ import { startInteractiveEditSubscriber } from '../interactive/edit-events.js';
 import { putLearnedThemeViaBridge, startInteractiveThemeSubscriber } from '../interactive/theme-events.js';
 import { authoringRunsFromLedgers, isAnotherProjectsReviewKey, readDocVersionViaBridge, startInteractiveReviewSubscriber } from '../interactive/review-events.js';
 import { REVIEWS_DIRNAME, removeDocReviews } from '../interactive/review-ledger.js';
-import { InteractiveBridgePool, boundOrigin } from '../interactive/bridge-pool.js';
+import { InteractiveBridgePool, boundOrigin, type BridgePoolIo } from '../interactive/bridge-pool.js';
 import { startInteractiveChatSubscriber } from '../interactive/chat-events.js';
 import { RunSkillGapIndex } from '../skills/phase-skill-gaps.js';
-import { resolveProjectInteractiveRoot } from '../interactive/bridge-root.js';
+import { defaultInteractiveRoot, resolveProjectInteractiveRoot } from '../interactive/bridge-root.js';
 import { sweepDocLedgers, type DocLedgerSource, type DocLedgerSweep } from '../interactive/doc-ledger-sweep.js';
 import { DocRunIndex } from '../interactive/doc-run-index.js';
 import { TestSetIndex, registerTestSetForRun } from '../qe/test-sets.js';
@@ -374,6 +375,8 @@ export interface CreateServerOptions {
    */
   interactiveBridge?: {
     busDataDir?: string | null;
+    /** Test seam: how a bridge is started (crew#2206 drives the whole create through a stand-in). */
+    spawn?: BridgePoolIo['spawn'];
   };
   /**
    * DES-MERGE-001 §5.4/§6.1 (slice 3) — the interactive /ws relay. DEFAULT-ON: every
@@ -607,7 +610,11 @@ export async function createServer(
   // daemon), surfaced read-only on GET /diagnostics. Built before Fastify so the logger's
   // destination IS the tee — no second logging channel to keep in step.
   const errorRing = new ErrorRing();
+  // crew#2206: set once the auth mode is known (below); the router consults it on every request.
+  let bridgeCredentials: BridgeCredentials | undefined;
   const app = Fastify({
+    // The interactive bridge's base is `<origin>/_bridge/<per-spawn key>`: route it as the daemon path, key remembered.
+    rewriteUrl: (req) => (bridgeCredentials === undefined ? (req.url ?? '/') : bridgeRewriteUrl(req)),
     logger: {
       level: process.env['LOG_LEVEL'] ?? 'info',
       stream: redactingStream(teeStreamWithErrorRing(errorRing)),
@@ -682,6 +689,7 @@ export async function createServer(
   // fail the boot here, never a request mid-flight. In the default local mode
   // this reads no file and installs a hook that only pins the local actor.
   const auth = resolveAuth(options?.auth, (m) => app.log.warn(m));
+  if (auth.mode === 'required') bridgeCredentials = new BridgeCredentials();
   if (auth.mode === 'required') {
     app.log.info('auth REQUIRED: bearer tokens enforced on /api/v1 and /ws');
   }
@@ -1920,11 +1928,15 @@ export async function createServer(
   // ONE interactive bridge pool per daemon (two pools over one docs root would race each other
   // into starting duplicate bridges): built here so the theme seam below and the proxy routes
   // share it. The origin is read LAZILY off the bound server (#298); the bus dir is the daemon's.
+  // crew#2206: a key a crashed run left in a document's project.json does not outlive the next boot.
+  if (bridgeCredentials !== undefined) sweepStaleKeys(defaultInteractiveRoot());
   const interactiveBridges = new InteractiveBridgePool({
     log: (m) => app.log.warn(m),
     debug: (m) => app.log.debug(m),
     studioOrigin: () => boundOrigin(app.server.address()),
     busDataDir: options?.interactiveBridge?.busDataDir ?? null,
+    ...(bridgeCredentials !== undefined ? { credentials: bridgeCredentials } : {}),
+    ...(options?.interactiveBridge?.spawn !== undefined ? { spawn: options.interactiveBridge.spawn } : {}),
   });
 
   // EP-C4: theme learning. Shares the edit seam's ledger instance (one file, one writer) and its
@@ -2748,7 +2760,7 @@ export async function createServer(
     await reply.code(403).send({ code: 'origin_refused', error: refused });
     return reply;
   });
-  registerAuthHooks(app, auth, new InstallConsent({ resolveUnit: installUnitResolver(CoreAdapter.estateScopeResolver()), runView: (id) => adapter.runView(id), log: (m) => app.log.info(m) }));
+  registerAuthHooks(app, auth, new InstallConsent({ resolveUnit: installUnitResolver(CoreAdapter.estateScopeResolver()), runView: (id) => adapter.runView(id), log: (m) => app.log.info(m) }), bridgeCredentials === undefined ? undefined : { credentials: bridgeCredentials, audit: (user, detail) => void audit.record('delegation.used', user, { detail }), isLive: (root) => interactiveBridges.holdsLive(root), rootFor: (projectId) => workingDocRoot(adapter, projectSettings, projectId) } /* the root the proxy keys its bridge on */);
 
   app.get('/ws', { websocket: true }, (socket, req) => {
     // A revoked token ends its sockets (1008): the bearer is verified at the upgrade only.

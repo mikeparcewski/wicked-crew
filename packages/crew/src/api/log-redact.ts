@@ -7,6 +7,7 @@
  * value of any credential-named query parameter; {@link requestLogSerializers} is what the daemon's logger uses.
  */
 
+import { scrubBridgeKey } from '../interactive/bridge-credential.js';
 import type { FastifyRequest } from 'fastify';
 
 /** Query parameter names (compared lowercase, `_` and `-` removed) whose value is a credential. */
@@ -60,7 +61,7 @@ export const requestLogSerializers = {
  */
 const PAIR = /\b(access_token|id_token|refresh_token|token|api_key|apikey|password|secret)=([^&\s"\\]+)/gi;
 export function redactLogLine(line: string): string {
-  return line.replace(PAIR, (_m, name: string) => `${name}=${MASK}`);
+  return scrubBridgeKey(line.replace(PAIR, (_m, name: string) => `${name}=${MASK}`));
 }
 
 /** The daemon's log destination with {@link redactLogLine} applied to every chunk before it reaches `inner`. */
