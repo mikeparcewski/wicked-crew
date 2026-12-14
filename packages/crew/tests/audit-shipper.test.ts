@@ -288,7 +288,7 @@ describe('audit ship --dry-run, the spec and the diagnostics', () => {
       const byKind = (k: string): string[] => f.calls.filter((c) => c.kind === k).flatMap((c) => c.records.map((r) => r.id));
       const fetch = async (k: string): Promise<string[]> => byKind(k);
       const ok = await auditProve(home, fetch);
-      expect(ok).toMatchObject({ ok: true, deadLetters: 0 });
+      expect(ok).toMatchObject({ ok: true, deadLetters: 0, shared_origin_files_proven: ['audit.log', 'mcp/calls.ndjson'] });
       expect('kinds' in ok && ok.kinds.map((k) => [k.kind, k.local, k.team, k.missing])).toEqual([
         ['audit_record', 2, 2, 0],
         ['decision_line', 0, 0, 0],
@@ -297,7 +297,7 @@ describe('audit ship --dry-run, the spec and the diagnostics', () => {
       // A line written after the last ship, or one the store lost: not stored, so the proof fails and names it.
       appendFileSync(join(home, 'audit.log'), audit(3, 'e.f'));
       const bad = await auditProve(home, async (k) => (k === 'audit_record' ? byKind(k).slice(1) : byKind(k)));
-      expect(bad).toMatchObject({ ok: false });
+      expect(bad).toMatchObject({ ok: false, shared_origin_files_proven: ['mcp/calls.ndjson'] });
       expect('kinds' in bad && bad.kinds[0]).toMatchObject({ local: 3, team: 1, missing: 2 });
     });
 

@@ -118,6 +118,15 @@ export function recordId(source: string, file: string, epoch: number, offset: nu
  * The proof step (`wicked-crew audit prove`) checks that every one of them is stored.
  */
 export function expectedIds(stateHome: string): Record<TeamRecordKind, string[]> | null {
+  const files = expectedIdsByFile(stateHome);
+  if (files === null) return null;
+  const out: Record<TeamRecordKind, string[]> = { audit_record: [], decision_line: [], broker_call: [] };
+  for (const f of files) out[f.kind].push(...f.ids);
+  return out;
+}
+
+/** {@link expectedIds} per file (the key every id carries), for the proof's per-file verdict. */
+export function expectedIdsByFile(stateHome: string): Array<{ file: string; kind: TeamRecordKind; ids: string[] }> | null {
   let source: string;
   try {
     const v = (JSON.parse(readFileSync(join(stateHome, SOURCE_FILE), 'utf8')) as { source?: unknown }).source;
@@ -132,7 +141,7 @@ export function expectedIds(stateHome: string): Record<TeamRecordKind, string[]>
   } catch {
     /* nothing shipped yet: every id is expected at epoch 0 */
   }
-  const out: Record<TeamRecordKind, string[]> = { audit_record: [], decision_line: [], broker_call: [] };
+  const out: Array<{ file: string; kind: TeamRecordKind; ids: string[] }> = [];
   for (const src of shipSources(stateHome)) {
     let bytes: Buffer;
     try {
@@ -141,12 +150,14 @@ export function expectedIds(stateHome: string): Record<TeamRecordKind, string[]>
       continue;
     }
     const epoch = cursors[src.file]?.epoch ?? 0;
+    const ids: string[] = [];
     let start = 0;
     for (let i = bytes.indexOf(0x0a); i !== -1; start = i + 1, i = bytes.indexOf(0x0a, start)) {
       const line = bytes.subarray(start, i);
       if (line.toString('utf8').trim() === '') continue;
-      out[src.kind].push(recordId(source, src.file, epoch, start, src.kind === 'broker_call' ? sha256(line) : undefined));
+      ids.push(recordId(source, src.file, epoch, start, src.kind === 'broker_call' ? sha256(line) : undefined));
     }
+    out.push({ file: src.file, kind: src.kind, ids });
   }
   return out;
 }

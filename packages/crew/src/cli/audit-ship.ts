@@ -12,7 +12,7 @@ import { join, resolve } from 'node:path';
 import { crewStateHome } from '../projects/state-home.js';
 import { CoreAdapter } from '../core/adapter.js';
 import { auditTeamDbSpec } from '../core/governance-store.js';
-import { expectedIds, shipSources, type TeamRecordKind } from '../team/shipper.js';
+import { expectedIdsByFile, shipSources, type TeamRecordKind } from '../team/shipper.js';
 
 export const AUDIT_USAGE =
   'Usage: wicked-crew audit ship --dry-run [--state-home <dir>]\n' +
@@ -63,16 +63,20 @@ export interface ProveRow {
 /**
  * The proof that the local files are NOT the system of record (crew#2155): every line of the audit trail, the decision ledgers and the
  * broker ledger has its id in the team store. Compares id sets (a matching total can hide a missing record). `fetchIds` lists the
- * stored ids of a kind. A line a poison record kept out is counted missing; it is in the dead-letter file with its reason.
+ * stored ids of a kind. `shared_origin_files_proven` is the list the E6 inventory takes as its `--proof` (a file is proven when EVERY
+ * one of its lines has its id stored). A line a poison record kept out is counted missing; it is in the dead-letter file with its reason.
  */
-export async function auditProve(stateHome: string, fetchIds: (kind: TeamRecordKind) => Promise<string[]>): Promise<{ ok: boolean; kinds: ProveRow[]; deadLetters: number } | { error: string }> {
-  const expected = expectedIds(stateHome);
-  if (expected === null) return { error: 'this state home has no shipper source id: the audit shipper has never run here (nothing was shipped)' };
+export async function auditProve(stateHome: string, fetchIds: (kind: TeamRecordKind) => Promise<string[]>): Promise<{ ok: boolean; kinds: ProveRow[]; deadLetters: number; shared_origin_files_proven: string[] } | { error: string }> {
+  const files = expectedIdsByFile(stateHome);
+  if (files === null) return { error: 'this state home has no shipper source id: the audit shipper has never run here (nothing was shipped)' };
   const kinds: ProveRow[] = [];
+  const proven: string[] = [];
   for (const kind of ['audit_record', 'decision_line', 'broker_call'] as const) {
     const held = new Set(await fetchIds(kind));
-    const missing = expected[kind].filter((id) => !held.has(id));
-    kinds.push({ kind, local: expected[kind].length, team: held.size, missing: missing.length, missingSample: missing.slice(0, 5) });
+    const mine = files.filter((f) => f.kind === kind);
+    const missing = mine.flatMap((f) => f.ids).filter((id) => !held.has(id));
+    for (const f of mine) if (f.ids.every((id) => held.has(id))) proven.push(f.file);
+    kinds.push({ kind, local: mine.reduce((n, f) => n + f.ids.length, 0), team: held.size, missing: missing.length, missingSample: missing.slice(0, 5) });
   }
   let deadLetters = 0;
   try {
@@ -80,7 +84,7 @@ export async function auditProve(stateHome: string, fetchIds: (kind: TeamRecordK
   } catch {
     /* none */
   }
-  return { ok: kinds.every((k) => k.missing === 0), kinds, deadLetters };
+  return { ok: kinds.every((k) => k.missing === 0), kinds, deadLetters, shared_origin_files_proven: proven };
 }
 
 export async function runAudit(argv: string[]): Promise<number> {
