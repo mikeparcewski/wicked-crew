@@ -877,6 +877,8 @@ interface CoreConstructor {
   teamRecordIds?(toDb: string, kind: string): Promise<string>;
   countTeamRecords?(toDb: string, kind: string): Promise<string>;
   liveQeIngestSupported?(): boolean;
+  claimTeamDaemon?(): Promise<string>;
+  teamDaemonLive?(): Promise<string>;
   ingestTeamRecords?(root: string, label: string, scope: string, toDb: string, dryRun: boolean): Promise<string>;
   /** The state-home PREFLIGHT (wicked-core#411 / crew#497; wicked-core-ts ≥ the release carrying
    *  it): survey the state home the worker Read fence classifies and report every entry its
@@ -1980,6 +1982,18 @@ export class CoreAdapter {
       rejected: parsed.rejected,
       ...(parsed.target_missing === true ? { target_missing: true } : {}),
     };
+  }
+
+  /** Claim the team store for this process (one daemon per team store; crew#2155). `null` on an engine without it. */
+  static async claimTeamDaemon(): Promise<string | null> {
+    const fn = Core.claimTeamDaemon;
+    return typeof fn === 'function' ? fn.call(Core) : null;
+  }
+
+  /** Whether this process still holds its claim: `'true'`, `'false'` or `'null'`; `null` on an engine without it. */
+  static async teamDaemonLive(): Promise<string | null> {
+    const fn = Core.teamDaemonLive;
+    return typeof fn === 'function' ? fn.call(Core) : null;
   }
 
   /** Whether the engine lands a settled QE ledger on the team store by itself (`Core.liveQeIngestSupported`, crew#2155). */

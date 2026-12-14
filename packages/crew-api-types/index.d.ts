@@ -12568,10 +12568,11 @@ export interface DiagnosticsGovernanceDeadletters {
  *  `governance.deadletter` (error) = the outbox holds entries; `governance.legacy-outbox` = the pre-fix
  *  HOME outbox exists — `warning` with the replay command when it is this daemon's own, `info` with none
  *  when it is shared across the host's daemons and not this one's (api-types 0.35.0); `governance.local-store`
- *  (warning) = the team profile is on but the records stay on this machine (crew#2155, api-types next); `governance.audit-lag`
- *  (warning) = the audit shipper cannot reach the team store and records wait locally (crew#2155, api-types next). */
+ *  (warning) = the team profile is on but the records stay on this machine (crew#2155, api-types next);
+ *  `governance.queued` (warning) = records have waited over two minutes in the emit queue for the team store
+ *  (crew#2155, api-types next); `governance.audit-lag` (warning) = the audit shipper cannot reach the team store and records wait locally (crew#2155, api-types next). */
 export interface DiagnosticsGovernanceFinding {
-  kind: 'governance.store' | 'governance.deadletter' | 'governance.legacy-outbox' | 'governance.local-store' | 'governance.audit-lag';
+  kind: 'governance.store' | 'governance.deadletter' | 'governance.legacy-outbox' | 'governance.local-store' | 'governance.queued' | 'governance.audit-lag';
   severity: 'info' | 'warning' | 'error';
   message: string;
 }
@@ -12581,6 +12582,10 @@ export interface DiagnosticsGovernance {
   store: DiagnosticsGovernanceStore | null;
   records: DiagnosticsGovernanceRecords;
   deadletters: DiagnosticsGovernanceDeadletters;
+  /** The engine's emit queue for a team (Postgres) governance store: records written here and not yet landed on the
+   *  team database (crew#2155, api-types next). `null` for any other store; a client of an older daemon sees the
+   *  field absent. */
+  queue: { entries: number; bytes: number; oldestTs: number | null } | null;
   /** The audit shipper: what the team store does not have yet of audit.log, decisions and the broker ledger (crew#2155, api-types next).
    *  `null` when no shipper runs (a local daemon, or an engine that cannot append team records). */
   audit: {
