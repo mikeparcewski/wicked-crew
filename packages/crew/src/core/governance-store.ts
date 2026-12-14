@@ -83,6 +83,21 @@ export const EMIT_DEADLETTER_ENGINE_ENV = 'WICKED_APPS_EMIT_DEADLETTER';
  *  engine ignores it — entries then carry no timestamp, which the fold reports honestly. */
 export const EMIT_ORIGIN_ENGINE_ENV = 'WICKED_APPS_EMIT_ORIGIN';
 
+/** The ENGINE's variable naming the team store a settled QE ledger lands on (`wicked_apps_core::team_ingest_queue::QE_TEAM_DB_ENV`).
+ *  It carries the database credential, so it lives only in this process's environment (core strips it from every spawn). */
+export const QE_TEAM_DB_ENV = 'WICKED_QE_TEAM_DB';
+
+/**
+ * (crew#2155) The value to export as {@link QE_TEAM_DB_ENV}: the `<prefix>_qe` schema of the team store, only in the team
+ * profile and only for an engine that lands settled ledgers by itself. `null` otherwise (a local daemon is unchanged).
+ */
+export function qeTeamDbSpec(env: NodeJS.ProcessEnv, engineSupportsLiveIngest: boolean): string | null {
+  if (!engineSupportsLiveIngest) return null;
+  if (envValue(env, 'WICKED_RUNTIME')?.trim().toLowerCase() !== 'team') return null;
+  const url = envValue(env, 'WICKED_STORE_URL')?.trim();
+  return url === undefined || url === '' ? null : deriveTeamDomainSpec(url, 'qe');
+}
+
 /** The sidecar directory's suffix and the two files it holds. */
 export const GOVERNANCE_SIDECAR_SUFFIX = '.governance';
 export const GOVERNANCE_DB_FILENAME = 'governance.db';
@@ -485,6 +500,7 @@ export function childEnvWithBootEstateDb(
   if (bootValue === undefined || isUrlSpec(bootValue)) delete out[ESTATE_DB_ENGINE_ENV];
   else out[ESTATE_DB_ENGINE_ENV] = bootValue;
   delete out[GOVERNANCE_DB_ENV];
+  delete out[QE_TEAM_DB_ENV];
   // (core#2204) The keys of the local model servers, resolved into this process for the in-process engine, reach no crew child.
   for (const k of Object.keys(out)) if (k.startsWith('WICKED_LOCAL_KEY_')) delete out[k];
   // (crew#1843) Nor the daemon's raw Azure DevOps credential: the engine in this process reads it, no crew child does but
