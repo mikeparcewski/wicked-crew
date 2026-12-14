@@ -19,6 +19,7 @@ import type { Actor } from '../src/core/types.js';
 import type { Project } from '../src/core/types.js';
 import { BridgeCredentials, bridgeRewriteUrl, judgeBridgeCall, scrubBridgeKey, scrubRecentBreadcrumbs, sweepStaleKeys } from '../src/interactive/bridge-credential.js';
 import { InteractiveBridgePool, LOCK_NAME, boundOrigin } from '../src/interactive/bridge-pool.js';
+import { isNonCanonicalWrite } from '../src/interactive/proxy-routes.js';
 import { MembershipIndex } from '../src/projects/membership-index.js';
 import { registerProjectRoutes } from '../src/projects/routes.js';
 import { ProjectSettingsStore } from '../src/projects/settings.js';
@@ -349,6 +350,19 @@ describe('one create per project, and a key left on disk never lasts (crew#2206 
     chmodSync(join(partition, 'project.json'), 0o644);
     expect(scrubRecentBreadcrumbs(join(defaultRoot, 'projects', 'proj_z'), 0)).toBe(0); // the retry cleans it
     expect(readFileSync(join(partition, 'project.json'), 'utf8')).not.toContain('_bridge');
+  });
+});
+
+describe('canonical spelling of a write (crew#2206 round 3)', () => {
+  it('refuses every other spelling of the create route and of a path, and leaves real routes alone', () => {
+    for (const t of ['/api/docs/', '/API/docs', '/Api/Docs/', '//api/docs', '/api//docs', '/%61pi/docs', '/api/%64ocs', '/api/docs%2f', '/api/%2e/docs', '/api/x/../docs', '/api/docs/?a=1', '/api/docs;x', '/d/x/%2e%2e/api/docs', '/api/docs/%5c', '/api/docs#x', '/api/docs?a=1#frag', '/api/docs#/x', '/api/docs\\', '/api/docs ', '/api/docs\t']) {
+      expect(isNonCanonicalWrite('POST', t), t).toBe(true);
+    }
+    for (const t of ['/api/docs', '/api/docs?x=1', '/api/docs/my-doc/versions', '/api/events', '/api/events/', '/d/my-doc/api/export', '/api/export?v=1']) {
+      expect(isNonCanonicalWrite('POST', t), t).toBe(false);
+    }
+    expect(isNonCanonicalWrite('GET', '/API/docs/')).toBe(false); // reads are untouched
+    for (const m of ['PUT', 'PATCH', 'DELETE']) expect(isNonCanonicalWrite(m, '/api/docs/')).toBe(true);
   });
 });
 

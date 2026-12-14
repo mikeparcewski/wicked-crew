@@ -4,7 +4,7 @@
 // 502 (bridge read 401) before the per-spawn credential. Auth off: unchanged.
 
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer as createHttpServer, type Server } from 'node:http';
+import { createServer as createHttpServer, request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -38,7 +38,9 @@ async function standInBridge(root: string, crewApi: string, spawnToken: string):
   const server = createHttpServer((req, res) => {
     const json = (status: number, body: unknown): void => void res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
     if (req.url === '/api/health') return json(200, { ok: true, root, pid: process.pid });
-    if (req.method === 'POST' && req.url === '/api/docs') {
+    // Express (wicked-interactive's router) matches case-insensitively, with or without a trailing slash, query ignored.
+    const routed = (req.url ?? '').split(/[?#]/u)[0]!.toLowerCase().replace(/\/+$/u, '');
+    if (req.method === 'POST' && routed === '/api/docs') {
       received.push(req.headers['x-test-delay'] as string);
       void (async () => {
         const base = crewApi.replace(/\/$/, '');
@@ -181,6 +183,40 @@ describe('creating a document on an auth-required daemon (crew#2206)', () => {
     expect(who.length).toBeGreaterThan(0);
     expect(new Set(who)).toEqual(new Set([ADMIN.id]));
     expect((await createDoc('bob-token')).status).toBeLessThan(500); // once the first ended, the project takes another (here: the name is taken or made)
+  });
+
+  it('every other spelling of the create route, from a second user during the first user\'s grant, is refused and never reaches the bridge\'s create handler', async () => {
+    await start('required');
+    expect((await createDoc('admin-token')).status).toBe(200); // warm: the bridge is up
+    received.length = 0;
+    const first = createDoc('admin-token', PROJECT, 1200); // holds the project's one grant
+    for (let i = 0; i < 100 && received.length === 0; i++) await new Promise((r) => setTimeout(r, 50));
+    expect(received).toHaveLength(1);
+    // sent byte for byte (fetch would normalize %2e and ".." away before they left)
+    const as = (bearer: string, tail: string): Promise<{ status: number; headers: Record<string, string | string[] | undefined> }> =>
+      new Promise((resolve, reject) => {
+        const body = JSON.stringify({ name: 'second-doc', title: 'x', kind: 'doc' });
+        const r = httpRequest(
+          { host: '127.0.0.1', port, method: 'POST', path: `/api/v1/projects/${PROJECT}/interactive${tail}`, headers: { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)), authorization: `Bearer ${bearer}` }, timeout: 10_000 },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers }));
+          },
+        );
+        r.on('error', reject);
+        r.end(body);
+      });
+    // not the canonical spelling: refused outright (404), whatever the grant, and never forwarded
+    for (const spelling of ['/api/docs/', '/API/docs', '/api/DOCS', '/Api/Docs/', '//api/docs', '/api//docs', '/%61pi/docs', '/api/%64ocs', '/api/docs%2f', '/api/%2e/docs', '/api/x/../docs', '/api/docs/?a=1', '/api/docs;x', '/api/docs#x', '/api/docs?a=1#frag', '/api/docs%23x']) {
+      const res = await as('bob-token', spelling);
+      expect(res.status, spelling).toBe(404);
+    }
+    // the canonical spelling, with a query: the same route, so the same one-create lock
+    const query = await as('bob-token', '/api/docs?x=1');
+    expect(query.status).toBe(409);
+    expect(String(query.headers['retry-after'])).toMatch(/^\d+$/);
+    expect(received).toHaveLength(1); // only the first user's create ever reached the create handler
+    expect((await first).status).toBe(200);
   });
 
   it('a create the client drops while the bridge is still acting keeps its grant: the next user cannot inherit it', async () => {

@@ -68,7 +68,8 @@ import { DOC_NAME } from './draft-events.js';
 const DROPPED_CREATES = new WeakSet<object>();
 
 /** The 409 text when a second create of one project arrives while the first is still being made. */
-const CREATE_IN_PROGRESS = 'another document is being created in this project right now; try again in a moment';
+const CREATE_IN_PROGRESS = 'another document is being created in this project right now; nothing was created, retry in about 5 seconds';
+const CREATE_RETRY_AFTER_SECONDS = 5;
 
 /** Who a create is for when the daemon itself (not a signed-in person's request) opens the grant. */
 const DAEMON_ACTOR: Actor = { id: 'daemon', kind: 'system', trust: 'operator' };
@@ -275,6 +276,31 @@ export interface PreparedCreate {
 export function isDocCreate(method: string | undefined, target: string): boolean {
   const path = target.split('?')[0] ?? target;
   return method === 'POST' && path === DOC_CREATE_PATH;
+}
+
+/**
+ * `true` for a WRITE whose path is not spelled canonically. The bridge's router (Express) reads case variants, a
+ * trailing slash and a path parameter as the same route, so each is another way into the create handler that this
+ * daemon's one-create lock and create checks (which read the exact path) would not see. Refused outright, and so is any
+ * write carrying an encoded slash, dot or backslash, a doubled slash or a dot segment, or whose once-decoded,
+ * case-folded, slash-collapsed form is the create route but whose spelling is not exactly it. Reads are untouched.
+ */
+export function isNonCanonicalWrite(method: string | undefined, target: string): boolean {
+  const m = (method ?? 'GET').toUpperCase();
+  if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return false;
+  // A fragment, a backslash, a space or a control character is no part of a path the router reads the way this does
+  // (Express routes on the pathname without a fragment; `#` survives in the raw target): refused wherever it sits.
+  if (/[#\\\u0000-\u0020\u007f]/u.test(target)) return true;
+  const raw = target.split('?')[0] ?? target;
+  if (/%(?:2f|2e|5c|00)/iu.test(raw) || /\/\/|\/\.{1,2}(?:\/|$)/u.test(raw)) return true;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return true;
+  }
+  const folded = decoded.toLowerCase().replace(/;.*$/u, '').replace(/\/+/gu, '/').replace(/\/+$/u, '');
+  return folded === DOC_CREATE_PATH && raw !== DOC_CREATE_PATH;
 }
 
 /** The bridge's UI-emit route — where the studio posts `chat.posted` (an ask) and the like. */
@@ -734,6 +760,12 @@ export function registerInteractiveProxy(app: FastifyInstance, adapter: CoreAdap
       }
 
       const target = (req.raw.url ?? '').replace(prefixRe, '') || '/';
+      // crew#2206: the bridge's router reads many spellings as one route; the daemon's lock and its create checks read
+      // ONE. A write that is not spelled canonically is refused here and never forwarded.
+      if (isNonCanonicalWrite(req.method, target)) {
+        deps.log?.(`interactive ${req.method} refused before the bridge: a non-canonical spelling of a path`);
+        return reply.code(404).send({ code: 'non_canonical_path', error: 'not found' });
+      }
 
       // F-046: the doc create is read and validated HERE before the bridge sees it (module doc).
       // F-RECON-013: so is a UI emit — a `chat.posted` ASK on a doc whose kind no seam answers is
@@ -797,7 +829,7 @@ export function registerInteractiveProxy(app: FastifyInstance, adapter: CoreAdap
       const endCreate = isDocCreate(req.method, target) ? pool.openCreate(projectId, (req as { actor?: Actor }).actor ?? DAEMON_ACTOR) : undefined;
       if (endCreate === null) {
         if (createToken !== undefined) grounding?.settleCreate(createToken);
-        return reply.code(409).send({ code: 'create_in_progress', error: CREATE_IN_PROGRESS });
+        return reply.code(409).header('retry-after', String(CREATE_RETRY_AFTER_SECONDS)).send({ code: 'create_in_progress', error: CREATE_IN_PROGRESS, retry_after_seconds: CREATE_RETRY_AFTER_SECONDS });
       }
       const createdAt = Date.now() - 2000;
       // A create that reached the bridge and was then dropped may still be running there: its grant is not released
@@ -1004,7 +1036,7 @@ export async function createDocInProcess(
   const token = create.binding !== undefined ? deps.grounding?.beginCreate(projectId) : undefined;
   try {
     const endCreate = deps.pool.openCreate(projectId, { id: actorId, kind: 'human', trust: 'operator' }); // the person whose accepted proposal this is
-    if (endCreate === null) return { status: 409, body: { code: 'create_in_progress', error: CREATE_IN_PROGRESS } };
+    if (endCreate === null) return { status: 409, body: { code: 'create_in_progress', error: CREATE_IN_PROGRESS, retry_after_seconds: CREATE_RETRY_AFTER_SECONDS } };
     let answer: { status: number; body: Buffer };
     const startedAt = Date.now() - 2000;
     let hold = false;
