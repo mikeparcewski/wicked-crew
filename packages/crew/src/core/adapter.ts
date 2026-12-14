@@ -870,6 +870,9 @@ interface CoreConstructor {
    *  ids (crew#2155; wicked-core-ts >= the release carrying it). Idempotent; `dryRun` writes nothing.
    *  Resolves to a JSON `{ read, already_present, copied, dry_run, by_type, failed }` report. */
   copyGovernanceEvents?(fromDb: string, toDb: string, dryRun: boolean): Promise<string>;
+  /** Ingest a directory of local records (a run's QE ledger) onto the team store as append-only `team_record` nodes,
+   *  read-only on the source (crew#2155; wicked-core-ts >= the release carrying it). Resolves to a JSON report. */
+  ingestTeamRecords?(root: string, label: string, scope: string, toDb: string, dryRun: boolean): Promise<string>;
   /** The state-home PREFLIGHT (wicked-core#411 / crew#497; wicked-core-ts ≥ the release carrying
    *  it): survey the state home the worker Read fence classifies and report every entry its
    *  registry cannot classify — resolves to the JSON `{ stateHome, derivedFrom, unregistered,
@@ -955,6 +958,20 @@ export interface GovernanceCopyReport {
   by_type: Record<string, [number, number]>;
   /** `[id, reason]` of each node whose write failed; the rest still landed. */
   failed: Array<[string, string]>;
+}
+
+/** The engine's team-record ingest report (`Core.ingestTeamRecords`), parsed (crew#2155). */
+export interface TeamIngestReport {
+  files: number;
+  already_present: number;
+  ingested: number;
+  dry_run: boolean;
+  skipped_links: number;
+  by_source: Record<string, [number, number]>;
+  /** `[relative path, reason]` of each file that did not land; the rest still did. */
+  failed: Array<[string, string]>;
+  truncated: boolean;
+  target_missing?: boolean;
 }
 
 /** The engine's replay report (`Core.replayEmitOutbox`), parsed. */
@@ -1892,6 +1909,33 @@ export class CoreAdapter {
       replayed: parsed.replayed,
       failed: parsed.failed,
       ...(typeof parsed.already_present === 'number' ? { already_present: parsed.already_present } : {}),
+    };
+  }
+
+  /** Whether the installed addon can ingest local record trees onto a team store (`Core.ingestTeamRecords`, crew#2155). */
+  static ingestTeamRecordsSupported(): boolean {
+    return typeof Core.ingestTeamRecords === 'function';
+  }
+
+  /** Ingest a directory of local records onto the team store (idempotent, read-only on the source). */
+  static async ingestTeamRecords(root: string, label: string, scope: string, toDb: string, dryRun: boolean): Promise<TeamIngestReport> {
+    const fn = Core.ingestTeamRecords;
+    if (typeof fn !== 'function') throw new GovernanceReplayUnsupportedError('Ingesting local records into the team store');
+    const raw = await fn.call(Core, root, label, scope, toDb, dryRun);
+    const parsed = JSON.parse(raw) as Partial<TeamIngestReport>;
+    if (typeof parsed.files !== 'number' || typeof parsed.ingested !== 'number' || typeof parsed.already_present !== 'number' || !Array.isArray(parsed.failed)) {
+      throw new Error(`ingestTeamRecords answered an unexpected report: ${raw.slice(0, 200)}`);
+    }
+    return {
+      files: parsed.files,
+      already_present: parsed.already_present,
+      ingested: parsed.ingested,
+      dry_run: parsed.dry_run === true,
+      skipped_links: typeof parsed.skipped_links === 'number' ? parsed.skipped_links : 0,
+      by_source: parsed.by_source ?? {},
+      failed: parsed.failed,
+      truncated: parsed.truncated === true,
+      ...(parsed.target_missing === true ? { target_missing: true } : {}),
     };
   }
 

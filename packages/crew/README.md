@@ -196,7 +196,7 @@ is a real answer about the gate, not an error); `?qeRun=<id>` pins the read to o
 ## CLI
 
 ```
-wicked-crew serve|start|resume|gate|status|mcp|governance|version
+wicked-crew serve|start|resume|gate|status|mcp|governance|qe|version
 ```
 
 | command | what it does |
@@ -208,6 +208,7 @@ wicked-crew serve|start|resume|gate|status|mcp|governance|version
 | `status` | inspect run state |
 | `mcp` | stdio MCP server — crew-as-a-tool for coding agents |
 | `governance` | `governance replay <outbox>` drains governance events the engine could not store; `governance migrate --to-team` moves a local governance store to the team database |
+| `qe` | `qe migrate --to-team [--dry-run]` lands each run's QE acceptance ledger on the team database (team profile) |
 | `version` | the versions of this install (wicked-crew, wicked-core-ts, the bundled studio) |
 
 ## Links
