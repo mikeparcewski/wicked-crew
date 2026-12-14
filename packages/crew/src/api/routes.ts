@@ -425,8 +425,10 @@ import { CLUSTER_TIMEOUT_MS, RANCHER_CONTEXT, ClusterStatusReader, clusterDiagno
 import { deliveryRow, readDeliveryReadiness } from '../setup/delivery-readiness.js';
 import { idleClis, probeSeatImages, SeatImageRebuilder, seatImageStatusVia, type SeatImageStatus } from './seat-images.js';
 import { RunCostCache } from './needs.js';
-import { governanceStoreFix, isPostgresStore, legacyHomeOutboxPath } from '../core/governance-store.js';
+import { governanceStoreFix, isPostgresStore, isUrlSpec, legacyHomeOutboxPath } from '../core/governance-store.js';
 import { UsageError, replayOutboxInto } from '../cli/governance.js';
+import { POISON_AFTER, createStoreDrain } from './governance-drain.js';
+import { createGovernanceAutoDrain } from './governance-autodrain.js';
 import { DEFAULT_DAEMON_PORT } from '../cli/port.js';
 import type { ServicePlatform } from '../cli/service.js';
 import { ClusterInstaller, detectSupervisor, manualRestartHelp, restartHook, validContext, type SupervisorKind } from './system-actions.js';
@@ -10024,6 +10026,29 @@ export function registerRoutes(
   // (`blocker`); a real replay drains exactly as the CLI does (archive first, entries that fail
   // go back onto the live outbox and stay dead letters). One replay at a time per daemon.
   let deadletterReplayInFlight = false;
+  // (crew#2155) In the team profile the outbox is the write buffer for the shared store: the daemon drains
+  // it itself (a boot drain, then a tick that backs off while the store is out of reach). Same replay as
+  // the route below, same one-at-a-time flag.
+  const teamStore = adapter.governanceStore ?? null;
+  if (teamStore !== null && isUrlSpec(teamStore.dbPath)) {
+    const storeDrain = createStoreDrain(teamStore, {
+      onParked: (n, where) => console.warn(`[crew] ${n} governance record(s) failed ${POISON_AFTER} times and were parked in ${where} (not retried; inspect or replay them by hand)`),
+    });
+    const drain = createGovernanceAutoDrain({
+      // The live outbox and any archive an interrupted replay left (governance-drain.ts): the engine owns the emit queue.
+      files: () => storeDrain.files(),
+      supported: () => CoreAdapter.replayEmitOutboxSupported(),
+      drain: (file) => storeDrain.drain(file),
+      busy: () => deadletterReplayInFlight,
+      setBusy: (v) => {
+        deadletterReplayInFlight = v;
+      },
+      onDrained: (c) => audit.record('governance.deadletters.drained', { id: 'daemon', kind: 'system', trust: 'admin' }, { detail: c }),
+      onFailure: (m) => console.warn(`[crew] ${m}`),
+    });
+    drain.start();
+    app.addHook('onClose', async () => drain.stop());
+  }
   app.post(
     `${V}/governance/deadletters/replay`,
     {
