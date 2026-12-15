@@ -109,7 +109,7 @@ export interface GovernanceFinding {
   message: string;
 }
 
-/** The audit shipper's state (crew#2155, api-types next): what the team store does not have yet of audit.log, decisions and the broker ledger. */
+/** The audit shipper's state (crew#2155, api-types 0.243.0): what the team store does not have yet of audit.log, decisions and the broker ledger. */
 export interface GovernanceAudit {
   unshippedBytes: number;
   oldestUnshippedTs: number | null;
