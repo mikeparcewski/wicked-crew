@@ -112,7 +112,8 @@ describe('chat document launch roster (production server, crew#1611)', () => {
         pollIntervalMs: 60_000,
       },
     });
-    await app!.ready();
+    // Bound like the real daemon: a bridge is only started once the daemon has an origin to give it (crew#2225).
+    await app!.listen({ port: 0, host: '127.0.0.1' });
     const health = (await app!.inject({ method: 'GET', url: '/api/v1/health' })).json() as HealthResponse;
     expect(health.capabilities?.chatArtifacts).toMatchObject({ create: true });
     expect(health.capabilities?.chatArtifacts).not.toHaveProperty('stub', true);

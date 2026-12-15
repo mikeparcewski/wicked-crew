@@ -799,6 +799,17 @@ export class InteractiveBridgePool {
     }
     this.live.delete(root);
 
+    // crew#2225: a daemon that has not bound its port has no origin to give a bridge (`WICKED_CREW_API`), and a bridge
+    // started or adopted without it answers 502 to every project-bound write for as long as it lives. So nothing is
+    // started, adopted or recycled before the bind: the caller gets a retriable refusal, and the next call after
+    // `listen` does the real work. (A pool built with no `studioOrigin` at all has no daemon behind it: unchanged.)
+    if (this.io.studioOrigin !== undefined && (this.io.studioOrigin() ?? null) === null) {
+      throw new BridgeUnavailableError(
+        `the interactive bridge for ${root} is not started: this daemon is not listening yet, so it has no crew API origin to give it`,
+        'retry once the daemon is up; the bridge starts then with the origin it needs',
+      );
+    }
+
     const pending = this.inflight.get(root);
     if (pending) return pending;
     const started = this.resolveOrStart(root).finally(() => this.inflight.delete(root));
