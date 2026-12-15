@@ -45,7 +45,6 @@ import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { documentCsp, INLINE_ONLY_POLICY, requestOrigin } from '../editors/csp.js';
 import { guardBundle, MAX_INLINE_SCRIPTS } from '../editors/webrtc-guard.js';
 import { API_PREFIX } from '../api/api-prefix.js';
-import { FRAME_GRANT_ACTOR } from '../api/auth.js';
 import { FRAME_DOC, FRAME_GRANT_TTL_MS, FRAME_PATH, FRAME_VERSION, mintFrameGrant, withoutGrant } from './frame-grant.js';
 import { keepFrameGuard } from '../api/frame-guard.js';
 import { internalErrorBody, sanitizeServerErrorBody } from '../api/server-error-body.js';
@@ -778,7 +777,7 @@ export function registerInteractiveProxy(app: FastifyInstance, adapter: CoreAdap
 
       // crew#2216: a frame grant is the daemon's to read; the bridge never sees it.
       const rawTarget = (req.raw.url ?? '').replace(prefixRe, '') || '/';
-      const target = (req as { actor?: Actor }).actor === FRAME_GRANT_ACTOR ? withoutGrant(rawTarget) : rawTarget;
+      const target = withoutGrant(rawTarget);
       // crew#2206: the bridge's router reads many spellings as one route; the daemon's lock and its create checks read
       // ONE. A write that is not spelled canonically is refused here and never forwarded.
       if (isNonCanonicalWrite(req.method, target)) {

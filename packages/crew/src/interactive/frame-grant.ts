@@ -45,10 +45,15 @@ export function verifyFrameGrant(grant: unknown, path: string, now: number = Dat
   return given.length === want.length && timingSafeEqual(given, want);
 }
 
-/** The request target with its `grant` parameter taken out, so the bridge never sees it. */
+/** The request target with every `grant` parameter taken out (the name compared as the router decodes it, so `%67rant`
+ *  is one too), whoever made the request: the bridge never sees a grant. Other bytes of the query are kept as sent. */
 export function withoutGrant(target: string): string {
   const q = target.indexOf('?');
   if (q < 0) return target;
-  const kept = target.slice(q + 1).split('&').filter((p) => !/^grant=/i.test(p));
+  const isGrant = (p: string): boolean => {
+    const name = p.split('=')[0]!.replace(/\+/g, ' ');
+    try { return decodeURIComponent(name).toLowerCase() === 'grant'; } catch { return /^grant$/i.test(name); }
+  };
+  const kept = target.slice(q + 1).split('&').filter((p) => !isGrant(p));
   return kept.length > 0 ? `${target.slice(0, q)}?${kept.join('&')}` : target.slice(0, q);
 }

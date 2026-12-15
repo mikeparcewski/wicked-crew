@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { createServer as createHttpServer, type Server } from 'node:http';
 
 import Fastify, { type FastifyInstance } from 'fastify';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { registerAuthHooks } from '../src/api/auth.js';
 import { redactLogLine } from '../src/api/log-redact.js';
@@ -117,6 +117,26 @@ describe('document frame grant (crew#2216)', () => {
     const app = await serve('off');
     expect((await app.inject({ method: 'GET', url: `${P}/d/memo/doc/2` })).statusCode).toBe(200);
     expect(seen).toEqual(['/d/memo/doc/2']);
+    expect((await app.inject({ method: 'GET', url: `${P}/d/memo/doc/2?grant=stray&x=1` })).statusCode).toBe(200);
+    expect(seen[1]).toBe('/d/memo/doc/2?x=1'); // a stray grant is not sent on, whoever asks
+  });
+
+  it('the bridge never sees a grant: not an encoded name, not on a request that also carries a bearer', async () => {
+    const app = await serve('required');
+    const g = mintFrameGrant(`${P}/d/memo/doc/2`);
+    expect((await app.inject({ method: 'GET', url: `${P}/d/memo/doc/2?%67rant=${g}` })).statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: `${P}/d/memo/doc/2?grant=${g}`, headers: BEARER })).statusCode).toBe(200);
+    expect(seen).toEqual(['/d/memo/doc/2', '/d/memo/doc/2']);
+    expect(withoutGrant('/d/a/doc/1?%47RANT=abc&y=%20')).toBe('/d/a/doc/1?y=%20');
+  });
+
+  it('a grant made by another process (its own key) opens nothing here', async () => {
+    const app = await serve('required');
+    vi.resetModules();
+    const other = await import('../src/interactive/frame-grant.js'); // a second instance: its own random key
+    const foreign = other.mintFrameGrant(`${P}/d/memo/doc/2`);
+    expect(other.verifyFrameGrant(foreign, `${P}/d/memo/doc/2`)).toBe(true);
+    expect((await app.inject({ method: 'GET', url: `${P}/d/memo/doc/2?grant=${foreign}` })).statusCode).toBe(401);
   });
 
   it('verify is exact, the grant is masked in logs, withoutGrant keeps other parameters', () => {

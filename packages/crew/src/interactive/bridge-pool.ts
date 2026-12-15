@@ -1248,10 +1248,12 @@ const BRIDGE_ENV_ALLOW: readonly RegExp[] = [
   // The bridge's own: the per-spawn key and token crew hands it, its bus directory and its interactive settings.
   /^(WICKED_CREW_API|WICKED_BUS_DATA_DIR|WICKED_BRIDGE_SPAWN_TOKEN)$/,
   /^WICKED_INTERACTIVE_[A-Z_]+$/,
+  // The bridge's own settings (wicked-interactive reads `WI_*`, e.g. the directories an export may read assets from).
+  /^WI_[A-Z_]+$/,
 ];
 /** Even an allowed name is dropped when it reads as a credential or a store address (an `npm_config_` auth token, a proxy
  *  login in a `*_URL`), unless it is one of the bridge's own scoped values. */
-const BRIDGE_ENV_CREDENTIAL = /(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|AUTH|_URL$|_URI$|^PG|DATABASE|_DB$|_DSN$)/i;
+const BRIDGE_ENV_CREDENTIAL = /((^|_)KEY(_|$)|PASSPHRASE|(^|_)cert$|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|AUTH|_URL$|_URI$|^PG|DATABASE|_DB$|_DSN$)/i;
 const BRIDGE_ENV_OWN: ReadonlySet<string> = new Set(['WICKED_CREW_API', 'WICKED_BRIDGE_SPAWN_TOKEN']);
 
 /**
