@@ -1243,6 +1243,7 @@ const BRIDGE_ENV_ALLOW: readonly RegExp[] = [
   /^(HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|http_proxy|https_proxy|no_proxy|all_proxy)$/,
   /^(SSL_CERT_FILE|SSL_CERT_DIR|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)$/,
   /^PLAYWRIGHT_[A-Z_]+$/,
+  /^(LD_LIBRARY_PATH|FONTCONFIG_[A-Z_]+)$/, // a Linux or Nix host's libraries and fonts for the recorder's browser
   // Windows plumbing.
   /^(SystemRoot|SYSTEMROOT|SystemDrive|windir|COMSPEC|ComSpec|PATHEXT|USERPROFILE|APPDATA|LOCALAPPDATA|HOMEDRIVE|HOMEPATH|ProgramData|ProgramFiles|ProgramFiles\(x86\)|ProgramW6432|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|OS)$/,
   // The bridge's own: the per-spawn key and token crew hands it, its bus directory and its interactive settings.
@@ -1253,7 +1254,7 @@ const BRIDGE_ENV_ALLOW: readonly RegExp[] = [
 ];
 /** Even an allowed name is dropped when it reads as a credential or a store address (an `npm_config_` auth token, a proxy
  *  login in a `*_URL`), unless it is one of the bridge's own scoped values. */
-const BRIDGE_ENV_CREDENTIAL = /((^|_)KEY(_|$)|PASSPHRASE|(^|_)cert$|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|AUTH|_URL$|_URI$|^PG|DATABASE|_DB$|_DSN$)/i;
+const BRIDGE_ENV_CREDENTIAL = /(^NODE_TLS_REJECT_UNAUTHORIZED$|(^|_)KEY(_|$)|PASSPHRASE|(^|_)cert$|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|AUTH|_URL$|_URI$|^PG|DATABASE|_DB$|_DSN$)/i;
 const BRIDGE_ENV_OWN: ReadonlySet<string> = new Set(['WICKED_CREW_API', 'WICKED_BRIDGE_SPAWN_TOKEN']);
 
 /**
