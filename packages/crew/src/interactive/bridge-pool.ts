@@ -337,6 +337,8 @@ export const HEALTH_TIMEOUT_MS = 1500;
 export const HEALTH_ATTEMPTS = 3;
 /** A cold `npx wicked-interactive serve` may have to resolve and fetch the package first. */
 export const START_TIMEOUT_MS = 60_000;
+/** crew#2225: how long a bridge request made before the daemon is bound waits for the bind. */
+export const ORIGIN_WAIT_MS = 60_000;
 
 /** A bridge that answered `/api/health` for its root. */
 export interface LiveBridge {
@@ -439,6 +441,8 @@ export interface BridgePoolIo {
   recycleGraceMs?: number;
   recycleHardMs?: number;
   startTimeoutMs?: number;
+  /** Tests: how long `ensure` waits for the daemon's origin before refusing; default {@link ORIGIN_WAIT_MS}. */
+  originWaitMs?: number;
   healthTimeoutMs?: number;
   log?: (msg: string) => void;
   /** Lower-severity channel for EXPECTED skips (a pre-0.8.0 bridge without the endpoint, #298). */
@@ -788,6 +792,17 @@ export class InteractiveBridgePool {
 
   /** Reuse-or-start, idempotent per root. Throws `BridgeUnavailableError` when start is impossible. */
   async ensure(root: string): Promise<LiveBridge> {
+    // crew#2225: a daemon that has not bound its port has no origin to give a bridge (`WICKED_CREW_API`), and a bridge
+    // started or adopted without it answers 502 to every project-bound write for as long as it lives. So nothing is
+    // started, adopted or recycled before the bind: an event handled during a slow boot waits for the bound origin (bounded),
+    // then goes on as if it had come after `listen`. (A pool built with no `studioOrigin` at all has no daemon behind it.)
+    if (this.io.studioOrigin !== undefined && !(await this.originBound())) {
+      throw new BridgeUnavailableError(
+        `the interactive bridge for ${root} is not started: this daemon is not listening yet, so it has no crew API origin to give it`,
+        'retry once the daemon is up; the bridge starts then with the origin it needs',
+      );
+    }
+
     // Fast path: we started/adopted it and its pid is still alive. A full health round-trip on
     // every proxied request would put a 1.5 s timeout budget in front of every asset fetch.
     const cached = this.live.get(root);
@@ -799,22 +814,23 @@ export class InteractiveBridgePool {
     }
     this.live.delete(root);
 
-    // crew#2225: a daemon that has not bound its port has no origin to give a bridge (`WICKED_CREW_API`), and a bridge
-    // started or adopted without it answers 502 to every project-bound write for as long as it lives. So nothing is
-    // started, adopted or recycled before the bind: the caller gets a retriable refusal, and the next call after
-    // `listen` does the real work. (A pool built with no `studioOrigin` at all has no daemon behind it: unchanged.)
-    if (this.io.studioOrigin !== undefined && (this.io.studioOrigin() ?? null) === null) {
-      throw new BridgeUnavailableError(
-        `the interactive bridge for ${root} is not started: this daemon is not listening yet, so it has no crew API origin to give it`,
-        'retry once the daemon is up; the bridge starts then with the origin it needs',
-      );
-    }
-
     const pending = this.inflight.get(root);
     if (pending) return pending;
     const started = this.resolveOrStart(root).finally(() => this.inflight.delete(root));
     this.inflight.set(root, started);
     return started;
+  }
+
+  /** True once the daemon has an origin; while it has none, waits for the bind up to {@link ORIGIN_WAIT_MS} (crew#2225). */
+  private async originBound(): Promise<boolean> {
+    const origin = this.io.studioOrigin;
+    if (origin === undefined) return true;
+    const deadline = Date.now() + (this.io.originWaitMs ?? ORIGIN_WAIT_MS);
+    while ((origin() ?? null) === null) {
+      if (Date.now() >= deadline) return false;
+      await sleep(50);
+    }
+    return true;
   }
 
   /** Drop the cached bridge for a root — called when a proxied connection is refused. */

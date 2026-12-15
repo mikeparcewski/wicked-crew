@@ -776,7 +776,7 @@ describe('no bridge is started, adopted or recycled before the daemon is bound (
   it('studioOrigin() null: ensure refuses with a retriable BridgeUnavailableError and never spawns; once bound it spawns WITH WICKED_CREW_API', async () => {
     const root = join(dir, 'prebind-spawn');
     const env: { origin: string | null; bus: string | null } = { origin: null, bus: bus() };
-    const pool = poolWith(env);
+    const pool = poolWith(env, undefined, { originWaitMs: 150 });
     const before = spawns.length;
     const err = await pool.ensure(root).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(BridgeUnavailableError);
@@ -792,10 +792,25 @@ describe('no bridge is started, adopted or recycled before the daemon is bound (
     expect(pidAlive(b.pid)).toBe(true);
   }, 30_000);
 
-  it('a burst of pre-bind callers all get the refusal and still start nothing (in-flight map is not poisoned)', async () => {
+  it('a request made before the bind WAITS for it and then goes on as if it came after: one bridge, with the origin, no lost work', async () => {
+    const root = join(dir, 'prebind-wait');
+    const env: { origin: string | null; bus: string | null } = { origin: null, bus: bus() };
+    const pool = poolWith(env, undefined, { originWaitMs: 10_000 });
+    const before = spawns.length;
+    const calls = [pool.ensure(root), pool.ensure(root), pool.ensure(root)]; // event handlers during a slow boot
+    await new Promise((r) => setTimeout(r, 300));
+    expect(spawns.length).toBe(before); // still waiting: nothing started pre-bind
+    env.origin = 'http://127.0.0.1:60785'; // listen happened
+    const bridges = await Promise.all(calls);
+    expect(new Set(bridges.map((b) => b.pid)).size).toBe(1);
+    expect(spawns.length).toBe(before + 1);
+    expect(spawns[before]!.env['WICKED_CREW_API']).toBe('http://127.0.0.1:60785');
+  }, 30_000);
+
+  it('a burst of callers that outwait the bind all get the refusal and still start nothing (in-flight map is not poisoned)', async () => {
     const root = join(dir, 'prebind-burst');
     const env: { origin: string | null; bus: string | null } = { origin: null, bus: bus() };
-    const pool = poolWith(env);
+    const pool = poolWith(env, undefined, { originWaitMs: 150 });
     const before = spawns.length;
     const results = await Promise.allSettled([pool.ensure(root), pool.ensure(root), pool.ensure(root)]);
     expect(results.every((r) => r.status === 'rejected')).toBe(true);
@@ -814,7 +829,7 @@ describe('no bridge is started, adopted or recycled before the daemon is bound (
     const sidecarBefore = sidecarBytes(root);
     const killed: number[] = [];
     const env: { origin: string | null; bus: string | null } = { origin: null, bus: bus() };
-    const restarted = poolWith(env, undefined, { kill: (pid) => void killed.push(pid) });
+    const restarted = poolWith(env, undefined, { originWaitMs: 150, kill: (pid) => void killed.push(pid) });
     const before = spawns.length;
     await expect(restarted.ensure(root)).rejects.toBeInstanceOf(BridgeUnavailableError); // the boot task, pre-bind
     expect(killed).toEqual([]);
