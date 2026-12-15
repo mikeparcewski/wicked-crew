@@ -626,6 +626,16 @@ export async function createServer(
     // `routerOptions`: the top-level key printed Fastify's FSTDEP022 deprecation on every boot (first-run P9).
     routerOptions: { maxParamLength: 256 },
   });
+  // crew#2225: boot tasks that read a document through the interactive bridge wait for the bind (the bridge is given the
+  // daemon's origin, which `listen` fixes). `onListen` fires after `listen` only; a daemon driven by `inject` never binds
+  // and so never runs them. A task that throws is logged, never fatal to the boot.
+  const listenTasks: Array<() => void> = [];
+  const afterListen = (task: () => void): void => { listenTasks.push(task); };
+  app.addHook('onListen', async () => {
+    for (const task of listenTasks) {
+      try { task(); } catch (err) { app.log.warn(`[boot] a start-up task after listen failed: ${err instanceof Error ? err.message : String(err)}`); }
+    }
+  });
   // TH-11: accumulate the route table as it registers — the endpoint manifest's one source of
   // truth. Installed FIRST because fastify only fires onRoute for routes added after the hook
   // exists. Read via `app.endpointManifest` (scripts/generate-endpoint-manifest.ts + the drift
@@ -1613,7 +1623,9 @@ export async function createServer(
   }
   // A run whose end was interrupted by a restart (its handoff written, its distil run finished while the daemon was
   // down, a submit that failed) is finished now, off the boot path.
-  void runLearnings.recover();
+  // crew#2225: not before the bind. Recovery reads the run's person-context document through the interactive bridge,
+  // and a bridge asked for before `listen` has no `WICKED_CREW_API` to be given.
+  afterListen(() => { void runLearnings.recover(); });
   // The in-flight check (src/inspect): a person asks "is this going well?" about a working step; one seat that is not
   // the step's own reads its record, read-only, bounded, and says so. It never touches the run it looks at.
   const INSPECT_ACTOR: Actor = { id: 'unit-inspect', kind: 'system', trust: 'operator' };
@@ -1938,6 +1950,9 @@ export async function createServer(
     ...(bridgeCredentials !== undefined ? { credentials: bridgeCredentials } : {}),
     ...(options?.interactiveBridge?.spawn !== undefined ? { spawn: options.interactiveBridge.spawn } : {}),
   });
+  // crew#2225: a close before the bind must not wait out a bridge request that is waiting for it (preClose runs before the
+  // subscribers' onClose hooks drain their handlers).
+  app.addHook('preClose', async () => { interactiveBridges.stopWaiting(); });
 
   // EP-C4: theme learning. Shares the edit seam's ledger instance (one file, one writer) and its
   // handoff root; writes the validated tokens through the doc's bridge.
@@ -3309,7 +3324,7 @@ export async function createServer(
   workingDocsReady(workingDocs);
   // (context-doc-switch) The engine's context blocks are set at once (one cheap call per live document, serial), not
   // after the slower line catch-up below: a seat spawned meanwhile would miss a block the engine does not hold yet.
-  void workingDocs.contextCatchUp();
+  afterListen(() => { void workingDocs.contextCatchUp(); }); // crew#2225: reads documents through the bridge, so after the bind
   // A person's answer recorded in the trail (a gate note, a skip reason, guidance) brings the run's document up to date:
   // some come with no engine event at all (guidance), and a gate's is recorded after the engine's answer.
   audit.onRecord((entry) => { const runId = workingDocNotes.add(entry); if (runId !== null) workingDocs.nudge(runId); });
@@ -3317,14 +3332,18 @@ export async function createServer(
   // held document up to date and make the newest live runs' documents (bounded, one at a time; never rejects). Answers
   // recorded while the trail was read bring their run's document up to date too.
   // It starts a little after the daemon is up (a boot is busy enough), and never after it has closed.
-  let workingDocCatchUp: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-    workingDocCatchUp = null;
-    void workingDocNotesRead.then(async (touched) => {
-      for (const runId of touched) workingDocs.nudge(runId);
-      await workingDocs.catchUp();
-    });
-  }, WORKING_DOC_CATCH_UP_DELAY_MS);
-  workingDocCatchUp.unref?.();
+  // crew#2225: the delay counts from the bind (a slow boot must not let it fire before `listen`).
+  let workingDocCatchUp: ReturnType<typeof setTimeout> | null = null;
+  afterListen(() => {
+    workingDocCatchUp = setTimeout(() => {
+      workingDocCatchUp = null;
+      void workingDocNotesRead.then(async (touched) => {
+        for (const runId of touched) workingDocs.nudge(runId);
+        await workingDocs.catchUp();
+      });
+    }, WORKING_DOC_CATCH_UP_DELAY_MS);
+    workingDocCatchUp.unref?.();
+  });
   app.addHook('onClose', async () => { if (workingDocCatchUp !== null) clearTimeout(workingDocCatchUp); });
   registerWorkingDocRoutes(app, { service: workingDocs, exists: async (id) => (await adapter.sessions()).includes(id) });
   registerStandingOrderRoutes(app, {

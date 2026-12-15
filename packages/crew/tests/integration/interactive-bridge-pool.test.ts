@@ -765,7 +765,129 @@ describe('crew#1288 bridge version adoption', () => {
     mkdirSync(root);
     const pid = await operatorBridge(root);
     belowFloor(root);
-    await expect(poolWith({ origin: null, bus: null }).ensure(root)).rejects.toMatchObject({ hint: expect.stringContaining(`kill ${pid}`) });
+    await expect(poolWith({ origin: 'http://127.0.0.1:60785', bus: null }).ensure(root)).rejects.toMatchObject({ hint: expect.stringContaining(`kill ${pid}`) });
     expect(pidAlive(pid)).toBe(true);
   });
 });
+
+describe('no bridge is started, adopted or recycled before the daemon is bound (crew#2225)', () => {
+  const bus = (): string => join(dir, 'state', 'bus');
+
+  it('studioOrigin() null: ensure refuses with a retriable BridgeUnavailableError and never spawns; once bound it spawns WITH WICKED_CREW_API', async () => {
+    const root = join(dir, 'prebind-spawn');
+    const env: { origin: string | null; bus: string | null } = { origin: null, bus: bus() };
+    const pool = poolWith(env, undefined, { originWaitMs: 150 });
+    const before = spawns.length;
+    const err = await pool.ensure(root).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BridgeUnavailableError);
+    expect((err as BridgeUnavailableError).hint).toMatch(/retry/);
+    expect(spawns.length).toBe(before);
+    expect(pool.keys()).toEqual([]);
+    env.origin = 'http://127.0.0.1:60785'; // the listen happened
+    const b = await pool.ensure(root);
+    expect(spawns.length).toBe(before + 1);
+    expect(spawns[before]!.env['WICKED_CREW_API']).toBe('http://127.0.0.1:60785');
+    expect(readCrewSidecar(root)?.env.WICKED_CREW_API).toBe('http://127.0.0.1:60785');
+    expect(await envSeenBy(root)).toMatchObject({ crew: 'http://127.0.0.1:60785' });
+    expect(pidAlive(b.pid)).toBe(true);
+  }, 30_000);
+
+  it('a request made before the bind WAITS for it and then goes on as if it came after: one bridge, with the origin, no lost work', async () => {
+    const root = join(dir, 'prebind-wait');
+    const env: { origin: string | null; bus: string | null } = { origin: null, bus: bus() };
+    const pool = poolWith(env, undefined, { originWaitMs: 10_000 });
+    const before = spawns.length;
+    const calls = [pool.ensure(root), pool.ensure(root), pool.ensure(root)]; // event handlers during a slow boot
+    await new Promise((r) => setTimeout(r, 300));
+    expect(spawns.length).toBe(before); // still waiting: nothing started pre-bind
+    env.origin = 'http://127.0.0.1:60785'; // listen happened
+    const bridges = await Promise.all(calls);
+    expect(new Set(bridges.map((b) => b.pid)).size).toBe(1);
+    expect(spawns.length).toBe(before + 1);
+    expect(spawns[before]!.env['WICKED_CREW_API']).toBe('http://127.0.0.1:60785');
+  }, 30_000);
+
+  it('stopWaiting (daemon closing): a request waiting for the bind gives up at once, and a later one refuses without waiting', async () => {
+    const root = join(dir, 'prebind-close');
+    const pool = poolWith({ origin: null, bus: bus() }, undefined, { originWaitMs: 60_000 });
+    const before = spawns.length;
+    const waiting = pool.ensure(root).catch((e: unknown) => e);
+    await new Promise((r) => setTimeout(r, 150));
+    const t0 = Date.now();
+    pool.stopWaiting();
+    expect(await waiting).toBeInstanceOf(BridgeUnavailableError);
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    const t1 = Date.now();
+    await expect(pool.ensure(root)).rejects.toBeInstanceOf(BridgeUnavailableError);
+    expect(Date.now() - t1).toBeLessThan(500);
+    expect(spawns.length).toBe(before);
+  }, 30_000);
+
+  it('a burst of callers that outwait the bind all get the refusal and still start nothing (in-flight map is not poisoned)', async () => {
+    const root = join(dir, 'prebind-burst');
+    const env: { origin: string | null; bus: string | null } = { origin: null, bus: bus() };
+    const pool = poolWith(env, undefined, { originWaitMs: 150 });
+    const before = spawns.length;
+    const results = await Promise.allSettled([pool.ensure(root), pool.ensure(root), pool.ensure(root)]);
+    expect(results.every((r) => r.status === 'rejected')).toBe(true);
+    expect(spawns.length).toBe(before);
+    env.origin = 'http://127.0.0.1:60785';
+    await pool.ensure(root);
+    expect(spawns.length).toBe(before + 1);
+  }, 30_000);
+
+  it('kill -9 then restart: an orphaned GOOD bridge (it has the origin) is left alone pre-bind and ADOPTED after it — never recycled into one without the origin', async () => {
+    const root = join(dir, 'prebind-kill9');
+    const origin = 'http://127.0.0.1:60785';
+    const first = await poolWith({ origin, bus: bus() }).ensure(root); // the daemon that is then SIGKILLed: its bridge lives on
+    const gone = deadPid();
+    writeFileSync(join(root, CREW_SIDECAR_NAME), JSON.stringify({ ...readCrewSidecar(root)!, ownerPid: gone }), 'utf8');
+    const sidecarBefore = sidecarBytes(root);
+    const killed: number[] = [];
+    const env: { origin: string | null; bus: string | null } = { origin: null, bus: bus() };
+    const restarted = poolWith(env, undefined, { originWaitMs: 150, kill: (pid) => void killed.push(pid) });
+    const before = spawns.length;
+    await expect(restarted.ensure(root)).rejects.toBeInstanceOf(BridgeUnavailableError); // the boot task, pre-bind
+    expect(killed).toEqual([]);
+    expect(pidAlive(first.pid)).toBe(true);
+    expect(sidecarBytes(root)).toBe(sidecarBefore);
+    env.origin = origin; // bound (same port: a restart)
+    const adopted = await restarted.ensure(root);
+    expect(adopted.pid).toBe(first.pid);
+    expect(spawns.length).toBe(before);
+    expect(await envSeenBy(root)).toMatchObject({ crew: origin });
+    expect(readCrewSidecar(root)?.ownerPid).toBe(process.pid);
+  }, 30_000);
+
+  it('a bridge recorded WITHOUT the crew API (what the old boot path left behind) is recycled once the origin is bound, and comes back with it', async () => {
+    const root = join(dir, 'prebind-stale-env');
+    const orphan = deadPid();
+    // The bridge the old daemon started pre-listen: real child, no WICKED_CREW_API in its env or its sidecar.
+    const old = await new InteractiveBridgePool({ spawn: spawnFake, startTimeoutMs: 15_000, healthTimeoutMs: 1_000 }).ensure(root);
+    expect(await envSeenBy(root)).toMatchObject({ crew: null });
+    writeFileSync(join(root, CREW_SIDECAR_NAME), JSON.stringify({ ...readCrewSidecar(root)!, ownerPid: orphan }), 'utf8');
+    const logged: string[] = [];
+    const bound = poolWith({ origin: 'http://127.0.0.1:60785', bus: null }, (m) => logged.push(m));
+    const fresh = await bound.ensure(root);
+    expect(fresh.pid).not.toBe(old.pid);
+    expect(pidAlive(old.pid)).toBe(false);
+    expect(await envSeenBy(root)).toMatchObject({ crew: 'http://127.0.0.1:60785' });
+    expect(readCrewSidecar(root)?.env.WICKED_CREW_API).toBe('http://127.0.0.1:60785');
+    expect(logged.some((m) => m.includes('recycling'))).toBe(true);
+  }, 30_000);
+
+  it('negative: a pool built with no studioOrigin at all (no daemon behind it) still starts a bridge, with no WICKED_CREW_API', async () => {
+    const root = join(dir, 'prebind-noorigin-io');
+    const before = spawns.length;
+    const pool = new InteractiveBridgePool({ spawn: spawnFake, startTimeoutMs: 15_000, healthTimeoutMs: 1_000 });
+    const b = await pool.ensure(root);
+    expect(pidAlive(b.pid)).toBe(true);
+    expect(spawns.length).toBe(before + 1);
+    expect(spawns[before]!.env['WICKED_CREW_API']).toBeUndefined();
+  }, 30_000);
+});
+
+/** A pid that was a child of this test and has exited. */
+function deadPid(): number {
+  return spawnSync(process.execPath, ['-e', 'process.exit(0)']).pid ?? 999_999;
+}
