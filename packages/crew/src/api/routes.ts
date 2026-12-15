@@ -324,6 +324,7 @@ import {
   UNFILED_MOUNT,
   type ChatContextDeps,
 } from './chat-context.js';
+import { scrubBridgeKey, scrubWithRetries } from '../interactive/bridge-credential.js';
 import { createDocInProcess, registerInteractiveProxy } from '../interactive/proxy-routes.js';
 import { CreateLauncher } from '../interactive/proposal-create.js';
 import { ThemeLauncher } from './proposal-theme.js';
@@ -12987,11 +12988,12 @@ export function registerRoutes(
   /** The project's video and document tool (its interactive bridge, reuse-or-start) as a caller of its HTTP surface;
    *  `null` = no such project. One caller for the run's "Edit the cut" import and the chat's cut changes. */
   type BridgeHttp = (method: 'GET' | 'POST' | 'PUT', path: string, body?: Buffer | Record<string, unknown>, opts?: { timeoutMs?: number }) => Promise<{ status: number; body: Record<string, unknown> }>;
-  const bridgeCallFor = async (projectId: string): Promise<BridgeHttp | null> => {
+  /** `actor` is the signed-in person the call is made for (a route's `req.actor`); the daemon itself when absent. */
+  const bridgeCallFor = async (projectId: string, actor?: Actor): Promise<BridgeHttp | null> => {
     const root = await projectDocsRoot(adapter, projectSettings, projectId);
     if (root === null) return null;
     const bridge = await interactiveBridges.ensure(root);
-    return async (method, path, body, opts) => {
+    const send: BridgeHttp = async (method, path, body, opts) => {
       const raw = Buffer.isBuffer(body);
       const res = await fetch(`http://${bridge.host}:${bridge.port}${path}`, {
         method,
@@ -13010,6 +13012,28 @@ export function registerRoutes(
         parsed = {};
       }
       return { status: res.status, body: parsed };
+    };
+    // crew#2206/#2210: a `POST /api/docs` that names a project makes the bridge call back into this daemon (read the
+    // project, attach the document), and an auth-required daemon honours that only while a create for the project is
+    // open. The browser's create opens it in the proxy; every create crew makes ITSELF (a demo run's document) opens it
+    // here, for the person it acts for, so the bridge's credential never opens without one (no broader grant). The
+    // bridge writes the base it dialled (key included) into the new document's breadcrumb: scrubbed after, as there.
+    return async (method, path, body, opts) => {
+      if (method !== 'POST' || path !== '/api/docs') return send(method, path, body, opts);
+      const end = interactiveBridges.openCreate(projectId, actor ?? { id: 'daemon', kind: 'system', trust: 'operator' });
+      if (end === null) return { status: 503, body: { code: 'create_in_progress', error: 'another document is being created in this project right now; nothing was created, retry in about 5 seconds' } };
+      const startedAt = Date.now() - 2000;
+      let hold = false;
+      try {
+        const answer = await send(method, path, body, opts);
+        return { status: answer.status, body: JSON.parse(scrubBridgeKey(JSON.stringify(answer.body))) as Record<string, unknown> };
+      } catch (err) {
+        hold = true; // the request may have reached the bridge and still be running: the grant runs out on its own
+        throw err;
+      } finally {
+        if (!hold) end();
+        scrubWithRetries(root, startedAt);
+      }
     };
   };
   /** (studio#1140 (a)) The video tool as the chat's cut reads and Go call it: a read is quick, a recut renders (up to
