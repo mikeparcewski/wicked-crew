@@ -324,7 +324,7 @@ import {
   UNFILED_MOUNT,
   type ChatContextDeps,
 } from './chat-context.js';
-import { scrubBridgeKey, scrubWithRetries } from '../interactive/bridge-credential.js';
+import { neverReachedBridge, scrubBridgeKey, scrubWithRetries } from '../interactive/bridge-credential.js';
 import { createDocInProcess, registerInteractiveProxy } from '../interactive/proxy-routes.js';
 import { CreateLauncher } from '../interactive/proposal-create.js';
 import { ThemeLauncher } from './proposal-theme.js';
@@ -13028,7 +13028,7 @@ export function registerRoutes(
         const answer = await send(method, path, body, opts);
         return { status: answer.status, body: JSON.parse(scrubBridgeKey(JSON.stringify(answer.body))) as Record<string, unknown> };
       } catch (err) {
-        hold = true; // the request may have reached the bridge and still be running: the grant runs out on its own
+        hold = !neverReachedBridge(err); // a request that may have reached the bridge may still be running: its grant runs out on its own
         throw err;
       } finally {
         if (!hold) end();

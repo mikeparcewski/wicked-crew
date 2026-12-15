@@ -20,6 +20,7 @@ import { createServer } from '../src/api/server.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import type { SessionView } from '../src/core/types.js';
 import { LOCK_NAME } from '../src/interactive/bridge-pool.js';
+import { neverReachedBridge } from '../src/interactive/bridge-credential.js';
 import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
 import { removeScratch } from './setup/scratch.js';
 
@@ -223,5 +224,19 @@ describe('Edit the cut on an auth-required daemon (the demo document create open
     expect(res.status).toBe(200);
     expect(bridgeSaw).toEqual(['read 200', 'attach 201']);
     expect(dialledBase).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+  });
+});
+
+describe('which failed calls keep the create grant (it runs out on its own) and which release it', () => {
+  it('a refused connection (nothing dispatched) releases; a timeout or reset (may still be acting) holds', async () => {
+    const closed = createHttpServer();
+    await new Promise<void>((r) => closed.listen(0, '127.0.0.1', r));
+    const dead = (closed.address() as AddressInfo).port;
+    await new Promise((r) => closed.close(r));
+    const refused = await fetch(`http://127.0.0.1:${dead}/api/docs`, { method: 'POST' }).catch((e: unknown) => e); // a real fetch refusal
+    expect(neverReachedBridge(refused)).toBe(true);
+    expect(neverReachedBridge(Object.assign(new Error('x'), { name: 'TimeoutError' }))).toBe(false);
+    expect(neverReachedBridge(new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } }))).toBe(false);
+    expect(neverReachedBridge(null)).toBe(false);
   });
 });
