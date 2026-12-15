@@ -1052,13 +1052,13 @@ export type BridgeCall = (method: 'POST' | 'PUT', path: string, body: Buffer | R
 
 export interface DemoDocumentDeps {
   /** The project's bridge (reuse-or-start), as a caller of its HTTP surface; null = no such project. */
-  bridgeFor: (projectId: string) => Promise<BridgeCall | null>;
+  bridgeFor: (projectId: string, actor?: Actor) => Promise<BridgeCall | null>;
   /** The per-segment read cap (default {@link SEGMENT_MAX_BYTES}). */
   segmentMaxBytes?: number;
 }
 
 /** Make (once) and link the run's demo document. */
-export async function makeDemoDocument(view: SessionView, deps: DemoDocumentDeps): Promise<{ status: number; body: DemoDocumentResponse | { error: string } }> {
+export async function makeDemoDocument(view: SessionView, deps: DemoDocumentDeps, actor?: Actor): Promise<{ status: number; body: DemoDocumentResponse | { error: string } }> {
   const runId = view.session.id;
   const existing = await demoDocumentLink(runId);
   if (existing !== null) return { status: 200, body: { ...existing, created: false } };
@@ -1076,7 +1076,7 @@ export async function makeDemoDocument(view: SessionView, deps: DemoDocumentDeps
     if (size === null || size === 0) return { status: 409, body: { error: `chapter ${c.key} has no recorded segment yet` } };
   }
   const projectId = view.session.project_id ?? UNFILED_PROJECT;
-  const call = await deps.bridgeFor(projectId);
+  const call = await deps.bridgeFor(projectId, actor);
   if (call === null) return { status: 404, body: { error: `Project ${projectId} not found` } };
   const docId = `demo-${runId.replace(/[^a-z0-9]/giu, '').toLowerCase().slice(0, 12)}`;
   const manifest = await launchManifest(root);
@@ -1125,7 +1125,7 @@ export function registerDemoDocumentRoute(app: FastifyInstance, adapter: CoreAda
       let pending = inFlight.get(id);
       if (pending === undefined) {
         // A bridge that will not start (or a transport failure mid-import) is a 503 with its reason, never a 500.
-        pending = makeDemoDocument(run, deps)
+        pending = makeDemoDocument(run, deps, (req as { actor?: Actor }).actor)
           .catch((e: unknown) => ({ status: 503, body: { error: `the interactive bridge is unavailable: ${e instanceof Error ? e.message : String(e)}` } }))
           .finally(() => inFlight.delete(id));
         inFlight.set(id, pending);
