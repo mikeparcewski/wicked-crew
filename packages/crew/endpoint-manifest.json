@@ -2076,6 +2076,16 @@
       "statusCodes": []
     },
     {
+      "method": "POST",
+      "path": "/api/v1/projects/:projectId/interactive-frames/:doc/:version/grant",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": [
+        200,
+        404
+      ]
+    },
+    {
       "method": "DELETE",
       "path": "/api/v1/projects/:projectId/interactive/*",
       "requestType": null,
