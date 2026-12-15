@@ -174,6 +174,22 @@ describe('the bridge env is an allowlist (crew#2213 follow-up)', () => {
   }
 });
 
+type AuditRow = { action: string; actor: { id: string }; detail?: { via?: string } };
+/** The audit log is appended behind the HTTP answer (AuditLog.record is fire-and-forget), so the file may not exist yet:
+ *  poll with ENOENT tolerance until `ready` holds, up to 10 s, then return what is there for the assertions to judge. */
+async function waitForAuditRows(ready: (rows: AuditRow[]) => boolean): Promise<AuditRow[]> {
+  const read = (): AuditRow[] => {
+    try {
+      return readFileSync(join(scratch, 'audit.log'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as AuditRow);
+    } catch {
+      return []; // not created yet, or a line still being appended
+    }
+  };
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline && !ready(read())) await new Promise((r) => setTimeout(r, 50));
+  return read();
+}
+
 describe('creating a document on an auth-required daemon (crew#2206)', () => {
   it('works: the bridge reads the project and attaches under its spawn credential', async () => {
     await start('required');
@@ -182,16 +198,7 @@ describe('creating a document on an auth-required daemon (crew#2206)', () => {
     expect(res.status).toBe(200);
     expect(bridgeSaw).toEqual(['read 200', 'attach 201']);
     // the audit trail records the signed-in user, with the bridge as the party acting for them
-    type Row = { action: string; actor: { id: string }; detail?: { via?: string } };
-    const readRows = (): Row[] => {
-      try {
-        return readFileSync(join(scratch, 'audit.log'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as Row);
-      } catch {
-        return [];
-      }
-    };
-    for (let i = 0; i < 60 && readRows().filter((r) => r.action === 'delegation.used').length < 2; i++) await new Promise((r) => setTimeout(r, 100)); // the audit log writes behind
-    const rows = readRows();
+    const rows = await waitForAuditRows((r) => r.filter((x) => x.action === 'delegation.used').length >= 2); // the audit log writes behind
     const used = rows.filter((r) => r.action === 'delegation.used');
     expect(used).toHaveLength(2);
     expect(used.every((r) => r.actor.id === ADMIN.id && r.detail?.via === 'bridge')).toBe(true);
@@ -217,8 +224,8 @@ describe('creating a document on an auth-required daemon (crew#2206)', () => {
     expect(second.status).toBe(409);
     expect(((await second.json()) as { code: string }).code).toBe('create_in_progress');
     expect((await first).status).toBe(200);
-    for (let i = 0; i < 60 && !readFileSync(join(scratch, 'audit.log'), 'utf8').includes('delegation.used'); i++) await new Promise((r) => setTimeout(r, 100));
-    const who = readFileSync(join(scratch, 'audit.log'), 'utf8').split('\n').filter((l) => l.includes('delegation.used')).map((l) => (JSON.parse(l) as { actor: { id: string } }).actor.id);
+    const rows = await waitForAuditRows((r) => r.some((x) => x.action === 'delegation.used')); // the audit log writes behind
+    const who = rows.filter((r) => r.action === 'delegation.used').map((r) => r.actor.id);
     expect(who.length).toBeGreaterThan(0);
     expect(new Set(who)).toEqual(new Set([ADMIN.id]));
     expect((await createDoc('bob-token')).status).toBeLessThan(500); // once the first ended, the project takes another (here: the name is taken or made)
