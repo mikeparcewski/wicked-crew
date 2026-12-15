@@ -807,6 +807,22 @@ describe('no bridge is started, adopted or recycled before the daemon is bound (
     expect(spawns[before]!.env['WICKED_CREW_API']).toBe('http://127.0.0.1:60785');
   }, 30_000);
 
+  it('stopWaiting (daemon closing): a request waiting for the bind gives up at once, and a later one refuses without waiting', async () => {
+    const root = join(dir, 'prebind-close');
+    const pool = poolWith({ origin: null, bus: bus() }, undefined, { originWaitMs: 60_000 });
+    const before = spawns.length;
+    const waiting = pool.ensure(root).catch((e: unknown) => e);
+    await new Promise((r) => setTimeout(r, 150));
+    const t0 = Date.now();
+    pool.stopWaiting();
+    expect(await waiting).toBeInstanceOf(BridgeUnavailableError);
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    const t1 = Date.now();
+    await expect(pool.ensure(root)).rejects.toBeInstanceOf(BridgeUnavailableError);
+    expect(Date.now() - t1).toBeLessThan(500);
+    expect(spawns.length).toBe(before);
+  }, 30_000);
+
   it('a burst of callers that outwait the bind all get the refusal and still start nothing (in-flight map is not poisoned)', async () => {
     const root = join(dir, 'prebind-burst');
     const env: { origin: string | null; bus: string | null } = { origin: null, bus: bus() };

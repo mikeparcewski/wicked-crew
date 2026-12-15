@@ -1950,6 +1950,9 @@ export async function createServer(
     ...(bridgeCredentials !== undefined ? { credentials: bridgeCredentials } : {}),
     ...(options?.interactiveBridge?.spawn !== undefined ? { spawn: options.interactiveBridge.spawn } : {}),
   });
+  // crew#2225: a close before the bind must not wait out a bridge request that is waiting for it (preClose runs before the
+  // subscribers' onClose hooks drain their handlers).
+  app.addHook('preClose', async () => { interactiveBridges.stopWaiting(); });
 
   // EP-C4: theme learning. Shares the edit seam's ledger instance (one file, one writer) and its
   // handoff root; writes the validated tokens through the doc's bridge.

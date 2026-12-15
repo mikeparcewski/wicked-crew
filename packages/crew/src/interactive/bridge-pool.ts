@@ -785,6 +785,7 @@ export class InteractiveBridgePool {
   private readonly live = new Map<string, PooledBridge>();
   /** In-flight resolutions per root, so a burst of first requests starts ONE bridge, not N. */
   private readonly inflight = new Map<string, Promise<LiveBridge>>();
+  private closing = false;
 
   constructor(io: BridgePoolIo = {}) {
     this.io = io;
@@ -821,13 +822,19 @@ export class InteractiveBridgePool {
     return started;
   }
 
+  /** The daemon is closing: a request still waiting for the bind gives up at once (and one made later refuses without waiting),
+   *  so a close during a slow boot is never held for the rest of the wait by an event handler that is draining. */
+  stopWaiting(): void {
+    this.closing = true;
+  }
+
   /** True once the daemon has an origin; while it has none, waits for the bind up to {@link ORIGIN_WAIT_MS} (crew#2225). */
   private async originBound(): Promise<boolean> {
     const origin = this.io.studioOrigin;
     if (origin === undefined) return true;
     const deadline = Date.now() + (this.io.originWaitMs ?? ORIGIN_WAIT_MS);
     while ((origin() ?? null) === null) {
-      if (Date.now() >= deadline) return false;
+      if (this.closing || Date.now() >= deadline) return false;
       await sleep(50);
     }
     return true;
