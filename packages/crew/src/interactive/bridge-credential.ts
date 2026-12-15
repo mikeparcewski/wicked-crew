@@ -97,6 +97,14 @@ export async function judgeBridgeCall(
   return { ok: true, user, spawn: gate.credentials.spawnIdOf(call.key) };
 }
 
+/** True when a failed `fetch` to the bridge never connected (nothing was dispatched, so nothing is running there): its
+ *  grant can be released at once instead of running out on its own. Anything else (a timeout, a reset after the
+ *  request went out) may still be acting. */
+export function neverReachedBridge(err: unknown): boolean {
+  const code = (err as { cause?: { code?: unknown } } | null)?.cause?.code;
+  return code === 'ECONNREFUSED' || code === 'ENOTFOUND' || code === 'EHOSTUNREACH';
+}
+
 /** A grant lives for one create: well past a create's own calls, short beside a bridge's life. */
 const GRANT_TTL_MS = 120_000;
 interface Grant {
