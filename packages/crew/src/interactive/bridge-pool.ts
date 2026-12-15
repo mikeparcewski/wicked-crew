@@ -1234,15 +1234,43 @@ export class InteractiveBridgePool {
   }
 }
 
+/** Names a bridge may inherit from the daemon: the plumbing a node program and a headless browser need, and nothing else. */
+const BRIDGE_ENV_ALLOW: readonly RegExp[] = [
+  /^(PATH|HOME|USER|LOGNAME|SHELL|LANG|LANGUAGE|TZ|TERM|TMPDIR|TEMP|TMP|PWD|HOSTNAME|DISPLAY|COLORTERM|NO_COLOR|FORCE_COLOR|CI)$/,
+  /^LC_[A-Z_]+$/,
+  /^XDG_[A-Z_]+$/,
+  /^(NODE|NODE_[A-Z_]+|NPM_CONFIG_[A-Za-z0-9_]+|npm_config_[A-Za-z0-9_]+)$/,
+  /^(HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|http_proxy|https_proxy|no_proxy|all_proxy)$/,
+  /^(SSL_CERT_FILE|SSL_CERT_DIR|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)$/,
+  /^PLAYWRIGHT_[A-Z_]+$/,
+  /^(LD_LIBRARY_PATH|FONTCONFIG_[A-Z_]+)$/, // a Linux or Nix host's libraries and fonts for the recorder's browser
+  // Windows plumbing.
+  /^(SystemRoot|SYSTEMROOT|SystemDrive|windir|COMSPEC|ComSpec|PATHEXT|USERPROFILE|APPDATA|LOCALAPPDATA|HOMEDRIVE|HOMEPATH|ProgramData|ProgramFiles|ProgramFiles\(x86\)|ProgramW6432|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|OS)$/,
+  // The bridge's own: the per-spawn key and token crew hands it, its bus directory and its interactive settings.
+  /^(WICKED_CREW_API|WICKED_BUS_DATA_DIR|WICKED_BRIDGE_SPAWN_TOKEN)$/,
+  /^WICKED_INTERACTIVE_[A-Z_]+$/,
+  // The bridge's own settings (wicked-interactive reads `WI_*`, e.g. the directories an export may read assets from).
+  /^WI_[A-Z_]+$/,
+];
+/** Even an allowed name is dropped when it reads as a credential or a store address (an `npm_config_` auth token, a proxy
+ *  login in a `*_URL`), unless it is one of the bridge's own scoped values. */
+const BRIDGE_ENV_CREDENTIAL = /(^NODE_TLS_REJECT_UNAUTHORIZED$|(^|_)KEY(_|$)|PASSPHRASE|(^|_)cert$|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|AUTH|_URL$|_URI$|^PG|DATABASE|_DB$|_DSN$)/i;
+const BRIDGE_ENV_OWN: ReadonlySet<string> = new Set(['WICKED_CREW_API', 'WICKED_BRIDGE_SPAWN_TOKEN']);
+
 /**
- * The daemon's environment as the bridge may hold it. On top of the engine-only store variables and the raw Azure DevOps
- * credential, the team store's URL (a Postgres URL may carry a login) and the path to the token-hash file are the
- * daemon's alone: the bridge reaches crew through its per-spawn `WICKED_CREW_API` key, never the store or the token file.
+ * The daemon's environment as the bridge may hold it (crew#2213 follow-up: an ALLOWLIST, not a denylist). The bridge is a
+ * third-party npm package, so it never holds a broad credential: not the team store's login in any spelling
+ * (`WICKED_STORE_URL`, `WICKED_MEMORY_DB`, `WICKED_KNOWLEDGE_DB`, `WICKED_XEDGE_DB`, `PGPASSWORD`, `DATABASE_URL`...), not the
+ * token-file path, not a seat's API key. It reaches crew through its per-spawn `WICKED_CREW_API` key and the store never.
  */
 export function forBridge(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const out = { ...env };
-  delete out['WICKED_STORE_URL'];
-  delete out['WICKED_CREW_TOKENS'];
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined) continue;
+    if (!BRIDGE_ENV_ALLOW.some((re) => re.test(k))) continue;
+    if (BRIDGE_ENV_CREDENTIAL.test(k) && !BRIDGE_ENV_OWN.has(k)) continue;
+    out[k] = v;
+  }
   return out;
 }
 

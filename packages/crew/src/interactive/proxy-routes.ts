@@ -45,6 +45,7 @@ import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { documentCsp, INLINE_ONLY_POLICY, requestOrigin } from '../editors/csp.js';
 import { guardBundle, MAX_INLINE_SCRIPTS } from '../editors/webrtc-guard.js';
 import { API_PREFIX } from '../api/api-prefix.js';
+import { FRAME_DOC, FRAME_GRANT_TTL_MS, FRAME_PATH, FRAME_VERSION, mintFrameGrant, withoutGrant } from './frame-grant.js';
 import { keepFrameGuard } from '../api/frame-guard.js';
 import { internalErrorBody, sanitizeServerErrorBody } from '../api/server-error-body.js';
 import type { CoreAdapter } from '../core/adapter.js';
@@ -729,6 +730,21 @@ export function registerInteractiveProxy(app: FastifyInstance, adapter: CoreAdap
   /** The resolved docs root for a project, or null when no such project exists. */
   const rootFor = (projectId: string): Promise<string | null> => projectDocsRoot(adapter, settings, projectId, deps);
 
+  // crew#2216: the studio's document frame cannot send a bearer, so it asks (with one) for a one-minute URL that names
+  // that one rendered version. A read: an observer may mint it. See frame-grant.ts.
+  app.post(
+    `${API_PREFIX}/projects/:projectId/interactive-frames/:doc/:version/grant`,
+    { config: { manifest: { statusCodes: [200, 404] } } },
+    async (req, reply) => {
+      const { projectId, doc, version } = req.params as { projectId: string; doc: string; version: string };
+      if (!FRAME_DOC.test(doc) || !FRAME_VERSION.test(version)) return reply.code(404).send({ error: 'no such document version' });
+      if ((await rootFor(projectId)) === null) return reply.code(404).send({ error: `Project ${projectId} not found` });
+      const path = `${API_PREFIX}/projects/${encodeURIComponent(projectId)}/interactive/d/${doc}/doc/${version}`;
+      if (!FRAME_PATH.test(path)) return reply.code(404).send({ error: 'no such document version' });
+      return reply.send({ url: `${path}?grant=${mintFrameGrant(path)}`, expires_in: FRAME_GRANT_TTL_MS / 1000 });
+    },
+  );
+
   // Encapsulated so the raw-body parser below applies to the PROXY ONLY. The root instance
   // installs a JSON parser that buffers and parses the body — correct for every other route,
   // fatal here: a parsed body is a consumed stream, and an SSE POST would arrive at the bridge
@@ -759,7 +775,9 @@ export function registerInteractiveProxy(app: FastifyInstance, adapter: CoreAdap
         return unavailable(reply, err, deps.log);
       }
 
-      const target = (req.raw.url ?? '').replace(prefixRe, '') || '/';
+      // crew#2216: a frame grant is the daemon's to read; the bridge never sees it.
+      const rawTarget = (req.raw.url ?? '').replace(prefixRe, '') || '/';
+      const target = withoutGrant(rawTarget);
       // crew#2206: the bridge's router reads many spellings as one route; the daemon's lock and its create checks read
       // ONE. A write that is not spelled canonically is refused here and never forwarded.
       if (isNonCanonicalWrite(req.method, target)) {

@@ -30,6 +30,7 @@ const servers: Server[] = [];
 let failAfterCrumb = false;
 let docsRoot = '';
 const bridgeSaw: string[] = [];
+const spawnedEnvs: NodeJS.ProcessEnv[] = []; // the environment the pool handed each spawned bridge
 let stopped = false; // the test ended: a stand-in bridge still mid-create stops calling the daemon
 const received: string[] = []; // creates that reached the bridge, by delay header
 
@@ -97,6 +98,7 @@ async function start(mode: 'required' | 'off'): Promise<void> {
     interactiveBridge: {
       busDataDir: null,
       spawn: (root, env) => {
+        spawnedEnvs.push(env);
         void standInBridge(root, env['WICKED_CREW_API'] ?? '', env['WICKED_BRIDGE_SPAWN_TOKEN'] ?? '');
         return { pid: process.pid, on: () => undefined, unref: () => undefined, kill: () => true } as unknown as ChildProcess;
       },
@@ -119,6 +121,7 @@ beforeEach(() => {
   savedLogLevel = process.env['LOG_LEVEL'];
   process.env['LOG_LEVEL'] = 'silent';
   bridgeSaw.length = 0;
+  spawnedEnvs.length = 0;
   failAfterCrumb = false;
   stopped = false;
 });
@@ -133,6 +136,42 @@ afterEach(async () => {
   else process.env['LOG_LEVEL'] = savedLogLevel;
   removeScratch(scratch);
   rmSync(scratch, { recursive: true, force: true });
+});
+
+// A Postgres team daemon's environment, every spelling of its login (made-up test values).
+const PG_ENV: Record<string, string> = {
+  WICKED_STORE_URL: 'postgres://u:pw@db.example:5432/wicked', // ggignore: made-up test value
+  WICKED_MEMORY_DB: 'postgres://u:pw@db.example:5432/mem', // ggignore: made-up test value
+  WICKED_KNOWLEDGE_DB: 'postgres://u:pw@db.example:5432/know', // ggignore: made-up test value
+  WICKED_XEDGE_DB: 'postgres://u:pw@db.example:5432/xedge', // ggignore: made-up test value
+  WICKED_CREW_TOKENS: '/x/tokens.json',
+  PGPASSWORD: 'pg-secret', PGUSER: 'u', PGHOST: 'db.example', DATABASE_URL: 'postgres://u:pw@db.example/x', // ggignore: made-up test value
+  ANTHROPIC_API_KEY: 'sk-made-up', GITHUB_TOKEN: 'gh-made-up', WICKED_DAEMON_TOKEN: 'tok-made-up',
+};
+
+describe('the bridge env is an allowlist (crew#2213 follow-up)', () => {
+  for (const mode of ['off', 'required'] as const) {
+    it(`${mode}: with a Postgres team env on the daemon, no WICKED_*_DB / *_URL / PG* / *TOKEN* / key reaches the bridge, and it still starts and creates a document`, async () => {
+      const saved = Object.fromEntries(Object.keys(PG_ENV).map((k) => [k, process.env[k]]));
+      Object.assign(process.env, PG_ENV);
+      try {
+        await start(mode);
+        const res = await createDoc(mode === 'required' ? 'admin-token' : null);
+        expect(res.status).toBe(200);
+        expect(spawnedEnvs).toHaveLength(1);
+        const names = Object.keys(spawnedEnvs[0]!);
+        const leaked = names.filter((k) => /(_DB$|_URL$|^PG|TOKEN|SECRET|PASSWORD|API_KEY|DATABASE)/i.test(k) && k !== 'WICKED_BRIDGE_SPAWN_TOKEN');
+        expect(leaked).toEqual([]);
+        for (const k of Object.keys(PG_ENV)) expect(spawnedEnvs[0]![k], k).toBeUndefined();
+        expect(JSON.stringify(spawnedEnvs[0])).not.toContain('pw@db.example');
+        expect(spawnedEnvs[0]!['PATH']).toBe(process.env['PATH']); // the plumbing it needs is still there
+        expect(spawnedEnvs[0]!['WICKED_BRIDGE_SPAWN_TOKEN']).toBeTruthy();
+        expect(spawnedEnvs[0]!['WICKED_CREW_API']).toContain('http://127.0.0.1:');
+      } finally {
+        for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      }
+    });
+  }
 });
 
 describe('creating a document on an auth-required daemon (crew#2206)', () => {

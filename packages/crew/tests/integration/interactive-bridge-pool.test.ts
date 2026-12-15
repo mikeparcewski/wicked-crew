@@ -81,7 +81,7 @@ const spawns: Array<{ root: string; env: NodeJS.ProcessEnv }> = [];
 
 function spawnFake(root: string, env: NodeJS.ProcessEnv): ChildProcess {
   spawns.push({ root, env });
-  const child = spawn(process.execPath, ['-e', FAKE_BRIDGE, root], { stdio: 'ignore', env });
+  const child = spawn(process.execPath, ['-e', FAKE_BRIDGE, root], { stdio: 'ignore', env: { ...process.env, ...env } });
   children.push(child);
   return child;
 }
@@ -130,7 +130,7 @@ function spawnSleeper(): ChildProcess {
  *  lockfile parses (crew#1346): the file exists from the bridge's open, before its record is written, so existing
  *  is not ready; the same reader the pool uses (`readLock`) decides, and the record must name this child. */
 async function operatorBridge(root: string, env: NodeJS.ProcessEnv = { ...process.env }): Promise<number> {
-  const child = spawn(process.execPath, ['-e', FAKE_BRIDGE, root], { stdio: 'ignore', env });
+  const child = spawn(process.execPath, ['-e', FAKE_BRIDGE, root], { stdio: 'ignore', env: { ...process.env, ...env } });
   children.push(child);
   await waitFor(() => readLock(root)?.pid === child.pid);
   return child.pid!;

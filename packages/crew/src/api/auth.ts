@@ -24,6 +24,7 @@
  */
 
 import { ENTRY_ROUTE_SHAPE, verifyEntryGrant } from '../editors/entry-grant.js';
+import { FRAME_ROUTE_SHAPE, verifyFrameGrant } from '../interactive/frame-grant.js';
 import { BRIDGE_ACTOR, bridgeKeyOf, judgeBridgeCall, type BridgeGate } from '../interactive/bridge-credential.js';
 import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -65,6 +66,9 @@ export const LOCAL_ACTOR: Actor = Object.freeze({
 
 /** The caller an editor entry grant stands for: it may read that one bundle and nothing else. */
 export const ENTRY_GRANT_ACTOR: Actor = Object.freeze({ id: 'editor-entry-grant', kind: 'system', trust: 'observer' }) as Actor;
+
+/** The caller a document frame grant stands for (crew#2216): it may read that one rendered document version. */
+export const FRAME_GRANT_ACTOR: Actor = Object.freeze({ id: 'doc-frame-grant', kind: 'system', trust: 'observer' }) as Actor;
 
 const TRUST_RANK: Record<TrustLevel, number> = { observer: 0, operator: 1, admin: 2 };
 const KINDS: ReadonlySet<string> = new Set<ActorKind>(['human', 'agent', 'system', 'plugin']);
@@ -672,6 +676,8 @@ const WORKING_DOC_VERSIONS_PATH = new RegExp(`^${API_PREFIX}/runs/[^/]+/working-
 /** `POST /apps/:app/query` (DES-APPS-001 §7.2): a read of live data, so an observer may make it. */
 /** Minting an editor entry grant (crew#2213) is a read: an observer may open an editor to look. */
 const ENTRY_GRANT_PATH = new RegExp(`^${API_PREFIX}/editors/[^/]+/[^/]+/entry-grant$`);
+/** Minting a document frame grant (crew#2216) is a read: an observer may open a document to look. */
+const FRAME_GRANT_PATH = new RegExp(`^${API_PREFIX}/projects/[^/]+/interactive-frames/[^/]+/[^/]+/grant$`);
 const APP_QUERY_PATH = new RegExp(`^${API_PREFIX}/apps/[^/]+/query$`);
 
 /** `PATCH /projects/:id` (exactly one segment after /projects) — see {@link requiredTrust}. */
@@ -771,6 +777,7 @@ export function requiredTrust(method: string, path: string, body: unknown): Trus
   // A named query of an accepted app version is a read: the route itself checks the receipt.
   if (method === 'POST' && APP_QUERY_PATH.test(path)) return 'observer';
   if (method === 'POST' && (ENTRY_GRANT_PATH.test(path) || path === `${API_PREFIX}/editors/x/x/entry-grant`)) return 'observer';
+  if (method === 'POST' && (FRAME_GRANT_PATH.test(path) || path === `${API_PREFIX}/projects/x/interactive-frames/x/x/grant`)) return 'observer';
   if (path.startsWith(`${API_PREFIX}/governance/`)) return 'admin';
   if (path === `${API_PREFIX}/settings`) return 'admin';
   // Settings' system actions (restart the daemon, install its cluster) are an admin's.
@@ -985,6 +992,14 @@ export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, cons
         const p = req.params as { id?: string; version?: string } | undefined;
         if (q?.grant !== undefined && verifyEntryGrant(q.grant, p?.id ?? '', p?.version ?? '', q.sha)) {
           req.actor = ENTRY_GRANT_ACTOR;
+          return;
+        }
+      }
+      // crew#2216: a document frame cannot send a header either; its URL carries a grant for that one path.
+      if (req.method === 'GET' && path === FRAME_ROUTE_SHAPE) {
+        const g = (req.query as { grant?: unknown } | undefined)?.grant;
+        if (g !== undefined && verifyFrameGrant(g, rawPathOf(req))) {
+          req.actor = FRAME_GRANT_ACTOR;
           return;
         }
       }
