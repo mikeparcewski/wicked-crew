@@ -64,6 +64,7 @@ import { CREW_SOURCE, type SourceDescription, sourceDescriptorHash, sqlFromToolb
 import { SourceCatalogStore, type StoredDescription } from '../sources/store.js';
 import { ghAccountState } from '../core/deliver-credentials.js';
 import { injectedSecret } from './inject.js';
+import { checkRestReachable } from './rest.js';
 import { McpOAuth, mcpOAuthErrorOf, parseOAuthStored } from './oauth.js';
 import { ghCliErrorOf, type GhRunner, KEYCHAIN_SERVICE, keychainRef, parseSecretRef, resolveSecret, secretIsSet, type SecretStore } from './secrets.js';
 
@@ -200,6 +201,8 @@ export interface McpRegistryDeps {
    * Absent = this daemon has no Toolbox runtime: such a preview is a 501 `runtime_unavailable`.
    */
   toolboxProbe?: Prober;
+  /** (crew#2238) Test connection's check that a `rest` base URL answers; default: the dialer. A seam for tests. */
+  reachRest?: (config: McpUpstreamConfig, secret: string | null) => Promise<{ ok: true; note?: string } | { ok: false; error: string }>;
   /** The gh runner behind a `gh-cli:<login>` reference; default: the real `gh`. */
   gh?: GhRunner;
   /** gh's availability and accounts for the human listing; default: a bounded, memoised status probe. */
@@ -948,7 +951,7 @@ export class McpRegistry {
   async test(name: string): Promise<McpServerTestResponse> {
     const current = this.find((await this.readFile()).servers, name);
     const config = configOf(current);
-    const result = await this.probe(config);
+    const result = await this.probe(config, null, true);
     const stamp = new Date(this.now()).toISOString();
     let diff: McpToolDiff | null = null;
     const rec = await this.mutate((file) => {
@@ -990,7 +993,8 @@ export class McpRegistry {
           ...(p.rest != null ? { rest: p.rest } : {}),
         });
       }
-      s.health = { state: 'ok', consecutiveFailures: 0, checkedAt: stamp, lastError: null };
+      // A host that answered with an error status is reachable: `ok`, with what it answered kept visible.
+      s.health = { state: 'ok', consecutiveFailures: 0, checkedAt: stamp, lastError: result.note ?? null };
       return s;
     });
     return { ok: result.ok, error: result.ok ? null : result.error, diff, server: await this.view(rec) };
@@ -1577,13 +1581,20 @@ export class McpRegistry {
    * is NOT probed unauthenticated (that would register what an anonymous caller sees): it fails
    * without connecting.
    */
-  private async probe(config: McpUpstreamConfig, staged: string | null = null): Promise<ProbeResult | { ok: false; error: string; missingSecret: true }> {
+  private async probe(config: McpUpstreamConfig, staged: string | null = null, reach = false): Promise<ProbeResult | { ok: false; error: string; missingSecret: true }> {
     // (DES-KNOWLEDGE-DATA-001 §6.3) A Toolbox-runtime source is probed by the Toolbox runtime, never as a server.
     // (CS9) The web source is no MCP server: its sheet shows its own state.
     if (config.kind === 'web') return { ok: false, error: 'the web source is checked on its own sheet (Settings → Sources → the web source)' };
     const prober = config.kind === 'toolbox-source' ? this.deps.toolboxProbe : this.deps.probe;
     if (prober === undefined) return { ok: false, error: 'this daemon has no Toolbox runtime' };
-    if (config.auth === null) return prober(config, null);
+    // (crew#2238) Test connection also asks a `rest` base URL: its document may never have touched it.
+    const run = async (secret: string | null): Promise<ProbeResult> => {
+      const r = await prober(config, secret);
+      if (!reach || config.kind !== 'rest' || !r.ok) return r;
+      const up = await (this.deps.reachRest ?? checkRestReachable)(config, secret);
+      return up.ok ? (up.note === undefined ? r : { ...r, note: up.note }) : { ok: false, error: up.error };
+    };
+    if (config.auth === null) return run(null);
     // (crew#719) A staged secret is probed with instead of being written first. The caller has
     // already checked it belongs to THIS server's keychain reference.
     const secret = staged ?? (await this.resolve(config.auth.ref));
@@ -1592,7 +1603,7 @@ export class McpRegistry {
     }
     // (crew#2011) Probed with the value as it is sent, which the prober also scrubs. (DES-MCP-OAUTH) A signed-in
     // server is probed with its access token; a staged sign-in's is never written back from here.
-    return prober(config, await this.sentValue(config, secret, staged === null));
+    return run(await this.sentValue(config, secret, staged === null));
   }
 
   private async authState(auth: McpAuthConfig | null): Promise<McpAuthState> {
