@@ -802,6 +802,9 @@ export class AppStore {
             this.patchTurnRecord(a, runId, { state: 'refused', endedAt: this.now(), code: err instanceof AppStoreError ? err.code : 'launch_refused', reason });
           });
         }
+        // (crew#2237) An engine refusal of the launch itself (too few usable seats for a distinct reviewer) is the
+        // person's to act on, not a daemon fault: a 409 with the engine's words, as the other refusals above.
+        if (!(err instanceof AppStoreError) && err instanceof Error && /\blaunch is refused\b/.test(err.message)) throw new AppStoreError(409, 'launch_refused', err.message.slice(0, 2000));
         throw err;
       } finally {
         this.launching.delete(runId);

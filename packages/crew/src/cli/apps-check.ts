@@ -275,12 +275,23 @@ async function runPublishCheck(io: AppsCheckIo): Promise<number> {
   if (evidence.some((e) => e.path === 'manifest.json')) {
     io.out(`apps_check: the manifest (targets, audience, each query public or not, actions, blocked sources per target, the rules) is ${join(dir, 'manifest.json')}`);
   }
+  io.out(`apps_check: QE evidence: copy every file under ${dir}, the shots in out/ included, into the QE evidence dir (cp -R). The isolated reviewer reads only that dir; a screenshot the report names that it cannot open makes the review inconclusive.`);
   if (typeof body.card === 'string' && body.card !== '') {
     io.out('apps_check: consent card:');
     for (const line of body.card.split('\n')) io.out(`  ${line}`);
   }
   return 0;
 }
+
+/**
+ * (crew#2236) What the apps-turn reviewer is told by the check it reads. The turn check renders no page, so there is no
+ * contact sheet; the checked files are in the worktree, uncommitted by design (the engine takes the tree from them),
+ * and the tree to name is the one crew checked (its object is in the app repo, not in the worktree's checkout).
+ */
+const REVIEW_NOTE = (tree: string | undefined): string[] => [
+  `apps_check: to judge: the checked files are in this worktree now (apps.json, apps.lock.json, queries/). They are uncommitted on purpose: HEAD is the run's base, so read the files and \`git diff HEAD\` for the change.`,
+  `apps_check: name \`TREE: ${tree ?? '(see above)'}\` (the tree crew checked; its object is not in this checkout). This check renders no pages, so there is no contact sheet: judge a default or a filter from the spec and the query text, and never fail a change only for a render that is not here (rendering is the publish check's job).`,
+];
 
 export async function runAppsCheck(argv: readonly string[], io: AppsCheckIo): Promise<number> {
   if (argv.includes('--publish')) return runPublishCheck(io);
@@ -338,5 +349,6 @@ export async function runAppsCheck(argv: readonly string[], io: AppsCheckIo): Pr
   }
   const checked = Array.isArray(a.summary?.checked) ? a.summary.checked.length : 0;
   io.out(`apps_check: ok tree=${a.tree} (check level ${a.summary?.level ?? '?'}, ${checked} quer${checked === 1 ? 'y or action' : 'ies or actions'} checked against their sources; lock written by crew)`);
+  for (const line of REVIEW_NOTE(a.tree)) io.out(line);
   return 0;
 }

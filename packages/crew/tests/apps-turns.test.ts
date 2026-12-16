@@ -85,11 +85,12 @@ function fakeEngine() {
   const launched: LaunchRunInput[] = [];
   const cancelled: string[] = [];
   const events = new Map<string, Array<Record<string, unknown>>>();
-  const ctl = { cancelFails: false, eventsFailAfter: Number.POSITIVE_INFINITY, eventReads: 0 };
+  const ctl = { launchError: null as string | null, cancelFails: false, eventsFailAfter: Number.POSITIVE_INFINITY, eventReads: 0 };
   const listeners: Array<(e: CoreEvent) => void> = [];
   const unit = (runId: string, phase: string, ord: number, extra: Record<string, unknown> = {}) => ({ id: `${runId}:${phase}`, session_id: runId, ord, status: 'pending', denial_reason: null, ...extra });
   const engine: TurnEngine = {
     launchRun: async (input) => {
+      if (ctl.launchError !== null) throw new Error(ctl.launchError);
       launched.push(input);
       views.set(input.sessionId, { session: { id: input.sessionId, status: 'executing' }, units: [unit(input.sessionId, 'build', 1), unit(input.sessionId, 'check', 2), unit(input.sessionId, 'review', 3)] } as unknown as SessionView);
       return input.sessionId;
@@ -1091,6 +1092,22 @@ describe('wicked-crew apps-check: the worktree gets exactly the checked tree', (
     expect(readFileSync(join(d, 'queries', 'q1.sql'), 'utf8')).toBe('select 1');
     expect(await runAppsCheck([], { ...io({}), env: {} })).toBe(2);
   });
+
+  it('(crew#2236) tells the reviewer where the checked tree is and that there is no contact sheet', async () => {
+    const d = wt();
+    const out: string[] = [];
+    const tree = 'c'.repeat(40);
+    const code = await runAppsCheck([], {
+      env: { WICKED_MCP_TOKEN: 'tok', WICKED_CREW_URL: 'http://127.0.0.1:1/', WICKED_TREE: 'a'.repeat(40) },
+      cwd: d, out: (l: string) => out.push(l), err: (l: string) => out.push(l),
+      fetch: (async () => new Response(JSON.stringify({ ok: true, commit: 'c', tree, summary: { level: 'data', checked: [1] }, files }), { status: 200 })) as unknown as typeof fetch,
+    });
+    expect(code).toBe(0);
+    const said = out.join('\n');
+    expect(said).toContain(`TREE: ${tree}`);
+    expect(said).toMatch(/uncommitted on purpose/);
+    expect(said).toMatch(/no contact sheet/);
+  });
 });
 
 
@@ -1440,6 +1457,19 @@ describe('apps turns: a git identity for the seats\' commits (crew#2138)', () =>
     await startTurn(s);
     expect(repoConfig(s, 'user.name')).toBeNull();
     expect(repoConfig(s, 'user.email')).toBe(APPS_GIT_IDENTITY.email);
+  });
+
+  it('(crew#2237) an engine that refuses the launch (too few usable seats) answers 409 launch_refused, not a 500, and frees the app', async () => {
+    const s = setup();
+    await s.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' });
+    s.ctl.launchError = 'the `apps-turn` launch is refused: a turn is reviewed by a seat distinct from its builder, and this roster has 1 usable seat — add a seat, or edit the app directly';
+    const res = await s.call('POST', '/apps/escalations/turns', { base: 1, message: 'add a chart' });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('launch_refused');
+    expect(JSON.stringify(res.body)).toContain('1 usable seat');
+    const d = (await s.call('GET', '/apps/escalations')).body.app;
+    expect(d.turn).toBeNull();
+    expect(d.turns![0]).toMatchObject({ state: 'refused', code: 'launch_refused' });
   });
 
   it.skipIf(process.platform === 'win32')('an identity that cannot be made usable refuses the turn before it runs, with the fix line', async () => {
