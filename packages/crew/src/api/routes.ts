@@ -4215,10 +4215,10 @@ export function registerRoutes(
         try {
           // (crew#2230) A seat whose login nobody verified (`auth: 'unknown'`) is not an independent checker: the
           // preflight reads the roster without it, so a one-seat install is asked before a run exists.
-          preflight = readPreflight(await adapter.independencePreflight({ ...input, clisJson: benchUnverifiedSeats(input.clisJson) }));
+          preflight = readPreflight(await adapter.independencePreflight({ ...input, clisJson: benchUnverifiedSeats(input.clisJson, input.primary) }));
           // Nothing verified is left: an unverified seat is then the only helper there is, so the roster is read as it
           // always was (a one-seat install whose one seat reads `unknown` is asked the stand-in question as before).
-          if (preflight !== null && preflight.signedIn.length === 0 && hasUnverifiedSeat(input.clisJson)) {
+          if (preflight !== null && preflight.signedIn.length === 0 && hasUnverifiedSeat(input.clisJson, input.primary)) {
             preflight = readPreflight(await adapter.independencePreflight(input));
             unverifiedLeftOut = false;
           }
@@ -4235,7 +4235,7 @@ export function registerRoutes(
         if (refusal !== null && (consent === null || refusal.code === 'no_usable_helper')) return reply.code(409).send(refusal);
         // (crew#2230) The person consents and the roster is short once unverified logins are left out: the run launches
         // with those seats benched (as a signed-out one is), so no unit is planned on a seat that is not a checker.
-        if (refusal !== null && consent !== null && unverifiedLeftOut && hasUnverifiedSeat(input.clisJson)) input.clisJson = benchUnverifiedSeats(input.clisJson);
+        if (refusal !== null && consent !== null && unverifiedLeftOut && hasUnverifiedSeat(input.clisJson, input.primary)) input.clisJson = benchUnverifiedSeats(input.clisJson, input.primary);
       }
       if (consent !== null) {
         input.standInAware = true;

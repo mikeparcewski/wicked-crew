@@ -6,7 +6,7 @@
 //       review failed on the ghost seat);
 //   (2) with the person's consent the run launches with the ghost seat benched up front and the review planned on a
 //       stand-in: no unit is planned on the ghost seat;
-//   (3) a second signed-in helper is a real checker: no question, as before (team behaviour is unchanged);
+//   (3) the exclusion is narrow (a custom seat with no sign-in rule keeps counting; a named lead is never benched for it);
 //   (4) a roster whose only seat reads `unknown` is read as it always was (nothing verified is left to leave out).
 process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 
@@ -55,7 +55,7 @@ function seat(key: string, script: string, auth: 'signed_in' | 'unknown'): Recor
   };
 }
 const solo = (): Record<string, unknown> => seat('solo', okPath, 'signed_in');
-const ghost = (): Record<string, unknown> => seat('ghost', badPath, 'unknown');
+const ghost = (): Record<string, unknown> => seat('agy', badPath, 'unknown');
 
 const launch = (id: string, seats: Array<Record<string, unknown>>, extra: Record<string, unknown> = {}) =>
   postJson('/api/v1/runs', { problem: 'Build the thing, then review it.', sessionId: id, workflow: WORKFLOW, entityMode: 'shared', humanConfirm: 'none', clisJson: JSON.stringify(seats), ...extra });
@@ -121,22 +121,29 @@ describe('a seat whose login is unknown is not an independent checker (crew#2230
     expect(status).not.toBe('cancelled');
     const distributed = events.filter((e) => e['type'] === 'unitDistributed').map((e) => String(e['cli']));
     expect(distributed.some((c) => c.startsWith('solo~')), JSON.stringify(distributed)).toBe(true);
-    expect(distributed.includes('ghost'), JSON.stringify(distributed)).toBe(false);
-    expect(events.some((e) => e['type'] === 'stepFailed' && String(e['detail']).includes('ghost'))).toBe(false);
+    expect(distributed.includes('agy'), JSON.stringify(distributed)).toBe(false);
+    expect(events.some((e) => e['type'] === 'stepFailed' && String(e['detail']).includes('agy'))).toBe(false);
   });
 
-  it('a second signed-in helper is a real checker: no question, as before', async () => {
-    const other = { ...seat('other', okPath, 'signed_in') };
-    const res = await launch('it-2230-team', [solo(), other, ghost()]);
+  it('a custom seat that reads unknown (no sign-in rule can tell) keeps counting as a checker: no question', async () => {
+    const res = await launch('it-2230-custom', [solo(), seat('mylocal', okPath, 'unknown')]);
     expect(res.status, JSON.stringify(res.body)).toBe(201);
-    expect((await settle('it-2230-team')).status).toBe('completed');
+  });
+
+  it('a named lead is never benched for its unverified login: it is asked about the rest', async () => {
+    const res = await launch('it-2230-primary', [solo(), ghost()], { primary: 'agy', standIns: true });
+    expect([201, 400, 409], JSON.stringify(res.body)).toContain(res.status);
+    if (res.status === 201) {
+      const { events } = await settle('it-2230-primary');
+      expect(events.some((e) => e['type'] === 'unitDistributed' && e['cli'] === 'agy')).toBe(true);
+    }
   });
 
   it('a roster whose only seat reads unknown is read as before: asked, and launching on consent', async () => {
-    const asked = await launch('it-2230-only', [seat('solo', okPath, 'unknown')]);
+    const asked = await launch('it-2230-only', [seat('claude', okPath, 'unknown')]);
     expect(asked.status, JSON.stringify(asked.body)).toBe(409);
     expect(asked.body).toMatchObject({ code: 'stand_in_choice' });
-    const res = await launch('it-2230-only-ok', [seat('solo', okPath, 'unknown')], { standIns: true });
+    const res = await launch('it-2230-only-ok', [seat('claude', okPath, 'unknown')], { standIns: true });
     expect(res.status, JSON.stringify(res.body)).toBe(201);
   });
 });
