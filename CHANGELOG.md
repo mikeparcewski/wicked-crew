@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Fixed
+
+- A seat whose login nobody verified (never signed in, read as `unknown`) no longer counts as an independent checker when a launch is asked the stand-in question: a one-seat install is asked before a run exists, instead of failing at review, and a consented launch leaves that seat out. Pairs with the core fix that lets one stand-in grant re-seat every later unit. (Refs #2230)
+
 ## [0.28.0] — 2026-12-15
 
 Team mode on a shared Postgres store, governed editors and MCP-server builds, local-model seats, token-based sign-in for a daemon that requires it, and the studio that goes with them. Requires wicked-core-ts 0.19.0 exactly (wicked-estate 0.40.0) and bundles wicked-studio 0.24.0 exactly; api-types is stamped 0.243.0. First published as release candidates 0.28.0-rc.1 to rc.7 (npm `next`).

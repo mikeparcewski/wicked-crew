@@ -170,6 +170,44 @@ export function engineRosterJson(clisJson: string): string {
   return JSON.stringify(toEngineRoster(parsed));
 }
 
+/** The reason an unverified login gives for being left out of the independence check (crew#2230). */
+export const UNVERIFIED_LOGIN_BENCH = 'login unverified';
+
+/**
+ * (crew#2230) Leave every seat whose login is `unknown` (never signed in, or no credential file to read; it is
+ * benched only after its first refused turn) out of the roster's independent checkers: both its role flags read
+ * ineligible with the reason {@link UNVERIFIED_LOGIN_BENCH}, so {@link toEngineSeat} sends the engine
+ * `health.usable: false`. A seat nobody has verified is not an independent check; the stand-in question is asked about
+ * what is left, as it is for a signed-out seat. Roster JSON that is not an array passes through unchanged.
+ */
+export function benchUnverifiedSeats(clisJson: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(clisJson);
+  } catch {
+    return clisJson;
+  }
+  if (!Array.isArray(parsed)) return clisJson;
+  return JSON.stringify(
+    parsed.map((seat: unknown) => {
+      if (typeof seat !== 'object' || seat === null || Array.isArray(seat)) return seat;
+      const s = seat as Record<string, unknown>;
+      if (s['auth'] !== 'unknown') return seat;
+      return { ...s, council_eligible: false, work_eligible: false, council_ineligible_reason: UNVERIFIED_LOGIN_BENCH, work_ineligible_reason: UNVERIFIED_LOGIN_BENCH };
+    }),
+  );
+}
+
+/** Whether the roster carries a seat whose login is `unknown` (the seats {@link benchUnverifiedSeats} leaves out). */
+export function hasUnverifiedSeat(clisJson: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(clisJson);
+    return Array.isArray(parsed) && parsed.some((s) => typeof s === 'object' && s !== null && (s as Record<string, unknown>)['auth'] === 'unknown');
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Translate a `CampaignDef` for the engine (F-086). Every node's `run_spec.clis` goes through
  * {@link toEngineRoster} — the ONLY seat list the def carries (`CampaignDef` has no def-level

@@ -252,7 +252,7 @@ import { BASE_SKILL_POLICIES, BASE_SKILL_REF_SHAPE, baseSkillRemedy } from '../s
 import { REQUIRED_GARDEN_VERSION } from '../skills/plugin-source.js';
 import type { EvalRunStore } from './eval-store.js';
 import { isSeatKeyList } from '../core/job-seats.js';
-import { engineRosterJson, noEligibleSeatBody, parseNoEligibleSeat, toEngineSeat } from '../core/engine-roster.js';
+import { benchUnverifiedSeats, engineRosterJson, hasUnverifiedSeat, noEligibleSeatBody, parseNoEligibleSeat, toEngineSeat } from '../core/engine-roster.js';
 import { launchAssuranceNotice, readJudgeCoverage } from '../core/assurance.js';
 import { USE_STAND_INS_ACTION, consentFor, isStandInReview, noStandInsWhy, preflightRefusal, readPreflight, settingConsent } from '../core/stand-in.js';
 import { launchPosture, type PostureFacts } from '../core/launch-posture.js';
@@ -4210,9 +4210,18 @@ export function registerRoutes(
       // The launcher that can show the choice asks the preflight with or without consent (codex r1 on b7-standin):
       // consent answers only the choice; a role no signed-in helper can stand in for is no_usable_helper either way.
       let preflight: ReturnType<typeof readPreflight> = null;
+      let unverifiedLeftOut = true;
       if (ctx.standInChoice === true) {
         try {
-          preflight = readPreflight(await adapter.independencePreflight(input));
+          // (crew#2230) A seat whose login nobody verified (`auth: 'unknown'`) is not an independent checker: the
+          // preflight reads the roster without it, so a one-seat install is asked before a run exists.
+          preflight = readPreflight(await adapter.independencePreflight({ ...input, clisJson: benchUnverifiedSeats(input.clisJson) }));
+          // Nothing verified is left: an unverified seat is then the only helper there is, so the roster is read as it
+          // always was (a one-seat install whose one seat reads `unknown` is asked the stand-in question as before).
+          if (preflight !== null && preflight.signedIn.length === 0 && hasUnverifiedSeat(input.clisJson)) {
+            preflight = readPreflight(await adapter.independencePreflight(input));
+            unverifiedLeftOut = false;
+          }
         } catch (err) {
           // The engine refuses the shape as the launch would: the launch's own refusal, before anything is written.
           return reply.code(400).send({ error: `the launch was refused: ${message(err)}` });
@@ -4224,6 +4233,9 @@ export function registerRoutes(
         const oneStep = input.plan === undefined && input.workflow === undefined && input.power !== true;
         const refusal = preflight === null || preflight.signedIn.length === 0 ? null : preflightRefusal(preflight, oneStep);
         if (refusal !== null && (consent === null || refusal.code === 'no_usable_helper')) return reply.code(409).send(refusal);
+        // (crew#2230) The person consents and the roster is short once unverified logins are left out: the run launches
+        // with those seats benched (as a signed-out one is), so no unit is planned on a seat that is not a checker.
+        if (refusal !== null && consent !== null && unverifiedLeftOut && hasUnverifiedSeat(input.clisJson)) input.clisJson = benchUnverifiedSeats(input.clisJson);
       }
       if (consent !== null) {
         input.standInAware = true;
