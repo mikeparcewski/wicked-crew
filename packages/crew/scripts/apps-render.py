@@ -146,11 +146,38 @@ def _drive(page, origin, width, out_dir, report, fixture):
         report["errors"].extend(errors)
 
 
+MAX_SHOT_HEIGHT = 8000
+# The runtime lays the app out as a fixed-height frame whose `.wk-main` scrolls inside it (body overflow hidden), so
+# neither the viewport nor `full_page` shows what sits below the first screen: a table under the fold was cut off and
+# the QE reviewer could not judge it (crew#2240). The viewport is made as tall as the content for the shot, then restored.
+_CONTENT_HEIGHT_JS = (
+    "() => { const m = document.querySelector('.wk-main'); const r = document.documentElement;"
+    " return Math.max(r.scrollHeight, m ? Math.ceil(m.scrollHeight + m.getBoundingClientRect().top) : 0); }"
+)
+
+
+def _screenshot_whole_page(page, path):
+    size = page.viewport_size
+    try:
+        want = int(page.evaluate(_CONTENT_HEIGHT_JS))
+    except Exception:  # noqa: BLE001
+        want = 0
+    want = min(want, MAX_SHOT_HEIGHT)
+    if size is None or want <= size["height"]:
+        page.screenshot(path=path)
+        return
+    page.set_viewport_size({"width": size["width"], "height": want})
+    try:
+        page.screenshot(path=path)
+    finally:
+        page.set_viewport_size(size)
+
+
 def _snap(page, page_id, width, out_dir, report, errors, note, **detail):
     _collect(page, errors)
     # Indices are bounded, unique lowercase ASCII regardless of page ids or filter values.
     shot = f"shot-{len(report['pages']):06d}-{width}.png"
-    page.screenshot(path=os.path.join(out_dir, shot))
+    _screenshot_whole_page(page, os.path.join(out_dir, shot))
     report["pages"].append({"page": page_id, "width": width, "shot": shot, "note": note, **detail, "errors": list(errors)})
 
 
