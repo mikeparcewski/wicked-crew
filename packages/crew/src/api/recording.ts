@@ -201,7 +201,8 @@ export const demoLaunchRoots = new Map<string, DemoLaunchRoots>();
 export interface DemoLaunchManifest {
   app_origin: string;
   launch_path: string;
-  target: { kind: 'crew_app'; id: string } | { kind: 'loopback_app' };
+  /** `studio: true` marks crew's own origin (Studio's pages): the recorder then admits crew's `/ws`, read-only. */
+  target: { kind: 'crew_app'; id: string } | { kind: 'loopback_app'; studio?: true };
   live_data_to_models: boolean;
 }
 
@@ -244,6 +245,16 @@ export function crewAppOf(appOrigin: string, launchPath: string, crewUrl: string
   if (portOf(app) !== portOf(crew) || !LOOPBACK_HOSTS.has(crew.hostname) || app.protocol !== crew.protocol) return null;
   const m = /^\/apps\/([A-Za-z0-9._-]{1,128})(?:[/?]|$)/.exec(launchPath);
   return m?.[1] ?? null;
+}
+
+/**
+ * Whether a demo URL is crew's OWN pages (Studio: `/`, `/jobs`, `/projects/…`): crew's origin (same port, scheme and
+ * loopback host rule as {@link crewAppOf}) and not an app (`/apps/<id>`, which is {@link crewAppOf}'s).
+ */
+export function studioOf(appOrigin: string, launchPath: string, crewUrl: string | null | undefined): boolean {
+  if (crewUrl === null || crewUrl === undefined || crewUrl === '') return false;
+  // Same origin test as crewAppOf, asked with a path that is always an app.
+  return crewAppOf(appOrigin, '/apps/x', crewUrl) !== null && crewAppOf(appOrigin, launchPath, crewUrl) === null;
 }
 
 /** What a running site says it is: crew's apps-server answers `GET /healthz` with its app and version, unauthenticated. */
@@ -304,6 +315,8 @@ export interface DemoRouteDeps {
   publishedSites?: () => Array<{ slug: string; version: number; origin: string; queries: number }>;
   /** (wicked-crew#1957) What the running site says it is. Absent: {@link siteHealthOf}. */
   siteHealth?: SiteHealth;
+  /** (wicked-crew#2224) This daemon requires auth: its own pages and apps sit behind a sign-in the recorder cannot pass. */
+  authRequired?: boolean;
 }
 
 /** The built-in sources whose rows are crew's own (its runs, its knowledge): not a person's data source. */
@@ -386,6 +399,18 @@ export async function demoLaunch(
   // apps (its one query and event stream are then the recorder's), and whether its rows may reach a model
   // (DES-APPS-001 S5: every source it reads passes the data gate's predicate for this run's project).
   const crewApp = crewAppOf(target.appOrigin, target.launchPath, process.env['WICKED_CREW_URL']);
+  const studio = crewApp === null && studioOf(target.appOrigin, target.launchPath, process.env['WICKED_CREW_URL']);
+  // (wicked-crew#2224) On an auth-required daemon the recorder meets the sign-in wall of crew's own pages and apps: it
+  // has no credential, so the take would fail late (`app_not_ready`) after the seats were spent. Refuse at launch.
+  if ((crewApp !== null || studio) && deps.authRequired === true) {
+    return {
+      code: 409,
+      body: {
+        error: "this daemon requires sign-in and the demo recorder has no credential for it yet: record crew's own pages and apps on a local (auth off) daemon, or an app that is not behind the daemon's sign-in",
+        code: 'demo_needs_auth',
+      },
+    };
+  }
   // (wicked-crew#1957) crew's own published app on another loopback port reads each named query by `POST /q/<id>`,
   // which the recorder refuses as a write (wicked-crew#565). Its identity could change between a check and each
   // chapter's browser, so a version that serves queries is refused with the reason and the way that works: the same
@@ -410,11 +435,13 @@ export async function demoLaunch(
       };
     }
   }
-  const live = crewApp === null ? true : await crewAppRowsMayReachModels(crewApp, deps, projectId !== UNFILED_PROJECT ? projectId : null);
+  // Studio's pages show rows of any source the person can see, which the data gate decides per run and source: their
+  // screenshots and text never go to a model (the human-review preset, a structure-only probe).
+  const live = studio ? false : crewApp === null ? true : await crewAppRowsMayReachModels(crewApp, deps, projectId !== UNFILED_PROJECT ? projectId : null);
   const manifest: DemoLaunchManifest = {
     app_origin: target.appOrigin,
     launch_path: target.launchPath,
-    target: crewApp === null ? { kind: 'loopback_app' } : { kind: 'crew_app', id: crewApp },
+    target: crewApp !== null ? { kind: 'crew_app', id: crewApp } : studio ? { kind: 'loopback_app', studio: true } : { kind: 'loopback_app' },
     live_data_to_models: live,
   };
   const derived = extra.common?.['sessionId'];
