@@ -19,7 +19,7 @@ import { GateCache } from '../src/api/gate-cache.js';
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
 import { MembershipIndex } from '../src/projects/membership-index.js';
 import { AuditLog } from '../src/api/audit.js';
-import { crewAppOf, crewAppRowsMayReachModels, demoAppTarget, demoLaunch, demoRootDir, demoRootsBesideStateHome, demoStage, existingDemoRootDir, legacyDemoRootDir, parseRange, parseReview, publishedAppOf, siteHealthOf } from '../src/api/recording.js';
+import { crewAppOf, crewAppRowsMayReachModels, demoAppTarget, demoLaunch, demoRootDir, demoRootsBesideStateHome, demoStage, existingDemoRootDir, legacyDemoRootDir, parseRange, parseReview, publishedAppOf, siteHealthOf, studioOf } from '../src/api/recording.js';
 import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import type { LaunchRunInput } from '../src/core/types.js';
@@ -231,6 +231,49 @@ describe('the Demo experience routes', () => {
         expect(r.out.code, JSON.stringify(r.out.body)).toBe(201);
         expect(r.manifest?.target).toEqual({ kind: 'loopback_app' });
       }
+    } finally {
+      if (prevUrl === undefined) delete process.env.WICKED_CREW_URL;
+      else process.env.WICKED_CREW_URL = prevUrl;
+    }
+  });
+
+  it("(crew#2224) crew's own pages are a studio target (read-only socket, no live rows to a model); apps, other ports and an auth-required daemon are not", async () => {
+    const log = { info: () => {}, warn: () => {}, error: () => {} };
+    const prevUrl = process.env.WICKED_CREW_URL;
+    process.env.WICKED_CREW_URL = 'http://127.0.0.1:7721';
+    const go = async (url: string, deps: Parameters<typeof demoLaunch>[5] = {}) => {
+      const run = vi.fn(async (raw: unknown) => ({ statusCode: 201, payload: { runId: (raw as { sessionId: string }).sessionId } }));
+      const out = await demoLaunch(run, 'proj-1', { url, audience: 'a', show: 'b' }, { actor: { kind: 'human', id: 'priya' } as never, log }, {}, deps);
+      const id = (run.mock.calls[0]?.[0] as { sessionId: string } | undefined)?.sessionId;
+      const workflow = (run.mock.calls[0]?.[0] as { workflow?: string } | undefined)?.workflow;
+      return { out, launched: run.mock.calls.length, workflow, manifest: id === undefined ? null : (JSON.parse(readFileSync(join(demos, id, 'launch.json'), 'utf8')) as { target: unknown; live_data_to_models: boolean }) };
+    };
+    try {
+      // The origin test is crewAppOf's: crew's port, scheme and a loopback host; a crew app is NOT a studio page.
+      expect(studioOf('http://127.0.0.1:7721', '/jobs', process.env.WICKED_CREW_URL)).toBe(true);
+      expect(studioOf('http://localhost:7721', '/', process.env.WICKED_CREW_URL)).toBe(true);
+      expect(studioOf('http://127.0.0.1:7721', '/apps/esc', process.env.WICKED_CREW_URL)).toBe(false);
+      expect(studioOf('http://127.0.0.1:5173', '/jobs', process.env.WICKED_CREW_URL)).toBe(false);
+      expect(studioOf('https://127.0.0.1:7721', '/jobs', process.env.WICKED_CREW_URL)).toBe(false);
+      expect(studioOf('http://127.0.0.1:7721', '/jobs', undefined)).toBe(false);
+
+      for (const path of ['/', '/jobs', '/projects/p1/team?tab=seats']) {
+        const r = await go(`http://127.0.0.1:7721${path}`);
+        expect(r.out.code, JSON.stringify(r.out.body)).toBe(201);
+        expect(r.manifest).toMatchObject({ target: { kind: 'loopback_app', studio: true }, live_data_to_models: false });
+        expect(r.workflow).toBe('demo-human-review');
+      }
+      // A crew app keeps its own kind; another port stays a plain loopback app (no socket).
+      expect((await go('http://127.0.0.1:7721/apps/esc')).manifest?.target).toEqual({ kind: 'crew_app', id: 'esc' });
+      expect((await go('http://127.0.0.1:5173/jobs')).manifest?.target).toEqual({ kind: 'loopback_app' });
+      // Auth required: crew's own pages and apps are refused at launch (no seats spent); another app still records.
+      for (const url of ['http://127.0.0.1:7721/jobs', 'http://127.0.0.1:7721/apps/esc']) {
+        const r = await go(url, { authRequired: true });
+        expect(r.out.code).toBe(409);
+        expect(r.out.body).toMatchObject({ code: 'demo_needs_auth' });
+        expect(r.launched).toBe(0);
+      }
+      expect((await go('http://127.0.0.1:5173/jobs', { authRequired: true })).out.code).toBe(201);
     } finally {
       if (prevUrl === undefined) delete process.env.WICKED_CREW_URL;
       else process.env.WICKED_CREW_URL = prevUrl;

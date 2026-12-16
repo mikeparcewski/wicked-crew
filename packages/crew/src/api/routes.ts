@@ -2047,6 +2047,7 @@ export function registerRoutes(
   // (DES-DEMO-RECORD-001 §3.7) The seams a demo launch reads to decide what the app may show a model, and whether
   // the engine records demos on the host at all. One object for the route and a chat's Demo video job.
   const demoDeps: DemoRouteDeps = {
+    authRequired: security.authMode === 'required',
     engineRecordsDemos: async () => (typeof adapter.catalog === 'function' ? (await adapter.catalog()).some((e) => e.id === 'demo_record') : true),
     // (DES-DEMO-RECORD-001 §3.7) The sources a crew app reads, and whether agents may query each: a demo of an app
     // whose rows may not reach a model records with no model review.

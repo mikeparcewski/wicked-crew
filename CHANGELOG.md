@@ -10,13 +10,25 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+## [0.28.1-rc.2] — 2026-12-16
+
+Second release candidate for 0.28.1, published on the npm dist-tag `next`; `latest` stays at 0.28.0. Requires wicked-core-ts 0.19.1-rc.2 exactly (also on `next`) and bundles wicked-studio 0.24.0 exactly; wicked-crew-api-types stays 0.243.0 unless the stamp check says otherwise. It adds, on top of rc.1: crew's own pages record as a studio demo target and an auth-required daemon refuses a demo launch (crew#2243); the chained capture-learnings step leaves out an unverified seat and is not started (crew#2246); "Test connection" asks a REST base URL whether it answers (crew#2247); and the apps fixes of crew#2244 (the apps-turn check names the tree and says it renders no page, the publish render shows the whole page, a launch refusal is a 409, unverified seats are left out). Install it with `npm install wicked-crew@next` or the exact version.
+
 ## [0.28.1-rc.1] — 2026-12-16
 
 Release candidate for 0.28.1, published on the npm dist-tag `next`; `latest` stays at 0.28.0. Requires wicked-core-ts 0.19.1-rc.1 exactly (also on `next`) and bundles wicked-studio 0.24.0 exactly; wicked-crew-api-types stays 0.243.0 (no contract change). It carries the crew#2230 patch: an unverified login is not an independent checker for the stand-in preflight (crew#2231), with core#2265 in core-ts. Install it with `npm install wicked-crew@next` or the exact version.
 
+### Changed
+
+- Demo video of crew's own pages: a launch URL on crew's own origin that is not an app (`/jobs`, `/projects/…`) is recorded as a studio target (`launch.json` `target {"kind":"loopback_app","studio":true}`). The recorder then admits crew's `/ws` read-only, so Studio renders its live views instead of "Lost the connection to the wicked-crew daemon" (needs the wicked-garden recorder that reads the flag; an older one behaves as before). Studio pages show rows of any source, so a studio target sends no screenshot and no table, list or grid text to a model (the human-review preset, a structure-only probe; headings, button and link text still reach the plan seat, as for any app with restricted rows). Every non-GET request, gate answer and other origin is still refused by the recorder (some GETs on run pages and the interactive proxy do idempotent server-side bookkeeping as the local actor; the recorder allows GETs on the origin). (Refs #2224)
+- On an auth-required daemon, `POST /projects/:id/demo` for crew's own pages or an app inside crew now answers 409 `demo_needs_auth` at launch. Before, it accepted the launch, probed the sign-in wall and failed late with `app_not_ready` after the seats were spent. The recorder still has no credential for a team daemon (Refs #2224).
+
+
 ### Fixed
 
 - A seat whose login nobody verified (never signed in, read as `unknown`) no longer counts as an independent checker when a launch is asked the stand-in question: a one-seat install is asked before a run exists, instead of failing at review, and a consented launch leaves that seat out. A team that relied on an unverified built-in seat (copilot or agy read `unknown` when no credential file settles it, including a keychain sign-in) as its third checker is now asked the stand-in question, and that seat is benched for work and review once the person consents. Pairs with the core fix that lets one stand-in grant re-seat every later unit. (Refs #2230)
+
+- The capture-learnings run a completed onboarding starts by itself no longer fails on a one-seat install. It was launched with the raw roster, so its first unit was planned on a seat nobody had signed in (benched only after it failed), and its review step then found no second helper and ended the run with "no eligible seat". As a launch does, it asks the engine whether the signed-in seats (without an unverified login) can review it: if so it runs; if not it runs with a labelled stand-in, and that seat left out, only under the "stand-ins for every job" setting, and otherwise is not started. The reason is on the audit trail (`onboarding.capture_skipped`) and in the daemon log only; no banner shows it yet. An install with no signed-in seat at all still fails as before. (Refs #2245)
 
 ## [0.28.0] — 2026-12-15
 
