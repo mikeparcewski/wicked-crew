@@ -3088,7 +3088,7 @@ export interface CoreEvent {
    *
    * - **live engine frame** — `terminalOutput` only, and it counts within that one terminal
    *   (`actor.rs` `TerminalState::next_seq`). Two terminals both start at 0; comparing their `seq`
-   *   values means nothing. (api-types next, crew#2144) Crew never puts `terminalOutput` on `/ws`: a
+   *   values means nothing. (api-types 0.243.0, crew#2144) Crew never puts `terminalOutput` on `/ws`: a
    *   terminal's bytes go only to the socket attached on `/ws/terminals/:id` (human-only), as raw
    *   binary frames, so no `/ws` client sees this reading. `terminalOpened` and `terminalExited`
    *   (no bytes) are still on `/ws`.
@@ -3112,7 +3112,7 @@ export interface CoreEvent {
    *  never on a browser's arrival time. Absent on a replayed entry, which has `ts` (the engine's
    *  capture time for the same frame, a few ms before the relay). */
   relayAt?: number;
-  /** `terminalOutput`: raw PTY bytes, base64-encoded (decode → send to the owning socket). (api-types next, crew#2144)
+  /** `terminalOutput`: raw PTY bytes, base64-encoded (decode → send to the owning socket). (api-types 0.243.0, crew#2144)
    *  An engine-side field only: crew decodes it for `/ws/terminals/:id` and never sends it on `/ws`. */
   bytesB64?: string;
   /** `terminalOpened`: the working directory the PTY was opened in. */
@@ -7663,7 +7663,7 @@ export interface SeatContainerLoginOutcome {
 }
 
 /**
- * (api-types next, wicked-core#2202) `POST /seats/:cli/login-callback`: the address a HOST sign-in's browser page
+ * (api-types 0.243.0, wicked-core#2202) `POST /seats/:cli/login-callback`: the address a HOST sign-in's browser page
  * ended on (codex, pi, opencode: `http://localhost:1455/auth/callback?code=…`), pasted back when that page could not
  * load because studio runs on another machine than the daemon. Crew replays it once to the CLI's own loopback
  * listener on the daemon host. Only a listed port and path on localhost/127.0.0.1/[::1] is accepted (400 otherwise);
@@ -12510,7 +12510,7 @@ export interface MemoryStoreInfo {
 
 /** Which rule chose the store: the flag, crew's env override, the engine's own inherited
  *  `WICKED_ESTATE_DB`, the team store (`WICKED_RUNTIME=team`: a `<prefix>_governance` schema of the team
- *  database derived from `WICKED_STORE_URL`, crew#2155, api-types next), or the default sidecar of the core db. */
+ *  database derived from `WICKED_STORE_URL`, crew#2155, api-types 0.243.0), or the default sidecar of the core db. */
 export type DiagnosticsGovernanceStoreSource = 'flag' | 'env-crew' | 'env-estate' | 'team-store' | 'core-db-sidecar';
 
 /** The store the engine's emit seam writes governance events to. */
@@ -12568,9 +12568,9 @@ export interface DiagnosticsGovernanceDeadletters {
  *  `governance.deadletter` (error) = the outbox holds entries; `governance.legacy-outbox` = the pre-fix
  *  HOME outbox exists — `warning` with the replay command when it is this daemon's own, `info` with none
  *  when it is shared across the host's daemons and not this one's (api-types 0.35.0); `governance.local-store`
- *  (warning) = the team profile is on but the records stay on this machine (crew#2155, api-types next);
+ *  (warning) = the team profile is on but the records stay on this machine (crew#2155, api-types 0.243.0);
  *  `governance.queued` (warning) = records have waited over two minutes in the emit queue for the team store
- *  (crew#2155, api-types next); `governance.audit-lag` (warning) = the audit shipper cannot reach the team store and records wait locally (crew#2155, api-types next). */
+ *  (crew#2155, api-types 0.243.0); `governance.audit-lag` (warning) = the audit shipper cannot reach the team store and records wait locally (crew#2155, api-types 0.243.0). */
 export interface DiagnosticsGovernanceFinding {
   kind: 'governance.store' | 'governance.deadletter' | 'governance.legacy-outbox' | 'governance.local-store' | 'governance.queued' | 'governance.audit-lag';
   severity: 'info' | 'warning' | 'error';
@@ -12583,10 +12583,10 @@ export interface DiagnosticsGovernance {
   records: DiagnosticsGovernanceRecords;
   deadletters: DiagnosticsGovernanceDeadletters;
   /** The engine's emit queue for a team (Postgres) governance store: records written here and not yet landed on the
-   *  team database (crew#2155, api-types next). `null` for any other store; a client of an older daemon sees the
+   *  team database (crew#2155, api-types 0.243.0). `null` for any other store; a client of an older daemon sees the
    *  field absent. */
   queue: { entries: number; bytes: number; oldestTs: number | null } | null;
-  /** The audit shipper: what the team store does not have yet of audit.log, decisions and the broker ledger (crew#2155, api-types next).
+  /** The audit shipper: what the team store does not have yet of audit.log, decisions and the broker ledger (crew#2155, api-types 0.243.0).
    *  `null` when no shipper runs (a local daemon, or an engine that cannot append team records). */
   audit: {
     unshippedBytes: number;
