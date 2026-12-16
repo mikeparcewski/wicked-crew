@@ -12,7 +12,7 @@ mentioned only where a daemon release depends on them.
 
 ### Fixed
 
-- A seat whose login nobody verified (never signed in, read as `unknown`) no longer counts as an independent checker when a launch is asked the stand-in question: a one-seat install is asked before a run exists, instead of failing at review, and a consented launch leaves that seat out. Pairs with the core fix that lets one stand-in grant re-seat every later unit. (Refs #2230)
+- A seat whose login nobody verified (never signed in, read as `unknown`) no longer counts as an independent checker when a launch is asked the stand-in question: a one-seat install is asked before a run exists, instead of failing at review, and a consented launch leaves that seat out. A team that relied on an unverified built-in seat (copilot or agy read `unknown` when no credential file settles it, including a keychain sign-in) as its third checker is now asked the stand-in question, and that seat is benched for work and review once the person consents. Pairs with the core fix that lets one stand-in grant re-seat every later unit. (Refs #2230)
 
 ## [0.28.0] — 2026-12-15
 
