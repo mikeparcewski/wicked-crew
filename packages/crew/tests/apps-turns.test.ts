@@ -1091,6 +1091,22 @@ describe('wicked-crew apps-check: the worktree gets exactly the checked tree', (
     expect(readFileSync(join(d, 'queries', 'q1.sql'), 'utf8')).toBe('select 1');
     expect(await runAppsCheck([], { ...io({}), env: {} })).toBe(2);
   });
+
+  it('(crew#2236) tells the reviewer where the checked tree is and that there is no contact sheet', async () => {
+    const d = wt();
+    const out: string[] = [];
+    const tree = 'c'.repeat(40);
+    const code = await runAppsCheck([], {
+      env: { WICKED_MCP_TOKEN: 'tok', WICKED_CREW_URL: 'http://127.0.0.1:1/', WICKED_TREE: 'a'.repeat(40) },
+      cwd: d, out: (l: string) => out.push(l), err: (l: string) => out.push(l),
+      fetch: (async () => new Response(JSON.stringify({ ok: true, commit: 'c', tree, summary: { level: 'data', checked: [1] }, files }), { status: 200 })) as unknown as typeof fetch,
+    });
+    expect(code).toBe(0);
+    const said = out.join('\n');
+    expect(said).toContain(`TREE: ${tree}`);
+    expect(said).toMatch(/uncommitted on purpose/);
+    expect(said).toMatch(/no contact sheet/);
+  });
 });
 
 

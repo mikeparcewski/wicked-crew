@@ -209,6 +209,30 @@ function isUnverifiedBuiltin(s: Record<string, unknown>): boolean {
   return s['auth'] === 'unknown' && typeof s['key'] === 'string' && BUILTIN_SIGNIN_SEATS.has(s['key']);
 }
 
+/**
+ * (crew#2237) The launch roster of an Apps run (a build turn or a publish). Its builder, reviewer and forced QE seat
+ * must be distinct, working seats: a seat whose login nobody verified (`auth: 'unknown'`) is benched only after its
+ * first refused turn, so the QE step could be handed it first and lose the pass. It is left out here when at least two
+ * other seats remain that can take work (a builder and a distinct reviewer); a roster with fewer keeps every seat, as
+ * before, so a one- or two-seat install whose logins read `unknown` still runs.
+ */
+export function benchUnverifiedForApps(clisJson: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(clisJson);
+  } catch {
+    return clisJson;
+  }
+  if (!Array.isArray(parsed)) return clisJson;
+  const usable = (s: unknown): boolean => {
+    if (typeof s !== 'object' || s === null || Array.isArray(s)) return false;
+    const r = s as Record<string, unknown>;
+    if (isUnverifiedBuiltin(r)) return false;
+    return r['council_eligible'] !== false || r['work_eligible'] !== false;
+  };
+  return parsed.filter(usable).length >= 2 ? benchUnverifiedSeats(clisJson) : clisJson;
+}
+
 /** Whether the roster carries a seat {@link benchUnverifiedSeats} leaves out. */
 export function hasUnverifiedSeat(clisJson: string, keep?: string): boolean {
   try {

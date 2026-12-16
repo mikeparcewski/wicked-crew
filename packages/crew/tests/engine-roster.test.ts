@@ -233,3 +233,23 @@ describe('benchUnverifiedSeats (crew#2230)', () => {
     expect(hasUnverifiedSeat('not json')).toBe(false);
   });
 });
+
+describe('benchUnverifiedForApps (crew#2237)', () => {
+  const seat = (key: string, auth: string, eligible = true): Record<string, unknown> => ({ key, auth, council_eligible: eligible, work_eligible: eligible });
+
+  it('leaves a never-signed-in seat out of an Apps launch while two other seats can build and review', async () => {
+    const { benchUnverifiedForApps, toEngineSeat } = await import('../src/core/engine-roster.js');
+    const out = JSON.parse(benchUnverifiedForApps(JSON.stringify([seat('claude', 'signed_in'), seat('agy', 'unknown'), seat('codex', 'signed_in')]))) as Array<Record<string, unknown>>;
+    expect(toEngineSeat(out[1])).toMatchObject({ health: { usable: false, reason: 'login unverified' } });
+    expect(toEngineSeat(out[0])).toMatchObject({ health: { usable: true } });
+  });
+
+  it('keeps every seat when fewer than two others could take the work (a one- or two-seat install still runs)', async () => {
+    const { benchUnverifiedForApps } = await import('../src/core/engine-roster.js');
+    const two = JSON.stringify([seat('claude', 'signed_in'), seat('agy', 'unknown')]);
+    expect(benchUnverifiedForApps(two)).toBe(two);
+    const benchedOne = JSON.stringify([seat('claude', 'signed_in'), seat('pi', 'signed_out', false), seat('agy', 'unknown')]);
+    expect(benchUnverifiedForApps(benchedOne)).toBe(benchedOne);
+    expect(benchUnverifiedForApps('not json')).toBe('not json');
+  });
+});

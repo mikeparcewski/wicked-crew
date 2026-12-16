@@ -12,6 +12,7 @@ mentioned only where a daemon release depends on them.
 
 ### Fixed
 
+- **Apps: a build turn's reviewer is told where the checked tree is, and the publish QE step is not handed a seat nobody signed in (Refs #2236, #2237).** The turn check now says its files are in the worktree uncommitted on purpose, names the tree to put on the `TREE:` line, and says it renders no page (so there is no contact sheet). The publish check tells the QE step to copy the whole evidence directory, screenshots included, into its own evidence dir. An Apps launch (turn or publish) leaves a seat whose login reads `unknown` out of the roster while two other seats can build and review.
 - A seat whose login nobody verified (never signed in, read as `unknown`) no longer counts as an independent checker when a launch is asked the stand-in question: a one-seat install is asked before a run exists, instead of failing at review, and a consented launch leaves that seat out. A team that relied on an unverified built-in seat (copilot or agy read `unknown` when no credential file settles it, including a keychain sign-in) as its third checker is now asked the stand-in question, and that seat is benched for work and review once the person consents. Pairs with the core fix that lets one stand-in grant re-seat every later unit. (Refs #2230)
 
 ## [0.28.0] — 2026-12-15
