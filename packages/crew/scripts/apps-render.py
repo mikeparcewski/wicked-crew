@@ -162,23 +162,25 @@ def _screenshot_whole_page(page, path):
         want = int(page.evaluate(_CONTENT_HEIGHT_JS))
     except Exception:  # noqa: BLE001
         want = 0
+    truncated = want > MAX_SHOT_HEIGHT
     want = min(want, MAX_SHOT_HEIGHT)
     if size is None or want <= size["height"]:
         page.screenshot(path=path)
-        return
+        return False
     page.set_viewport_size({"width": size["width"], "height": want})
     try:
         page.screenshot(path=path)
     finally:
         page.set_viewport_size(size)
+    return truncated
 
 
 def _snap(page, page_id, width, out_dir, report, errors, note, **detail):
     _collect(page, errors)
     # Indices are bounded, unique lowercase ASCII regardless of page ids or filter values.
     shot = f"shot-{len(report['pages']):06d}-{width}.png"
-    _screenshot_whole_page(page, os.path.join(out_dir, shot))
-    report["pages"].append({"page": page_id, "width": width, "shot": shot, "note": note, **detail, "errors": list(errors)})
+    truncated = _screenshot_whole_page(page, os.path.join(out_dir, shot))
+    report["pages"].append({"page": page_id, "width": width, "shot": shot, "note": note, **detail, **({"truncated": True} if truncated else {}), "errors": list(errors)})
 
 
 def main(argv):

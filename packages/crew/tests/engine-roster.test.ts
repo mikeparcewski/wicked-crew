@@ -237,17 +237,23 @@ describe('benchUnverifiedSeats (crew#2230)', () => {
 describe('benchUnverifiedForApps (crew#2237)', () => {
   const seat = (key: string, auth: string, eligible = true): Record<string, unknown> => ({ key, auth, council_eligible: eligible, work_eligible: eligible });
 
-  it('leaves a never-signed-in seat out of an Apps launch while two other seats can build and review', async () => {
+  it('leaves a never-signed-in seat out of an Apps launch while three other seats can take work (builder, reviewer, judge)', async () => {
     const { benchUnverifiedForApps, toEngineSeat } = await import('../src/core/engine-roster.js');
-    const out = JSON.parse(benchUnverifiedForApps(JSON.stringify([seat('claude', 'signed_in'), seat('agy', 'unknown'), seat('codex', 'signed_in')]))) as Array<Record<string, unknown>>;
+    const out = JSON.parse(benchUnverifiedForApps(JSON.stringify([seat('claude', 'signed_in'), seat('agy', 'unknown'), seat('codex', 'signed_in'), seat('copilot', 'signed_in')]))) as Array<Record<string, unknown>>;
     expect(toEngineSeat(out[1])).toMatchObject({ health: { usable: false, reason: 'login unverified' } });
     expect(toEngineSeat(out[0])).toMatchObject({ health: { usable: true } });
   });
 
-  it('keeps every seat when fewer than two others could take the work (a one- or two-seat install still runs)', async () => {
+  it('keeps every seat when fewer than three others could take the work (2 vs 3 boundary; a claude+codex+unverified roster keeps the third seat)', async () => {
     const { benchUnverifiedForApps } = await import('../src/core/engine-roster.js');
     const two = JSON.stringify([seat('claude', 'signed_in'), seat('agy', 'unknown')]);
     expect(benchUnverifiedForApps(two)).toBe(two);
+    // claude + codex signed in, a third seat (e.g. a keychain-signed-in one) reads unknown: only two others, so it stays.
+    const three = JSON.stringify([seat('claude', 'signed_in'), seat('codex', 'signed_in'), seat('copilot', 'unknown')]);
+    expect(benchUnverifiedForApps(three)).toBe(three);
+    // Exactly two verified others beside the unknown seat: kept. Three: benched.
+    const twoOthers = JSON.stringify([seat('claude', 'signed_in'), seat('codex', 'signed_in'), seat('agy', 'unknown'), seat('pi', 'signed_out', false)]);
+    expect(benchUnverifiedForApps(twoOthers)).toBe(twoOthers);
     const benchedOne = JSON.stringify([seat('claude', 'signed_in'), seat('pi', 'signed_out', false), seat('agy', 'unknown')]);
     expect(benchUnverifiedForApps(benchedOne)).toBe(benchedOne);
     expect(benchUnverifiedForApps('not json')).toBe('not json');

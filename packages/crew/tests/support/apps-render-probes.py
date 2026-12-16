@@ -205,8 +205,8 @@ class WholePageTests(unittest.TestCase):
         short = TallPage(500, {'width': 390, 'height': 844})
         huge = TallPage(10 ** 6, {'width': 390, 'height': 844})
         with tempfile.TemporaryDirectory() as out:
-            driver._screenshot_whole_page(short, os.path.join(out, 'a.png'))
-            driver._screenshot_whole_page(huge, os.path.join(out, 'b.png'))
+            self.assertFalse(driver._screenshot_whole_page(short, os.path.join(out, 'a.png')))
+            self.assertTrue(driver._screenshot_whole_page(huge, os.path.join(out, 'b.png')))  # the cap hit: flagged
         self.assertEqual(short.sizes, [])
         self.assertEqual(huge.shots, [driver.MAX_SHOT_HEIGHT])
 

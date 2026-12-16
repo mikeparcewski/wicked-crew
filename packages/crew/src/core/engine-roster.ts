@@ -210,11 +210,13 @@ function isUnverifiedBuiltin(s: Record<string, unknown>): boolean {
 }
 
 /**
- * (crew#2237) The launch roster of an Apps run (a build turn or a publish). Its builder, reviewer and forced QE seat
- * must be distinct, working seats: a seat whose login nobody verified (`auth: 'unknown'`) is benched only after its
- * first refused turn, so the QE step could be handed it first and lose the pass. It is left out here when at least two
- * other seats remain that can take work (a builder and a distinct reviewer); a roster with fewer keeps every seat, as
- * before, so a one- or two-seat install whose logins read `unknown` still runs.
+ * (crew#2237) The launch roster of an Apps run (a build turn or a publish). A seat whose login nobody verified
+ * (`auth: 'unknown'`) is benched only after its first refused turn, so the forced QE step could be handed it first and
+ * lose the pass. It is left out here only while at least THREE other seats can take work: an Apps turn needs a builder,
+ * a distinct reviewer AND a judge seat, and a publish needs distinct QE seats, so with fewer, an unverified seat may be
+ * the only one left (a keychain-signed-in claude reads `unknown`; crew#2236 review: the bench left no judge). With
+ * fewer than three others the roster is kept whole, as before. (A narrower bench of the QE slot alone would need the
+ * engine's reviewer pick, which is core's; this is the crew-side cut.)
  */
 export function benchUnverifiedForApps(clisJson: string): string {
   let parsed: unknown;
@@ -230,7 +232,7 @@ export function benchUnverifiedForApps(clisJson: string): string {
     if (isUnverifiedBuiltin(r)) return false;
     return r['council_eligible'] !== false || r['work_eligible'] !== false;
   };
-  return parsed.filter(usable).length >= 2 ? benchUnverifiedSeats(clisJson) : clisJson;
+  return parsed.filter(usable).length >= 3 ? benchUnverifiedSeats(clisJson) : clisJson;
 }
 
 /** Whether the roster carries a seat {@link benchUnverifiedSeats} leaves out. */
