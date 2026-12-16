@@ -208,3 +208,28 @@ describe('gate precedence over role flags (crew#1087)', () => {
     expect(health(standingSeat(ROLES['reviewer-only'], 'none'))).toEqual({ usable: true });
   });
 });
+
+describe('benchUnverifiedSeats (crew#2230)', () => {
+  const seat = (key: string, auth: string): Record<string, unknown> => ({ key, auth, council_eligible: true, work_eligible: true });
+
+  it('benches only the seats whose login reads unknown, as the engine reads a benched seat', async () => {
+    const { benchUnverifiedSeats, hasUnverifiedSeat, toEngineSeat } = await import('../src/core/engine-roster.js');
+    const raw = JSON.stringify([seat('claude', 'signed_in'), seat('agy', 'unknown'), seat('mylocal', 'unknown')]);
+    expect(hasUnverifiedSeat(raw)).toBe(true);
+    const out = JSON.parse(benchUnverifiedSeats(raw)) as Array<Record<string, unknown>>;
+    expect(toEngineSeat(out[0])).toMatchObject({ health: { usable: true } });
+    expect(toEngineSeat(out[1])).toMatchObject({ health: { usable: false, reason: 'login unverified' } });
+    // A custom seat has no sign-in rule: its unknown is "nothing can tell", so it keeps counting. A named lead is kept.
+    expect(toEngineSeat(out[2])).toMatchObject({ health: { usable: true } });
+    const kept = JSON.parse(benchUnverifiedSeats(raw, 'agy')) as Array<Record<string, unknown>>;
+    expect(toEngineSeat(kept[1])).toMatchObject({ health: { usable: true } });
+    expect(hasUnverifiedSeat(JSON.stringify([seat('claude', 'signed_in')]))).toBe(false);
+  });
+
+  it('passes through what is not a roster array', async () => {
+    const { benchUnverifiedSeats, hasUnverifiedSeat } = await import('../src/core/engine-roster.js');
+    expect(benchUnverifiedSeats('not json')).toBe('not json');
+    expect(benchUnverifiedSeats('{}')).toBe('{}');
+    expect(hasUnverifiedSeat('not json')).toBe(false);
+  });
+});
