@@ -10,6 +10,12 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Changed
+
+- Demo video of crew's own pages: a launch URL on crew's own origin that is not an app (`/jobs`, `/projects/…`) is recorded as a studio target (`launch.json` `target {"kind":"loopback_app","studio":true}`). The recorder then admits crew's `/ws` read-only, so Studio renders its live views instead of "Lost the connection to the wicked-crew daemon" (needs the wicked-garden recorder that reads the flag; an older one behaves as before). Studio pages show rows of any source, so a studio target never sends its screenshots or text to a model (the human-review preset, a structure-only probe). Every write, gate answer and other origin is still refused by the recorder. (Refs #2224)
+- On an auth-required daemon, `POST /projects/:id/demo` for crew's own pages or an app inside crew now answers 409 `demo_needs_auth` at launch. Before, it accepted the launch, probed the sign-in wall and failed late with `app_not_ready` after the seats were spent. The recorder still has no credential for a team daemon (Refs #2224).
+
+
 ### Fixed
 
 - A seat whose login nobody verified (never signed in, read as `unknown`) no longer counts as an independent checker when a launch is asked the stand-in question: a one-seat install is asked before a run exists, instead of failing at review, and a consented launch leaves that seat out. A team that relied on an unverified built-in seat (copilot or agy read `unknown` when no credential file settles it, including a keychain sign-in) as its third checker is now asked the stand-in question, and that seat is benched for work and review once the person consents. Pairs with the core fix that lets one stand-in grant re-seat every later unit. (Refs #2230)
