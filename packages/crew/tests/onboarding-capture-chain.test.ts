@@ -4,7 +4,7 @@
 // launch nothing more), never after a failed onboarding, never when switched off, one at a time.
 
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AuditLog } from '../src/api/audit.js';
@@ -22,12 +22,17 @@ afterEach(() => {
 const settle = () => new Promise((r) => setTimeout(r, 10));
 const frame = (type: string, session: string) => ({ type, session }) as unknown as CoreEvent;
 
-function harness(opts: { autoCapture?: boolean; audit?: AuditLog; index?: RunTimingIndex; projectAutoCapture?: boolean } = {}) {
+/** The engine's own preflights (`tests/fixtures/stand-in-preflight-*.json`, written by core's independence tests). */
+const fixture = (name: string): string => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
+
+function harness(opts: { autoCapture?: boolean; audit?: AuditLog; index?: RunTimingIndex; projectAutoCapture?: boolean;
+  roster?: unknown[]; preflight?: string; standInReview?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'onboard-chain-'));
   dirs.push(dir);
   const audit = opts.audit ?? new AuditLog(join(dir, 'audit.log'), () => undefined);
   const runTimingIndex = opts.index ?? new RunTimingIndex();
   const launches: Array<Record<string, unknown>> = [];
+  const preflights: Array<Record<string, unknown>> = [];
   const filed: Array<[string, string]> = [];
   const frames: Array<Record<string, unknown>> = [];
   const cancels: string[] = [];
@@ -35,12 +40,16 @@ function harness(opts: { autoCapture?: boolean; audit?: AuditLog; index?: RunTim
   const onboarded = new Map([['onb-1', 'repo-a'], ['onb-2', 'repo-b'], ['onb-3', 'repo-a']]);
   const adapter = {
     onboardedRepoOf: (runId: string) => onboarded.get(runId),
-    seatsForWorkflow: async (id: string) => [{ key: 'claude', for: id }],
+    seatsForWorkflow: async (id: string) => opts.roster ?? [{ key: 'claude', for: id }],
+    ...(opts.preflight !== undefined ? {
+      supportsStandIns: () => true,
+      independencePreflight: async (input: Record<string, unknown>) => { preflights.push(input); return opts.preflight!; },
+    } : {}),
     launchRun: async (input: Record<string, unknown>) => {
       launches.push(input);
       return `cap-${launches.length}`;
     },
-    getSettings: async () => ({ ...(opts.autoCapture !== undefined ? { onboardingAutoCapture: opts.autoCapture } : {}) }),
+    getSettings: async () => ({ ...(opts.autoCapture !== undefined ? { onboardingAutoCapture: opts.autoCapture } : {}), ...(opts.standInReview !== undefined ? { standInReview: opts.standInReview } : {}) }),
     listRepos: async () => [{ id: 'repo-a', name: 'alpha' }, { id: 'repo-b', name: 'beta' }],
     cancelRun: async (runId: string) => {
       cancels.push(runId);
@@ -58,7 +67,7 @@ function harness(opts: { autoCapture?: boolean; audit?: AuditLog; index?: RunTim
     broadcast: (f) => frames.push(f as unknown as Record<string, unknown>),
     log: (m) => logs.push(m),
   });
-  return { chain, audit, runTimingIndex, launches, filed, frames, cancels, logs };
+  return { chain, audit, runTimingIndex, preflights, launches, filed, frames, cancels, logs };
 }
 
 describe('crew#552 — onboarding → capture-learnings', () => {
@@ -342,5 +351,49 @@ describe('crew#552 — onboarding → capture-learnings', () => {
     h.chain.onEvent(frame('sessionCompleted', 'onb-1'));
     await settle();
     expect(h.cancels).toEqual([String(h.launches[0]!['sessionId'])]);
+  });
+});
+
+describe('crew#2245 — the chained capture on a one-seat install', () => {
+  // The roster a one-seat local install reads: claude signed in, agy never signed in (`auth: unknown`, benched only
+  // after its first refused turn), the rest signed out.
+  const oneSeat = [
+    { key: 'claude', auth: 'signed_in', council_eligible: true, work_eligible: true },
+    { key: 'agy', auth: 'unknown', council_eligible: true, work_eligible: true },
+    { key: 'codex', auth: 'signed_out', council_eligible: false, work_eligible: false },
+  ];
+  const benched = (json: unknown) => (JSON.parse(String(json)) as Array<Record<string, unknown>>).find((s) => s['key'] === 'agy')!;
+
+  it('short of a reviewer with no consent: not started, a recorded reason, never a run that fails (no unit is planned on agy)', async () => {
+    const h = harness({ roster: oneSeat, preflight: fixture('stand-in-preflight-one-helper.json') });
+    h.chain.onEvent(frame('sessionCompleted', 'onb-1'));
+    await settle();
+    expect(h.launches).toEqual([]);
+    expect(benched(h.preflights[0]!['clisJson'])).toMatchObject({ work_eligible: false, work_ineligible_reason: 'login unverified' });
+    await h.audit.flush();
+    const [entry] = await h.audit.readAll({ action: 'onboarding.capture_skipped' });
+    expect(entry?.detail).toMatchObject({ repo: 'alpha', reason: expect.stringContaining('only one signed-in helper') });
+    expect(h.logs.join('\n')).toContain('Capture learnings was not started');
+    // Nothing is chained, so the next completion for the same run may try again.
+    expect(h.runTimingIndex.chainedRunOf('onb-1')).toBeUndefined();
+  });
+
+  it('short, under the `always` stand-in setting: launched stand-in-aware with that consent, agy benched', async () => {
+    const h = harness({ roster: oneSeat, preflight: fixture('stand-in-preflight-one-helper.json'), standInReview: 'always' });
+    h.chain.onEvent(frame('sessionCompleted', 'onb-1'));
+    await settle();
+    expect(h.launches).toHaveLength(1);
+    expect(h.launches[0]).toMatchObject({ standInAware: true, standIn: { scope: 'always', via: 'setting' } });
+    expect(benched(h.launches[0]!['clisJson'])).toMatchObject({ work_eligible: false });
+  });
+
+  it('not short (three helpers): launched with the unverified seat benched, aware, no consent', async () => {
+    const h = harness({ roster: oneSeat, preflight: fixture('stand-in-preflight-three-helpers-capture.json') });
+    h.chain.onEvent(frame('sessionCompleted', 'onb-1'));
+    await settle();
+    expect(h.launches).toHaveLength(1);
+    expect(h.launches[0]).toMatchObject({ standInAware: true });
+    expect(h.launches[0]!['standIn']).toBeUndefined();
+    expect(benched(h.launches[0]!['clisJson'])).toMatchObject({ work_eligible: false });
   });
 });

@@ -22,6 +22,8 @@
 
 import { randomUUID } from 'node:crypto';
 import type { CoreAdapter } from '../core/adapter.js';
+import { benchUnverifiedSeats, hasUnverifiedSeat } from '../core/engine-roster.js';
+import { consentFor, preflightRefusal, readPreflight } from '../core/stand-in.js';
 import type { Actor, CoreEvent } from '../core/types.js';
 import type { AuditLog } from './audit.js';
 import { recordRunLaunched, type RunTimingIndex } from './run-timing-index.js';
@@ -44,7 +46,8 @@ export const CAPTURE_LEARNINGS_WORKFLOW = 'capture-learnings';
 export const ONBOARDING_CHAIN_ACTOR: Actor = { id: 'onboarding', kind: 'system', trust: 'operator' };
 
 export interface OnboardingCaptureDeps {
-  adapter: Pick<CoreAdapter, 'onboardedRepoOf' | 'seatsForWorkflow' | 'launchRun' | 'getSettings' | 'listRepos' | 'cancelRun'>;
+  adapter: Pick<CoreAdapter, 'onboardedRepoOf' | 'seatsForWorkflow' | 'launchRun' | 'getSettings' | 'listRepos' | 'cancelRun'>
+    & Partial<Pick<CoreAdapter, 'supportsStandIns' | 'independencePreflight'>>;
   runTimingIndex: RunTimingIndex;
   audit: AuditLog;
   /** The project a run is filed in (the membership index), if any. */
@@ -165,6 +168,43 @@ export class OnboardingCaptureChain {
     }
   }
 
+  /**
+   * (crew#2245) The roster and stand-in posture of a chained capture. Its review step needs a seat that did not build
+   * the work. An unverified login (`auth: unknown`, benched only after its first refused turn) is left out, so no unit
+   * is planned on it; when what is left is short of a reviewer, the capture starts only under the `always` stand-in
+   * consent (a labelled stand-in reviews), else it is not started and says why (a skip, never a failed run). An engine
+   * without stand-ins, or a preflight crew cannot read, launches as before.
+   */
+  private async captureRoster(
+    clisJson: string,
+    repoRef: string,
+    projectId: string | undefined,
+  ): Promise<{ clisJson: string; aware: boolean; consent?: NonNullable<ReturnType<typeof consentFor>> } | { skip: string }> {
+    const { adapter } = this.deps;
+    if (typeof adapter.supportsStandIns !== 'function' || typeof adapter.independencePreflight !== 'function' || !adapter.supportsStandIns()) {
+      return { clisJson, aware: false };
+    }
+    const ask = async (roster: string) =>
+      readPreflight(await adapter.independencePreflight!({ problem: `Capture learnings from ${repoRef}`, sessionId: randomUUID(), clisJson: roster, workflow: CAPTURE_LEARNINGS_WORKFLOW, repoRef, ...(projectId !== undefined ? { projectId } : {}) }));
+    let roster = benchUnverifiedSeats(clisJson);
+    let preflight = await ask(roster);
+    // Nothing verified is left: an unverified seat is then the only helper there is, as on a launch.
+    if (preflight !== null && preflight.signedIn.length === 0 && hasUnverifiedSeat(clisJson)) {
+      roster = clisJson;
+      preflight = await ask(roster);
+    }
+    const refusal = preflight === null || preflight.signedIn.length === 0 ? null : preflightRefusal(preflight);
+    if (refusal === null) return { clisJson: roster, aware: preflight !== null };
+    const saved = await adapter.getSettings().catch(() => undefined);
+    const consent = consentFor(false, saved?.standInReview, 'onboarding (system)', Date.now(), saved?.standInConsent);
+    if (consent === null || refusal.code === 'no_usable_helper') {
+      return {
+        skip: `Capture learnings was not started: only one signed-in helper is on this install, and its review needs a helper that did not do the work. Sign in a second helper, or turn on stand-ins for every job (Settings), then run Capture learnings yourself.`,
+      };
+    }
+    return { clisJson: roster, aware: true, consent };
+  }
+
   /** The capture launch for one completed onboarding run, or `null` when it is switched off or done. */
   private async launchFor(onboardRun: string): Promise<string | null> {
     const { adapter, runTimingIndex } = this.deps;
@@ -184,6 +224,15 @@ export class OnboardingCaptureChain {
       return null;
     }
     const repoName = (await adapter.listRepos()).find((r) => r.id === repoRef)?.name ?? repoRef;
+    // (crew#2245) The roster this capture may plan on, read as the governed launch reads it (crew#2230): a seat whose
+    // login nobody verified is not planned on, and a roster too short for an independent reviewer is not launched
+    // unless the person's `standInReview: 'always'` consent covers it. Nobody is here to answer the stand-in question.
+    const plan = await this.captureRoster(JSON.stringify(await adapter.seatsForWorkflow(CAPTURE_LEARNINGS_WORKFLOW)), repoRef, projectId);
+    if ('skip' in plan) {
+      this.deps.audit.record('onboarding.capture_skipped', ONBOARDING_CHAIN_ACTOR, { runId: onboardRun, detail: { repo: repoName, reason: plan.skip } });
+      this.deps.log(`[onboarding] ${onboardRun}: ${plan.skip}`);
+      return null;
+    }
     // Registered under its minted id BEFORE the launch: a gate it reaches before `launchRun` answers is still crew's.
     const sessionId = randomUUID();
     this.launched.set(sessionId, repoName);
@@ -192,9 +241,11 @@ export class OnboardingCaptureChain {
       runId = await adapter.launchRun({
         problem: `Capture learnings from ${repoName}`,
         sessionId,
-        clisJson: JSON.stringify(await adapter.seatsForWorkflow(CAPTURE_LEARNINGS_WORKFLOW)),
+        clisJson: plan.clisJson,
         workflow: CAPTURE_LEARNINGS_WORKFLOW,
         repoRef,
+        ...(plan.aware ? { standInAware: true } : {}),
+        ...(plan.consent !== undefined ? { standIn: plan.consent } : {}),
         ...(projectId !== undefined ? { projectId } : {}),
       });
     } catch (err) {
