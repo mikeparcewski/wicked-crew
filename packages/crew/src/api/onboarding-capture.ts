@@ -170,9 +170,10 @@ export class OnboardingCaptureChain {
 
   /**
    * (crew#2245) The roster and stand-in posture of a chained capture. Its review step needs a seat that did not build
-   * the work. An unverified login (`auth: unknown`, benched only after its first refused turn) is left out, so no unit
-   * is planned on it; when what is left is short of a reviewer, the capture starts only under the `always` stand-in
-   * consent (a labelled stand-in reviews), else it is not started and says why (a skip, never a failed run). An engine
+   * the work. An unverified login (`auth: unknown`, benched only after its first refused turn) is left out of the question
+   * and, as on a launch, out of the roster only when it is short and consented; when what is left is short of a reviewer, the capture starts only under the `always` stand-in
+   * consent (a labelled stand-in reviews), else it is not started and says why (a recorded skip, in the audit trail and
+   * the daemon log only: no banner shows it). A roster with no signed-in seat at all is left to the engine's own refusal. An engine
    * without stand-ins, or a preflight crew cannot read, launches as before.
    */
   private async captureRoster(
@@ -186,23 +187,34 @@ export class OnboardingCaptureChain {
     }
     const ask = async (roster: string) =>
       readPreflight(await adapter.independencePreflight!({ problem: `Capture learnings from ${repoRef}`, sessionId: randomUUID(), clisJson: roster, workflow: CAPTURE_LEARNINGS_WORKFLOW, repoRef, ...(projectId !== undefined ? { projectId } : {}) }));
-    let roster = benchUnverifiedSeats(clisJson);
-    let preflight = await ask(roster);
-    // Nothing verified is left: an unverified seat is then the only helper there is, as on a launch.
-    if (preflight !== null && preflight.signedIn.length === 0 && hasUnverifiedSeat(clisJson)) {
-      roster = clisJson;
-      preflight = await ask(roster);
+    // As the launch asks (routes.ts): the question is asked of the roster WITHOUT its unverified logins, and those are
+    // left out of the launched roster only when that roster is short and the person's consent covers it.
+    const benched = benchUnverifiedSeats(clisJson);
+    let asked = benched;
+    let preflight: ReturnType<typeof readPreflight>;
+    try {
+      preflight = await ask(asked);
+      // Nothing verified is left: an unverified seat is then the only helper there is, as on a launch.
+      if (preflight !== null && preflight.signedIn.length === 0 && hasUnverifiedSeat(clisJson)) {
+        asked = clisJson;
+        preflight = await ask(asked);
+      }
+    } catch (err) {
+      // The launch answers a preflight the engine refuses with a 400; nobody is here to read one, so it is a recorded skip.
+      return { skip: `Capture learnings was not started: the engine could not check who may review it (${scrubbed(err instanceof Error ? err.message : String(err)).slice(0, 200)}). Run Capture learnings yourself to try again.` };
     }
     const refusal = preflight === null || preflight.signedIn.length === 0 ? null : preflightRefusal(preflight);
-    if (refusal === null) return { clisJson: roster, aware: preflight !== null };
+    if (refusal === null) return { clisJson, aware: preflight !== null };
     const saved = await adapter.getSettings().catch(() => undefined);
     const consent = consentFor(false, saved?.standInReview, 'onboarding (system)', Date.now(), saved?.standInConsent);
     if (consent === null || refusal.code === 'no_usable_helper') {
       return {
-        skip: `Capture learnings was not started: only one signed-in helper is on this install, and its review needs a helper that did not do the work. Sign in a second helper, or turn on stand-ins for every job (Settings), then run Capture learnings yourself.`,
+        skip: refusal.code === 'no_usable_helper'
+          ? 'Capture learnings was not started: no signed-in helper on this install can review it, even as a stand-in. Sign in another helper, then run Capture learnings yourself.'
+          : 'Capture learnings was not started: the signed-in helpers on this install cannot review it independently (its review needs a helper that did not do the work). Sign in a second helper, or turn on stand-ins for every job (Settings), then run Capture learnings yourself.',
       };
     }
-    return { clisJson: roster, aware: true, consent };
+    return { clisJson: asked, aware: true, consent };
   }
 
   /** The capture launch for one completed onboarding run, or `null` when it is switched off or done. */

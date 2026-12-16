@@ -26,7 +26,7 @@ const frame = (type: string, session: string) => ({ type, session }) as unknown 
 const fixture = (name: string): string => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
 
 function harness(opts: { autoCapture?: boolean; audit?: AuditLog; index?: RunTimingIndex; projectAutoCapture?: boolean;
-  roster?: unknown[]; preflight?: string; standInReview?: string } = {}) {
+  roster?: unknown[]; preflight?: string | ((input: Record<string, unknown>) => string); standInReview?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'onboard-chain-'));
   dirs.push(dir);
   const audit = opts.audit ?? new AuditLog(join(dir, 'audit.log'), () => undefined);
@@ -43,7 +43,7 @@ function harness(opts: { autoCapture?: boolean; audit?: AuditLog; index?: RunTim
     seatsForWorkflow: async (id: string) => opts.roster ?? [{ key: 'claude', for: id }],
     ...(opts.preflight !== undefined ? {
       supportsStandIns: () => true,
-      independencePreflight: async (input: Record<string, unknown>) => { preflights.push(input); return opts.preflight!; },
+      independencePreflight: async (input: Record<string, unknown>) => { preflights.push(input); const p = opts.preflight!; return typeof p === 'function' ? p(input) : p; },
     } : {}),
     launchRun: async (input: Record<string, unknown>) => {
       launches.push(input);
@@ -364,7 +364,7 @@ describe('crew#2245 — the chained capture on a one-seat install', () => {
   ];
   const benched = (json: unknown) => (JSON.parse(String(json)) as Array<Record<string, unknown>>).find((s) => s['key'] === 'agy')!;
 
-  it('short of a reviewer with no consent: not started, a recorded reason, never a run that fails (no unit is planned on agy)', async () => {
+  it('short of a reviewer with no consent: not started, a recorded reason, not a run that fails (no unit is planned on agy)', async () => {
     const h = harness({ roster: oneSeat, preflight: fixture('stand-in-preflight-one-helper.json') });
     h.chain.onEvent(frame('sessionCompleted', 'onb-1'));
     await settle();
@@ -372,7 +372,7 @@ describe('crew#2245 — the chained capture on a one-seat install', () => {
     expect(benched(h.preflights[0]!['clisJson'])).toMatchObject({ work_eligible: false, work_ineligible_reason: 'login unverified' });
     await h.audit.flush();
     const [entry] = await h.audit.readAll({ action: 'onboarding.capture_skipped' });
-    expect(entry?.detail).toMatchObject({ repo: 'alpha', reason: expect.stringContaining('only one signed-in helper') });
+    expect(entry?.detail).toMatchObject({ repo: 'alpha', reason: expect.stringContaining('cannot review it independently') });
     expect(h.logs.join('\n')).toContain('Capture learnings was not started');
     // Nothing is chained, so the next completion for the same run may try again.
     expect(h.runTimingIndex.chainedRunOf('onb-1')).toBeUndefined();
@@ -394,6 +394,60 @@ describe('crew#2245 — the chained capture on a one-seat install', () => {
     expect(h.launches).toHaveLength(1);
     expect(h.launches[0]).toMatchObject({ standInAware: true });
     expect(h.launches[0]!['standIn']).toBeUndefined();
-    expect(benched(h.launches[0]!['clisJson'])).toMatchObject({ work_eligible: false });
+    // As on a launch: the question is asked without the unverified seat, but the roster is launched as read.
+    expect(benched(h.preflights[0]!['clisJson'])).toMatchObject({ work_eligible: false });
+    expect(benched(h.launches[0]!['clisJson'])).toMatchObject({ work_eligible: true });
+  });
+
+  it('two verified seats and no unverified one: launched aware, the roster unchanged', async () => {
+    const two = [{ key: 'claude', auth: 'signed_in', work_eligible: true }, { key: 'codex', auth: 'signed_in', work_eligible: true }];
+    const h = harness({ roster: two, preflight: fixture('stand-in-preflight-three-helpers-capture.json') });
+    h.chain.onEvent(frame('sessionCompleted', 'onb-1'));
+    await settle();
+    expect(h.launches).toHaveLength(1);
+    expect(h.launches[0]).toMatchObject({ standInAware: true });
+    expect(JSON.parse(String(h.launches[0]!['clisJson']))).toEqual(two);
+  });
+
+  // A claude signed in through the keychain reads `unknown` (crew#2244). With one other verified seat the question,
+  // asked without it, is short: as on a launch the person is asked, here nobody is, so it is a recorded skip, not a
+  // silent one and not a failed run; the saved consent lets it run.
+  const keychain = [
+    { key: 'claude', auth: 'unknown', work_eligible: true },
+    { key: 'codex', auth: 'signed_in', work_eligible: true },
+  ];
+  it('an unverified built-in plus one verified seat: asked without it, a recorded skip; under consent it runs', async () => {
+    const short = (input: Record<string, unknown>) => (JSON.parse(String(input['clisJson'])) as Array<Record<string, unknown>>)
+      .filter((s) => s['work_eligible'] !== false).length < 2 ? fixture('stand-in-preflight-one-helper.json') : fixture('stand-in-preflight-three-helpers-capture.json');
+    const h = harness({ roster: keychain, preflight: short });
+    h.chain.onEvent(frame('sessionCompleted', 'onb-1'));
+    await settle();
+    expect(h.launches).toEqual([]);
+    await h.audit.flush();
+    expect(await h.audit.readAll({ action: 'onboarding.capture_skipped' })).toHaveLength(1);
+    const yes = harness({ roster: keychain, preflight: short, standInReview: 'always' });
+    yes.chain.onEvent(frame('sessionCompleted', 'onb-1'));
+    await settle();
+    expect(yes.launches).toHaveLength(1);
+    expect(yes.launches[0]).toMatchObject({ standInAware: true, standIn: { via: 'setting' } });
+  });
+
+  it('a preflight the engine refuses is a recorded skip with its message, not an unrecorded throw', async () => {
+    const h = harness({ roster: oneSeat, preflight: () => { throw new Error('the launch shape was refused'); } });
+    h.chain.onEvent(frame('sessionCompleted', 'onb-1'));
+    await settle();
+    expect(h.launches).toEqual([]);
+    await h.audit.flush();
+    const [entry] = await h.audit.readAll({ action: 'onboarding.capture_skipped' });
+    expect(entry?.detail).toMatchObject({ reason: expect.stringContaining('the launch shape was refused') });
+  });
+
+  it('a role no signed-in helper can fill says so, whatever the setting', async () => {
+    const noHelper = JSON.stringify({ short: true, signedIn: ['claude'], roles: [{ role: 'evaluator', canStandIn: false, shortBy: 1, conditional: false }] });
+    const h = harness({ roster: oneSeat, preflight: noHelper, standInReview: 'always' });
+    h.chain.onEvent(frame('sessionCompleted', 'onb-1'));
+    await settle();
+    expect(h.launches).toEqual([]);
+    expect(h.logs.join('\n')).toContain('even as a stand-in');
   });
 });
