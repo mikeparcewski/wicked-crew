@@ -181,7 +181,15 @@ describe('a lockstep PR may name the wicked-core ref it is built against (crew#5
     const script = readFileSync(join(CREW_REPO_ROOT, 'scripts', 'fetch-core-checkout.mjs'), 'utf8');
     expect(script).toMatch(new RegExp(`process\\.env\\['WICKED_CORE_REF'\\] \\?\\? '${CORE_DEFAULT_REF}'`));
     const release = readFileSync(join(CREW_REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8');
-    expect(release).not.toContain('WICKED_CORE_REF');
+    // RC branch only (never merges; RC cut checklist §1.3): a prerelease crew may pin the release
+    // checkout to the core-ts tag of the exact prerelease engine it declares, and nothing else.
+    const crewPkg = JSON.parse(readFileSync(join(CREW_REPO_ROOT, 'packages', 'crew', 'package.json'), 'utf8')) as {
+      dependencies: Record<string, string>;
+    };
+    const engine = crewPkg.dependencies['wicked-core-ts'] ?? '';
+    expect(engine).toMatch(/^\d+\.\d+\.\d+-[0-9A-Za-z.-]+$/);
+    const overrides = release.match(/WICKED_CORE_REF\S*/g) ?? [];
+    expect(overrides).toEqual([`WICKED_CORE_REF=core-ts-v${engine}`]);
     expect(release).not.toContain(CORE_REF_MARKER);
   });
 });

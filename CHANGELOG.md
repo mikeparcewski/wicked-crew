@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+## [0.28.1-rc.1] — 2026-12-16
+
+Release candidate for 0.28.1, published on the npm dist-tag `next`; `latest` stays at 0.28.0. Requires wicked-core-ts 0.19.1-rc.1 exactly (also on `next`) and bundles wicked-studio 0.24.0 exactly; wicked-crew-api-types stays 0.243.0 (no contract change). It carries the crew#2230 patch: an unverified login is not an independent checker for the stand-in preflight (crew#2231), with core#2265 in core-ts. Install it with `npm install wicked-crew@next` or the exact version.
+
 ### Fixed
 
 - A seat whose login nobody verified (never signed in, read as `unknown`) no longer counts as an independent checker when a launch is asked the stand-in question: a one-seat install is asked before a run exists, instead of failing at review, and a consented launch leaves that seat out. A team that relied on an unverified built-in seat (copilot or agy read `unknown` when no credential file settles it, including a keychain sign-in) as its third checker is now asked the stand-in question, and that seat is benched for work and review once the person consents. Pairs with the core fix that lets one stand-in grant re-seat every later unit. (Refs #2230)
