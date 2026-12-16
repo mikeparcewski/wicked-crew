@@ -210,6 +210,7 @@ import { RepoWatcher, repoWatchEnabledByEnv } from '../projects/repo-watch.js';
 import { registerRepoWatchRoutes } from '../projects/repo-watch-routes.js';
 import { noStandInsKind } from './stand-in-scope.js';
 import { consentFor } from '../core/stand-in.js';
+import { benchUnverifiedForApps } from '../core/engine-roster.js';
 
 /** The daemon's own actor on the audit trail (`run.delivered`, `run.ended`, the onboarding `run.launched`). */
 const DAEMON_ACTOR: Actor = { id: 'daemon', kind: 'system', trust: 'admin' };
@@ -2942,7 +2943,7 @@ export async function createServer(
       engine: adapter,
       roster: async () => {
         await rosterWithStanding.ready?.();
-        return JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined));
+        return benchUnverifiedForApps(JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined)));
       },
       // DES-KNOWLEDGE-DATA-001 §9.3: the builder gets the app's project's knowledge package, as a chat there does.
       knowledge: new PackageKnowledge(dataGate, (m) => app.log.warn(m), {

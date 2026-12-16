@@ -28,3 +28,7 @@ packages/crew/*.tgz
 tmp/
 !.wicked/checks.json
 docs/testing/
+
+# Python bytecode (a probe run leaves it beside the scripts)
+__pycache__/
+*.pyc

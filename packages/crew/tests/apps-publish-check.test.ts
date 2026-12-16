@@ -339,6 +339,8 @@ describe('apps-check --publish', () => {
     expect(existsSync(join(dir, 'out', 'report.json'))).toBe(true);
     expect(readFileSync(join(dir, 'out', 'report.json'), 'utf8')).toBe('{"ok":1}');
     expect(out.join('\n')).toContain('evidence written to');
+    // (crew#2237) The QE step is told to carry the shots into its own evidence dir.
+    expect(out.join('\n')).toMatch(/QE evidence: copy every file under .*publish-check.*shots in out\/ included/);
   });
 
   it('refuses a `..` evidence path (exit 1) and writes nothing outside the evidence dir', async () => {

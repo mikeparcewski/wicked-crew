@@ -16,6 +16,8 @@ VALUES = ['Open', '日本語', 'a/b', 'a?b', 'x' * 1000]
 
 
 class Page:
+    viewport_size = None
+
     def __init__(self, late=None, ready=True):
         self.current = None
         self.calls = []
@@ -167,6 +169,46 @@ class DriverTests(unittest.TestCase):
                     driver._serve(alias)
             finally:
                 os.unlink(alias)
+
+
+class TallPage:
+    """A page whose frame scrolls inside itself (the runtime's `.wk-main`): content is taller than the viewport."""
+
+    def __init__(self, content, viewport=None):
+        self.content = content
+        self.viewport_size = viewport
+        self.sizes = []
+        self.shots = []
+
+    def evaluate(self, expression, arg=None):
+        return self.content
+
+    def set_viewport_size(self, size):
+        self.sizes.append(dict(size))
+        self.viewport_size = dict(size)
+
+    def screenshot(self, path):
+        self.shots.append(self.viewport_size['height'])
+        with open(path, 'wb') as fh:
+            fh.write(b'PNG')
+
+
+class WholePageTests(unittest.TestCase):
+    def test_shot_is_as_tall_as_the_content_then_the_viewport_is_restored(self):
+        page = TallPage(1417, {'width': 1440, 'height': 900})
+        with tempfile.TemporaryDirectory() as out:
+            driver._screenshot_whole_page(page, os.path.join(out, 'a.png'))
+        self.assertEqual(page.shots, [1417])
+        self.assertEqual(page.viewport_size, {'width': 1440, 'height': 900})
+
+    def test_short_content_is_shot_at_the_viewport_and_a_huge_page_is_capped(self):
+        short = TallPage(500, {'width': 390, 'height': 844})
+        huge = TallPage(10 ** 6, {'width': 390, 'height': 844})
+        with tempfile.TemporaryDirectory() as out:
+            self.assertFalse(driver._screenshot_whole_page(short, os.path.join(out, 'a.png')))
+            self.assertTrue(driver._screenshot_whole_page(huge, os.path.join(out, 'b.png')))  # the cap hit: flagged
+        self.assertEqual(short.sizes, [])
+        self.assertEqual(huge.shots, [driver.MAX_SHOT_HEIGHT])
 
 
 if __name__ == '__main__':

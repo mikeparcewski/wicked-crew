@@ -32,6 +32,8 @@ export interface RenderPage {
   page: string;
   width: number;
   shot: string;
+  /** Set when the content was taller than the shot cap, so the picture stops short of the page's end. */
+  truncated?: boolean;
   errors: string[];
 }
 

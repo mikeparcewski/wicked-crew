@@ -252,7 +252,7 @@ import { BASE_SKILL_POLICIES, BASE_SKILL_REF_SHAPE, baseSkillRemedy } from '../s
 import { REQUIRED_GARDEN_VERSION } from '../skills/plugin-source.js';
 import type { EvalRunStore } from './eval-store.js';
 import { isSeatKeyList } from '../core/job-seats.js';
-import { benchUnverifiedSeats, engineRosterJson, hasUnverifiedSeat, noEligibleSeatBody, parseNoEligibleSeat, toEngineSeat } from '../core/engine-roster.js';
+import { benchUnverifiedForApps, benchUnverifiedSeats, engineRosterJson, hasUnverifiedSeat, noEligibleSeatBody, parseNoEligibleSeat, toEngineSeat } from '../core/engine-roster.js';
 import { launchAssuranceNotice, readJudgeCoverage } from '../core/assurance.js';
 import { USE_STAND_INS_ACTION, consentFor, isStandInReview, noStandInsWhy, preflightRefusal, readPreflight, settingConsent } from '../core/stand-in.js';
 import { launchPosture, type PostureFacts } from '../core/launch-posture.js';
@@ -2390,7 +2390,7 @@ export function registerRoutes(
         engine: adapter,
         roster: async () => {
           await rosterWithStanding.ready?.();
-          return JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined));
+          return benchUnverifiedForApps(JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined)));
         },
         registry: runtime.mcp ?? null,
         visibleSources: runtime.appsVisibleSources,
