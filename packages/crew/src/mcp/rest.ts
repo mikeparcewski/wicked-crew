@@ -33,6 +33,8 @@ import { scrubSecrets } from './secrets.js';
 import { UpstreamCallError } from './upstream-error.js';
 
 export const REST_SPEC_TIMEOUT_MS = 10_000;
+/** How long the base URL gets to answer the reachability check of a `rest` probe. */
+export const REST_REACH_TIMEOUT_MS = 8_000;
 /** The largest OpenAPI document crew reads (fetched or pasted). */
 export const REST_SPEC_MAX_BYTES = 1024 * 1024;
 /** The largest response body handed back; the rest is cut and disclosed as `truncated`. */
@@ -591,6 +593,32 @@ export async function probeRestServer(config: McpUpstreamConfig, secret: string 
     const message = err instanceof Error ? err.message : String(err);
     return scrubSecrets({ ok: false as const, error: message, ...(err instanceof DialRefusedError ? { refusal: err.code, detail: err.detail } : {}) }, secrets);
   }
+}
+
+/**
+ * (crew#2238) Test connection's reachability check. A pasted OpenAPI document (or one hosted elsewhere) never
+ * touches the base URL, so the probe alone reads a dead host as healthy: ask the base URL, through the dialer.
+ * Any HTTP answer, even 4xx/5xx or a refused redirect, means the host is reachable (4xx/5xx comes back as a note);
+ * no answer fails with why. A preview stays offline for a pasted document: only the Test button calls this.
+ */
+export async function checkRestReachable(config: McpUpstreamConfig, secret: string | null, dial: RestDial = {}): Promise<{ ok: true; note?: string } | { ok: false; error: string }> {
+  const secrets = secret === null ? [] : [secret];
+  const { fetch: fetchImpl } = dialOf(config, dial);
+  const fail = (error: string) => scrubSecrets({ ok: false as const, error }, secrets);
+  const base = parseBaseUrl(config.url);
+  if (base === null) return fail('a rest server needs an http(s) base url with no credentials, query or fragment');
+  let res: Response;
+  try {
+    res = await fetchImpl(base, { headers: { accept: '*/*', ...authHeaders(config, secret) }, redirect: 'manual', signal: AbortSignal.timeout(REST_REACH_TIMEOUT_MS) });
+  } catch (err) {
+    if (err instanceof DialRedirectRefusedError) return { ok: true }; // it answered, with a redirect
+    if (err instanceof UpstreamCallError) return fail(err.message); // an address refusal, or the dialer's own connect error
+    const name = err instanceof Error ? err.name : '';
+    if (name === 'TimeoutError' || name === 'AbortError') return fail(`${base.host} did not answer within ${Math.round(REST_REACH_TIMEOUT_MS / 1000)} s`);
+    return fail(`the API at ${base.host} is not reachable: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  await res.body?.cancel().catch(() => undefined);
+  return res.status >= 400 ? scrubSecrets({ ok: true as const, note: `reachable, but ${base.host} answered HTTP ${res.status}` }, secrets) : { ok: true };
 }
 
 // ── The call ────────────────────────────────────────────────────────────────────────────────

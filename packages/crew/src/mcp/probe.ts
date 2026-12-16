@@ -114,6 +114,8 @@ export type ProbeResult =
       tools: ProbedTool[];
       skipped?: string[];
       egress?: RestEgress;
+      /** (crew#2238) Said when the host answered but not well (a `rest` base URL that returned HTTP 4xx/5xx). */
+      note?: string;
       /** (DES-APPS-001 §5.1) A `sql` or `graphql` source's describe: its catalog, structure only. */
       source?: SourceDescription;
     }
