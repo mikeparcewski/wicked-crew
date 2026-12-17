@@ -626,6 +626,24 @@ describe('Apps publish renderer (crew#2250)', () => {
     expect(r.error).toContain(ENGINE_CONFORMANCE_PYTHON_ENV);
     expect(r.error).not.toContain('On this host, run: pip install');
   });
+  it("prepareRenderer: the exported managed path (the daemon's own boot value) is provisioned, not refused", async () => {
+    const { prepareRenderer } = await import('../src/apps/publish/render.js');
+    const base = { [CONFORMANCE_RUNTIME_DIR_ENV]: dir } as NodeJS.ProcessEnv;
+    const provision = vi.fn(async () => ({ ok: true as const, python: 'p' }));
+    const r = await prepareRenderer({ ...base, [ENGINE_CONFORMANCE_PYTHON_ENV]: venvPython(conformanceVenvDir(dir, base)) } as NodeJS.ProcessEnv, provision);
+    expect(r.ok).toBe(true);
+    expect(provision).toHaveBeenCalledTimes(1);
+  });
+  it('renderPython loose (the render itself) accepts a marker with no recorded headless shell; strict does not', async () => {
+    const { renderPython } = await import('../src/apps/publish/render.js');
+    const base = { [CONFORMANCE_RUNTIME_DIR_ENV]: dir } as NodeJS.ProcessEnv;
+    const venv = conformanceVenvDir(dir, base);
+    mkdirSync(join(venv, 'bin'), { recursive: true });
+    writeFileSync(venvPython(venv), '');
+    writeFileSync(join(venv, PROVISIONED_MARKER), 'playwright\n');
+    expect(renderPython(base)).toBeNull();
+    expect(renderPython(base, false)).toBe(venvPython(venv));
+  });
   it('prepareRenderer: a named interpreter that is missing is refused without a download', async () => {
     const { prepareRenderer } = await import('../src/apps/publish/render.js');
     const provision = vi.fn(async () => ({ ok: true as const, python: 'p' }));

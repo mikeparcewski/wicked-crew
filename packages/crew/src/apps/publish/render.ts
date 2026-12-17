@@ -69,7 +69,7 @@ export function appsRenderScript(): string {
  * ({@link ENGINE_CONFORMANCE_PYTHON_ENV}), else crew's own provisioned runtime when it is ready. `null` when
  * neither exists (the host has no headless browser): the caller answers `render_unavailable`.
  */
-export function renderPython(env: NodeJS.ProcessEnv = process.env): string | null {
+export function renderPython(env: NodeJS.ProcessEnv = process.env, strict = true): string | null {
   const root = conformanceRuntimeRoot(env);
   const managed = venvPython(conformanceVenvDir(root, env));
   const named = (env[ENGINE_CONFORMANCE_PYTHON_ENV] ?? '').trim();
@@ -77,7 +77,9 @@ export function renderPython(env: NodeJS.ProcessEnv = process.env): string | nul
   // the operator's. The managed venv counts only when its provisioned marker is there and its browser exists (a
   // half-made venv, a killed provisioning or a pruned browser cache is not ready; crew#2252 review B1/F1).
   if (named !== '' && named !== managed) return existsSync(named) ? named : null;
-  if (conformanceRuntimeReady(root, env) && managedChromium(root, env) !== null && existsSync(managed)) return managed;
+  // `strict` (the check's "is it made?") also wants the recorded headless shell; the render itself (loose) does not, so a
+  // host whose shell path was never recorded keeps rendering as it did.
+  if (conformanceRuntimeReady(root, env) && (!strict || managedChromium(root, env) !== null) && existsSync(managed)) return managed;
   return null;
 }
 
@@ -119,7 +121,7 @@ export async function prepareRenderer(
 /** Run the fixture render; `{ ok: false }` on any failure (the caller maps it to `render_unavailable`). */
 export async function renderFixture(input: RenderInput): Promise<RenderResult> {
   const env = input.env ?? process.env;
-  const python = input.python ?? renderPython(env);
+  const python = input.python ?? renderPython(env, false);
   if (python === null) return { ok: false, reason: 'no conformance Python runtime (no headless browser to render the fixture)' };
   const script = input.scriptPath ?? appsRenderScript();
   if (!existsSync(script)) return { ok: false, reason: `the render script is missing (${script})` };

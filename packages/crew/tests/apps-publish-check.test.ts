@@ -301,6 +301,29 @@ describe('render unavailable', () => {
     expect(r.report.rules.find((x) => x.rule === 'render_prepare')?.ok).toBe(true);
   });
 
+  it('prepare says ok but the renderer is still not usable: refused with the fix line, not the bare render error', async () => {
+    const deps = { ...depsFor({ actions: [ASSIGN], digest: 'a'.repeat(64) }), rendererReady: () => false, prepareRender: async () => ({ ok: true as const }) };
+    const r = await publishCheck(deps, { slug: 'esc', runId: 'run-1' });
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.findings[0]!.message).toContain('still not usable');
+    expect(r.findings[0]!.message).toContain('To fix it, set WICKED_EDITOR_CONFORMANCE_PYTHON');
+  });
+
+  it('a provisioning already in flight is joined: the check waits for it and then renders', async () => {
+    const { prepareRenderer } = await import('../src/apps/publish/render.js');
+    let release: (v: { ok: true; python: string }) => void = () => undefined;
+    const inFlight = new Promise<{ ok: true; python: string }>((res) => { release = res; });
+    let made = false;
+    const deps = { ...depsFor({ actions: [ASSIGN], digest: 'a'.repeat(64) }), rendererReady: () => made, prepareRender: () => prepareRenderer({}, () => inFlight.then((v) => { made = true; return v; })) };
+    let done = false;
+    const p = publishCheck(deps, { slug: 'esc', runId: 'run-1' }).then((r) => { done = true; return r; });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(done).toBe(false);
+    release({ ok: true, python: 'p' });
+    expect((await p).ok).toBe(true);
+  });
+
   it('a renderer that is ready is never prepared (no download on the second publish)', async () => {
     const prepare = vi.fn(async () => ({ ok: true as const }));
     const deps = { ...depsFor({ actions: [ASSIGN], digest: 'a'.repeat(64) }), rendererReady: () => true, prepareRender: prepare };

@@ -21,7 +21,7 @@ import { canonicalJson } from '../../mcp/classify.js';
 import type { AppFiles, CheckOutcome } from '../check.js';
 import type { ImageSources } from './layout.js';
 import type { ManifestOutcome } from './manifest.js';
-import { PAGE_RENDERER_NOTICE, prepareRenderer, renderFixture, renderPython, type RenderInput, type RenderReport, type RenderResult } from './render.js';
+import { PAGE_RENDERER_NOTICE, prepareRenderer, renderFixLine, renderFixture, renderPython, type RenderInput, type RenderReport, type RenderResult } from './render.js';
 
 /** One rule the check looked at, and how it came out (the `report` lists every one). */
 export interface PublishRule {
@@ -142,7 +142,11 @@ export async function publishCheck(deps: PublishCheckDeps, input: { slug: string
     return { ok: false, code: 'render_unavailable', findings: [finding('render_unavailable', 'the standalone runtime is not bundled with this crew, so the fixture cannot be rendered')] };
   }
   const notices: string[] = [];
-  const ready = deps.rendererReady ?? (deps.render !== undefined ? () => true : () => renderPython(deps.env ?? process.env) !== null);
+  const renv = deps.env ?? process.env;
+  const ready = deps.rendererReady ?? (deps.render !== undefined ? () => true : () => renderPython(renv) !== null);
+  // After a prepare that said ok, only the interpreter and its marker are required (a host whose headless-shell path was
+  // never recorded still renders); anything less is refused with the fix, not left to the bare render error.
+  const readyAfter = deps.rendererReady ?? (deps.render !== undefined ? () => true : () => renderPython(renv, false) !== null);
   if (!ready()) {
     notices.push(PAGE_RENDERER_NOTICE);
     const t0 = Date.now();
@@ -154,6 +158,11 @@ export async function publishCheck(deps: PublishCheckDeps, input: { slug: string
     note('render_prepare', prepared.ok, prepared.ok ? `${PAGE_RENDERER_NOTICE}; ready in ${Math.round((Date.now() - t0) / 1000)}s` : prepared.error);
     if (!prepared.ok) {
       return { ok: false, code: 'render_unavailable', findings: [finding('render_unavailable', `the page renderer could not be prepared: ${prepared.error}`)], notices };
+    }
+    if (!readyAfter()) {
+      const why = 'preparing finished but the renderer is still not usable';
+      note('render_prepare', false, why);
+      return { ok: false, code: 'render_unavailable', findings: [finding('render_unavailable', `the page renderer could not be prepared: ${why}. ${renderFixLine(renv)}`)], notices };
     }
   }
   const render = deps.render ?? renderFixture;
