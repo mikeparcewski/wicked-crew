@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Fixed
+
+- Apps: a chat turn on a two-seat install can land. The turn launched without the stand-in posture every other governed launch carries, so the judge (no third seat) was unavailable and the turn was refused even under `standInReview: always`. It now launches stand-in-aware and carries the person's saved consent; the builder is still never the reviewer, and a stand-in never replaces a QE verdict (Refs #2236, #2260).
+
 ## [0.28.1] — 2026-12-17
 
 Patch release on 0.28.0; npm `latest`. Requires wicked-core-ts 0.19.1 exactly and bundles wicked-studio 0.24.0 exactly; wicked-crew-api-types stays 0.243.0 (no contract change). First published as release candidates 0.28.1-rc.1 to rc.3 (npm `next`). What changed: an unverified login is not an independent checker for the stand-in preflight (crew#2231) and an unverified seat is not planned on when verified seats can take every role (crew#2245, crew#2253); the Apps turn and publish changes of crew#2244 (a turn the engine refuses to launch answers 409 `launch_refused`, the publish check's screenshots show the whole page, the turn check names the tree it checked) and crew#2252 (the publish check prepares the page renderer on first use, or names the remedy); crew's own pages record as a studio demo target and an auth-required daemon refuses a demo launch (crew#2243); the chained capture-learnings step leaves out an unverified seat (crew#2246); "Test connection" asks a REST base URL whether it answers (crew#2247). The certification status and the known limits are those of 0.28.0 (not certified as unattended; see the 0.28.0 section below).

@@ -20,7 +20,7 @@ import { McpBroker, type McpBrokerDeps } from '../src/mcp/broker.js';
 import type { McpCallResponse } from '../src/core/types.js';
 import { registerAppRoutes } from '../src/apps/routes.js';
 import { AppStore, type AppRepoRegistry } from '../src/apps/store.js';
-import { APPS_SELF_CHECK_COMMAND, AppTurnService, PackageKnowledge, SPEC_SHAPE_GUIDE, appsUnitResolver, brokenRulesOf, builderLines, changeLine, engineGateWords, parkedRefusal, lastParagraph, packageJson, reasonNamingRules, refusalWords, turnProblem, type KnowledgePackage, type TurnEngine } from '../src/apps/turns.js';
+import { APPS_SELF_CHECK_COMMAND, AppTurnService, PackageKnowledge, SPEC_SHAPE_GUIDE, appsUnitResolver, brokenRulesOf, builderLines, changeLine, engineGateWords, parkedRefusal, lastParagraph, packageJson, reasonNamingRules, refusalWords, turnProblem, type AppTurnServiceDeps, type KnowledgePackage, type TurnEngine } from '../src/apps/turns.js';
 import { APPS_GIT_IDENTITY } from '../src/apps/git-identity.js';
 import { readRules } from '../src/sources/policy/rules.js';
 import { builderCatalog } from './fixtures/apps-sources/builder-catalog.js';
@@ -126,7 +126,7 @@ function fakeEngine() {
   return { engine, views, outputs, launched, cancelled, set, emit, events, ctl };
 }
 
-function setup(opts: { knowledge?: PackageKnowledge; auth?: boolean; verify?: (t: string) => Promise<{ runId: string; phase: string } | null> } = {}) {
+function setup(opts: { standIns?: AppTurnServiceDeps['standIns']; knowledge?: PackageKnowledge; auth?: boolean; verify?: (t: string) => Promise<{ runId: string; phase: string } | null> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'apps-turns-'));
   dirs.push(dir);
   const e = fakeEngine();
@@ -134,6 +134,7 @@ function setup(opts: { knowledge?: PackageKnowledge; auth?: boolean; verify?: (t
   const service = new AppTurnService({
     engine: e.engine,
     roster: async () => '[{"key":"claude"},{"key":"codex"}]',
+    ...(opts.standIns !== undefined ? { standIns: opts.standIns } : {}),
     knowledge: opts.knowledge ?? new PackageKnowledge({ sources: async () => [] }),
     store: () => store,
   });
@@ -359,6 +360,21 @@ describe('apps turns: check, land, refuse', () => {
     d = (await s.call('GET', '/apps/escalations')).body.app;
     expect(d.head.version).toBe(2);
     expect(d.turns![0]).toMatchObject({ state: 'refused', code: 'not_reviewed', reason: expect.stringContaining('not the tree crew checked') });
+  });
+
+  it('(crew#2260) a two-seat turn launches stand-in-aware, carrying the person\'s saved consent; with none it is aware without one; an engine with no stand-ins launches as before', async () => {
+    const consent = { scope: 'always', by: 'a person (human)', at: 1, via: 'setting' } as const;
+    const always = setup({ standIns: async () => ({ consent }) });
+    await startTurn(always, 'add a chart', []);
+    expect(always.launched[0]).toMatchObject({ standInAware: true, standIn: consent });
+    const ask = setup({ standIns: async () => ({}) });
+    await startTurn(ask, 'add a chart', []);
+    expect(ask.launched[0]!.standInAware).toBe(true);
+    expect(ask.launched[0]!.standIn).toBeUndefined();
+    for (const none of [setup(), setup({ standIns: async () => null }), setup({ standIns: async () => { throw new Error('settings busy'); } })]) {
+      await startTurn(none, 'add a chart', []);
+      expect(none.launched[0]!.standInAware).toBeUndefined();
+    }
   });
 
   it('lands exactly the checked tree on a distinct review, names the change and the seats, and takes the spec\'s name', async () => {

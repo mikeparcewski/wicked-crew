@@ -2954,6 +2954,13 @@ export async function createServer(
         rules: () => adapter.listConformanceRules(),
       }),
       store: () => store,
+      // (crew#2260) Apps turns take stand-ins like any governed launch: the person's saved consent rides the launch.
+      standIns: async () => {
+        if (typeof adapter.supportsStandIns !== 'function' || !adapter.supportsStandIns()) return null;
+        const saved = await Promise.resolve().then(() => adapter.getSettings()).catch(() => undefined);
+        const consent = consentFor(false, saved?.standInReview, 'apps turn', Date.now(), saved?.standInConsent);
+        return consent === null ? {} : { consent };
+      },
       log: (m) => app.log.info(m),
     });
     if (typeof (adapter as { cancelRun?: unknown }).cancelRun === 'function' && typeof (adapter as { onEvent?: unknown }).onEvent === 'function') {

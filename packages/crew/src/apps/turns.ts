@@ -21,6 +21,7 @@
  *    read-only, and the person answers the gate (re-check, or confirm or skip with a reason) or stops it (F22).
  */
 
+import type { StandInConsent } from 'wicked-crew-api-types';
 import type { AppSpec, AppTurnRecord, AppTurnRule, CoreEvent, KnowledgeSummaryResponse, LaunchRunInput, SessionView } from '../core/types.js';
 import { readRules } from '../sources/policy/rules.js';
 import type { GateSource } from '../knowledge/gate/sources.js';
@@ -113,6 +114,12 @@ export interface AppTurnServiceDeps {
   knowledge: KnowledgeProvider;
   /** The app store (set after both are built). */
   store: () => AppStore | null;
+  /**
+   * (crew#2260) The stand-in posture of a launch: `null` = this engine has no stand-ins (a turn launches as before);
+   * else the consent a person already gave (the `standInReview: 'always'` setting) or `undefined` (asked each time:
+   * the turn is launched aware, so a short judge holds at the engine's stand-in gate instead of failing as unavailable).
+   */
+  standIns?: () => Promise<{ consent?: StandInConsent } | null>;
   log?: (msg: string) => void;
 }
 
@@ -796,7 +803,12 @@ export class AppTurnService implements AppTurnLauncher {
     const knowledge = await this.deps.knowledge.forApp({ projectId: input.projectId, slug: input.app, message: input.message });
     const summary = (await this.deps.knowledge.summaryForApp?.({ projectId: input.projectId })) ?? null;
     const problem = turnProblem({ slug: input.app, name: input.name ?? spec.name, base: input.base, message: input.message, about: input.about, spec, recent: input.recent ?? [], knowledge, summary });
+    // (crew#2260) With two signed-in seats the judge has no third seat: the person's standing consent (the setting)
+    // lets the engine seat a labelled stand-in for it; with none the turn still launches aware, so the engine says
+    // so at its gate. Builder != reviewer is the engine's, untouched; a stand-in never replaces a QE verdict.
+    const standIns = (await this.deps.standIns?.().catch(() => null)) ?? null;
     await this.deps.engine.launchRun({
+      ...(standIns !== null ? { standInAware: true, ...(standIns.consent !== undefined ? { standIn: standIns.consent } : {}) } : {}),
       problem,
       sessionId: input.runId,
       clisJson: await this.deps.roster(),
