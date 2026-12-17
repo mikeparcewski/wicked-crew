@@ -493,7 +493,7 @@ import { registerDecisionRoutes } from '../decisions/routes.js';
 import { ChatDecisionRecorder } from '../decisions/chat-recorder.js';
 import { ConsiderationService } from '../decisions/consider.js';
 import { engineConformance, gardenPackCheck, type ConformanceRunner, type PackCheckRunner } from '../editors/pack-install.js';
-import { conformanceProvisioner, conformanceRuntimeReady, conformanceRuntimeRoot, conformanceVenvDir, editorPluginLaunchListener, venvPython } from '../editors/conformance-runtime.js';
+import { sharedConformanceProvisioner, conformanceRuntimeReady, conformanceRuntimeRoot, conformanceVenvDir, editorPluginLaunchListener, venvPython } from '../editors/conformance-runtime.js';
 import { EditorRegistry } from '../editors/registry.js';
 import { packSkillsPort } from '../editors/pack-extras.js';
 import { registerEditorRoutes } from '../editors/routes.js';
@@ -2025,7 +2025,7 @@ function isGateHistoryRefusal(held: { refusal: { code: number; body: unknown } }
 }
 
 /** B8: the editor-conformance browser runtime crew provisions when a host has none (one per process). */
-const editorConformanceRuntime = conformanceProvisioner(() => conformanceRuntimeRoot());
+const editorConformanceRuntime = sharedConformanceProvisioner;
 
 export function registerRoutes(
   app: FastifyInstance,

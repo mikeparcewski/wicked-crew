@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 
 import type { AppActionCard, AppSpec } from '../../core/types.js';
 import { execCapped } from '../../core/exec.js';
-import { conformanceRuntimeReady, conformanceRuntimeRoot, conformanceVenvDir, ENGINE_CONFORMANCE_PYTHON_ENV, venvPython } from '../../editors/conformance-runtime.js';
+import { CONFORMANCE_PLAYWRIGHT_PY39_VERSION, CONFORMANCE_PLAYWRIGHT_VERSION, conformancePin, conformanceRuntimeReady, conformanceRuntimeRoot, conformanceVenvDir, ENGINE_CONFORMANCE_PYTHON_ENV, managedChromium, sharedConformanceProvisioner, venvPython } from '../../editors/conformance-runtime.js';
 
 /** How long the whole render may take (DES §9.3: capped at 3 minutes). */
 export const RENDER_TIMEOUT_MS = 3 * 60 * 1000;
@@ -69,21 +69,59 @@ export function appsRenderScript(): string {
  * ({@link ENGINE_CONFORMANCE_PYTHON_ENV}), else crew's own provisioned runtime when it is ready. `null` when
  * neither exists (the host has no headless browser): the caller answers `render_unavailable`.
  */
-export function renderPython(env: NodeJS.ProcessEnv = process.env): string | null {
-  const named = (env[ENGINE_CONFORMANCE_PYTHON_ENV] ?? '').trim();
-  if (named !== '' && existsSync(named)) return named;
+export function renderPython(env: NodeJS.ProcessEnv = process.env, strict = true): string | null {
   const root = conformanceRuntimeRoot(env);
-  if (conformanceRuntimeReady(root, env)) {
-    const py = venvPython(conformanceVenvDir(root, env));
-    if (existsSync(py)) return py;
-  }
+  const managed = venvPython(conformanceVenvDir(root, env));
+  const named = (env[ENGINE_CONFORMANCE_PYTHON_ENV] ?? '').trim();
+  // The daemon exports crew's OWN managed path at boot, before the venv exists: only a value that differs from it is
+  // the operator's. The managed venv counts only when its provisioned marker is there and its browser exists (a
+  // half-made venv, a killed provisioning or a pruned browser cache is not ready; crew#2252 review B1/F1).
+  if (named !== '' && named !== managed) return existsSync(named) ? named : null;
+  // `strict` (the check's "is it made?") also wants the recorded headless shell; the render itself (loose) does not, so a
+  // host whose shell path was never recorded keeps rendering as it did.
+  if (conformanceRuntimeReady(root, env) && (!strict || managedChromium(root, env) !== null) && existsSync(managed)) return managed;
   return null;
+}
+
+export const PAGE_RENDERER_NOTICE = 'preparing the page renderer (one-time download from PyPI and the Playwright CDN, about 720 MB on disk; kept in the OS cache dir and reused)';
+
+/**
+ * The fix by hand, setting first (crew#2250). A venv made by hand has no provisioned marker, so crew trusts it only
+ * through the setting, in a directory beside its own; the pin is the one that interpreter can install.
+ */
+export function renderFixLine(env: NodeJS.ProcessEnv = process.env, pin: string = conformancePin(env)): string {
+  const venv = join(conformanceRuntimeRoot(env), 'venv-manual');
+  const py = venvPython(venv);
+  return `To fix it, set ${ENGINE_CONFORMANCE_PYTHON_ENV} to a Python that has Playwright and its Chromium, and restart crew. For example: python3 -m venv "${venv}" && "${py}" -m pip install playwright==${pin} && "${py}" -m playwright install chromium, then set ${ENGINE_CONFORMANCE_PYTHON_ENV}="${py}" (playwright ${CONFORMANCE_PLAYWRIGHT_VERSION} needs Python 3.10 or newer; Python 3.9 takes ${CONFORMANCE_PLAYWRIGHT_PY39_VERSION}; crew does not trust a hand-made venv at its own cache path, which has no provisioned marker)`;
+}
+
+/**
+ * (crew#2250) Make the page renderer when this host has none: crew's own shared provisioner (the editor-install one:
+ * pinned Playwright in a private venv, OS cache dir). Never when the operator named their own interpreter: a named
+ * one that is missing is refused with the fact, not replaced by a download. A failure names the fix commands.
+ */
+export async function prepareRenderer(
+  env: NodeJS.ProcessEnv = process.env,
+  provision: () => Promise<{ ok: true; python: string } | { ok: false; error: string; pin?: string }> = sharedConformanceProvisioner,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const named = (env[ENGINE_CONFORMANCE_PYTHON_ENV] ?? '').trim();
+  const managed = venvPython(conformanceVenvDir(conformanceRuntimeRoot(env), env));
+  if (named !== '' && named !== managed && existsSync(named)) return { ok: true };
+  if (named !== '' && named !== managed) return { ok: false, error: `${ENGINE_CONFORMANCE_PYTHON_ENV} names a Python that does not exist, so crew did not download one` };
+  let r: Awaited<ReturnType<typeof provision>>;
+  try {
+    r = await provision();
+  } catch (err) {
+    r = { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+  if (r.ok) return { ok: true };
+  return { ok: false, error: `${r.error.replace(/\. On this host, run: .*$/, '')}. ${renderFixLine(env, r.pin)}` };
 }
 
 /** Run the fixture render; `{ ok: false }` on any failure (the caller maps it to `render_unavailable`). */
 export async function renderFixture(input: RenderInput): Promise<RenderResult> {
   const env = input.env ?? process.env;
-  const python = input.python ?? renderPython(env);
+  const python = input.python ?? renderPython(env, false);
   if (python === null) return { ok: false, reason: 'no conformance Python runtime (no headless browser to render the fixture)' };
   const script = input.scriptPath ?? appsRenderScript();
   if (!existsSync(script)) return { ok: false, reason: `the render script is missing (${script})` };
