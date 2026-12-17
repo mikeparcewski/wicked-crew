@@ -24,6 +24,7 @@ import {
   CHROMIUM_PATH_FILE,
   managedChromium,
   provisionOnDraftLaunch,
+  provisionOnAppsPublishLaunch,
   provisionOnEditorPluginLaunch,
   venvPython,
 } from '../src/editors/conformance-runtime.js';
@@ -150,6 +151,7 @@ describe('conformanceProvisioner', () => {
     expect(b).toEqual(a);
     expect(calls).toEqual([
       ['python3', '-m', 'venv', venv],
+      [venvPython(venv, 'linux'), '--version'],
       [venvPython(venv, 'linux'), '-m', 'pip', 'install', '--disable-pip-version-check', '--quiet', `playwright==${CONFORMANCE_PLAYWRIGHT_VERSION}`],
       [venvPython(venv, 'linux'), '-m', 'playwright', 'install', 'chromium'],
       // PLAN G12: where its headless shell is, for the draft renderer; a cache without one gets the shell alone, and
@@ -158,6 +160,23 @@ describe('conformanceProvisioner', () => {
       [venvPython(venv, 'linux'), '-m', 'playwright', 'install', '--only-shell', 'chromium'],
       [venvPython(venv, 'linux'), '-c', expect.stringContaining('chromium_headless_shell-')],
     ]);
+  });
+
+  it('crew#2250: a Python 3.9 venv gets the newest Playwright it can install, an operator pin is kept', async () => {
+    for (const [env, py, want] of [[{}, '3.9.6', '1.60.0'], [{}, '3.12.1', CONFORMANCE_PLAYWRIGHT_VERSION], [{ [CONFORMANCE_PLAYWRIGHT_ENV]: '1.62.0' }, '3.9.6', '1.62.0']] as const) {
+      const installs: string[] = [];
+      const provision = conformanceProvisioner(() => join(dir, `rt-py-${py}-${want}`), {
+        platform: 'linux',
+        env: { ...env },
+        exec: (async (_bin: string, args: string[]) => {
+          if (args[0] === '--version') return { stdout: `Python ${py}\n`, stderr: '' };
+          if (args.includes('pip')) installs.push(args[args.length - 1]!);
+          return { stdout: '', stderr: '' };
+        }) as never,
+      });
+      expect((await provision()).ok).toBe(true);
+      expect(installs).toEqual([`playwright==${want}`]);
+    }
   });
 
   it('PLAN G12: a failed Chromium query is asked again after 10 minutes, and never once the path is recorded (codex r3)', async () => {
@@ -576,5 +595,42 @@ describe('PLAN G12 (crew half): the managed headless shell as the daemon\'s WICK
     });
     expect((await provision()).ok).toBe(true);
     expect(env['WICKED_CHROME']).toBe(shell);
+  });
+});
+
+// crew#2250: the Apps publish run starts the shared runtime, and the check's prepare names the fix on failure.
+describe('Apps publish renderer (crew#2250)', () => {
+  const handed = { kind: 'run', status: 'handed', workflow: 'apps-publish' };
+  it('an apps-publish hand-off starts the provisioner once, and says so in the log', () => {
+    const provision = vi.fn(async () => ({ ok: true as const, python: 'p' }));
+    const log = vi.fn();
+    expect(provisionOnAppsPublishLaunch(handed, provision, log, {}, '/m/python')).toBe(true);
+    expect(provision).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls[0]![0]).toContain('preparing the page renderer');
+    expect(provisionOnAppsPublishLaunch({ ...handed, workflow: 'apps-turn' }, provision, log, {})).toBe(false);
+  });
+  it("an operator's own interpreter is never replaced by a download", () => {
+    const provision = vi.fn(async () => ({ ok: true as const, python: 'p' }));
+    expect(provisionOnAppsPublishLaunch(handed, provision, vi.fn(), { [ENGINE_CONFORMANCE_PYTHON_ENV]: '/mine/python' }, '/m/python')).toBe(false);
+    expect(provision).not.toHaveBeenCalled();
+  });
+  it('prepareRenderer: a failure names the venv, pip and playwright commands and the setting', async () => {
+    const { prepareRenderer } = await import('../src/apps/publish/render.js');
+    const env = { [CONFORMANCE_RUNTIME_DIR_ENV]: dir } as NodeJS.ProcessEnv;
+    const r = await prepareRenderer(env, async () => ({ ok: false, error: 'crew could not provision the conformance browser: installing playwright failed. On this host, run: pip install playwright' }));
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.error).toContain('-m venv');
+    expect(r.error).toContain(`playwright==${CONFORMANCE_PLAYWRIGHT_VERSION}`);
+    expect(r.error).toContain('playwright install chromium');
+    expect(r.error).toContain(ENGINE_CONFORMANCE_PYTHON_ENV);
+    expect(r.error).not.toContain('On this host, run: pip install');
+  });
+  it('prepareRenderer: a named interpreter that is missing is refused without a download', async () => {
+    const { prepareRenderer } = await import('../src/apps/publish/render.js');
+    const provision = vi.fn(async () => ({ ok: true as const, python: 'p' }));
+    const r = await prepareRenderer({ [CONFORMANCE_RUNTIME_DIR_ENV]: dir, [ENGINE_CONFORMANCE_PYTHON_ENV]: '/nope/python' } as NodeJS.ProcessEnv, provision);
+    expect(r.ok).toBe(false);
+    expect(provision).not.toHaveBeenCalled();
   });
 });

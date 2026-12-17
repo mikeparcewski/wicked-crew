@@ -28,7 +28,8 @@ const TREE_RE = /^[0-9a-f]{40}$/;
 /** How long the check may take (the source stage describes every changed query, each under its deadline). */
 const CHECK_TIMEOUT_MS = 120_000;
 // Two source/manifest checks, the full three-minute render, and response overhead.
-export const PUBLISH_CHECK_TIMEOUT_MS = 2 * CHECK_TIMEOUT_MS + 180_000 + 30_000;
+// Plus the one-time page-renderer provisioning cap (crew#2250, `RENDER_PREPARE_CAP_MS` in apps/publish/check.ts).
+export const PUBLISH_CHECK_TIMEOUT_MS = 2 * CHECK_TIMEOUT_MS + 180_000 + 30_000 + 600_000;
 
 export interface AppsCheckIo {
   env: NodeJS.ProcessEnv;
@@ -207,6 +208,7 @@ interface PublishAnswer {
   card?: string;
   report?: { rules?: Array<{ rule?: string; ok?: boolean; detail?: string }>; render?: { pages?: unknown[] } };
   evidence?: Array<{ path?: string; base64?: string }>;
+  notices?: string[];
   findings?: Array<{ code?: string; path?: string; message?: string }>;
   error?: string;
 }
@@ -247,6 +249,7 @@ async function runPublishCheck(io: AppsCheckIo): Promise<number> {
     io.err(`apps_check: refused: ${body.code ?? res.status}: ${(body.error ?? '').slice(0, 600)}`);
     return 1;
   }
+  for (const n of Array.isArray(body.notices) ? body.notices : []) io.out(`apps_check: ${String(n).slice(0, 300)}`);
   if (body.ok !== true) {
     const findings = Array.isArray(body.findings) ? body.findings : [];
     io.out(`apps_check: publish check refused: ${body.code ?? 'check_failed'} (${findings.length} finding${findings.length === 1 ? '' : 's'})`);

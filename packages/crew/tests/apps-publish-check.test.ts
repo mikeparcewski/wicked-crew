@@ -288,6 +288,46 @@ describe('render unavailable', () => {
     expect(r.code).toBe('render_unavailable');
   });
 
+  // crew#2250: a clean install has no renderer; the check makes it (once) instead of dead-ending.
+  it('no renderer yet: the check prepares it, says so, and renders', async () => {
+    let ready = false;
+    const prepare = vi.fn(async () => { ready = true; return { ok: true as const }; });
+    const deps = { ...depsFor({ actions: [ASSIGN], digest: 'a'.repeat(64) }), rendererReady: () => ready, prepareRender: prepare };
+    const r = await publishCheck(deps, { slug: 'esc', runId: 'run-1' });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(r.notices?.[0]).toMatch(/preparing the page renderer \(one-time download, about 300 MB/);
+    expect(r.report.rules.find((x) => x.rule === 'render_prepare')?.ok).toBe(true);
+  });
+
+  it('a renderer that is ready is never prepared (no download on the second publish)', async () => {
+    const prepare = vi.fn(async () => ({ ok: true as const }));
+    const deps = { ...depsFor({ actions: [ASSIGN], digest: 'a'.repeat(64) }), rendererReady: () => true, prepareRender: prepare };
+    const r = await publishCheck(deps, { slug: 'esc', runId: 'run-1' });
+    expect(r.ok).toBe(true);
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
+  it('preparing fails (no network): render_unavailable that carries the notice and the failure', async () => {
+    const deps = { ...depsFor({ actions: [ASSIGN], digest: 'a'.repeat(64) }), rendererReady: () => false, prepareRender: async () => ({ ok: false as const, error: 'pip could not reach the index. To fix it, run: x' }) };
+    const r = await publishCheck(deps, { slug: 'esc', runId: 'run-1' });
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.code).toBe('render_unavailable');
+    expect(r.findings[0]!.message).toContain('could not be prepared');
+    expect(r.findings[0]!.message).toContain('To fix it, run');
+    expect(r.notices?.length).toBe(1);
+  });
+
+  it('preparing that never finishes is cut off at the cap', async () => {
+    const deps = { ...depsFor({ actions: [ASSIGN], digest: 'a'.repeat(64) }), rendererReady: () => false, prepareCapMs: 20, prepareRender: () => new Promise<never>(() => undefined) };
+    const r = await publishCheck(deps, { slug: 'esc', runId: 'run-1' });
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.findings[0]!.message).toContain('longer than 10 minutes');
+  });
+
   it('a render that could not run → render_unavailable, never ok', async () => {
     const deps = depsFor({ actions: [ASSIGN], digest: 'a'.repeat(64), render: async () => ({ ok: false, reason: 'no browser' }) });
     const r = await publishCheck(deps, { slug: 'esc', runId: 'run-1' });
@@ -352,6 +392,16 @@ describe('apps-check --publish', () => {
     expect(out.join('\n')).toContain('evidence');
     expect(existsSync(join(cwd, 'escape.png'))).toBe(false);
     expect(existsSync(join(dirname(cwd), 'escape.png'))).toBe(false);
+  });
+
+  it('(crew#2250) prints the renderer notice the check sent, on success and on refusal', async () => {
+    const notice = 'preparing the page renderer (one-time download, about 300 MB)';
+    const ok = io(mkTmp(), { ok: true, tree: 'a'.repeat(40), digest: 'b'.repeat(64), report: { rules: [], render: { pages: [] } }, evidence: [], notices: [notice] });
+    expect(await runAppsCheck(['--publish'], ok.io)).toBe(0);
+    expect(ok.out.join('\n')).toContain(`apps_check: ${notice}`);
+    const bad = io(mkTmp(), { ok: false, code: 'render_unavailable', findings: [{ code: 'render_unavailable', message: 'could not be prepared. To fix it, run: x' }], notices: [notice] });
+    expect(await runAppsCheck(['--publish'], bad.io)).toBe(1);
+    expect(bad.out.join('\n')).toContain(notice);
   });
 
   it('exits 1 with the findings when the publish check refused', async () => {

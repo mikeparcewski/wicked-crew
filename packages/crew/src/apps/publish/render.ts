@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 
 import type { AppActionCard, AppSpec } from '../../core/types.js';
 import { execCapped } from '../../core/exec.js';
-import { conformanceRuntimeReady, conformanceRuntimeRoot, conformanceVenvDir, ENGINE_CONFORMANCE_PYTHON_ENV, venvPython } from '../../editors/conformance-runtime.js';
+import { conformancePin, conformanceRuntimeReady, conformanceRuntimeRoot, conformanceVenvDir, ENGINE_CONFORMANCE_PYTHON_ENV, sharedConformanceProvisioner, venvPython } from '../../editors/conformance-runtime.js';
 
 /** How long the whole render may take (DES §9.3: capped at 3 minutes). */
 export const RENDER_TIMEOUT_MS = 3 * 60 * 1000;
@@ -78,6 +78,37 @@ export function renderPython(env: NodeJS.ProcessEnv = process.env): string | nul
     if (existsSync(py)) return py;
   }
   return null;
+}
+
+export const PAGE_RENDERER_NOTICE = 'preparing the page renderer (one-time download, about 300 MB to download and 700 MB on disk, from PyPI and the Playwright CDN; kept in the OS cache dir and reused)';
+
+/** The commands that make the renderer by hand, and the setting that points crew at it (crew#2250). */
+export function renderFixLine(env: NodeJS.ProcessEnv = process.env): string {
+  const venv = conformanceVenvDir(conformanceRuntimeRoot(env), env);
+  const py = venvPython(venv);
+  return `To fix it, run: python3 -m venv "${venv}" && "${py}" -m pip install playwright==${conformancePin(env)} && "${py}" -m playwright install chromium, (Python 3.9 can only install playwright==1.60.0; 1.64.0 needs Python 3.10 or newer), then restart crew (or set ${ENGINE_CONFORMANCE_PYTHON_ENV} to "${py}")`;
+}
+
+/**
+ * (crew#2250) Make the page renderer when this host has none: crew's own shared provisioner (the editor-install one:
+ * pinned Playwright in a private venv, OS cache dir). Never when the operator named their own interpreter: a named
+ * one that is missing is refused with the fact, not replaced by a download. A failure names the fix commands.
+ */
+export async function prepareRenderer(
+  env: NodeJS.ProcessEnv = process.env,
+  provision: () => Promise<{ ok: true; python: string } | { ok: false; error: string }> = sharedConformanceProvisioner,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const named = (env[ENGINE_CONFORMANCE_PYTHON_ENV] ?? '').trim();
+  const managed = venvPython(conformanceVenvDir(conformanceRuntimeRoot(env), env));
+  if (named !== '' && named !== managed) return { ok: false, error: `${ENGINE_CONFORMANCE_PYTHON_ENV} names a Python that does not exist, so crew did not download one` };
+  let r: Awaited<ReturnType<typeof provision>>;
+  try {
+    r = await provision();
+  } catch (err) {
+    r = { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+  if (r.ok) return { ok: true };
+  return { ok: false, error: `${r.error.replace(/\. On this host, run: .*$/, '')}. ${renderFixLine(env)}` };
 }
 
 /** Run the fixture render; `{ ok: false }` on any failure (the caller maps it to `render_unavailable`). */
