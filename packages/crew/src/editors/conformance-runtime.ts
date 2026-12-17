@@ -27,6 +27,8 @@ import { execCapped } from '../core/exec.js';
 
 /** The Playwright release crew provisions (the one garden's runner is exercised with on the rig). */
 export const CONFORMANCE_PLAYWRIGHT_VERSION = '1.64.0';
+/** (crew#2250) The last Playwright release that installs on Python 3.9 (macOS ships 3.9; 1.61+ needs 3.10): used only on an old interpreter with no pin set. */
+export const CONFORMANCE_PLAYWRIGHT_PY39_VERSION = '1.60.0';
 /** Overrides {@link CONFORMANCE_PLAYWRIGHT_VERSION} (a pin, e.g. `1.65.0`). */
 export const CONFORMANCE_PLAYWRIGHT_ENV = 'WICKED_CONFORMANCE_PLAYWRIGHT';
 
@@ -264,12 +266,36 @@ export function provisionOnDraftLaunch(
   return true;
 }
 
+/**
+ * (crew#2250) A first Apps publish on a clean install: make the same runtime at hand-off (the check unit starts
+ * at once and also waits for it, so this only overlaps the download with the run's setup). Nothing is installed
+ * when an operator named their own interpreter.
+ */
+export function provisionOnAppsPublishLaunch(
+  notice: { kind: string; status: string; workflow?: string },
+  provision: ConformanceProvisioner,
+  log: (m: string) => void,
+  env: NodeJS.ProcessEnv = process.env,
+  managed: string | undefined = undefined,
+): boolean {
+  if (notice.kind !== 'run' || notice.status !== 'handed' || notice.workflow !== 'apps-publish') return false;
+  if ((env[ENGINE_CONFORMANCE_PYTHON_ENV] ?? '').trim() !== '' && (managed === undefined || env[ENGINE_CONFORMANCE_PYTHON_ENV] !== managed)) return false;
+  log('[apps] preparing the page renderer for an Apps publish (one-time download, about 720 MB on disk, from PyPI and the Playwright CDN)');
+  void provision().then(
+    (r) => {
+      if (!r.ok) log(`[apps] the page renderer could not be prepared: ${r.error}`);
+    },
+    (err: unknown) => log(`[apps] preparing the page renderer failed: ${err instanceof Error ? err.message : String(err)}`),
+  );
+  return true;
+}
+
 /** Bounds on each provisioning step. */
 const VENV_TIMEOUT_MS = 120_000;
 const PIP_TIMEOUT_MS = 300_000;
 const BROWSER_TIMEOUT_MS = 600_000;
 
-export type Provisioned = { ok: true; python: string } | { ok: false; error: string };
+export type Provisioned = { ok: true; python: string } | { ok: false; error: string; pin?: string };
 export type ConformanceProvisioner = () => Promise<Provisioned>;
 
 /** The venv's interpreter, by platform. */
@@ -345,11 +371,12 @@ export function conformanceProvisioner(root: () => string, deps: ProvisionDeps =
       exportManagedChrome(dir, env, platform);
       return { ok: true, python };
     }
-    const fix = `pip install playwright==${pin()} && python -m playwright install chromium`;
+    // The pin this interpreter can install (set once its version is known; crew#2250: 3.9 takes an older one).
+    let want = pin();
     const refuse = (what: string): Provisioned => {
       // A half-made venv is never reused: the next install starts from nothing.
       rmSync(venv, { recursive: true, force: true });
-      return { ok: false, error: `crew could not provision the conformance browser: ${what}. On this host, run: ${fix}` };
+      return { ok: false, pin: want, error: `crew could not provision the conformance browser: ${what}. On this host, run: pip install playwright==${want} && python -m playwright install chromium` };
     };
     const step = async (what: string, file: string, args: string[], timeout: number): Promise<{ missing: boolean; error: string } | null> => {
       try {
@@ -377,12 +404,21 @@ export function conformanceProvisioner(root: () => string, deps: ProvisionDeps =
       if (made.missing) made = r;
     }
     if (made !== null) return refuse(made.missing ? 'no python interpreter found (python3 / python)' : made.error);
-    const pip = await step(`installing playwright==${pin()}`, python, ['-m', 'pip', 'install', '--disable-pip-version-check', '--quiet', `playwright==${pin()}`], PIP_TIMEOUT_MS);
+    // (crew#2250) A stock macOS Python (3.9) cannot install the default pin: use the newest release it can, unless the operator pinned one.
+    if (want === CONFORMANCE_PLAYWRIGHT_VERSION) {
+      try {
+        const m = /Python (\d+)\.(\d+)/.exec((await exec(python, ['--version'], { timeout: VENV_TIMEOUT_MS, windowsHide: true, env: absoluteCacheEnv(env, platform) })).stdout);
+        if (m !== null && (Number(m[1]) < 3 || (Number(m[1]) === 3 && Number(m[2]) < 10))) want = CONFORMANCE_PLAYWRIGHT_PY39_VERSION;
+      } catch {
+        /* the install below says what failed */
+      }
+    }
+    const pip = await step(`installing playwright==${want}`, python, ['-m', 'pip', 'install', '--disable-pip-version-check', '--quiet', `playwright==${want}`], PIP_TIMEOUT_MS);
     if (pip !== null) return refuse(pip.error);
     const browser = await step('installing Playwright\'s chromium', python, ['-m', 'playwright', 'install', 'chromium'], BROWSER_TIMEOUT_MS);
     if (browser !== null) return refuse(browser.error);
     mkdirSync(venv, { recursive: true });
-    writeFileSync(marker, `playwright==${pin()}\n`);
+    writeFileSync(marker, `playwright==${want}\n`);
     await recordChromium();
     // (PLAN G12) The engine's `draft_render` step reads the daemon's `WICKED_CHROME` at dispatch.
     exportManagedChrome(dir, env, platform);
@@ -417,6 +453,7 @@ export function editorPluginLaunchListener(deps: {
     if (notice.workflow !== undefined) {
       provisionOnEditorPluginLaunch(notice, deps.provision, deps.log, env, deps.managed);
       provisionOnDraftLaunch(notice, deps.provision, deps.log, env, deps.managed);
+      provisionOnAppsPublishLaunch(notice, deps.provision, deps.log, env, deps.managed);
       return;
     }
     if (notice.kind !== 'run' || notice.status !== 'handed' || deps.ready()) return;
@@ -428,3 +465,6 @@ export function editorPluginLaunchListener(deps: {
     );
   };
 }
+
+/** The one provisioner of this process: editor installs, draft launches and the Apps publish check share it (deduped). */
+export const sharedConformanceProvisioner: ConformanceProvisioner = conformanceProvisioner(() => conformanceRuntimeRoot());

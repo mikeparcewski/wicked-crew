@@ -394,9 +394,48 @@ describe('crew#2245 — the chained capture on a one-seat install', () => {
     expect(h.launches).toHaveLength(1);
     expect(h.launches[0]).toMatchObject({ standInAware: true });
     expect(h.launches[0]!['standIn']).toBeUndefined();
-    // As on a launch: the question is asked without the unverified seat, but the roster is launched as read.
+    // The question is asked without the unverified seat and the roster is launched as asked: no unit may be planned on
+    // agy while verified seats can take every role (a verified-seat install with an unverified agy failed the run).
     expect(benched(h.preflights[0]!['clisJson'])).toMatchObject({ work_eligible: false });
-    expect(benched(h.launches[0]!['clisJson'])).toMatchObject({ work_eligible: true });
+    expect(benched(h.launches[0]!['clisJson'])).toMatchObject({ work_eligible: false, work_ineligible_reason: 'login unverified' });
+  });
+
+  it('claude and codex signed in plus an unverified agy (crew#2245 rc.2 finding): launched with agy benched, claude and codex untouched', async () => {
+    const roster = [
+      { key: 'claude', auth: 'signed_in', council_eligible: true, work_eligible: true },
+      { key: 'codex', auth: 'signed_in', council_eligible: true, work_eligible: true },
+      { key: 'agy', auth: 'unknown', council_eligible: true, work_eligible: true },
+    ];
+    const h = harness({ roster, preflight: fixture('stand-in-preflight-three-helpers-capture.json') });
+    h.chain.onEvent(frame('sessionCompleted', 'onb-1'));
+    await settle();
+    expect(h.launches).toHaveLength(1);
+    const launched = JSON.parse(String(h.launches[0]!['clisJson'])) as Array<Record<string, unknown>>;
+    expect(launched.find((x) => x['key'] === 'agy')).toMatchObject({ work_eligible: false, council_eligible: false, work_ineligible_reason: 'login unverified' });
+    expect(launched.filter((x) => x['key'] !== 'agy')).toEqual(roster.filter((x) => x['key'] !== 'agy'));
+  });
+
+  // The preflight answers by the roster it is asked (usable seats left after the unverified one is left out), so the
+  // short / not-short boundary is the roster's, not a fixed fixture's.
+  const byRoster = (input: Record<string, unknown>): string => {
+    const usable = (JSON.parse(String(input['clisJson'])) as Array<Record<string, unknown>>).filter((x) => x['work_eligible'] === true).length;
+    return usable >= 2 ? fixture('stand-in-preflight-three-helpers-capture.json') : fixture('stand-in-preflight-one-helper.json');
+  };
+  it('boundary: claude + codex + unverified agy launches with agy benched; claude + unverified agy is a recorded skip', async () => {
+    const mk = (n: number) => [
+      { key: 'claude', auth: 'signed_in', council_eligible: true, work_eligible: true },
+      ...(n === 2 ? [{ key: 'codex', auth: 'signed_in', council_eligible: true, work_eligible: true }] : []),
+      { key: 'agy', auth: 'unknown', council_eligible: true, work_eligible: true },
+    ];
+    const two = harness({ roster: mk(2), preflight: byRoster });
+    two.chain.onEvent(frame('sessionCompleted', 'onb-1'));
+    await settle();
+    expect(two.launches).toHaveLength(1);
+    expect(benched(two.launches[0]!['clisJson'])).toMatchObject({ work_eligible: false });
+    const one = harness({ roster: mk(1), preflight: byRoster });
+    one.chain.onEvent(frame('sessionCompleted', 'onb-1'));
+    await settle();
+    expect(one.launches).toEqual([]);
   });
 
   it('two verified seats and no unverified one: launched aware, the roster unchanged', async () => {

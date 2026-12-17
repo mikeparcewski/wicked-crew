@@ -21,7 +21,7 @@ import { canonicalJson } from '../../mcp/classify.js';
 import type { AppFiles, CheckOutcome } from '../check.js';
 import type { ImageSources } from './layout.js';
 import type { ManifestOutcome } from './manifest.js';
-import { renderFixture, type RenderInput, type RenderReport, type RenderResult } from './render.js';
+import { PAGE_RENDERER_NOTICE, prepareRenderer, renderFixLine, renderFixture, renderPython, type RenderInput, type RenderReport, type RenderResult } from './render.js';
 
 /** One rule the check looked at, and how it came out (the `report` lists every one). */
 export interface PublishRule {
@@ -38,8 +38,8 @@ export interface PublishReport {
 }
 
 export type PublishCheckAnswer =
-  | { ok: true; tree: string; digest: string; report: PublishReport; evidence: Array<{ path: string; base64: string }>; card: string }
-  | { ok: false; code: 'check_failed' | 'source_check_unavailable' | 'render_unavailable'; findings: Array<{ code: string; path?: string; message: string }> };
+  | { ok: true; tree: string; digest: string; report: PublishReport; evidence: Array<{ path: string; base64: string }>; card: string; notices?: string[] }
+  | { ok: false; code: 'check_failed' | 'source_check_unavailable' | 'render_unavailable'; findings: Array<{ code: string; path?: string; message: string }>; notices?: string[] };
 
 /** The persisted publish (P1 step 3), as the check reads it. A1's store holds and persists it. */
 export interface PublishRecord {
@@ -72,7 +72,16 @@ export interface PublishCheckDeps {
   /** TESTS: override the render harness. */
   render?: (input: RenderInput) => Promise<RenderResult>;
   env?: NodeJS.ProcessEnv;
+  /** (crew#2250) Whether a page renderer exists on this host (default: {@link renderPython}; a test render counts as one). */
+  rendererReady?: () => boolean;
+  /** TESTS: the provisioning cap. */
+  prepareCapMs?: number;
+  /** (crew#2250) Make the renderer when it is missing (default: {@link prepareRenderer}). */
+  prepareRender?: () => Promise<{ ok: true } | { ok: false; error: string }>;
 }
+
+/** The most the check waits for the one-time page-renderer provisioning (the CLI's fetch timeout covers it). */
+export const RENDER_PREPARE_CAP_MS = 600_000;
 
 const finding = (code: string, message: string, path?: string): { code: string; path?: string; message: string } => (path === undefined ? { code, message } : { code, path, message });
 
@@ -132,11 +141,35 @@ export async function publishCheck(deps: PublishCheckDeps, input: { slug: string
     note('render', false, 'no standalone runtime');
     return { ok: false, code: 'render_unavailable', findings: [finding('render_unavailable', 'the standalone runtime is not bundled with this crew, so the fixture cannot be rendered')] };
   }
+  const notices: string[] = [];
+  const renv = deps.env ?? process.env;
+  const ready = deps.rendererReady ?? (deps.render !== undefined ? () => true : () => renderPython(renv) !== null);
+  // After a prepare that said ok, only the interpreter and its marker are required (a host whose headless-shell path was
+  // never recorded still renders); anything less is refused with the fix, not left to the bare render error.
+  const readyAfter = deps.rendererReady ?? (deps.render !== undefined ? () => true : () => renderPython(renv, false) !== null);
+  if (!ready()) {
+    notices.push(PAGE_RENDERER_NOTICE);
+    const t0 = Date.now();
+    let timer: NodeJS.Timeout | undefined;
+    const cap = new Promise<{ ok: false; error: string }>((res) => {
+      timer = setTimeout(() => res({ ok: false, error: 'preparing it took longer than 10 minutes' }), deps.prepareCapMs ?? RENDER_PREPARE_CAP_MS);
+    });
+    const prepared = await Promise.race([(deps.prepareRender ?? (() => prepareRenderer(deps.env ?? process.env)))(), cap]).finally(() => clearTimeout(timer));
+    note('render_prepare', prepared.ok, prepared.ok ? `${PAGE_RENDERER_NOTICE}; ready in ${Math.round((Date.now() - t0) / 1000)}s` : prepared.error);
+    if (!prepared.ok) {
+      return { ok: false, code: 'render_unavailable', findings: [finding('render_unavailable', `the page renderer could not be prepared: ${prepared.error}`)], notices };
+    }
+    if (!readyAfter()) {
+      const why = 'preparing finished but the renderer is still not usable';
+      note('render_prepare', false, why);
+      return { ok: false, code: 'render_unavailable', findings: [finding('render_unavailable', `the page renderer could not be prepared: ${why}. ${renderFixLine(renv)}`)], notices };
+    }
+  }
   const render = deps.render ?? renderFixture;
   const result = await render({ runtime, fixture: { spec, cards }, ...(deps.env !== undefined ? { env: deps.env } : {}) });
   note('render', result.ok, result.ok ? `${result.report.pages.length} page render${result.report.pages.length === 1 ? '' : 's'}` : result.reason);
   if (!result.ok) {
-    return { ok: false, code: 'render_unavailable', findings: [finding('render_unavailable', result.reason)] };
+    return { ok: false, code: 'render_unavailable', findings: [finding('render_unavailable', result.reason)], ...(notices.length > 0 ? { notices } : {}) };
   }
 
   // A render can take three minutes. Recheck contracts and grants immediately before answering success.
@@ -145,7 +178,7 @@ export async function publishCheck(deps: PublishCheckDeps, input: { slug: string
 
   const report: PublishReport = { tree: rec.tree, digest: rec.digest, rules, render: result.report };
   const card = consentCard(rec.manifest, spec.actions, cards);
-  return { ok: true, tree: rec.tree, digest: rec.digest, report, evidence: [...result.evidence, manifestEvidence(rec, rules, card)], card };
+  return { ok: true, tree: rec.tree, digest: rec.digest, report, evidence: [...result.evidence, manifestEvidence(rec, rules, card)], card, ...(notices.length > 0 ? { notices } : {}) };
 }
 
 /** (crew#1949) The evidence file the QE step reads the manifest from, beside the render's `out/report.json`. */
