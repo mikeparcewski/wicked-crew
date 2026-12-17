@@ -4234,11 +4234,15 @@ export function registerRoutes(
         const oneStep = input.plan === undefined && input.workflow === undefined && input.power !== true;
         const refusal = preflight === null || preflight.signedIn.length === 0 ? null : preflightRefusal(preflight, oneStep);
         if (refusal !== null && (consent === null || refusal.code === 'no_usable_helper')) return reply.code(409).send(refusal);
-        // (crew#2230, crew#2245) The question was asked of the roster without its unverified logins, so the run launches
-        // on that same roster, short or not: those seats are benched (as a signed-out one is) and no unit is planned on a
-        // seat that is not a verified checker. Left in, an unverified seat was planned as the distinct evaluator, or on a
-        // unit that needs skills it cannot be handed, even with two verified seats able to take the role.
-        if (preflight !== null && unverifiedLeftOut && hasUnverifiedSeat(input.clisJson, input.primary)) input.clisJson = benchUnverifiedSeats(input.clisJson, input.primary);
+        // (crew#2230, crew#2245) The question was asked of the roster without its unverified logins. When that roster is NOT
+        // short, the run launches on it: those seats are benched (as a signed-out one is), so no unit is planned on a seat
+        // that is not a verified checker (it was planned as the distinct evaluator, or on a unit needing skills it cannot
+        // be handed, with two verified seats able to take the role). A planless one-step launch asks nothing, so its roster is
+        // kept as read (the unverified seat may be the only judge its gate has). Short and consented: benched, as before.
+        const sufficient = !oneStep && refusal === null && preflight !== null && preflight.signedIn.length > 0;
+        if (unverifiedLeftOut && ((refusal !== null && consent !== null) || sufficient) && hasUnverifiedSeat(input.clisJson, input.primary)) {
+          input.clisJson = benchUnverifiedSeats(input.clisJson, input.primary);
+        }
       }
       if (consent !== null) {
         input.standInAware = true;

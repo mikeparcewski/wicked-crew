@@ -188,7 +188,7 @@ export class OnboardingCaptureChain {
     const ask = async (roster: string) =>
       readPreflight(await adapter.independencePreflight!({ problem: `Capture learnings from ${repoRef}`, sessionId: randomUUID(), clisJson: roster, workflow: CAPTURE_LEARNINGS_WORKFLOW, repoRef, ...(projectId !== undefined ? { projectId } : {}) }));
     // As the launch asks (routes.ts): the question is asked of the roster WITHOUT its unverified logins, and those are
-    // left out of the launched roster only when that roster is short and the person's consent covers it.
+    // left out of the launched roster when the question is answered without a refusal, or is refused and the person's consent covers it.
     const benched = benchUnverifiedSeats(clisJson);
     let asked = benched;
     let preflight: ReturnType<typeof readPreflight>;

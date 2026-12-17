@@ -10,7 +10,7 @@
 //   (4) a roster whose only seat reads `unknown` is read as it always was (nothing verified is left to leave out).
 process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -135,6 +135,52 @@ describe('a seat whose login is unknown is not an independent checker (crew#2230
     expect(distributed.length, JSON.stringify(distributed)).toBeGreaterThan(1);
     expect(distributed.includes('agy'), JSON.stringify(distributed)).toBe(false);
     expect(new Set(distributed).size, JSON.stringify(distributed)).toBe(2);
+  });
+
+  // (xreview r1) A planless launch asks nothing (`oneStep`), so a roster short of a judge is not refused: the unverified
+  // seat (a keychain-signed-in claude reads unknown, crew#2244) may be the only independent judge there is, and stays.
+  it('a planless launch short of a judge keeps the unverified seat in the roster it hands the engine', async () => {
+    const spy = vi.spyOn(adapter, 'launchRun');
+    try {
+      const res = await postJson('/api/v1/runs', { problem: 'Just do the thing.', sessionId: 'it-2245-oneStep', entityMode: 'shared', humanConfirm: 'none', clisJson: JSON.stringify([seat('claude', okPath, 'unknown'), seat('codex', okPath, 'signed_in')]) });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const handed = JSON.parse(String((spy.mock.calls[0]![0] as { clisJson: string }).clisJson)) as Array<Record<string, unknown>>;
+      expect(handed.find((x) => x['key'] === 'claude')).toMatchObject({ work_eligible: true });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('a one-step launch (no plan, no workflow) on one verified seat plus an unverified one keeps the roster as read', async () => {
+    const spy = vi.spyOn(adapter, 'launchRun');
+    try {
+      const res = await postJson('/api/v1/runs', { problem: 'Just do the thing.', sessionId: 'it-2245-oneStep-2', entityMode: 'shared', humanConfirm: 'none', clisJson: JSON.stringify([solo(), ghost()]) });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const handed = JSON.parse(String((spy.mock.calls[0]![0] as { clisJson: string }).clisJson)) as Array<Record<string, unknown>>;
+      expect(handed.find((x) => x['key'] === 'agy')).toMatchObject({ work_eligible: true });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  // An unverified seat that is the ONLY possible evaluator is not silently dropped: the question is asked (409).
+  it('an unverified copilot as the only evaluator is asked about, not dropped', async () => {
+    const res = await launch('it-2245-copilot', [solo(), seat('copilot', badPath, 'unknown')]);
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body).toMatchObject({ code: 'stand_in_choice' });
+  });
+
+  it('two verified seats plus an unverified one: the roster handed to the engine has the unverified seat benched', async () => {
+    const spy = vi.spyOn(adapter, 'launchRun');
+    try {
+      const res = await launch('it-2245-handed', [solo(), ghost(), seat('codex', okPath, 'signed_in')]);
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const handed = JSON.parse(String((spy.mock.calls[0]![0] as { clisJson: string }).clisJson)) as Array<Record<string, unknown>>;
+      expect(handed.find((x) => x['key'] === 'agy')).toMatchObject({ work_eligible: false, work_ineligible_reason: 'login unverified' });
+      expect(handed.find((x) => x['key'] === 'codex')).toMatchObject({ work_eligible: true });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('a custom seat that reads unknown (no sign-in rule can tell) is never left out as unverified', async () => {
