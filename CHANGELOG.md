@@ -10,6 +10,11 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+## [0.28.1] — 2026-12-17
+
+Patch release on 0.28.0; npm `latest`. Requires wicked-core-ts 0.19.1 exactly and bundles wicked-studio 0.24.0 exactly; wicked-crew-api-types stays 0.243.0 (no contract change). First published as release candidates 0.28.1-rc.1 to rc.3 (npm `next`). What changed: an unverified login is not an independent checker for the stand-in preflight (crew#2231) and an unverified seat is not planned on when verified seats can take every role (crew#2245, crew#2253); the Apps turn and publish changes of crew#2244 (a turn the engine refuses to launch answers 409 `launch_refused`, the publish check's screenshots show the whole page, the turn check names the tree it checked) and crew#2252 (the publish check prepares the page renderer on first use, or names the remedy); crew's own pages record as a studio demo target and an auth-required daemon refuses a demo launch (crew#2243); the chained capture-learnings step leaves out an unverified seat (crew#2246); "Test connection" asks a REST base URL whether it answers (crew#2247). The certification status and the known limits are those of 0.28.0 (not certified as unattended; see the 0.28.0 section below).
+
+
 ### Changed
 
 - Demo video of crew's own pages: a launch URL on crew's own origin that is not an app (`/jobs`, `/projects/…`) is recorded as a studio target (`launch.json` `target {"kind":"loopback_app","studio":true}`). The recorder then admits crew's `/ws` read-only, so Studio renders its live views instead of "Lost the connection to the wicked-crew daemon" (needs the wicked-garden recorder that reads the flag; an older one behaves as before). Studio pages show rows of any source, so a studio target sends no screenshot and no table, list or grid text to a model (the human-review preset, a structure-only probe; headings, button and link text still reach the plan seat, as for any app with restricted rows). Every non-GET request, gate answer and other origin is still refused by the recorder (some GETs on run pages and the interactive proxy do idempotent server-side bookkeeping as the local actor; the recorder allows GETs on the origin). (Refs #2224)
