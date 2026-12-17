@@ -280,7 +280,7 @@ export function provisionOnAppsPublishLaunch(
 ): boolean {
   if (notice.kind !== 'run' || notice.status !== 'handed' || notice.workflow !== 'apps-publish') return false;
   if ((env[ENGINE_CONFORMANCE_PYTHON_ENV] ?? '').trim() !== '' && (managed === undefined || env[ENGINE_CONFORMANCE_PYTHON_ENV] !== managed)) return false;
-  log('[apps] preparing the page renderer for an Apps publish (one-time download, about 300 MB to download and 700 MB on disk, from PyPI and the Playwright CDN)');
+  log('[apps] preparing the page renderer for an Apps publish (one-time download, about 720 MB on disk, from PyPI and the Playwright CDN)');
   void provision().then(
     (r) => {
       if (!r.ok) log(`[apps] the page renderer could not be prepared: ${r.error}`);
@@ -295,7 +295,7 @@ const VENV_TIMEOUT_MS = 120_000;
 const PIP_TIMEOUT_MS = 300_000;
 const BROWSER_TIMEOUT_MS = 600_000;
 
-export type Provisioned = { ok: true; python: string } | { ok: false; error: string };
+export type Provisioned = { ok: true; python: string } | { ok: false; error: string; pin?: string };
 export type ConformanceProvisioner = () => Promise<Provisioned>;
 
 /** The venv's interpreter, by platform. */
@@ -371,11 +371,12 @@ export function conformanceProvisioner(root: () => string, deps: ProvisionDeps =
       exportManagedChrome(dir, env, platform);
       return { ok: true, python };
     }
-    const fix = `pip install playwright==${pin()} && python -m playwright install chromium`;
+    // The pin this interpreter can install (set once its version is known; crew#2250: 3.9 takes an older one).
+    let want = pin();
     const refuse = (what: string): Provisioned => {
       // A half-made venv is never reused: the next install starts from nothing.
       rmSync(venv, { recursive: true, force: true });
-      return { ok: false, error: `crew could not provision the conformance browser: ${what}. On this host, run: ${fix}` };
+      return { ok: false, pin: want, error: `crew could not provision the conformance browser: ${what}. On this host, run: pip install playwright==${want} && python -m playwright install chromium` };
     };
     const step = async (what: string, file: string, args: string[], timeout: number): Promise<{ missing: boolean; error: string } | null> => {
       try {
@@ -404,7 +405,6 @@ export function conformanceProvisioner(root: () => string, deps: ProvisionDeps =
     }
     if (made !== null) return refuse(made.missing ? 'no python interpreter found (python3 / python)' : made.error);
     // (crew#2250) A stock macOS Python (3.9) cannot install the default pin: use the newest release it can, unless the operator pinned one.
-    let want = pin();
     if (want === CONFORMANCE_PLAYWRIGHT_VERSION) {
       try {
         const m = /Python (\d+)\.(\d+)/.exec((await exec(python, ['--version'], { timeout: VENV_TIMEOUT_MS, windowsHide: true, env: absoluteCacheEnv(env, platform) })).stdout);

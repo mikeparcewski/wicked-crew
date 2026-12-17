@@ -297,7 +297,7 @@ describe('render unavailable', () => {
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(prepare).toHaveBeenCalledTimes(1);
-    expect(r.notices?.[0]).toMatch(/preparing the page renderer \(one-time download, about 300 MB/);
+    expect(r.notices?.[0]).toMatch(/preparing the page renderer \(one-time download from PyPI and the Playwright CDN, about 720 MB on disk/);
     expect(r.report.rules.find((x) => x.rule === 'render_prepare')?.ok).toBe(true);
   });
 
@@ -395,7 +395,7 @@ describe('apps-check --publish', () => {
   });
 
   it('(crew#2250) prints the renderer notice the check sent, on success and on refusal', async () => {
-    const notice = 'preparing the page renderer (one-time download, about 300 MB)';
+    const notice = 'preparing the page renderer (one-time download, about 720 MB)';
     const ok = io(mkTmp(), { ok: true, tree: 'a'.repeat(40), digest: 'b'.repeat(64), report: { rules: [], render: { pages: [] } }, evidence: [], notices: [notice] });
     expect(await runAppsCheck(['--publish'], ok.io)).toBe(0);
     expect(ok.out.join('\n')).toContain(`apps_check: ${notice}`);

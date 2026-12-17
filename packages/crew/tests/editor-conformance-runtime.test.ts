@@ -633,4 +633,65 @@ describe('Apps publish renderer (crew#2250)', () => {
     expect(r.ok).toBe(false);
     expect(provision).not.toHaveBeenCalled();
   });
+
+  // crew#2252 review B1/F1: the daemon exports the managed python path at boot, before the venv exists.
+  describe('renderPython with the boot-time variable exported', () => {
+    const setup = async () => {
+      const { renderPython } = await import('../src/apps/publish/render.js');
+      const base = { [CONFORMANCE_RUNTIME_DIR_ENV]: dir } as NodeJS.ProcessEnv;
+      const venv = conformanceVenvDir(dir, base);
+      const managed = venvPython(venv);
+      const env = { ...base, [ENGINE_CONFORMANCE_PYTHON_ENV]: managed } as NodeJS.ProcessEnv;
+      return { renderPython, env, venv, managed };
+    };
+    it('a venv with a python but no marker (half-made, or killed mid-provision) is not ready', async () => {
+      const { renderPython, env, venv, managed } = await setup();
+      mkdirSync(join(venv, 'bin'), { recursive: true });
+      writeFileSync(managed, '');
+      expect(renderPython(env)).toBeNull();
+    });
+    it('marker and python but no browser (pruned cache) is not ready; with the browser it is', async () => {
+      const { renderPython, env, venv, managed } = await setup();
+      mkdirSync(join(venv, 'bin'), { recursive: true });
+      writeFileSync(managed, '');
+      writeFileSync(join(venv, PROVISIONED_MARKER), 'playwright\n');
+      expect(renderPython(env)).toBeNull();
+      const shell = join(dir, 'shell');
+      writeFileSync(shell, '');
+      writeFileSync(join(venv, CHROMIUM_PATH_FILE), `${shell}\n`);
+      expect(renderPython(env)).toBe(managed);
+    });
+    it("an operator's own interpreter (a different path) is used as is, and null when it is missing", async () => {
+      const { renderPython, env } = await setup();
+      const mine = join(dir, 'mine-python');
+      writeFileSync(mine, '');
+      expect(renderPython({ ...env, [ENGINE_CONFORMANCE_PYTHON_ENV]: mine })).toBe(mine);
+      expect(renderPython({ ...env, [ENGINE_CONFORMANCE_PYTHON_ENV]: join(dir, 'nope') })).toBeNull();
+    });
+    it('a killed provisioning (python, no marker) is made again from nothing', async () => {
+      const { venv, managed } = await setup();
+      mkdirSync(join(venv, 'bin'), { recursive: true });
+      writeFileSync(managed, '');
+      const calls: string[][] = [];
+      const provision = conformanceProvisioner(() => dir, {
+        platform: 'linux',
+        env: { [CONFORMANCE_RUNTIME_DIR_ENV]: dir },
+        exec: (async (bin: string, args: string[]) => {
+          calls.push([bin, ...args]);
+          return { stdout: '', stderr: '' };
+        }) as never,
+      });
+      await provision();
+      expect(calls[0]).toEqual(['python3', '-m', 'venv', venv]);
+    });
+  });
+  it('the fix text names the setting first and the pin this interpreter can install', async () => {
+    const { renderFixLine } = await import('../src/apps/publish/render.js');
+    const t = renderFixLine({ [CONFORMANCE_RUNTIME_DIR_ENV]: dir } as NodeJS.ProcessEnv, '1.60.0');
+    expect(t.indexOf(ENGINE_CONFORMANCE_PYTHON_ENV)).toBeLessThan(t.indexOf('pip install'));
+    expect(t).toContain('playwright==1.60.0 &&');
+    expect(t).toContain('no provisioned marker');
+    expect(t).not.toMatch(/\), then|,,/);
+  });
 });
+
