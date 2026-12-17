@@ -171,7 +171,7 @@ export class OnboardingCaptureChain {
   /**
    * (crew#2245) The roster and stand-in posture of a chained capture. Its review step needs a seat that did not build
    * the work. An unverified login (`auth: unknown`, benched only after its first refused turn) is left out of the question
-   * and, as on a launch, out of the roster only when it is short and consented; when what is left is short of a reviewer, the capture starts only under the `always` stand-in
+   * and, as on a launch, out of the roster that is launched; when what is left is short of a reviewer, the capture starts only under the `always` stand-in
    * consent (a labelled stand-in reviews), else it is not started and says why (a recorded skip, in the audit trail and
    * the daemon log only: no banner shows it). A roster with no signed-in seat at all is left to the engine's own refusal. An engine
    * without stand-ins, or a preflight crew cannot read, launches as before.
@@ -204,7 +204,9 @@ export class OnboardingCaptureChain {
       return { skip: `Capture learnings was not started: the engine could not check who may review it (${scrubbed(err instanceof Error ? err.message : String(err)).slice(0, 200)}). Run Capture learnings yourself to try again.` };
     }
     const refusal = preflight === null || preflight.signedIn.length === 0 ? null : preflightRefusal(preflight);
-    if (refusal === null) return { clisJson, aware: preflight !== null };
+    // Not short: launched on the roster the question was asked of, so an unverified seat is not planned on while verified
+    // seats can take every role (crew#2245: it was planned as the distinct evaluator and on a skill unit it cannot take).
+    if (refusal === null) return preflight === null ? { clisJson, aware: false } : { clisJson: asked, aware: true };
     const saved = await adapter.getSettings().catch(() => undefined);
     const consent = consentFor(false, saved?.standInReview, 'onboarding (system)', Date.now(), saved?.standInConsent);
     if (consent === null || refusal.code === 'no_usable_helper') {

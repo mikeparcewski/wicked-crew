@@ -125,6 +125,18 @@ describe('a seat whose login is unknown is not an independent checker (crew#2230
     expect(events.some((e) => e['type'] === 'stepFailed' && String(e['detail']).includes('agy'))).toBe(false);
   });
 
+  // crew#2245 (rc.2 finding): two verified seats are enough, so nothing is asked, but the unverified seat used to stay in the
+  // launched roster and was planned as the distinct evaluator (then failed, or was refused for a unit needing skills).
+  it('two verified seats plus an unverified one: launched with no question and no unit planned on the unverified seat', async () => {
+    const res = await launch('it-2245-two', [solo(), ghost(), seat('codex', okPath, 'signed_in')]);
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const { events } = await settle('it-2245-two');
+    const distributed = events.filter((e) => e['type'] === 'unitDistributed').map((e) => String(e['cli']));
+    expect(distributed.length, JSON.stringify(distributed)).toBeGreaterThan(1);
+    expect(distributed.includes('agy'), JSON.stringify(distributed)).toBe(false);
+    expect(new Set(distributed).size, JSON.stringify(distributed)).toBe(2);
+  });
+
   it('a custom seat that reads unknown (no sign-in rule can tell) is never left out as unverified', async () => {
     const res = await launch('it-2230-custom', [solo(), seat('mylocal', okPath, 'unknown')]);
     // Whatever the roster's own shortage answers, the custom seat is never the one left out as unverified.
