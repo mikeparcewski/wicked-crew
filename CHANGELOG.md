@@ -10,6 +10,19 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+## [0.28.1-rc.3] — 2026-12-17
+
+Third release candidate for 0.28.1, published on the npm dist-tag `next`; `latest` stays at 0.28.0. Requires wicked-core-ts 0.19.1-rc.2 exactly (unchanged from rc.2, also on `next`) and bundles wicked-studio 0.24.0 exactly; wicked-crew-api-types stays 0.243.0 (no change under the contract or the endpoint manifest). It carries everything in rc.2 (crew#2243 crew's own pages record as a studio demo target, crew#2244 the Apps turn and publish changes, crew#2246 the capture-learnings seat rules, crew#2247 REST Test connection) plus crew#2253 (an unverified seat is not planned on when verified seats can take every role) and crew#2252 (the Apps publish check prepares the page renderer on first use, or names the remedy). Install it with `npm install wicked-crew@next` or the exact version.
+
+
+## [0.28.1-rc.2] — 2026-12-16
+
+Second release candidate for 0.28.1, published on the npm dist-tag `next`; `latest` stays at 0.28.0. Requires wicked-core-ts 0.19.1-rc.2 exactly (also on `next`) and bundles wicked-studio 0.24.0 exactly; wicked-crew-api-types stays 0.243.0 unless the stamp check says otherwise. It adds, on top of rc.1: crew's own pages record as a studio demo target and an auth-required daemon refuses a demo launch (crew#2243); the chained capture-learnings step leaves out an unverified seat and is not started (crew#2246); "Test connection" asks a REST base URL whether it answers (crew#2247); and the Apps turn and publish fixes of crew#2244: an unverified seat is benched for Apps when three or more seats are available, the publish QE render shows the whole page (crew#2240), a launch refusal answers 409 `launch_refused`, and the turn check names the tree it checked and says it renders no page. Install it with `npm install wicked-crew@next` or the exact version.
+
+## [0.28.1-rc.1] — 2026-12-16
+
+Release candidate for 0.28.1, published on the npm dist-tag `next`; `latest` stays at 0.28.0. Requires wicked-core-ts 0.19.1-rc.1 exactly (also on `next`) and bundles wicked-studio 0.24.0 exactly; wicked-crew-api-types stays 0.243.0 (no contract change). It carries the crew#2230 patch: an unverified login is not an independent checker for the stand-in preflight (crew#2231), with core#2265 in core-ts. Install it with `npm install wicked-crew@next` or the exact version.
+
 ### Changed
 
 - Demo video of crew's own pages: a launch URL on crew's own origin that is not an app (`/jobs`, `/projects/…`) is recorded as a studio target (`launch.json` `target {"kind":"loopback_app","studio":true}`). The recorder then admits crew's `/ws` read-only, so Studio renders its live views instead of "Lost the connection to the wicked-crew daemon" (needs the wicked-garden recorder that reads the flag; an older one behaves as before). Studio pages show rows of any source, so a studio target sends no screenshot and no table, list or grid text to a model (the human-review preset, a structure-only probe; headings, button and link text still reach the plan seat, as for any app with restricted rows). Every non-GET request, gate answer and other origin is still refused by the recorder (some GETs on run pages and the interactive proxy do idempotent server-side bookkeeping as the local actor; the recorder allows GETs on the origin). (Refs #2224)
