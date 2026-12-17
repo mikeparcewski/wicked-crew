@@ -12,6 +12,11 @@ mentioned only where a daemon release depends on them.
 
 ### Fixed
 
+- Apps: a two-seat turn with a stand-in judge now lands. Once a stand-in takes part the engine's receipt leaves its legacy `evaluator` and `ran` fields empty by design and lists the seats in `roles`; the landing check read only the legacy fields and refused the turn as `not_reviewed` after the reviewer had passed it. It now takes the reviewer from the real, answered evaluator role (a stand-in reviewer or the builder's own seat is still refused), and the landed turn's summary carries the stand-in label.
+- Apps: with stand-in review on `ask` and only two helpers, the turn ends `stand_in_needed` and says to turn on stand-in review in Settings or sign in another helper, instead of "The reviewer refused the change: agent judge could not run" (Refs #2260).
+
+### Fixed
+
 - Apps: a chat turn on a two-seat install can land. The turn launched without the stand-in posture every other governed launch carries, so the judge (no third seat) was unavailable and the turn was refused even under `standInReview: always`. It now launches stand-in-aware and carries the person's saved consent; the builder is still never the reviewer, and a stand-in never replaces a QE verdict (Refs #2236, #2260).
 
 ## [0.28.1] — 2026-12-17
