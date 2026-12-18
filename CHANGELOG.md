@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Fixed
+
+- Apps: a build turn that names a source the app's project cannot see is refused up front and says why. A CSV uploaded for an app is shared with no project until a person turns on its Agents switch, so the builder was never told it existed, wrote an empty page, and the reviewer failed it with no hint at the cause. The turn now answers 409 `source_not_shared` naming the source and the exact action (the source's Agents switch for this project, or `PUT /api/v1/sources/<name>/agents`), and no run starts. Sharing stays the person's explicit action (Refs #2272).
+
 ## [0.28.2] — 2026-12-18
 
 Patch release on 0.28.1. Requires wicked-core-ts 0.19.1 exactly and bundles wicked-studio 0.24.0 exactly; wicked-crew-api-types stays 0.243.0 (no contract change). What changed: a two-seat Apps turn with a stand-in judge now lands under stand-in review `always` (crew#2261, crew#2262), and under `ask` the turn ends `stand_in_needed` and says what to do. Known limits are unchanged from 0.28.1; one follow-up is open: an in-chat stand-in choice for `ask`, so the person can answer from the chat instead of Settings. The certification status is that of 0.28.0 (not certified as unattended).
