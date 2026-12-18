@@ -437,6 +437,7 @@ function aboutEntry(spec: AppSpec, id: string): Record<string, unknown> {
 const ENDED_WORDS: Record<string, string> = {
   check_failed: 'crew\'s check refused it (a query, an action or the spec did not pass)',
   review_refused: 'the reviewer refused it',
+  stand_in_needed: 'no third helper was free to judge it (stand-in review was not on)',
   not_reviewed: 'it was not reviewed on the tree crew checked',
   step_failed: 'a step could not finish',
   no_change: 'the builder made no change (it may have declined)',
@@ -721,7 +722,13 @@ export function parkedRefusal(v: SessionView, events: ReadonlyArray<Record<strin
   // (F22) A step held on steering rules is waiting for the person (re-check, or confirm or skip with a reason), not
   // refused: it is no refusal while parked, and a Stop on it ends the turn as stopped. Any other rejected step is.
   const heldOrd = rulesHeldOrd(v, events);
-  const refusal = (phase: string, detailText: string, prompt: string | null = null, promptIsDetail = false): { phase: string; code: string; reason: string } => {
+  // (crew#2260) The engine held the step at its stand-in gate: the judge has no helper left that did not build or review
+  // the change, and the person has not agreed to a labelled stand-in. That is no refusal by the reviewer.
+  const standInHeld = (ord: number | undefined): boolean => (events ?? []).some((e) => e['type'] === 'gateEscalated' && e['ord'] === ord && (e['denialSource'] === 'stand_in_needed' || e['condition'] === 'stand_in_needed'));
+  const refusal = (phase: string, detailText: string, prompt: string | null = null, promptIsDetail = false, ord?: number): { phase: string; code: string; reason: string } => {
+    if (standInHeld(ord)) {
+      return { phase, code: 'stand_in_needed', reason: 'The change was built and reviewed, but no third helper is signed in to judge it, so it was not checked independently. Turn on stand-in review in Settings (Stand-in review: always) to let a labelled stand-in judge, or sign in another helper, then send your message again. Nothing landed.' };
+    }
     const code = phase === 'review' ? 'review_refused' : phase === 'check' ? 'check_failed' : 'step_failed';
     const what = phase === 'review' ? 'The reviewer refused the change' : phase === 'check' ? 'crew\'s check refused the change' : `${phase === 'build' ? 'The build' : 'A step'} did not pass`;
     // (review r2) A prompt that is also the detail (no denial on the unit) gives only its identity sentence here, and
@@ -740,7 +747,7 @@ export function parkedRefusal(v: SessionView, events: ReadonlyArray<Record<strin
   };
   for (const phase of ['check', 'review', 'build']) {
     const u = v.units.find((x) => x.id === `${runId}:${phase}`);
-    if (u !== undefined && u.status === 'rejected' && u.ord !== heldOrd) return refusal(phase, u.denial_reason ?? '', gatePrompt(u.ord));
+    if (u !== undefined && u.status === 'rejected' && u.ord !== heldOrd) return refusal(phase, u.denial_reason ?? '', gatePrompt(u.ord), false, u.ord);
   }
   if (heldOrd !== null) return null;
   // (xreview r2, r3) Parked on a refusal gate whose step does not (yet) read `rejected` — or stopped by crew while it
@@ -757,7 +764,7 @@ export function parkedRefusal(v: SessionView, events: ReadonlyArray<Record<strin
       const phase = u === undefined ? 'step' : u.id.slice(runId.length + 1) || 'step';
       const prompt = typeof open['prompt'] === 'string' ? open['prompt'] : null;
       const denial = u?.denial_reason ?? null;
-      return denial !== null ? refusal(phase, denial, prompt) : refusal(phase, prompt ?? '', prompt, true);
+      return denial !== null ? refusal(phase, denial, prompt, false, u?.ord) : refusal(phase, prompt ?? '', prompt, true, u?.ord);
     }
   }
   return null;
@@ -881,15 +888,21 @@ export class AppTurnService implements AppTurnLauncher {
     if (status === 'completed') {
       const review = unit('review');
       const a = review?.assurance;
+      // (crew#2260) Once a stand-in took part, the engine's legacy receipt fields never claim an independent check
+      // (`evaluator` null, `distinct_evaluator` not in `ran`); the seats are in `roles`. The reviewer is then the REAL
+      // seat that answered the evaluator role (a stand-in reviewer never counts); a stand-in judge is allowed, labelled.
+      const roles = a != null && Array.isArray(a.roles) ? a.roles : null;
+      const realReviewer = roles?.find((r) => r.role === 'evaluator' && r.filled === 'real' && r.state === 'answered' && typeof r.seat === 'string' && r.seat !== '' && (r.ord == null || review?.ord == null || r.ord === review.ord));
+      const reviewer = roles !== null ? (realReviewer?.seat ?? null) : (a?.evaluator ?? null);
       const why =
         review === null ? 'the run has no review step'
           : review.status !== 'done' ? `its review ended ${review.status}`
             : a === undefined || a === null ? 'its review carries no receipt'
               : input.checkedTree === null ? 'crew\'s check offered no tree'
                 : a.tree !== input.checkedTree ? `its review judged tree ${a.tree ?? '(none)'}, not the tree crew checked (${input.checkedTree})`
-                  : a.creator == null || a.evaluator == null || a.creator === '' || a.evaluator === '' ? 'its receipt does not name both the builder and the reviewer'
-                    : a.creator === a.evaluator ? 'its reviewer is the seat that built it'
-                      : !a.ran.includes('distinct_evaluator') ? 'its receipt does not record the distinct reviewer'
+                  : a.creator == null || reviewer == null || a.creator === '' || reviewer === '' ? 'its receipt does not name both the builder and the reviewer'
+                    : a.creator === reviewer ? 'its reviewer is the seat that built it'
+                      : roles === null && !a.ran.includes('distinct_evaluator') ? 'its receipt does not record the distinct reviewer'
                         : null;
       if (why !== null || a == null) return { kind: 'end', state: 'refused', code: 'not_reviewed', reason: `Nothing landed: ${why ?? 'no receipt'}.` };
       const build = unit('build');
@@ -905,7 +918,8 @@ export class AppTurnService implements AppTurnLauncher {
       } catch {
         /* the line is crew's description only; the landing does not depend on it */
       }
-      return { kind: 'land', builder: a.creator!, reviewer: a.evaluator!, summary: summary !== '' ? summary : change, change };
+      const standIn = roles?.find((r) => r.filled === 'stand_in' && r.standIn != null)?.standIn?.label;
+      return { kind: 'land', builder: a.creator!, reviewer: reviewer!, summary: `${summary !== '' ? summary : change}${typeof standIn === 'string' && standIn !== '' ? ` (${oneLine(standIn, 200)})` : ''}`, change };
     }
     // A step that did not pass (the engine's own record: the unit is `rejected` with its reason) refused the turn,
     // whether the run is still parked on it, was stopped by crew for it, or failed on it. Durable across restarts.
