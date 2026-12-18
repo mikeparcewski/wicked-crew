@@ -185,3 +185,22 @@ describe('registerFrameGuard', () => {
     expect(keepFrameGuard(raw, undefined)).toBeUndefined();
   });
 });
+
+describe('a scratch daemon (a recording\'s throwaway copy) is framed by its own page only (R-B F8)', () => {
+  it('drops studio\'s dev origins and the allowed origins, on responses made after it armed', async () => {
+    const { armScratchSources, disarmScratchSourcesForTest } = await import('../src/sources/scratch-guard.js');
+    const a = Fastify({ logger: false });
+    registerFrameGuard(a, { allowedOrigins: ['https://skin.example'] }); // registered BEFORE the scratch mode arms, as on a real daemon
+    a.get('/x', async () => ({ ok: true }));
+    await a.ready();
+    try {
+      const before = await a.inject({ method: 'GET', url: '/x' });
+      expect(before.headers['content-security-policy']).toContain('http://127.0.0.1:4200');
+      armScratchSources();
+      const after = await a.inject({ method: 'GET', url: '/x' });
+      expect(after.headers['content-security-policy']).toBe("frame-ancestors 'self'");
+      expect(frameAncestors({ allowedOrigins: ['https://skin.example'] })).toBe("frame-ancestors 'self'");
+    } finally { disarmScratchSourcesForTest(); await a.close(); }
+    expect(frameAncestors({ allowedOrigins: null })).toBe(DEV);
+  });
+});

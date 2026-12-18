@@ -27,7 +27,7 @@ const tmp: string[] = [];
 afterEach(async () => { while (apps.length) await apps.pop()!.close(); while (tmp.length) rmSync(tmp.pop()!, { recursive: true, force: true }); });
 const mk = (): string => { const d = mkdtempSync(join(tmpdir(), 'scratch-t-')); tmp.push(d); return d; };
 
-const WRITE_PATHS = ['/api/v1/repos', '/api/v1/chats', '/api/v1/terminals', '/api/v1/auth/tokens', '/api/v1/open', '/api/v1/scripts', '/api/v1/skills', '/api/v1/runs/r1/deliver', '/api/v1/brand-new-thing', '/api/v1/runs', '/api/v1/chats/c1/messages', '/api/v1/system/cluster/install', '/api/v1/schedules', '/api/v1/sources/s/query', '/api/v1/mcp-inspect/sessions', '/api/v1/memory/retire'];
+const WRITE_PATHS = ['/api/v1/repos', '/api/v1/chats', '/api/v1/terminals', '/api/v1/auth/tokens', '/api/v1/open', '/api/v1/scripts', '/api/v1/skills', '/api/v1/runs/r1/deliver', '/api/v1/brand-new-thing', '/api/v1/runs', '/api/v1/chats/c1/messages', '/api/v1/system/cluster/install', '/api/v1/schedules', '/api/v1/sources/s/describe', '/api/v1/mcp-inspect/sessions', '/api/v1/memory/retire'];
 async function serve(env: NodeJS.ProcessEnv, exit = () => {}): Promise<{ app: FastifyInstance; origin: string }> {
   const app = Fastify({ logger: false });
   registerScratchMode(app, env, exit);
@@ -85,7 +85,7 @@ describe('scratch daemon: marker', () => {
 describe('scratch daemon: what a page may write', () => {
   it('refuses everything off the write list (host effects, outside writes, sign-in, new routes) and takes the writes Studio\'s own flows make', async () => {
     const { origin } = await serve(envFor());
-    for (const p of ['/api/v1/terminals', '/api/v1/auth/tokens', '/%61pi/v1/auth/tokens', '/api/v1/chats/../auth/tokens', '/api/v1/open', '/api/v1/scripts', '/api/v1/skills', '/api/v1/runs/r1/deliver', '/api/v1/brand-new-thing', '/api/v1/schedules', '/api/v1/sources/s/query', '/api/v1/mcp-inspect/sessions', '/api/v1/system/cluster/install']) {
+    for (const p of ['/api/v1/terminals', '/api/v1/auth/tokens', '/%61pi/v1/auth/tokens', '/api/v1/chats/../auth/tokens', '/api/v1/open', '/api/v1/scripts', '/api/v1/skills', '/api/v1/runs/r1/deliver', '/api/v1/brand-new-thing', '/api/v1/schedules', '/api/v1/sources/s/describe', '/api/v1/mcp-inspect/sessions', '/api/v1/system/cluster/install']) {
       expect((await post(origin, p)).status, p).toBe(403);
     }
     expect((await fetch(`${origin}/api/v1/presets/x`, { method: 'PUT' })).status).toBe(403);
@@ -276,8 +276,8 @@ describe('scratch daemon: environment and boot', () => {
 describe('scratch write list: one list in two repositories', () => {
   it('is the list the recorder guard holds (the digest is pinned in both repositories tests)', () => {
     const digest = createHash('sha256').update(SCRATCH_WRITES.map(([m, re]) => `${m} ${re.source.replace(/\\\//g, '/')}`).join('\n')).digest('hex');
-    expect(digest).toBe('2d6b0de0d6ec85e71269971da2503f9eeb4b5d03421a9df964c6ba738d213a46');
-    expect(readFileSync(new URL('../src/api/scratch-routes.ts', import.meta.url), 'utf8').split('\n')[0]).toBe('// ROUTES-SHA256 2d6b0de0d6ec85e71269971da2503f9eeb4b5d03421a9df964c6ba738d213a46');
+    expect(digest).toBe('5a26c3a4e99e8a32caaa14c53503d2a2bb1656438807d52dec8b822a6be6ea3f');
+    expect(readFileSync(new URL('../src/api/scratch-routes.ts', import.meta.url), 'utf8').split('\n')[0]).toBe('// ROUTES-SHA256 5a26c3a4e99e8a32caaa14c53503d2a2bb1656438807d52dec8b822a6be6ea3f');
   });
 });
 
@@ -371,7 +371,7 @@ describe('scratch write list against the real route manifest', () => {
     ['POST', '/api/v1/editors'], ['POST', '/api/v1/editors/x/enabled'], ['POST', '/api/v1/editors/x/grants'], ['POST', '/api/v1/terminals'], ['POST', '/api/v1/auth/tokens'],
     ['POST', '/api/v1/seats/x/container-login'], ['POST', '/api/v1/seats/x/login-callback'], ['POST', '/api/v1/seats/x/logout'], ['PUT', '/api/v1/local-models/x/secret'], ['PUT', '/api/v1/local-models'], ['POST', '/api/v1/local-models/test'],
     ['POST', '/api/v1/mcp/servers'], ['POST', '/api/v1/mcp/call'], ['POST', '/api/v1/mcp/oauth/signins'], ['POST', '/api/v1/mcp-inspect/sessions'], ['POST', '/api/v1/mcp-inspect/sessions/x/rpc'], ['POST', '/api/v1/mcp/servers/preview'], ['PUT', '/api/v1/mcp/servers/x/secret'],
-    ['POST', '/api/v1/system/restart'], ['POST', '/api/v1/system/cluster/install'], ['POST', '/api/v1/system/seat-images/rebuild'], ['POST', '/api/v1/sources/web/install'], ['POST', '/api/v1/sources/x/query'], ['PUT', '/api/v1/sources/x/allow-writes'],
+    ['POST', '/api/v1/system/restart'], ['POST', '/api/v1/system/cluster/install'], ['POST', '/api/v1/system/seat-images/rebuild'], ['POST', '/api/v1/sources/web/install'], ['POST', '/api/v1/sources/x/describe'], ['PUT', '/api/v1/sources/x/allow-writes'],
     ['POST', '/api/v1/runs/x/deliver'], ['POST', '/api/v1/runs/x/redeliver'], ['POST', '/api/v1/runs/x/tracker-actions'], ['POST', '/api/v1/deliver/text'], ['POST', '/api/v1/projects/x/product/publish'], ['POST', '/api/v1/projects/x/demo'],
     ['POST', '/api/v1/runs/x/demo/export'], ['PUT', '/api/v1/runs/x/demo/script'], ['PUT', '/api/v1/runs/x/walkthrough/storyline'],
     ['POST', '/api/v1/voice/model'], ['POST', '/api/v1/voice/tts'], ['POST', '/api/v1/voice/transcribe'], ['POST', '/api/v1/maintenance'], ['POST', '/api/v1/team/outbox/replay'],

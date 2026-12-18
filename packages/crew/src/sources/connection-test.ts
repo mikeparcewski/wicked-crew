@@ -13,6 +13,7 @@
  *   secret.
  */
 
+import { scratchSourceGuard } from './scratch-guard.js';
 import type { SourceConnectionTestResponse } from '../core/types.js';
 import type { McpUpstreamConfig } from '../mcp/probe.js';
 import { McpRegistryError, type McpRegistry } from '../mcp/registry.js';
@@ -69,6 +70,7 @@ export interface ConnectionTestDeps {
 export async function testConnection(deps: ConnectionTestDeps, name: string, human: boolean): Promise<SourceConnectionTestResponse> {
   const { registry: r } = deps;
   const src = await r.source(name);
+  scratchSourceGuard(src.config);
   const config = src.config;
   const kind = config.kind as 'sql' | 'graphql';
   const driver = config.sql?.driver ?? null;

@@ -20,6 +20,7 @@ import type { FastifyInstance } from 'fastify';
 import { resolveAuthMode } from './auth.js';
 import { SCRATCH_WRITES } from './scratch-routes.js';
 import { repoAllowed } from './scratch-repos.js';
+import { armScratchSources } from '../sources/scratch-guard.js';
 import { ADVANCED_ENV_KEYS } from '../core/env-settings.js';
 import { ESTATE_DB_ENGINE_ENV, childEnvWithBootEstateDb } from '../core/governance-store.js';
 import { gatewayNamespace } from './cluster-status.js';
@@ -115,6 +116,7 @@ export function assertScratchBoot(host: string, env: NodeJS.ProcessEnv = process
 export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv = process.env, exit: () => void = () => process.kill(process.pid, 'SIGTERM')): void {
   const ident = scratchIdentityFromEnv(env);
   if (ident === null) return;
+  armScratchSources();
   const key = createPrivateKey({ key: ident.privateJwk, format: 'jwk' });
   const control = takeSecrets(env);
   const repoDir = env[SCRATCH_ENV_REPO_DIR] ?? '';
@@ -162,7 +164,7 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
       return refuse(reply, 'this setting is not changed in a recording\'s throwaway copy', 'scratch_setting_refused');
     }
     // A typed loop must not spend the person's seat quota: a recording starts a bounded number of turns and runs.
-    if (m === 'POST' && p !== null && /^\/api\/v1\/chats\/[^/]+\/messages$/.test(p) && ++used.messages > caps.messages) return refuse(reply, 'this recording has used its chat turns', 'scratch_cap');
+    if (m === 'POST' && p !== null && (/^\/api\/v1\/chats\/[^/]+\/messages$/.test(p) || /^\/api\/v1\/sources\/[^/]+\/ask$/.test(p)) && ++used.messages > caps.messages) return refuse(reply, 'this recording has used its chat turns', 'scratch_cap');
     if (m === 'POST' && p === '/api/v1/runs' && ++used.runs > caps.runs) return refuse(reply, 'this recording has used its runs', 'scratch_cap');
   });
   app.get('/api/v1/scratch/attest', { config: { manifest: { responseType: 'ScratchAttest', statusCodes: [200, 400] } } }, async (req, reply) => {
