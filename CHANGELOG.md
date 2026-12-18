@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Apps: a build turn on one usable seat plus a never-signed-in seat is refused up front, before a build is spent (Refs #2283, #2277, #2237).** A turn kept a seat nobody had verified (such as an unsigned-in agy) unless three other seats could take work, so on a claude-only install it was counted as the reviewer or judge: the build ran (~228k input tokens), no judge could run, and the run stopped naming only an agy sign-in. A turn now reads the roster the way a publish and the judge dispatch do (an unverified seat is not a checker while one other seat can take work), so the engine's actionable 409 `launch_refused` ("1 usable seat: add a seat, or edit the app directly") fires first, and it now names the seat left out and why. With two signed-in seats and the saved stand-in consent, the labelled stand-in judges, as before.
+
 ## [0.28.3] — 2026-12-18
 
 Patch release on 0.28.2. Requires wicked-core-ts 0.19.1 exactly and bundles wicked-studio 0.24.1 exactly; wicked-crew-api-types moves to 0.244.0 (`DemoLaunchBody.scratch`, additive). What changed: a scratch daemon a demo recording can start and verify, with the governed demo write path (crew#2267, crew#2268; Studio side in wicked-studio 0.24.1), a build turn that names a source the project cannot see is refused with the action to take (crew#2273), and the Apps publish QE fixes (crew#2271, Refs #2237). Known limits and the certification status are those of 0.28.2 (not certified as unattended).

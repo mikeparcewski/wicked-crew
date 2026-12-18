@@ -210,19 +210,19 @@ function isUnverifiedBuiltin(s: Record<string, unknown>): boolean {
 }
 
 /**
- * (crew#2237) The launch roster of an Apps run (a build turn or a publish). A seat whose login nobody verified
- * (`auth: 'unknown'`) is benched only after its first refused turn, so the forced QE step could be handed it first and
- * lose the pass. It is left out here only while at least THREE other seats can take work: an Apps turn needs a builder,
- * a distinct reviewer AND a judge seat, and a publish needs distinct QE seats, so with fewer, an unverified seat may be
- * the only one left (a keychain-signed-in claude reads `unknown`; crew#2236 review: the bench left no judge). With
- * fewer than three others the roster is kept whole, as before. (A narrower bench of the QE slot alone would need the
- * engine's reviewer pick, which is core's; this is the crew-side cut.)
+ * (crew#2237, crew#2283) The launch roster of an Apps run (a build turn or a publish): ONE seat-usable predicate for both,
+ * the one the judge dispatch uses (`POST /runs`: an unverified login is not an independent checker, and is kept only when
+ * nothing verified is left). A seat whose login nobody verified (`auth: 'unknown'`) is benched only after its first refused
+ * turn, so a turn's reviewer/judge or a publish's forced QE step could be handed it first and lose the pass. It is left out
+ * here while at least `minOthers` (default ONE) other seat can take work, so the engine's own up-front refusal ("a turn is
+ * reviewed by a seat distinct from its builder, and this roster has 1 usable seat") fires BEFORE a build is spent, instead
+ * of a build that no judge can follow (crew#2283: claude plus a never-signed-in agy spent ~228k tokens, then stopped).
+ * With no other seat the roster is kept whole: the unverified seat is then the only one there is.
  *
- * A PUBLISH passes `minOthers = 1` (crew#2237): its forced QE step needs ONE signed-in seat that built none of the turns,
- * and a short roster is covered by the person's stand-in consent (core#1974) or refused up front with the engine's words,
- * where keeping an unverified seat handed the QE review to a seat that was never signed in and failed it after minutes.
+ * A turn used to keep an unverified seat unless THREE others could take work (crew#2236 review: a keychain-signed-in seat
+ * reads `unknown` until its probe answers). That counted a seat nobody verified as the third seat the judge needs.
  */
-export function benchUnverifiedForApps(clisJson: string, minOthers: number = 3): string {
+export function benchUnverifiedForApps(clisJson: string, minOthers: number = 1): string {
   let parsed: unknown;
   try {
     parsed = JSON.parse(clisJson);
@@ -237,6 +237,24 @@ export function benchUnverifiedForApps(clisJson: string, minOthers: number = 3):
     return r['council_eligible'] !== false || r['work_eligible'] !== false;
   };
   return parsed.filter(usable).length >= minOthers ? benchUnverifiedSeats(clisJson) : clisJson;
+}
+
+/**
+ * (crew#2283) The seats {@link benchUnverifiedSeats} left out of a roster, each with the reason, for a stop that names the
+ * real cause ("agy: login unverified"), not only one seat's sign-in.
+ */
+export function benchedSeatReasons(clisJson: string): Array<{ key: string; reason: string }> {
+  try {
+    const parsed: unknown = JSON.parse(clisJson);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((s: unknown) => {
+      if (typeof s !== 'object' || s === null || Array.isArray(s)) return [];
+      const r = s as Record<string, unknown>;
+      return r['work_ineligible_reason'] === UNVERIFIED_LOGIN_BENCH && typeof r['key'] === 'string' ? [{ key: r['key'], reason: UNVERIFIED_LOGIN_BENCH }] : [];
+    });
+  } catch {
+    return [];
+  }
 }
 
 /** Whether the roster carries a seat {@link benchUnverifiedSeats} leaves out. */

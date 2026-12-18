@@ -21,6 +21,7 @@ import type { McpCallResponse } from '../src/core/types.js';
 import { registerAppRoutes } from '../src/apps/routes.js';
 import { AppStore, type AppRepoRegistry } from '../src/apps/store.js';
 import { APPS_SELF_CHECK_COMMAND, AppTurnService, PackageKnowledge, SPEC_SHAPE_GUIDE, appsUnitResolver, brokenRulesOf, builderLines, changeLine, engineGateWords, parkedRefusal, lastParagraph, packageJson, reasonNamingRules, refusalWords, turnProblem, type AppTurnServiceDeps, type KnowledgePackage, type TurnEngine } from '../src/apps/turns.js';
+import { benchUnverifiedForApps, toEngineSeat } from '../src/core/engine-roster.js';
 import { APPS_GIT_IDENTITY } from '../src/apps/git-identity.js';
 import { readRules } from '../src/sources/policy/rules.js';
 import { builderCatalog } from './fixtures/apps-sources/builder-catalog.js';
@@ -85,12 +86,17 @@ function fakeEngine() {
   const launched: LaunchRunInput[] = [];
   const cancelled: string[] = [];
   const events = new Map<string, Array<Record<string, unknown>>>();
-  const ctl = { launchError: null as string | null, cancelFails: false, eventsFailAfter: Number.POSITIVE_INFINITY, eventReads: 0 };
+  const ctl = { minUsable: 0, launchError: null as string | null, cancelFails: false, eventsFailAfter: Number.POSITIVE_INFINITY, eventReads: 0 };
   const listeners: Array<(e: CoreEvent) => void> = [];
   const unit = (runId: string, phase: string, ord: number, extra: Record<string, unknown> = {}) => ({ id: `${runId}:${phase}`, session_id: runId, ord, status: 'pending', denial_reason: null, ...extra });
   const engine: TurnEngine = {
     launchRun: async (input) => {
       if (ctl.launchError !== null) throw new Error(ctl.launchError);
+      // The engine's own up-front refusal, on the seats it is handed (a seat crew benched reads `usable: false`).
+      if (ctl.minUsable > 0) {
+        const usable = (JSON.parse(input.clisJson ?? '[]') as unknown[]).filter((x) => (toEngineSeat(x) as { health?: { usable?: boolean } }).health?.usable !== false).length;
+        if (usable < ctl.minUsable) throw new Error(`the \`apps-turn\` launch is refused: a turn is reviewed by a seat distinct from its builder, and this roster has ${usable} usable seat${usable === 1 ? '' : 's'} — add a seat, or edit the app directly`);
+      }
       launched.push(input);
       views.set(input.sessionId, { session: { id: input.sessionId, status: 'executing' }, units: [unit(input.sessionId, 'build', 1), unit(input.sessionId, 'check', 2), unit(input.sessionId, 'review', 3)] } as unknown as SessionView);
       return input.sessionId;
@@ -126,14 +132,14 @@ function fakeEngine() {
   return { engine, views, outputs, launched, cancelled, set, emit, events, ctl };
 }
 
-function setup(opts: { standIns?: AppTurnServiceDeps['standIns']; knowledge?: PackageKnowledge; auth?: boolean; verify?: (t: string) => Promise<{ runId: string; phase: string } | null> } = {}) {
+function setup(opts: { roster?: string; standIns?: AppTurnServiceDeps['standIns']; knowledge?: PackageKnowledge; auth?: boolean; verify?: (t: string) => Promise<{ runId: string; phase: string } | null> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'apps-turns-'));
   dirs.push(dir);
   const e = fakeEngine();
   let store: AppStore | null = null;
   const service = new AppTurnService({
     engine: e.engine,
-    roster: async () => '[{"key":"claude"},{"key":"codex"}]',
+    roster: async () => opts.roster ?? '[{"key":"claude"},{"key":"codex"}]',
     ...(opts.standIns !== undefined ? { standIns: opts.standIns } : {}),
     knowledge: opts.knowledge ?? new PackageKnowledge({ sources: async () => [] }),
     store: () => store,
@@ -1539,6 +1545,48 @@ describe('apps turns: a git identity for the seats\' commits (crew#2138)', () =>
     const d = (await s.call('GET', '/apps/escalations')).body.app;
     expect(d.turn).toBeNull();
     expect(d.turns![0]).toMatchObject({ state: 'refused', code: 'launch_refused' });
+  });
+
+  // (crew#2283) The roster is built the way the daemon builds it (the same bench the judge dispatch and a publish use),
+  // and the engine double refuses the way the real engine does when it counts fewer than two usable seats.
+  const seatRow = (key: string, auth: string) => ({ key, auth, council_eligible: true, work_eligible: true });
+  const asAppsRoster = (...seats: Array<ReturnType<typeof seatRow>>) => benchUnverifiedForApps(JSON.stringify(seats));
+
+  it('(crew#2283) one usable seat plus a never-signed-in seat: the turn is refused up front (409) naming the seat and why, and no build unit is started', async () => {
+    const roster = asAppsRoster(seatRow('claude', 'signed_in'), seatRow('agy', 'unknown'));
+    const one = setup({ roster });
+    one.ctl.minUsable = 2;
+    await one.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' });
+    const res = await one.call('POST', '/apps/escalations/turns', { base: 1, message: 'add a chart' });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('launch_refused');
+    const said = JSON.stringify(res.body);
+    expect(said).toContain('1 usable seat');
+    expect(said).toContain('agy (login unverified');
+    expect(one.launched).toHaveLength(0);
+    const d = (await one.call('GET', '/apps/escalations')).body.app;
+    expect(d.turn).toBeNull();
+    expect(d.turns![0]).toMatchObject({ state: 'refused', code: 'launch_refused' });
+  });
+
+  it('(crew#2283) two usable seats plus a never-signed-in seat with the stand-in consent saved: the turn launches on the two, agy benched, aware, carrying the consent for the labelled stand-in judge', async () => {
+    const consent = { scope: 'always', by: 'a person (human)', at: 1, via: 'setting' } as const;
+    const s = setup({ roster: asAppsRoster(seatRow('claude', 'signed_in'), seatRow('codex', 'signed_in'), seatRow('agy', 'unknown')), standIns: async () => ({ consent }) });
+    s.ctl.minUsable = 2;
+    await startTurn(s, 'add a chart', []);
+    expect(s.launched).toHaveLength(1);
+    expect(s.launched[0]).toMatchObject({ standInAware: true, standIn: consent });
+    const sent = JSON.parse(s.launched[0]!.clisJson!) as unknown[];
+    expect(sent.map((x) => (toEngineSeat(x) as { health?: { usable?: boolean } }).health?.usable)).toEqual([true, true, false]);
+  });
+
+  it('(crew#2283) two signed-in seats and no unverified one launch exactly as before (nothing benched, nothing renamed)', async () => {
+    const roster = asAppsRoster(seatRow('claude', 'signed_in'), seatRow('codex', 'signed_in'));
+    const s = setup({ roster });
+    s.ctl.minUsable = 2;
+    await startTurn(s, 'add a chart', []);
+    expect(s.launched[0]!.clisJson).toBe(roster);
+    expect((JSON.parse(roster) as unknown[]).map((x) => (toEngineSeat(x) as { health?: { usable?: boolean } }).health?.usable)).toEqual([true, true]);
   });
 
   it.skipIf(process.platform === 'win32')('an identity that cannot be made usable refuses the turn before it runs, with the fix line', async () => {
