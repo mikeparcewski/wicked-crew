@@ -13,6 +13,7 @@ mentioned only where a daemon release depends on them.
 ### Added
 
 - A scratch daemon for demo recordings: crew can start a second, throwaway daemon (own state home under the demo root, ephemeral loopback port, auth off, an allowlisted environment with no token or sign-in directory) that proves it is that daemon by signing a fresh challenge at `GET /api/v1/scratch/attest`, refuses to boot as a team or non-loopback daemon, refuses sign-in, terminal, MCP-server and code-install writes, and exits when its parent is gone or after two hours; a crashed daemon's leftovers are swept at the next boot. Nothing launches one yet (the demo launch comes next). Refs mikeparcewski/wicked-crew#2243
+- `POST /projects/:id/demo` takes `scratch: {consent: true, repos?}` (with `url` as the start path, e.g. `/repos`; `repos` are git working trees on this computer): crew copies each into the throwaway daemon's own directory (no remote, no link out, nothing shared with the original), starts the daemon, aims the recording at it, writes the person's consent into `launch.json` and the plan brief, and stops and wipes the daemon when the run ends. The daemon registers only those copies, takes writes only on a fixed list of Studio's own routes, bounds chat turns and runs, answers only its own address, and holds no cluster, Docker socket, git credential helper or sign-in. Refused on a sign-in-required daemon, from a chat job, and past two at once. Refs mikeparcewski/wicked-crew#2243
 
 ## [0.28.2] — 2026-12-18
 

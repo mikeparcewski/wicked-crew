@@ -2048,6 +2048,8 @@ export function registerRoutes(
   // the engine records demos on the host at all. One object for the route and a chat's Demo video job.
   const demoDeps: DemoRouteDeps = {
     authRequired: security.authMode === 'required',
+    // The throwaway Studio of a scratch recording stops when its demo run is over.
+    runIsDone: async (runId: string) => { const v = await adapter.runView(runId); return v === undefined || ['completed', 'failed', 'cancelled'].includes(v.session.status); },
     engineRecordsDemos: async () => (typeof adapter.catalog === 'function' ? (await adapter.catalog()).some((e) => e.id === 'demo_record') : true),
     // (DES-DEMO-RECORD-001 §3.7) The sources a crew app reads, and whether agents may query each: a demo of an app
     // whose rows may not reach a model records with no model review.
