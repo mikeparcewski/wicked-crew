@@ -194,6 +194,25 @@ describe('Auto chooses among the seats that exist (the minimum is kept, the opti
   });
 });
 
+describe('hardening (xreview): the minimum is the strictest of every source, and nothing declared is silently dropped', () => {
+  it('a configured workflow override adds to the built-in floor, it never replaces it', () => {
+    const over: RigorPolicy = { workflow: { 'apps-turn': { judge: 'independent' } }, org: {} };
+    const r = planReadiness({ workflow: 'apps-turn', roster: [seat('claude'), seat('codex')], lead: 'claude', parties: [], profile: 'low', level: 'light', consent: { scope: 'always', by: 'p' }, policy: over });
+    expect(r.roles.find((x) => x.role === 'reviewer')?.required).toBe('independent'); // built-in floor kept
+    expect(r.roles.find((x) => x.role === 'judge')?.required).toBe('independent'); // the override added
+  });
+  it('a declared requirement for a role the prototype does not plan is reported as unenforced, not dropped', () => {
+    const odd: RigorPolicy = { workflow: {}, org: { chat: { reviewer: 'independent' } } };
+    const r = planReadiness({ workflow: 'chat', roster: [seat('claude'), seat('codex')], lead: 'claude', parties: [], profile: 'auto', consent: null, policy: odd });
+    expect(r.unenforced).toEqual(['reviewer']);
+  });
+  it('an independent requirement on the builder cannot be met (a builder is never independent of itself): blocked, not ready', () => {
+    const odd: RigorPolicy = { workflow: {}, org: { chat: { builder: 'independent' } } };
+    const r = planReadiness({ workflow: 'chat', roster: [seat('claude'), seat('codex')], lead: 'claude', parties: [], profile: 'auto', consent: null, policy: odd });
+    expect(r.state).toBe('blocked');
+  });
+});
+
 describe('floor rule (prototype)', () => {
   it('Auto and Low start lean but never below the workflow floor', () => {
     const s = startRigor(policy, 'apps-turn', 'auto');

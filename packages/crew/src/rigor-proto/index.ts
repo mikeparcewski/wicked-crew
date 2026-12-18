@@ -9,7 +9,7 @@
  */
 import { existsSync, readFileSync, renameSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
   EXTRAS, PLANNED_ROLES, PROFILES, autoEscalate, changeProfile, floorLevelOf, levelAtUnit, planReadiness, requirementsFor, seatsFromRoster, startRigor,
@@ -37,7 +37,13 @@ export class RigorProto {
   }
 
   policy(): RigorPolicy {
-    try { return existsSync(this.policyFile) ? (JSON.parse(readFileSync(this.policyFile, 'utf8')) as RigorPolicy) : { workflow: {}, org: {} }; } catch { return { workflow: {}, org: {} }; }
+    if (!existsSync(this.policyFile)) return { workflow: {}, org: {} };
+    // FAIL CLOSED: an unreadable or malformed policy must never read as "no policy" (that would silently drop org minimums)
+    try {
+      const p = JSON.parse(readFileSync(this.policyFile, 'utf8')) as Partial<RigorPolicy>;
+      if (typeof p !== 'object' || p === null || typeof p.workflow !== 'object' || typeof p.org !== 'object') throw new Error('shape');
+      return p as RigorPolicy;
+    } catch { throw new Error('the rigor policy file is unreadable or malformed, so no launch is allowed until it is fixed (fail closed)'); }
   }
 
   private async api<T = Record<string, unknown>>(method: 'GET' | 'POST', url: string, payload?: unknown): Promise<{ status: number; body: T }> {
@@ -50,6 +56,15 @@ export class RigorProto {
   async roster() {
     const r = await this.api<{ roster?: unknown[] }>('GET', '/roster');
     return seatsFromRoster(r.body.roster ?? []);
+  }
+
+  /** A PERSON's consent, durable and attributed (test-human here). It relaxes labelled_ok roles only; it never satisfies `independent`. */
+  async saveConsent(scope: 'job' | 'always', job?: string) {
+    const c = { scope, by: 'operator', at: Date.now() };
+    if (scope === 'always') this.data.savedConsent = { scope, by: 'operator' };
+    else { const j = await this.job(job!); j.consent = c; }
+    this.save();
+    return { consent: c };
   }
 
   async consent(): Promise<Consent | null> {
@@ -65,6 +80,7 @@ export class RigorProto {
     if (j === undefined) {
       const wf = workflow ?? RigorProto.workflowOf(jobId);
       const seats = await this.roster();
+      if (this.data.jobs[jobId] !== undefined) return this.data.jobs[jobId]!; // another request initialised it while the roster was read
       const lead = seats.find((s) => s.usable)?.key ?? 'claude';
       const st = startRigor(this.policy(), wf, 'auto');
       j = { workflow: wf, profile: 'auto', lead, authored: [], consent: null, segments: st.segments, escalations: [], level: st.level, start: st.start, ceiling: st.ceiling, floorLevel: st.floorLevel, runs: [], handoffs: [], advisory: [], createdAt: Date.now(), setBy: 'default' };
@@ -91,7 +107,7 @@ export class RigorProto {
     const j = await this.job(jobId);
     await this.refresh(jobId);
     if (workflow === 'apps-publish') {
-      const s = autoEscalate(this.stateOf(j), { publishGate: true }, j.runs.length + 1);
+      const s = autoEscalate(this.stateOf(j), { publishGate: true }, this.unitCursor(j) + 1);
       this.apply(j, s);
       this.save();
     }
@@ -111,7 +127,8 @@ export class RigorProto {
 
   async putProfile(jobId: string, profile: Profile, currentUnit: number, by: string) {
     const j = await this.job(jobId);
-    const { state, effective_from_unit } = changeProfile(this.stateOf(j), this.policy(), j.workflow, profile, currentUnit, by);
+    const cursor = Math.max(currentUnit, this.unitCursor(j)); // never backdate: a change applies after every unit already finished
+    const { state, effective_from_unit } = changeProfile(this.stateOf(j), this.policy(), j.workflow, profile, cursor, by);
     j.profile = profile; j.setBy = by; this.apply(j, state); this.save();
     return { profile, effective_from_unit, applied: 'later_units_only' as const, level: j.level, floor_level: j.floorLevel, segments: j.segments };
   }
@@ -119,22 +136,34 @@ export class RigorProto {
   async signals(jobId: string, sig: Signals) {
     const j = await this.job(jobId);
     const before = j.level;
-    this.apply(j, autoEscalate(this.stateOf(j), sig, j.runs.length + 1));
+    this.apply(j, autoEscalate(this.stateOf(j), sig, this.unitCursor(j) + 1));
     this.save();
     return { profile: j.profile, from: before, to: j.level, escalations: j.escalations, ignored: sig.missingSeats !== undefined ? 'missingSeats is never a trigger' : undefined };
   }
 
-  private async runState(runId: string): Promise<{ status: string | null; events: EvEvent[] }> {
+  private async runState(runId: string): Promise<{ status: string | null; events: EvEvent[]; ok: boolean }> {
     const r = await this.api<{ run?: { session?: { status?: string } } }>('GET', `/runs/${encodeURIComponent(runId)}`);
     const ev = await this.api<{ events?: EvEvent[] }>('GET', `/runs/${encodeURIComponent(runId)}/events?limit=5000`);
-    return { status: r.body.run?.session?.status ?? null, events: ev.body.events ?? [] };
+    return { status: r.body.run?.session?.status ?? null, events: ev.body.events ?? [], ok: r.status === 200 && ev.status === 200 };
   }
 
   /**
    * SERVICE-DERIVED triggers: fold each finished run of the job ONCE. A reviewer/evaluator verdict that is not a pass (a real
    * failing check recorded by the engine) raises the Auto level by one band and keeps the finding text to carry forward.
    */
+  private locks = new Map<string, Promise<void>>();
+  /** one refresh per job at a time, so a run is folded exactly once */
   async refresh(jobId: string): Promise<void> {
+    const prev = this.locks.get(jobId) ?? Promise.resolve();
+    const next = prev.then(() => this.refreshOnce(jobId), () => this.refreshOnce(jobId));
+    this.locks.set(jobId, next.catch(() => undefined));
+    return next;
+  }
+
+  /** Units finished so far, job-wide (the authoritative cursor for any change). */
+  unitCursor(j: JobRecord): number { return j.runs.reduce((a, x) => a + (x.units ?? 0), 0); }
+
+  private async refreshOnce(jobId: string): Promise<void> {
     const j = this.data.jobs[jobId];
     if (j === undefined) return;
     this.data.folded ??= {};
@@ -142,7 +171,7 @@ export class RigorProto {
     for (const r of j.runs) {
       if (this.data.folded[r.runId] === true) continue;
       const s = await this.runState(r.runId);
-      if (s.status === null || !['completed', 'failed', 'cancelled', 'rejected', 'refused'].includes(s.status)) continue;
+      if (!s.ok || s.status === null || !['completed', 'failed', 'cancelled', 'rejected', 'refused'].includes(s.status)) continue;
       this.data.folded[r.runId] = true;
       r.units = Math.max(0, ...s.events.map((e) => (typeof e.ord === 'number' ? e.ord : 0)));
       const esc = s.events.find((e) => e.type === 'gateEscalated' && e['denialSource'] === 'evaluator_verdict');
@@ -179,15 +208,16 @@ export class RigorProto {
     const j = await this.job(jobId);
     const out: Array<{ id: string; kind: string; unit: number; safe: boolean; why_not?: string }> = [];
     let inFlight: string | null = null;
-    for (const r of j.runs) { const s = await this.runState(r.runId); if (s.status !== null && !['completed', 'failed', 'cancelled', 'rejected', 'refused'].includes(s.status)) inFlight = r.runId; }
+    let unreadable: string | null = null;
+    for (const r of j.runs) { const s = await this.runState(r.runId); if (!s.ok) unreadable = r.runId; if (s.status !== null && !['completed', 'failed', 'cancelled', 'rejected', 'refused'].includes(s.status)) inFlight = r.runId; }
     if (!jobId.startsWith('app:')) {
       const m = await this.api<{ messages?: Array<{ kind: string }> }>('GET', `/chats/${encodeURIComponent(jobId)}/messages`);
       const msgs = m.body.messages ?? [];
       const last = [...msgs].reverse().find((x) => x.kind === 'user' || x.kind === 'seat');
       const turnOpen = last !== undefined && last.kind === 'user';
-      out.push({ id: `cp:turn:${msgs.length}`, kind: 'turn_boundary', unit: j.runs.length, safe: !turnOpen && inFlight === null, ...(turnOpen ? { why_not: 'a turn is in flight (the last message has no seat answer yet)' } : {}) });
+      out.push({ id: `cp:turn:${msgs.length}`, kind: 'turn_boundary', unit: j.runs.length, safe: !turnOpen && inFlight === null && unreadable === null, ...(turnOpen ? { why_not: 'a turn is in flight (the last message has no seat answer yet)' } : unreadable !== null ? { why_not: `the state of run ${unreadable} could not be read, so the checkpoint cannot be certified safe` } : {}) });
     } else {
-      out.push({ id: `cp:apps:${j.runs.length}`, kind: j.runs.length === 0 ? 'before_first_unit' : 'post_run', unit: j.runs.length, safe: inFlight === null, ...(inFlight !== null ? { why_not: `run ${inFlight} is still executing` } : {}) });
+      out.push({ id: `cp:apps:${j.runs.length}`, kind: j.runs.length === 0 ? 'before_first_unit' : 'post_run', unit: j.runs.length, safe: inFlight === null && unreadable === null, ...(inFlight !== null ? { why_not: `run ${inFlight} is still executing` } : unreadable !== null ? { why_not: `the state of run ${unreadable} could not be read, so the checkpoint cannot be certified safe` } : {}) });
     }
     return out;
   }
@@ -291,13 +321,26 @@ export class RigorProto {
     await this.refresh(jobId);
     const units: UnitActual[] = [];
     let offset = 0;
-    for (const r of j.runs) {
-      const s = await this.runState(r.runId);
+    // AUTHORS come from the engine receipts too (a reassigned builder is an author), not only from who was the lead at launch
+    const states = await Promise.all(j.runs.map((r) => this.runState(r.runId)));
+    for (const st of states) {
+      const planned = new Map<number, string>(); const seatOf = new Map<number, string>();
+      for (const e of st.events) {
+        if (e.type === 'unitPlanned' && typeof e.ord === 'number') planned.set(e.ord, String(e['description'] ?? '').split(' \u2014 ')[0]!.trim().toLowerCase());
+        if (e.type === 'unitDistributed' && typeof e.ord === 'number') seatOf.set(e.ord, String(e['cli']));
+      }
+      for (const [ord, role] of planned) { const seat = seatOf.get(ord); if (role === 'build' && seat !== undefined && seat !== 'wicked-crew' && !j.authored.includes(seat)) j.authored.push(seat); }
+    }
+    this.save();
+    for (const [idx, r] of j.runs.entries()) {
+      const s = states[idx]!;
       const folded = foldUnits(r.runId, s.events, j, (u) => levelAtUnit(this.stateOf(j), u), offset);
       units.push(...folded);
       offset += r.units ?? Math.max(0, ...s.events.map((e) => (typeof e.ord === 'number' ? e.ord : 0)));
     }
-    const minimum = (PLANNED_ROLES[j.workflow] ?? []).flatMap((role) => { const f = requirementsFor(this.policy(), j.workflow, role); return f === null ? [] : [{ role, class: f.cls, source: f.source }]; });
+    // the minimum of EVERY workflow this job has run or attempted (a publish adds its QE requirement; the report never drops it)
+    const wfs = [j.workflow, ...(j.runs.some((r) => r.workflow === 'apps-publish') || (j.publishAttempts ?? []).length > 0 ? ['apps-publish'] : [])].filter((w, i, a) => a.indexOf(w) === i);
+    const minimum = wfs.flatMap((wf) => (PLANNED_ROLES[wf] ?? []).flatMap((role) => { const f = requirementsFor(this.policy(), wf, role); return f === null ? [] : [{ role, class: f.cls, source: f.source, workflow: wf }]; }));
     const r = await this.readiness(jobId);
     for (const rec of j.records ?? []) {
       units.push({ run: 'client-record', unit: units.length + 1, role: rec.role, seat: rec.seat, planned_seat: rec.seat, substituted: false, cli: rec.seat, model: null, model_unknown_reason: 'client-recorded', seconds: rec.seconds, tokens: rec.fresh_tokens === null ? null : { fresh: rec.fresh_tokens, cache_read: 0, out: 0, attempts: 1, partial: true }, evidence: rec.class, record: 'governing', counted_as_independent: false, proof: `${rec.class === 'E0' ? 'machine' : 'self'} evidence RECORDED BY THE CLIENT HARNESS (not an engine receipt): ${rec.what}`, verdict: null, level: j.level });
@@ -308,6 +351,9 @@ export class RigorProto {
   }
 
   /** The existing gate payload plus a compact block. consequential keeps the strong card. */
+  /** the job a run was launched under (from the recorded linkage), or null */
+  jobOfRun(runId: string): string | null { for (const [id, j] of Object.entries(this.data.jobs)) if (j.runs.some((r) => r.runId === runId)) return id; return null; }
+
   async compactGate(runId: string) {
     const g = await this.api<Record<string, unknown>>('GET', `/runs/${encodeURIComponent(runId)}/gate`);
     if (g.status !== 200) return { http: g.status, body: g.body };
@@ -318,7 +364,7 @@ export class RigorProto {
     const consequential = humanOnly || ['deliver', 'consent', 'publish'].includes(kind) || /publish/.test(runId);
     const rec = String(gate['prompt'] ?? gate['summary'] ?? '').split('\n')[0]!.slice(0, 220);
     const ids = actions.map((a) => String(a['id'] ?? a['action'] ?? '')).filter(Boolean);
-    return { http: 200, body: { ...gate, compact: { recommendation: rec, primary_action: ids[0] !== undefined ? { id: ids[0], label: ids[0] } : null, secondary: ids.slice(1).map((id) => ({ id, label: id })), consequential, confirm: consequential ? 'strong_card' : 'inline', details_ref: `GET /api/v1/rigor/jobs/${runId}/evidence` } } };
+    return { http: 200, body: { ...gate, compact: { recommendation: rec, primary_action: ids[0] !== undefined ? { id: ids[0], label: ids[0] } : null, secondary: ids.slice(1).map((id) => ({ id, label: id })), consequential, confirm: consequential ? 'strong_card' : 'inline', details_ref: `GET /api/v1/rigor/jobs/${encodeURIComponent(this.jobOfRun(runId) ?? runId)}/evidence` } } };
   }
 
   async discovery(q: { workflow?: string; job?: string }) {
@@ -343,9 +389,10 @@ export const getRigorProto = (): RigorProto | null => instance;
 
 export function registerRigorProto(app: FastifyInstance, stateHome: string): RigorProto {
   // NOT in the state home: the worker Read fence refuses a state home holding an entry it cannot classify (found on the first live run).
-  const dir = join(dirname(stateHome), 'rigor-proto');
+  const dir = join(dirname(stateHome), `rigor-proto-${createHash('sha256').update(stateHome).digest('hex').slice(0, 8)}`);
   const rp = new RigorProto(app, join(dir, 'rigor-proto.json'), join(dir, 'rigor-policy.json'));
   instance = rp;
+  app.addHook('onClose', async () => { if (instance === rp) instance = null; }); // server-scoped: a closed server leaves no live prototype behind
   // The packet is the first-turn preface of a handed-off chat: prepended once, before validation.
   app.addHook('preValidation', async (req) => {
     if (req.method !== 'POST') return;
@@ -362,7 +409,7 @@ export function registerRigorProto(app: FastifyInstance, stateHome: string): Rig
   app.put(`${V}/rigor/jobs/:id/rigor`, async (req, reply) => {
     const { id } = req.params as { id: string };
     const b = req.body as { profile?: string; current_unit?: number } | null;
-    if (b === null || !b.profile || !(b.profile in PROFILES)) return reply.code(400).send({ error: 'profile must be auto|low|medium|high' });
+    if (b === null || b === undefined || typeof b.profile !== 'string' || !Object.hasOwn(PROFILES, b.profile)) return reply.code(400).send({ error: 'profile must be auto|low|medium|high' });
     const j = await rp.job(id);
     return rp.putProfile(id, b.profile as Profile, typeof b.current_unit === 'number' ? b.current_unit : j.runs.reduce((a, x) => a + (x.units ?? 0), 0), 'operator');
   });
@@ -378,6 +425,11 @@ export function registerRigorProto(app: FastifyInstance, stateHome: string): Rig
     return rp.advisory(id, { seat: b.seat, question: b.question });
   });
   app.get(`${V}/rigor/gate/:runId`, async (req, reply) => { const { runId } = req.params as { runId: string }; const r = await rp.compactGate(runId); return reply.code(r.http).send(r.body); });
-  app.put(`${V}/rigor/consent`, async (req) => { const b = (req.body ?? {}) as { scope?: 'job' | 'always' }; return { consent: { scope: b.scope ?? 'job', by: 'operator' } }; });
+  app.put(`${V}/rigor/consent`, async (req, reply) => {
+    const b = (req.body ?? {}) as { scope?: string; job?: string };
+    if (b.scope !== 'job' && b.scope !== 'always') return reply.code(400).send({ error: 'scope must be job or always' });
+    if (b.scope === 'job' && (typeof b.job !== 'string' || b.job === '')) return reply.code(400).send({ error: 'a job-scoped consent names its job' });
+    return rp.saveConsent(b.scope, b.job);
+  });
   return rp;
 }

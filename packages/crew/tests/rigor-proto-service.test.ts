@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify from 'fastify';
@@ -84,5 +84,64 @@ describe('client-recorded evidence is self or machine only', () => {
     const rep = await rp.evidence('app:solo');
     expect(rep.counts.counted_as_independent).toBe(0);
     expect(rep.counts.self).toBe(1);
+  });
+});
+
+describe('review-driven hardening of the service', () => {
+  it('an unreadable policy file fails CLOSED: no launch is allowed, it does not read as "no policy"', async () => {
+    const app = Fastify();
+    app.get('/api/v1/roster', async () => ({ roster }));
+    app.get('/api/v1/settings', async () => ({ settings: {} }));
+    await app.ready();
+    const dir = mkdtempSync(join(tmpdir(), 'rigor-proto-'));
+    writeFileSync(join(dir, 'policy.json'), '{ "workflow": {');
+    const rp = new RigorProto(app, join(dir, 'r.json'), join(dir, 'policy.json'));
+    await expect(rp.beforeLaunch('apps-turn', 'app:z')).rejects.toThrow(/fail closed/);
+  });
+
+  it('concurrent refreshes fold a failed run ONCE (one escalation, not two)', async () => {
+    const rp = await service('cancelled', failed);
+    await rp.job('app:race');
+    rp.noteLaunch('app:race', 'apps-turn', 'run-1');
+    await Promise.all([rp.refresh('app:race'), rp.refresh('app:race'), rp.refresh('app:race')]);
+    expect((await rp.job('app:race')).escalations).toHaveLength(1);
+  });
+
+  it('a run whose history cannot be read is NOT folded (a failed read is not a finished run) and the checkpoint is unsafe', async () => {
+    const app = Fastify();
+    app.get('/api/v1/roster', async () => ({ roster }));
+    app.get('/api/v1/settings', async () => ({ settings: {} }));
+    app.get('/api/v1/runs/:id', async () => ({ run: { session: { status: 'cancelled' } } }));
+    app.get('/api/v1/runs/:id/events', async (_req, reply) => reply.code(503).send({ error: 'busy' }));
+    await app.ready();
+    const dir = mkdtempSync(join(tmpdir(), 'rigor-proto-'));
+    const rp = new RigorProto(app, join(dir, 'r.json'), join(dir, 'policy.json'));
+    await rp.job('app:flaky');
+    rp.noteLaunch('app:flaky', 'apps-turn', 'run-1');
+    await rp.refresh('app:flaky');
+    expect((await rp.job('app:flaky')).runs[0]!.units).toBeUndefined();
+    const cps = await rp.checkpoints('app:flaky');
+    expect(cps[0]!.safe).toBe(false);
+    expect(cps[0]!.why_not).toMatch(/could not be read/);
+  });
+
+  it('the evidence report adds the publish minimum once a publish was attempted, and unmet evidence is listed apart from seat availability', async () => {
+    const rp = await service('cancelled', failed);
+    await rp.job('app:pubmin');
+    rp.noteLaunch('app:pubmin', 'apps-turn', 'run-1');
+    rp.noteLaunch('app:pubmin', 'apps-publish', 'run-2');
+    const rep = await rp.evidence('app:pubmin');
+    expect(rep.minimum.some((m) => m.workflow === 'apps-publish' && m.role === 'qe' && m.class === 'independent')).toBe(true);
+    expect(rep.unmet_evidence.some((u) => u.role === 'qe')).toBe(true);
+  });
+
+  it('authors come from the engine receipts: a builder that ran is barred even if it was not the recorded lead', async () => {
+    const rp = await service('completed', failed);
+    const j = await rp.job('app:authors');
+    j.authored.length = 0; // the sidecar knows nothing
+    rp.noteLaunch('app:authors', 'apps-turn', 'run-1');
+    j.authored.length = 0;
+    const rep = await rp.evidence('app:authors');
+    expect(rep.actual.parties).toContain('claude'); // the build unit's seat, read from unitDistributed
   });
 });

@@ -74,6 +74,9 @@ export function foldUnits(runId: string, ev: readonly EvEvent[], job: JobRecord,
       const x = u(o);
       x.gateSeen = true;
       const a = e['assurance'] as { roles?: Array<{ role: string; seat: string; filled: string; state: string }> } | undefined;
+      // the LATEST gate evaluation of the unit speaks for it (a retry's verdict is never read against an earlier attempt's assessors)
+      x.assessors = [];
+      delete x.verdict;
       for (const r of a?.roles ?? []) x.assessors.push({ role: r.role, seat: r.seat, filled: r.filled, state: r.state, ord: o });
       const v = e['agentVerdict'];
       if (typeof v === 'string') x.verdict = v;
@@ -102,13 +105,22 @@ export function foldUnits(runId: string, ev: readonly EvEvent[], job: JobRecord,
     else {
       // INDEPENDENCE needs PROOF: an ANSWERED, REAL (not stand-in) assessor record on THIS unit. Distribution alone proves nothing
       // (the unit may have been denied, cancelled, or never answered), and the seat that answered may differ from the planned one.
-      const own = answered.find((r) => r.role === 'evaluator' || r.role === 'qe') ?? answered.find((r) => r.role === 'judge');
+      const own = answered.find((r) => r.role === 'evaluator' || r.role === 'qe');
       if (own === undefined) { evidence = 'unverified'; proof = x.denied === true ? 'the unit was denied before an answered record' : x.gateSeen === true ? 'the gate holds no answered record for this unit' : 'no verdict recorded (running, cancelled before the verdict, or no assurance block)'; }
       else { const c = classify(own); evidence = c.evidence; counted = c.counted; proof = c.proof; actualSeat = own.seat; }
     }
+    // per attempt: the final cliUsage where an attempt has it, else that attempt's last usageProgress (a cancelled retry still counts)
+    const attempts = new Set<number>([...x.usage.map((r) => r.attempt), ...x.progress.keys()]);
     let tokens: UnitActual['tokens'] = null;
-    if (x.usage.length > 0) tokens = { fresh: x.usage.reduce((a, r) => a + r.i - r.r + r.w, 0), cache_read: x.usage.reduce((a, r) => a + r.r, 0), out: x.usage.reduce((a, r) => a + r.w, 0), attempts: x.usage.length, partial: false };
-    else if (x.progress.size > 0) { const ps = [...x.progress.values()]; tokens = { fresh: ps.reduce((a, r) => a + r.i + r.w, 0), cache_read: 0, out: ps.reduce((a, r) => a + r.w, 0), attempts: ps.length, partial: true }; }
+    if (attempts.size > 0) {
+      let fresh = 0, cacheRead = 0, outTok = 0, partial = false;
+      for (const at of attempts) {
+        const finals = x.usage.filter((r) => r.attempt === at);
+        if (finals.length > 0) for (const r of finals) { fresh += r.i - r.r + r.w; cacheRead += r.r; outTok += r.w; }
+        else { const pr = x.progress.get(at)!; fresh += pr.i + pr.w; outTok += pr.w; partial = true; }
+      }
+      tokens = { fresh, cache_read: cacheRead, out: outTok, attempts: attempts.size, partial };
+    }
     out.push({
       run: runId, unit, role: x.role, seat: actualSeat, planned_seat: x.seat, substituted: actualSeat !== x.seat, cli: actualSeat, model: null,
       model_unknown_reason: 'not recorded by the engine (cliUsage carries no model or effort)',
@@ -130,7 +142,7 @@ export interface EvidenceReport {
   job: string;
   prototype: true;
   requested: { profile: Profile; start: Level; ceiling: Level; set_by: string; set_at: number; segments: Segment[] };
-  minimum: Array<{ role: RoleId; class: AssuranceClass; source: FloorSource }>;
+  minimum: Array<{ role: RoleId; class: AssuranceClass; source: FloorSource; workflow?: string }>;
   consent: JobRecord['consent'];
   actual: { units: UnitActual[]; parties: string[]; lead: string };
   advisory: JobRecord['advisory'];
@@ -147,6 +159,8 @@ export interface EvidenceReport {
   floor_held: boolean;
   /** per role the minimum requires independent: is there a counted independent unit yet? false = the requirement is UNMET (shown as missing, never faked) */
   required_met: Record<string, boolean>;
+  /** requirements the RECEIPTS do not meet (distinct from a missing available seat): role + why */
+  unmet_evidence: Array<{ role: string; why: string }>;
   counts: { counted_as_independent: number; self: number; unverified: number; stand_in: number; machine: number };
 }
 
@@ -169,6 +183,7 @@ export function buildReport(jobId: string, job: JobRecord, units: UnitActual[], 
     scope: launched ? 'build_and_publish' : 'build_only', publish: { state: launched ? 'launched' : attempts.length > 0 ? 'refused' : 'none', attempts, readiness_stop: publishStop },
     budget: { seconds: units.reduce((a, x) => a + (x.seconds ?? 0), 0), fresh_tokens: units.reduce((a, x) => a + (x.tokens?.fresh ?? 0), 0), cache_read_tokens: units.reduce((a, x) => a + (x.tokens?.cache_read ?? 0), 0), units: units.length, attempts: units.reduce((a, x) => a + (x.tokens?.attempts ?? 0), 0) },
     floor_held: floorHeld, required_met: requiredMet,
+    unmet_evidence: Object.entries(requiredMet).filter(([, met]) => !met).map(([role]) => ({ role, why: units.some((x) => roleKey(x.role) === role) ? 'a unit ran but no answered real independent record proves it' : 'no unit has run for this role yet' })),
     counts: { counted_as_independent: units.filter((x) => x.counted_as_independent).length, self: units.filter((x) => x.evidence === 'E1').length, unverified: units.filter((x) => x.evidence === 'unverified').length, stand_in: units.filter((x) => x.evidence === 'E2').length, machine: units.filter((x) => x.evidence === 'E0').length },
   };
 }

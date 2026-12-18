@@ -58,14 +58,23 @@ export const BUILTIN_WORKFLOW_MINIMUM: Record<string, Requirements> = {
 };
 
 export function requirementsFor(policy: RigorPolicy, workflow: string, role: RoleId): { cls: AssuranceClass; source: FloorSource } | null {
-  const w = (policy.workflow[workflow] ?? BUILTIN_WORKFLOW_MINIMUM[workflow])?.[role];
+  // The STRICTEST of the built-in minimum, a configured workflow requirement and org policy, per role: a configured override can only add, never replace the built-in floor.
+  const builtin = BUILTIN_WORKFLOW_MINIMUM[workflow]?.[role];
+  const w0 = policy.workflow[workflow]?.[role];
+  const w = builtin !== undefined && w0 !== undefined ? stricter(builtin, w0) : (w0 ?? builtin);
   const o = policy.org[workflow]?.[role];
   if (w === undefined && o === undefined) return null;
   if (w !== undefined && o !== undefined) return classRank(o) > classRank(w) ? { cls: o, source: 'org' } : { cls: w, source: 'workflow' };
   return o !== undefined ? { cls: o, source: 'org' } : { cls: w!, source: 'workflow' };
 }
 
-/** Plan roles of a workflow (what it will actually ask for): a seat that fills none of them is never mentioned. */
+/** Roles a policy declares for a workflow that this prototype does not plan, so cannot enforce: reported, never silently dropped. */
+export function unenforcedRoles(policy: RigorPolicy, workflow: string): RoleId[] {
+  const planned = new Set(PLANNED_ROLES[workflow] ?? []);
+  const declared = new Set([...Object.keys(policy.workflow[workflow] ?? {}), ...Object.keys(policy.org[workflow] ?? {})] as RoleId[]);
+  return [...declared].filter((r) => !planned.has(r) && r !== 'builder');
+}
+
 /** The roles in each workflow's own words. */
 const ROLE_LABEL: Record<string, Record<string, string>> = {
   'apps-turn': { reviewer: 'the turn reviewer', judge: 'the judge' },
@@ -171,6 +180,8 @@ export interface Readiness {
   stop: ActionableStop | null;
   /** Optional rigor Auto wanted but could not seat (no distinct seat left): the true minimum was kept and the omission is recorded, never a stop. */
   omitted: Array<{ role: RoleId; wanted: AssuranceClass; kept: AssuranceClass; why: string }>;
+  /** declared requirements this prototype cannot enforce (an unplanned role): never silently dropped */
+  unenforced: RoleId[];
   /** One quiet line, null when nothing needs saying. */
   line: string | null;
 }
@@ -202,7 +213,8 @@ export function planReadiness(i: ReadinessInput): Readiness {
     const floor = requirementsFor(i.policy, i.workflow, role);
     const requested = LEVEL_CLASS[level];
     // FLOOR RULE: the effective requirement is never below the floor, whatever the profile or Auto asked for.
-    let required = floor === null ? requested : stricter(floor.cls, requested);
+    // the builder's own work is not a review: the profile level asks nothing of it beyond the declared minimum
+    let required = role === 'builder' ? (floor?.cls ?? 'self_ok') : floor === null ? requested : stricter(floor.cls, requested);
     const independentSeat = usable.find((s) => !parties.has(s.key) && !taken.has(s.key));
     // AUTO chooses among the seats that exist: rigor ABOVE the minimum that no distinct seat can fill is omitted (and recorded), the minimum is kept.
     // Explicit Low/Medium/High keep their strict behaviour; a minimum (workflow/org) is never relaxed.
@@ -219,8 +231,9 @@ export function planReadiness(i: ReadinessInput): Readiness {
     let state: RoleReadiness['state'] = 'blocked';
     if (role === 'builder') {
       const lead = usable.find((s) => s.key === i.lead);
-      fill = lead !== undefined ? { seat: lead.key, evidence: 'E1', counted_as_independent: false } : null;
-      state = lead !== undefined ? 'ready' : 'blocked';
+      // a builder's own work is never independent of itself: a requirement above self_ok on the builder cannot be met by this prototype
+      fill = lead !== undefined && classRank(required) <= classRank('self_ok') ? { seat: lead.key, evidence: 'E1', counted_as_independent: false } : null;
+      state = fill !== null ? 'ready' : 'blocked';
     } else if (independentSeat !== undefined) {
       fill = { seat: independentSeat.key, evidence: 'E3', counted_as_independent: true };
       taken.add(independentSeat.key);
@@ -278,7 +291,7 @@ export function planReadiness(i: ReadinessInput): Readiness {
   let line: string | null = null;
   if (stop !== null) line = `${i.workflow}: ${stop.role_label} needs ${stop.needs} (${stop.profile_added ? 'added by the profile, not the minimum' : `required by ${stop.floor_source}`}); ${stop.actions.filter((a) => a.id === 'sign_in').map((a) => `sign in ${(a as { seat: string }).seat}`).join(' or ') || 'no other seat can be signed in from Studio'}`;
   else if (worst === 'substitute') line = `${i.workflow}: a labelled stand-in will fill a role (consent needed); it never counts as independent`;
-  return { state: worst, workflow: i.workflow, level, roles, stop, omitted, line };
+  return { state: worst, workflow: i.workflow, level, roles, stop, omitted, unenforced: unenforcedRoles(i.policy, i.workflow), line };
 }
 
 // ---------- Auto engine ----------

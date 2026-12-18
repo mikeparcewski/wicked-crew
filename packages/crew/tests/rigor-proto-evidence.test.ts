@@ -128,3 +128,32 @@ describe('the report never implies a publish passed', () => {
     expect(ran.publish.state).toBe('launched');
   });
 });
+
+describe('review-driven hardening (xreview of the prototype)', () => {
+  it('a judge-only answered record does NOT make the review row independent (role-matching proof)', () => {
+    const judgeOnly = real.map((e) => (e.type === 'gateEvaluated' && e.ord === 3 ? { ...e, assurance: { ...(e['assurance'] as object), roles: [{ role: 'judge', seat: 'codex', filled: 'real', state: 'answered', ord: 3 }] } } : e));
+    const r = review(fold(judgeOnly, ['claude']));
+    expect(r.counted_as_independent).toBe(false);
+    expect(r.evidence).toBe('unverified');
+  });
+
+  it('a retry: the LATEST gate evaluation speaks for the unit, never an earlier attempt\'s assessors or verdict', () => {
+    const first = real.find((e) => e.type === 'gateEvaluated' && e.ord === 3) as EvEvent;
+    const retry = { ...first, agentVerdict: 'reject', assurance: { ...(first['assurance'] as object), roles: [{ role: 'evaluator', seat: 'codex', filled: 'stand_in', state: 'answered', ord: 3 }] } };
+    const r = review(fold([...real, retry], ['claude']));
+    expect(r.verdict).toBe('reject');
+    expect(r.evidence).toBe('E2');
+    expect(r.counted_as_independent).toBe(false);
+  });
+
+  it('tokens account per attempt: a completed attempt 0 plus a cancelled attempt 1 (progress only) are both counted and flagged partial', () => {
+    const base = real.filter((e) => !(e.ord === 3 && (e.type === 'cliUsage' || e.type === 'usageProgress')));
+    const ev = [...base,
+      { type: 'cliUsage', ord: 3, attempt: 0, inputTokens: 1000, cacheReadTokens: 400, outputTokens: 100, ts: 1 },
+      { type: 'usageProgress', ord: 3, attempt: 1, inputTokens: 700, outputTokens: 50, ts: 2 }] as EvEvent[];
+    const t = review(fold(ev, ['claude'])).tokens!;
+    expect(t.attempts).toBe(2);
+    expect(t.fresh).toBe((1000 - 400 + 100) + (700 + 50));
+    expect(t.partial).toBe(true);
+  });
+});
