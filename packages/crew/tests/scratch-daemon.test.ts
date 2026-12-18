@@ -3,6 +3,7 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import { generateKeyPairSync, createPublicKey, verify } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -114,6 +115,10 @@ describe('scratch daemon: what a page may write', () => {
     expect(await put({ councilSize: 3, worker_config_root: '/x' })).toBe(403);
     for (const k of ADVANCED_ENV_KEYS) expect(await put({ [k]: 'x' }), k).toBe(403);
     expect(await put({ some_home_dir: '/x' })).toBe(403);
+    // A positive list: an innocent-looking name that is not Studio's own preference or one of the three knobs is refused.
+    expect(await put({ innocentName: 'x' })).toBe(403);
+    expect(await put({ 'studio.setup.completedAt': 'x', innocentName: 'x' })).toBe(403);
+    expect(await put({ 'studio..bad': 'x' })).toBe(403);
     expect(await put([])).toBe(403);
     expect(await put({ 'studio.setup.completedAt': '2026-12-18T00:00:00Z' })).toBe(200);
     expect(await put({ councilSize: 3 })).toBe(200);
@@ -146,18 +151,38 @@ describe('scratch daemon: repositories', () => {
     return d;
   };
 
-  it('copies a repository: no remote, no shared objects, the original untouched', () => {
+  it('copies a repository: no remote, no shared objects, the original untouched', async () => {
     const base = mk();
     const src = makeRepo(join(base, 'work', 'a'), 'proj');
     const scratch = join(base, 's');
-    const [copy] = prepareScratchRepos(scratch, [src], join(base, 'home'));
+    const [copy] = await prepareScratchRepos(scratch, [src], join(base, 'home'));
     expect(readFileSync(join(copy!, 'a.txt'), 'utf8')).toBe('hello');
     expect(spawnSync('git', ['remote'], { cwd: copy, encoding: 'utf8' }).stdout.trim()).toBe('');
     expect(spawnSync('git', ['remote'], { cwd: src, encoding: 'utf8' }).stdout.trim()).toBe('origin');
     expect(existsSync(join(copy!, '.git', 'objects', 'info', 'alternates'))).toBe(false);
   });
 
-  it('refuses what is not a repository, is too broad, or holds a link out of the tree, and leaves no half copy', () => {
+  it('keeps the daemon serving while it clones: a timer still fires during the copy', async () => {
+    const base = mk();
+    const src = makeRepo(join(base, 'work', 'a'), 'slowproj');
+    // A git that is slow (0.6 s a step) in front of the real one on PATH.
+    const bin = join(base, 'bin');
+    mkdirSync(bin);
+    const real = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\nsleep 0.6\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const prev = process.env['PATH'];
+    process.env['PATH'] = `${bin}:${prev}`;
+    let ticks = 0;
+    const t = setInterval(() => { ticks += 1; }, 20);
+    try {
+      const copies = await prepareScratchRepos(join(base, 's'), [src], join(base, 'home'));
+      expect(copies).toHaveLength(1);
+    } finally { clearInterval(t); process.env['PATH'] = prev; }
+    // spawnSync would have blocked for the whole 1.8 s (clone + remote + remote remove) with no tick at all.
+    expect(ticks).toBeGreaterThan(30);
+  }, 20_000);
+
+  it('refuses what is not a repository, is too broad, or holds a link out of the tree, and leaves no half copy', async () => {
     const base = mk();
     const home = join(base, 'home');
     mkdirSync(join(home, 'proj'), { recursive: true });
@@ -176,7 +201,7 @@ describe('scratch daemon: repositories', () => {
     git(src, '-c', 'user.name=t', '-c', 'user.email=t@example.test', 'add', '.');
     git(src, '-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-q', '-m', 'link');
     const scratch = join(base, 's2');
-    expect(() => prepareScratchRepos(scratch, [src], home)).toThrow(/link that leaves/);
+    await expect(prepareScratchRepos(scratch, [src], home)).rejects.toThrow(/link that leaves/);
     expect(existsSync(join(scratch, 'repos'))).toBe(false);
     expect(escapingLinks(src)).toEqual(['out']);
   });
@@ -247,6 +272,14 @@ describe('scratch daemon: environment and boot', () => {
   });
 });
 
+describe('scratch write list: one list in two repositories', () => {
+  it('is the list the recorder guard holds (the digest is pinned in both repositories tests)', () => {
+    const digest = createHash('sha256').update(SCRATCH_WRITES.map(([m, re]) => `${m} ${re.source.replace(/\\\//g, '/')}`).join('\n')).digest('hex');
+    expect(digest).toBe('2d6b0de0d6ec85e71269971da2503f9eeb4b5d03421a9df964c6ba738d213a46');
+    expect(readFileSync(new URL('../src/api/scratch-routes.ts', import.meta.url), 'utf8').split('\n')[0]).toBe('// ROUTES-SHA256 2d6b0de0d6ec85e71269971da2503f9eeb4b5d03421a9df964c6ba738d213a46');
+  });
+});
+
 describe('scratch daemon: lifecycle', () => {
   it('exits when the daemon that started it is gone, and stays while it lives', async () => {
     const dead = spawnSync(process.execPath, ['-e', '0']).pid!;
@@ -289,6 +322,18 @@ describe('scratch daemon: lifecycle', () => {
     await new Promise((r) => setTimeout(r, 100));
     await expect(startScratchDaemon({ dir: join(dir, 'c'), cli, env: { PATH: process.env.PATH } })).rejects.toBeInstanceOf(ScratchCapError);
     await Promise.all(first);
+  }, 30_000);
+
+  it('frees its place when the child exits, even if nobody stops it', async () => {
+    const dir = mk();
+    const cli = join(dir, 'exits.mjs');
+    writeFileSync(cli, 'setTimeout(() => process.exit(0), 300);');
+    const first = startScratchDaemon({ dir: join(dir, 'a'), cli, waitMs: 1500, env: { PATH: process.env.PATH } }).catch(() => null);
+    const second = startScratchDaemon({ dir: join(dir, 'b'), cli, waitMs: 1500, env: { PATH: process.env.PATH } }).catch(() => null);
+    await Promise.all([first, second]);
+    // Both children ended on their own: the places are free again for two more.
+    const again = [startScratchDaemon({ dir: join(dir, 'c'), cli, waitMs: 800, env: { PATH: process.env.PATH } }).catch((e: unknown) => e), startScratchDaemon({ dir: join(dir, 'd'), cli, waitMs: 800, env: { PATH: process.env.PATH } }).catch((e: unknown) => e)];
+    for (const r of await Promise.all(again)) expect(r instanceof ScratchCapError).toBe(false);
   }, 30_000);
 
   it('sweeps what a crashed daemon left: stops a pid only while it still is the daemon, always wipes', async () => {

@@ -324,7 +324,7 @@ export interface DemoRouteDeps {
   /** (governed write path) Start the throwaway daemon for a scratch recording; absent: {@link startScratchDaemon}. */
   startScratch?: (opts: { dir: string }) => Promise<ScratchHandle>;
   /** Copy the named repositories into the scratch directory (D2); absent: {@link prepareScratchRepos}. Returns the copies' names. */
-  prepareRepos?: (dir: string, sources: string[]) => string[];
+  prepareRepos?: (dir: string, sources: string[]) => string[] | Promise<string[]>;
   /** Whether a demo run is over (completed, failed, cancelled): its scratch daemon is then stopped. */
   runIsDone?: (runId: string) => Promise<boolean>;
 }
@@ -433,7 +433,7 @@ export async function demoLaunch(
     const dir = join(demoRootDir(runIdEarly), 'scratch');
     // The copies come first (a refused repository costs no daemon); the daemon registers only these.
     try {
-      (deps.prepareRepos ?? ((d, src) => { prepareScratchRepos(d, src); return src.map((x) => basename(x)); }))(dir, scratchBody.repos ?? []);
+      await (deps.prepareRepos ?? (async (d, src) => { await prepareScratchRepos(d, src); return src.map((x) => basename(x)); }))(dir, scratchBody.repos ?? []);
     } catch (e) {
       return { code: 422, body: { error: `the throwaway Studio cannot take that repository: ${e instanceof Error ? e.message : String(e)}`, code: 'scratch_repo_refused' } };
     }

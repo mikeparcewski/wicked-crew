@@ -1,7 +1,7 @@
 // The repositories a scratch recording works on (DESIGN-WRITEPATH.md D2): COPIES crew makes inside the scratch directory, never
 // the person's own working repository (a run there would branch, commit and notes into it, and delivery would push from it).
 
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -39,32 +39,57 @@ export function escapingLinks(dir: string): string[] {
   return out;
 }
 
+/** Each git step is stopped after this long, and a copy may hold at most this much: the real daemon's launch handler waits on it. */
+export const COPY_STEP_MS = 60_000;
+export const COPY_MAX_BYTES = 512 * 1024 * 1024;
+
+function dirBytes(dir: string, budget: number): number {
+  let total = 0;
+  const walk = (d: string): void => {
+    for (const name of readdirSync(d)) {
+      if (total > budget) return;
+      const p = join(d, name);
+      const st = lstatSync(p);
+      if (st.isDirectory()) walk(p); else total += st.size;
+    }
+  };
+  walk(dir);
+  return total;
+}
+
 /**
  * Copy each named repository into `<scratchDir>/repos/<n>` (`git clone --no-hardlinks --no-local`: a copy that shares no object
- * with the original), remove every remote, and refuse a copy holding a symlink that leaves it. git runs with no system or user
- * configuration and no credential helper. Returns the copies' paths; throws with the reason (the copies made so far are removed).
+ * with the original), remove every remote, and refuse a copy holding a symlink that leaves it or larger than COPY_MAX_BYTES. git runs
+ * ASYNCHRONOUSLY (the daemon keeps serving while it clones), under a time limit per step, with no system or user configuration and
+ * no credential helper. Returns the copies' paths; rejects with the reason (the copies made so far are removed).
  */
-export function prepareScratchRepos(scratchDir: string, sources: readonly string[], home: string = homedir()): string[] {
+export async function prepareScratchRepos(scratchDir: string, sources: readonly string[], home: string = homedir()): Promise<string[]> {
   const made: string[] = [];
   const env = { PATH: process.env['PATH'] ?? '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: 'file' };
-  const git = (args: string[], cwd?: string): void => {
-    const r = spawnSync('git', args, { env, cwd, encoding: 'utf8', timeout: 120_000 });
-    if (r.status !== 0) throw new Error(`git ${args[0]} failed: ${(r.stderr ?? '').split('\n')[0]?.slice(0, 160)}`);
-  };
+  const git = (args: string[], cwd?: string): Promise<string> => new Promise((res, rej) => {
+    const child = spawn('git', args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d: Buffer) => { out += d.toString(); });
+    child.stderr.on('data', (d: Buffer) => { err += d.toString().slice(0, 400); });
+    const timer = setTimeout(() => { child.kill('SIGKILL'); rej(new Error(`git ${args[0]} took longer than ${COPY_STEP_MS / 1000} s: the repository is too large to copy`)); }, COPY_STEP_MS);
+    child.once('error', (e) => { clearTimeout(timer); rej(e); });
+    child.once('close', (code) => { clearTimeout(timer); if (code === 0) res(out); else rej(new Error(`git ${args[0]} failed: ${err.split('\n')[0]?.slice(0, 160)}`)); });
+  });
   try {
-    sources.forEach((src, i) => {
+    for (const [i, src] of sources.entries()) {
       const problem = repoSourceProblem(src, home);
       if (problem !== null) throw new Error(problem);
       const dest = join(scratchDir, 'repos', String(i + 1));
       mkdirSync(dirname(dest), { recursive: true });
-      git(['clone', '--quiet', '--no-hardlinks', '--no-local', '--recurse-submodules=no', realpathSync(src), dest]);
+      await git(['clone', '--quiet', '--no-hardlinks', '--no-local', '--recurse-submodules=no', realpathSync(src), dest]);
       // The copy has no way back to the original or to anywhere else: no remote (a fresh clone's config carries nothing else of the source).
-      const remotes = spawnSync('git', ['remote'], { env, cwd: dest, encoding: 'utf8' }).stdout.split('\n').filter(Boolean);
-      for (const r of remotes) git(['remote', 'remove', r], dest);
+      for (const r of (await git(['remote'], dest)).split('\n').filter(Boolean)) await git(['remote', 'remove', r], dest);
       const links = escapingLinks(dest);
       if (links.length > 0) throw new Error(`${basename(src)} holds a link that leaves the repository (${links[0]}): not copied`);
+      if (dirBytes(dest, COPY_MAX_BYTES) > COPY_MAX_BYTES) throw new Error(`${basename(src)} is larger than ${COPY_MAX_BYTES / 1024 / 1024} MB: not copied`);
       made.push(dest);
-    });
+    }
   } catch (e) {
     rmSync(join(scratchDir, 'repos'), { recursive: true, force: true });
     throw e;

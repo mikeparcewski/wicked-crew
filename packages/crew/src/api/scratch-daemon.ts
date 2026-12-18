@@ -71,10 +71,11 @@ function normalised(url: string): string | null {
   return '/' + stack.join('/');
 }
 
-/** Whether a `PUT /settings` body touches nothing about credentials, roots, inheritance or execution (an unknown shape is refused). */
+/** The settings a recording may change: Studio's own preferences (`studio.*`, flat dotted names) and the three council/graph knobs the journeys use. Nothing else, however innocently named. */
+const SETTINGS_PLAIN = new Set(['councilSize', 'councilSpawnStaggerMs', 'graphNodeLimit']);
 export function settingsAllowed(body: unknown): boolean {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) return false;
-  return Object.keys(body as Record<string, unknown>).every((k) => !ADVANCED_ENV_KEYS.includes(k as never) && k !== 'worker_config_root' && !/(root|home|path|dir|exec|inherit|env|token|secret|key|command|bin|cli|seat|credential)/i.test(k));
+  return Object.keys(body as Record<string, unknown>).every((k) => SETTINGS_PLAIN.has(k) || (/^studio\.[A-Za-z]+(\.[A-Za-z]+)*$/.test(k) && !ADVANCED_ENV_KEYS.includes(k as never)));
 }
 
 export interface ScratchIdentity { id: string; privateJwk: JsonWebKey; pub: string }
@@ -199,7 +200,9 @@ export async function verifyAttest(origin: string, id: string, pub: string, fetc
 /**
  * Environment a scratch daemon may inherit: names only. Not a token, key, sign-in directory, crew URL, kubeconfig, Docker
  * socket or agent socket. A cluster context reaches it only when the operator names one made for scratch work
- * (`WICKED_SCRATCH_KUBECONFIG`, scoped to its own namespaces); otherwise it has no cluster and its seats cannot start.
+ * (`WICKED_SCRATCH_KUBECONFIG`); otherwise it has no cluster and its seats cannot start. OPERATOR NOTE: cleanup deletes
+ * namespaces, cluster roles and bindings, so that context needs cluster-scope delete rights: the daemon (and any seat or script
+ * it runs) is a cluster ADMIN on it. Off by default; use a dedicated throwaway cluster context for the seat journey only.
  */
 const INHERIT = ['PATH', 'LANG', 'TMPDIR', 'USER', 'LOGNAME', 'SHELL', 'WICKED_ESTATE_BIN', 'WICKED_ESTATE_MCP_EXE', 'WICKED_CREW_SKILLS_SOURCE', 'WICKED_DEMO_DEPS', 'PLAYWRIGHT_BROWSERS_PATH'];
 
@@ -335,7 +338,7 @@ async function startOnce(opts: StartOpts): Promise<ScratchHandle> {
   writeFileSync(join(opts.dir, 'scratch.json'), JSON.stringify({ pid, port, id, pub, origin, started: Date.now(), cluster: base['WICKED_SCRATCH_KUBECONFIG'] !== undefined }), { mode: 0o600 });
   // The handle is bound to THIS child: once it has exited its pid is never signalled again (the number may be reused).
   let exited = false;
-  child.once('exit', () => { exited = true; });
+  child.once('exit', () => { exited = true; live.delete(opts.dir); });
   const wipe = async (): Promise<void> => {
     if (base['WICKED_SCRATCH_KUBECONFIG'] !== undefined) {
       try { clusterCleanup(stateHome, base['WICKED_KUBECTL'] ?? 'kubectl', base['WICKED_SCRATCH_K8S_CONTEXT']); } catch { /* best effort: the boot sweep tries again */ }
