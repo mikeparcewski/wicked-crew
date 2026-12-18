@@ -113,3 +113,18 @@ describe('planned versus actual seat and stand-in judges (real receipt: planned 
     expect(judgeRows(u).every((x) => !x.counted_as_independent)).toBe(true);
   });
 });
+
+describe('the report never implies a publish passed', () => {
+  it('build_only with a refused publish attempt carries the structured refusal; build_and_publish only once a publish run exists', () => {
+    const stop = { code: 'independent_review_missing', role: 'reviewer' } as never;
+    const j = { ...job(['codex']), publishAttempts: [{ at: 1, outcome: 'refused' as const, code: 'independent_review_missing', stop }] };
+    const rep = buildReport('app:x', j, [], [], [], stop);
+    expect(rep.scope).toBe('build_only');
+    expect(rep.publish.state).toBe('refused');
+    expect(rep.publish.attempts).toHaveLength(1);
+    expect(rep.missing).toHaveLength(1);
+    const ran = buildReport('app:x', { ...j, runs: [{ runId: 'p1', workflow: 'apps-publish', at: 1 }] }, [], [], [], null);
+    expect(ran.scope).toBe('build_and_publish');
+    expect(ran.publish.state).toBe('launched');
+  });
+});

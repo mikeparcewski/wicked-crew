@@ -19,12 +19,13 @@ export interface JobRecord {
   start: Level;
   ceiling: Level;
   floorLevel: Level;
-  runs: Array<{ runId: string; workflow: string; at: number }>;
+  runs: Array<{ runId: string; workflow: string; at: number; /** highest unit ordinal the run reached (set when folded): job-wide unit numbers are cumulative */ units?: number }>;
   handoffs: Array<Record<string, unknown>>;
   advisory: Array<{ id: string; seat: string; question: string; at: number; thread: string | null; kind: 'advisory'; counted: false }>;
   createdAt: number;
   setBy: string;
   /** self/machine records a client POSTed (E0/E1 only; the service refuses to store anything that claims more) */
+  publishAttempts?: Array<{ at: number; outcome: 'refused'; code: string; stop: ActionableStop }>;
   records?: Array<{ at: number; class: 'E0' | 'E1'; role: string; seat: string; what: string; seconds: number | null; fresh_tokens: number | null }>;
 }
 
@@ -136,6 +137,9 @@ export interface EvidenceReport {
   handoffs: JobRecord['handoffs'];
   escalations: Escalation[];
   missing: ActionableStop[];
+  /** `build_only` until a publish run exists: this report must not imply a publish passed */
+  scope: 'build_only' | 'build_and_publish';
+  publish: { state: 'none' | 'refused' | 'launched'; attempts: NonNullable<JobRecord['publishAttempts']>; readiness_stop: ActionableStop | null };
   budget: { seconds: number; fresh_tokens: number; cache_read_tokens: number; units: number; attempts: number };
   /** the floor held: nothing below the minimum was COUNTED as meeting it (an unproven or self review is listed, never counted) */
   floor_held: boolean;
@@ -144,7 +148,9 @@ export interface EvidenceReport {
   counts: { counted_as_independent: number; self: number; unverified: number; stand_in: number; machine: number };
 }
 
-export function buildReport(jobId: string, job: JobRecord, units: UnitActual[], minimum: EvidenceReport['minimum'], missing: ActionableStop[]): EvidenceReport {
+export function buildReport(jobId: string, job: JobRecord, units: UnitActual[], minimum: EvidenceReport['minimum'], missing: ActionableStop[], publishStop: ActionableStop | null = null): EvidenceReport {
+  const launched = job.runs.some((r) => r.workflow === 'apps-publish');
+  const attempts = job.publishAttempts ?? [];
   const independentNeeded = new Set(minimum.filter((m) => m.class === 'independent').map((m) => m.role));
   const roleKey = (r: string): RoleId | null => (r === 'review' ? 'reviewer' : r === 'judge' ? 'judge' : r === 'qe' ? 'qe' : null);
   const requiredMet: Record<string, boolean> = {};
@@ -156,7 +162,8 @@ export function buildReport(jobId: string, job: JobRecord, units: UnitActual[], 
     requested: { profile: job.profile, start: job.start, ceiling: job.ceiling, set_by: job.setBy, set_at: job.createdAt, segments: job.segments },
     minimum, consent: job.consent,
     actual: { units, parties: job.authored, lead: job.lead },
-    advisory: job.advisory, handoffs: job.handoffs, escalations: job.escalations, missing,
+    advisory: job.advisory, handoffs: job.handoffs, escalations: job.escalations, missing: [...missing, ...(publishStop !== null && !launched ? [publishStop] : [])],
+    scope: launched ? 'build_and_publish' : 'build_only', publish: { state: launched ? 'launched' : attempts.length > 0 ? 'refused' : 'none', attempts, readiness_stop: publishStop },
     budget: { seconds: units.reduce((a, x) => a + (x.seconds ?? 0), 0), fresh_tokens: units.reduce((a, x) => a + (x.tokens?.fresh ?? 0), 0), cache_read_tokens: units.reduce((a, x) => a + (x.tokens?.cache_read ?? 0), 0), units: units.length, attempts: units.reduce((a, x) => a + (x.tokens?.attempts ?? 0), 0) },
     floor_held: floorHeld, required_met: requiredMet,
     counts: { counted_as_independent: units.filter((x) => x.counted_as_independent).length, self: units.filter((x) => x.evidence === 'E1').length, unverified: units.filter((x) => x.evidence === 'unverified').length, stand_in: units.filter((x) => x.evidence === 'E2').length, machine: units.filter((x) => x.evidence === 'E0').length },

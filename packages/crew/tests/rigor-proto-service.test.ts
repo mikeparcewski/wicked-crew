@@ -43,6 +43,20 @@ describe('Auto escalation DERIVED BY THE SERVICE from a real failed check', () =
     expect((await rp.job('app:b2')).escalations).toHaveLength(1);
   });
 
+  it('the escalation applies to LATER units only: run 1 units keep their level, run 2 units carry the raised one', async () => {
+    const rp = await service('cancelled', failed);
+    await rp.job('app:lvl');
+    rp.noteLaunch('app:lvl', 'apps-turn', 'run-1');
+    await rp.problemExtras('app:lvl'); // folds run 1 (a real failing review): escalation after its last unit
+    rp.noteLaunch('app:lvl', 'apps-turn', 'run-2');
+    const rep = await rp.evidence('app:lvl');
+    const r1 = rep.actual.units.filter((u) => u.run === 'run-1').map((u) => u.level);
+    const r2 = rep.actual.units.filter((u) => u.run === 'run-2').map((u) => u.level);
+    expect(new Set(r1)).toEqual(new Set(['light']));
+    expect(new Set(r2)).toEqual(new Set(['standard']));
+    expect(rep.escalations[0]!.at_unit).toBeGreaterThan(Math.max(...rep.actual.units.filter((u) => u.run === 'run-1').map((u) => u.unit)));
+  });
+
   it('a passing finished run escalates nothing and adds no work', async () => {
     const pass = failed.filter((e) => e.type !== 'gateEscalated' && e.type !== 'awaitingHuman').map((e) => (e.type === 'gateEvaluated' ? { ...e, agentVerdict: 'pass', deterministicPass: true } : e));
     const rp = await service('completed', pass);

@@ -159,6 +159,20 @@ describe('stop wording: profile-added rigor is separate from the workflow minimu
   });
 });
 
+describe('publish stop names the publishing role and why two seats leave it unfilled', () => {
+  it('claude built, codex is the only other seat: the QE takes codex, the QE reviewer has nobody; the words say so', () => {
+    const r = planReadiness({ workflow: 'apps-publish', roster: [seat('claude'), seat('codex'), seat('pi', false, true, 'host')], lead: 'claude', parties: ['claude'], profile: 'auto', consent: { scope: 'always', by: 'p' }, policy });
+    const st = r.stop!;
+    expect(st.role).toBe('reviewer');
+    expect(st.role_label).toBe("the QE's reviewer");
+    expect(st.why).toMatch(/needs two seats that built none of the turns/);
+    expect(st.why).toMatch(/claude built the app, 1 usable seat\(s\) did not \(codex\)/);
+    expect(st.detail).toEqual({ writers: ['claude'], usable_not_writing: ['codex'], seats_needed_not_writing: 2 });
+    expect(r.line).toMatch(/^apps-publish: the QE's reviewer needs/);
+    expect(st.actions.find((a) => a.id === 'sign_in')).toMatchObject({ seat: 'pi' });
+  });
+});
+
 describe('floor rule (prototype)', () => {
   it('Auto and Low start lean but never below the workflow floor', () => {
     const s = startRigor(policy, 'apps-turn', 'auto');

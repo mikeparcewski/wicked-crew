@@ -96,6 +96,7 @@ export class RigorProto {
       this.save();
     }
     const r = await this.readiness(jobId, workflow);
+    if (workflow === 'apps-publish' && r.state === 'blocked' && r.stop !== null) { (j.publishAttempts ??= []).push({ at: Date.now(), outcome: 'refused', code: r.stop.code, stop: r.stop }); this.save(); }
     return r.state === 'blocked' && r.stop !== null ? { stop: r.stop, readiness_line: r.line } : null;
   }
 
@@ -143,13 +144,15 @@ export class RigorProto {
       const s = await this.runState(r.runId);
       if (s.status === null || !['completed', 'failed', 'cancelled', 'rejected', 'refused'].includes(s.status)) continue;
       this.data.folded[r.runId] = true;
+      r.units = Math.max(0, ...s.events.map((e) => (typeof e.ord === 'number' ? e.ord : 0)));
       const esc = s.events.find((e) => e.type === 'gateEscalated' && e['denialSource'] === 'evaluator_verdict');
       const bad = s.events.find((e) => e.type === 'gateEvaluated' && (e['agentVerdict'] === 'reject' || e['deterministicPass'] === false) && typeof e.ord === 'number');
       if (esc !== undefined || bad !== undefined) {
         const text = String(esc?.['verdictSummary'] ?? bad?.['agentReasoning'] ?? 'a check failed');
         const items = text.split('\n').filter((l) => /FAIL/.test(l)).join('\n') || text.split('\n')[0]!;
         this.data.findings[jobId] = `run ${r.runId} unit ${String(esc?.ord ?? bad?.ord)}: ${items}`.slice(0, 1500);
-        const unit = j.runs.findIndex((x) => x.runId === r.runId) + 1;
+        const idx = j.runs.findIndex((x) => x.runId === r.runId);
+        const unit = j.runs.slice(0, idx + 1).reduce((a, x) => a + (x.units ?? 0), 0); // the last unit of this run; the escalation applies to the units after it
         this.apply(j, autoEscalate(this.stateOf(j), { failingCheck: `the ${bad?.['agentVerdict'] ?? 'evaluator'} verdict of run ${r.runId} was not a pass: ${items.split('\n')[0]!.slice(0, 200)}` }, unit + 1));
       }
     }
@@ -292,14 +295,15 @@ export class RigorProto {
       const s = await this.runState(r.runId);
       const folded = foldUnits(r.runId, s.events, j, (u) => levelAtUnit(this.stateOf(j), u), offset);
       units.push(...folded);
-      offset += Math.max(0, ...folded.map((f) => f.unit - offset), 0);
+      offset += r.units ?? Math.max(0, ...s.events.map((e) => (typeof e.ord === 'number' ? e.ord : 0)));
     }
     const minimum = (PLANNED_ROLES[j.workflow] ?? []).flatMap((role) => { const f = requirementsFor(this.policy(), j.workflow, role); return f === null ? [] : [{ role, class: f.cls, source: f.source }]; });
     const r = await this.readiness(jobId);
     for (const rec of j.records ?? []) {
       units.push({ run: 'client-record', unit: units.length + 1, role: rec.role, seat: rec.seat, planned_seat: rec.seat, substituted: false, cli: rec.seat, model: null, model_unknown_reason: 'client-recorded', seconds: rec.seconds, tokens: rec.fresh_tokens === null ? null : { fresh: rec.fresh_tokens, cache_read: 0, out: 0, attempts: 1, partial: true }, evidence: rec.class, record: 'governing', counted_as_independent: false, proof: `${rec.class === 'E0' ? 'machine' : 'self'} evidence RECORDED BY THE CLIENT HARNESS (not an engine receipt): ${rec.what}`, verdict: null, level: j.level });
     }
-    return buildReport(jobId, j, units, minimum, r.stop !== null ? [r.stop] : []);
+    const pub = jobId.startsWith('app:') && units.some((u) => u.role === 'build') ? (await this.readiness(jobId, 'apps-publish')).stop : null;
+    return buildReport(jobId, j, units, minimum, r.stop !== null ? [r.stop] : [], pub);
   }
 
   /** The existing gate payload plus a compact block. consequential keeps the strong card. */
@@ -359,7 +363,7 @@ export function registerRigorProto(app: FastifyInstance, stateHome: string): Rig
     const b = req.body as { profile?: string; current_unit?: number } | null;
     if (b === null || !b.profile || !(b.profile in PROFILES)) return reply.code(400).send({ error: 'profile must be auto|low|medium|high' });
     const j = await rp.job(id);
-    return rp.putProfile(id, b.profile as Profile, typeof b.current_unit === 'number' ? b.current_unit : j.runs.length, 'operator');
+    return rp.putProfile(id, b.profile as Profile, typeof b.current_unit === 'number' ? b.current_unit : j.runs.reduce((a, x) => a + (x.units ?? 0), 0), 'operator');
   });
   app.post(`${V}/rigor/jobs/:id/signals`, async (req) => { const { id } = req.params as { id: string }; return rp.signals(id, (req.body ?? {}) as Signals); });
   app.get(`${V}/rigor/jobs/:id/checkpoints`, async (req) => { const { id } = req.params as { id: string }; return { checkpoints: await rp.checkpoints(id) }; });

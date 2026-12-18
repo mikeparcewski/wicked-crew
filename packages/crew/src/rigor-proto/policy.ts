@@ -65,6 +65,11 @@ export function requirementsFor(policy: RigorPolicy, workflow: string, role: Rol
 }
 
 /** Plan roles of a workflow (what it will actually ask for): a seat that fills none of them is never mentioned. */
+/** The roles in each workflow's own words. */
+const ROLE_LABEL: Record<string, Record<string, string>> = {
+  'apps-turn': { reviewer: 'the turn reviewer', judge: 'the judge' },
+  'apps-publish': { qe: 'the forced QE check', reviewer: "the QE's reviewer" },
+};
 export const PLANNED_ROLES: Record<string, RoleId[]> = {
   'apps-turn': ['builder', 'reviewer', 'judge'],
   'apps-publish': ['qe', 'reviewer'],
@@ -140,6 +145,10 @@ export interface ActionableStop {
   /** the workflow/org MINIMUM for this role (null = none); `profile_added` = the requirement is above it because of the chosen profile level */
   minimum_class: AssuranceClass | null;
   profile_added: boolean;
+  /** the role in this workflow's own words (a publish's forced QE and the QE's reviewer are not 'the reviewer' of a turn) */
+  role_label: string;
+  /** who is left: the seats that wrote the work and the usable seats that did not */
+  detail: { writers: string[]; usable_not_writing: string[]; seats_needed_not_writing: number };
   /** why it is needed, and how to change it: plain words, never a placeholder */
   why: string;
   how: string;
@@ -233,7 +242,11 @@ export function planReadiness(i: ReadinessInput): Readiness {
         required_class: required,
         minimum_class: floor?.cls ?? null,
         profile_added: profileAdded,
-        why: profileAdded
+        role_label: ROLE_LABEL[i.workflow]?.[role] ?? role,
+        detail: { writers: [...parties], usable_not_writing: usable.filter((s) => !parties.has(s.key)).map((s) => s.key), seats_needed_not_writing: i.workflow === 'apps-publish' ? 2 : 1 },
+        why: i.workflow === 'apps-publish' && !profileAdded
+          ? `a publish needs two seats that built none of the turns: one runs ${ROLE_LABEL['apps-publish']!['qe']}, a second is ${ROLE_LABEL['apps-publish']!['reviewer']}. ${[...parties].join(', ') || 'a seat'} built the app, ${usable.filter((s) => !parties.has(s.key)).length} usable seat(s) did not (${usable.filter((s) => !parties.has(s.key)).map((s) => s.key).join(', ') || 'none'}), so ${ROLE_LABEL['apps-publish']![role] ?? role} has no distinct seat left`
+          : profileAdded
           ? `the ${i.profile} profile adds an independent ${role} on top of the workflow minimum (${floor?.cls ?? 'nothing'} for the ${role}); no usable seat is left that did not write this work or already fill another independent check`
           : `the ${floor?.source ?? 'workflow'} minimum requires ${required === 'independent' ? 'an independent' : 'a'} ${role}, and no usable seat is left that did not write this work or already fill another independent check`,
         how: profileAdded
@@ -253,7 +266,7 @@ export function planReadiness(i: ReadinessInput): Readiness {
   }
   const worst: Readiness['state'] = roles.some((r) => r.state === 'blocked') ? 'blocked' : roles.some((r) => r.state === 'substitute') ? 'substitute' : 'ready';
   let line: string | null = null;
-  if (stop !== null) line = `${i.workflow}: the ${stop.role} needs ${stop.needs} (${stop.profile_added ? 'added by the profile, not the minimum' : `required by ${stop.floor_source}`}); ${stop.actions.filter((a) => a.id === 'sign_in').map((a) => `sign in ${(a as { seat: string }).seat}`).join(' or ') || 'no other seat can be signed in from Studio'}`;
+  if (stop !== null) line = `${i.workflow}: ${stop.role_label} needs ${stop.needs} (${stop.profile_added ? 'added by the profile, not the minimum' : `required by ${stop.floor_source}`}); ${stop.actions.filter((a) => a.id === 'sign_in').map((a) => `sign in ${(a as { seat: string }).seat}`).join(' or ') || 'no other seat can be signed in from Studio'}`;
   else if (worst === 'substitute') line = `${i.workflow}: a labelled stand-in will fill a role (consent needed); it never counts as independent`;
   return { state: worst, workflow: i.workflow, level, roles, stop, line };
 }
