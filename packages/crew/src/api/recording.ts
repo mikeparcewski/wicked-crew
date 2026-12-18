@@ -203,10 +203,10 @@ export interface DemoLaunchManifest {
   app_origin: string;
   launch_path: string;
   /** `studio: true` marks crew's own origin (Studio's pages): the recorder then admits crew's `/ws`, read-only. */
-  target: { kind: 'crew_app'; id: string } | { kind: 'loopback_app'; studio?: true; scratch?: { id: string; pub: string } };
+  /** `scratch.consent` is the person's consent as given at launch (the plan gate shows it; the receipt echoes it). It rides inside
+   *  `target` because wicked-core rejects unknown TOP-LEVEL keys of launch.json and passes `target` through verbatim. */
+  target: { kind: 'crew_app'; id: string } | { kind: 'loopback_app'; studio?: true; scratch?: { id: string; pub: string; consent: { actor: string; at: string; repos: string[] } } };
   live_data_to_models: boolean;
-  /** A scratch recording's consent, as the person gave it at launch (the plan gate shows it; the receipt echoes it). */
-  consent?: { actor: string; at: string; repos: string[] };
 }
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
@@ -484,9 +484,8 @@ export async function demoLaunch(
   const manifest: DemoLaunchManifest = {
     app_origin: target.appOrigin,
     launch_path: target.launchPath,
-    target: crewApp !== null ? { kind: 'crew_app', id: crewApp } : scratch !== null ? { kind: 'loopback_app', studio: true, scratch: { id: scratch.id, pub: scratch.pub } } : studio ? { kind: 'loopback_app', studio: true } : { kind: 'loopback_app' },
+    target: crewApp !== null ? { kind: 'crew_app', id: crewApp } : scratch !== null ? { kind: 'loopback_app', studio: true, scratch: { id: scratch.id, pub: scratch.pub, consent: { actor: ctx.actor.id, at: new Date().toISOString(), repos: scratchBody?.repos ?? [] } } } : studio ? { kind: 'loopback_app', studio: true } : { kind: 'loopback_app' },
     live_data_to_models: live,
-    ...(scratch !== null ? { consent: { actor: ctx.actor.id, at: new Date().toISOString(), repos: scratchBody?.repos ?? [] } } : {}),
   };
   const runId = runIdEarly;
   const root = demoRootDir(runId);
@@ -496,7 +495,7 @@ export async function demoLaunch(
   for (const d of [plan, ...DEMO_TOOL_DIRS.map((t) => join(root, t))]) await fsp.mkdir(d, { recursive: true });
   await fsp.writeFile(join(root, 'launch.json'), JSON.stringify(manifest, null, 2), { encoding: 'utf8', mode: 0o600 });
   const briefPath = join(plan, 'BRIEF.md');
-  await fsp.writeFile(briefPath, demoBrief(plan, { ...parsed.data, url: demoUrl }, manifest.consent !== undefined ? { origin: scratch!.origin, ...manifest.consent } : undefined), 'utf8');
+  await fsp.writeFile(briefPath, demoBrief(plan, { ...parsed.data, url: demoUrl }, manifest.target.kind === 'loopback_app' && manifest.target.scratch !== undefined ? { origin: scratch!.origin, ...manifest.target.scratch.consent } : undefined), 'utf8');
   demoLaunchRoots.set(runId, { root, write: plan, read: live ? [join(root, 'probe'), join(root, 'review')] : [join(root, 'probe')] });
   let launched: { statusCode: number; payload: unknown };
   try {

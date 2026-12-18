@@ -32,10 +32,11 @@ describe('a scratch Demo video launch', () => {
     expect(startScratch.mock.calls[0]![0]).toMatchObject({ repos: ['https://example.test/fixture.git'] });
     expect(r.manifest).toMatchObject({
       app_origin: 'http://127.0.0.1:9311', launch_path: '/repos', live_data_to_models: false,
-      target: { kind: 'loopback_app', studio: true, scratch: { id: 'launch-0001-abcd', pub: 'A'.repeat(43) } },
-      consent: { actor: 'priya', repos: ['https://example.test/fixture.git'] },
+      target: { kind: 'loopback_app', studio: true, scratch: { id: 'launch-0001-abcd', pub: 'A'.repeat(43), consent: { actor: 'priya', repos: ['https://example.test/fixture.git'] } } },
     });
-    expect(r.manifest.consent.at).toMatch(/^\d{4}-\d\d-\d\dT/);
+    // wicked-core's DemoLaunch rejects unknown top-level keys: only these four may sit at the top of launch.json.
+    expect(Object.keys(r.manifest).sort()).toEqual(['app_origin', 'launch_path', 'live_data_to_models', 'target']);
+    expect(r.manifest.target.scratch.consent.at).toMatch(/^\d{4}-\d\d-\d\dT/);
     expect(r.call!.workflow).toBe('demo-human-review');
     expect(r.call!.problem).toContain('http://127.0.0.1:9311/repos');
     expect(r.brief).toContain('throwaway copy of Studio');
@@ -66,7 +67,7 @@ describe('a scratch Demo video launch', () => {
     expect(r.out.code).toBe(201);
     expect(startScratch).not.toHaveBeenCalled();
     expect(r.manifest.target).toEqual({ kind: 'loopback_app' });
-    expect(r.manifest.consent).toBeUndefined();
+    expect(r.manifest.target.scratch).toBeUndefined();
     expect(r.brief).toContain('Read-only against the app');
   });
 
