@@ -221,9 +221,10 @@ export function clusterCleanupWanted(base: NodeJS.ProcessEnv): boolean {
 export function scratchEnv(base: NodeJS.ProcessEnv, dir: string, ident: { id: string; jwk: JsonWebKey }, parentPid: number, ttlMs: number, control: string, caps = SCRATCH_DEFAULT_CAPS): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const k of INHERIT) if (base[k] !== undefined) env[k] = base[k];
-  if (base['WICKED_SCRATCH_KUBECONFIG'] !== undefined) {
+  // A cluster reaches the daemon only when the operator named BOTH a scratch kubeconfig and its context.
+  if (clusterCleanupWanted(base)) {
     env['KUBECONFIG'] = base['WICKED_SCRATCH_KUBECONFIG'];
-    if (base['WICKED_SCRATCH_K8S_CONTEXT'] !== undefined) env['WICKED_K8S_CONTEXT'] = base['WICKED_SCRATCH_K8S_CONTEXT'];
+    env['WICKED_K8S_CONTEXT'] = base['WICKED_SCRATCH_K8S_CONTEXT'];
   }
   Object.assign(env, {
     HOME: join(dir, 'home'), WICKED_HOME: join(dir, 'whome'), WICKED_WORKER_HOME: join(dir, 'worker'),
@@ -315,9 +316,9 @@ export function clusterNamesOf(listing: { namespaces: string[]; cluster: string[
 }
 
 /** Best-effort removal of those objects (only when the daemon was given a cluster at all); returns how many were deleted. */
-export function clusterCleanup(stateHome: string, kubectl: string, context: string | undefined, run: (args: string[]) => string | null = (args) => { const r = spawnSync(kubectl, args, { encoding: 'utf8', timeout: 60_000, env: childEnvWithBootEstateDb(process.env) }); return r.status === 0 ? r.stdout : null; }): number {
+export function clusterCleanup(stateHome: string, kubectl: string, context: string | undefined, kubeconfig: string | undefined, run: (args: string[]) => string | null = (args) => { const r = spawnSync(kubectl, args, { encoding: 'utf8', timeout: 60_000, env: childEnvWithBootEstateDb(process.env) }); return r.status === 0 ? r.stdout : null; }): number {
   const hash = gatewayNamespace(stateHome).slice('wicked-sys-w'.length);
-  const ctx = context !== undefined ? ['--context', context] : [];
+  const ctx = [...(kubeconfig !== undefined ? ['--kubeconfig', kubeconfig] : []), ...(context !== undefined ? ['--context', context] : [])];
   const names = (kinds: string): string[] => (run([...ctx, 'get', kinds, '-o', 'name']) ?? '').split('\n').map((x) => x.trim().replace(/^[^/]+\//, '')).filter(Boolean);
   const found = clusterNamesOf({ namespaces: names('namespaces'), cluster: names('clusterroles,clusterrolebindings') }, hash);
   let n = 0;
@@ -357,7 +358,7 @@ async function startOnce(opts: StartOpts): Promise<ScratchHandle> {
   child.once('exit', () => { exited = true; live.delete(opts.dir); });
   const wipe = async (): Promise<void> => {
     if (clusterCleanupWanted(base)) {
-      try { clusterCleanup(stateHome, base['WICKED_KUBECTL'] ?? 'kubectl', base['WICKED_SCRATCH_K8S_CONTEXT']); } catch { /* best effort: the boot sweep tries again */ }
+      try { clusterCleanup(stateHome, base['WICKED_KUBECTL'] ?? 'kubectl', base['WICKED_SCRATCH_K8S_CONTEXT'], base['WICKED_SCRATCH_KUBECONFIG']); } catch { /* best effort: the boot sweep tries again */ }
     }
     await wipeScratchDir(opts.dir);
     live.delete(opts.dir);
@@ -401,7 +402,7 @@ export async function sweepScratch(demosRoot: string, env: NodeJS.ProcessEnv = p
       try { process.kill(rec.pid, 'SIGTERM'); } catch { /* gone */ }
     }
     if (rec.cluster === true && clusterCleanupWanted(env)) {
-      try { clusterCleanup(join(dir, 'state'), env['WICKED_KUBECTL'] ?? 'kubectl', env['WICKED_SCRATCH_K8S_CONTEXT']); } catch { /* next boot */ }
+      try { clusterCleanup(join(dir, 'state'), env['WICKED_KUBECTL'] ?? 'kubectl', env['WICKED_SCRATCH_K8S_CONTEXT'], env['WICKED_SCRATCH_KUBECONFIG']); } catch { /* next boot */ }
     }
     await wipeScratchDir(dir);
     await rm(join(dir, 'scratch.json'), { force: true }).catch(() => {});
