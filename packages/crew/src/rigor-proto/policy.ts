@@ -87,7 +87,8 @@ export const PROFILES: Record<Profile, ProfileSpec> = {
   high: { id: 'high', start: 'high', ceiling: 'highest' },
 };
 
-export interface RosterSeat { key: string; usable: boolean; verified: boolean; signable: boolean }
+/** `signIn`: where the Studio session CAN sign this seat in (the roster's own `sign_in_on`); null = it cannot (a terminal login). */
+export interface RosterSeat { key: string; usable: boolean; verified: boolean; signable: boolean; signIn?: 'host' | 'container' | null }
 /** Read the daemon's own roster rows (GET /roster: key, auth, work_eligible) into the resolver's seats. */
 export function seatsFromRoster(rows: unknown): RosterSeat[] {
   if (!Array.isArray(rows)) return [];
@@ -97,7 +98,7 @@ export function seatsFromRoster(rows: unknown): RosterSeat[] {
     const o = r as Record<string, unknown>;
     if (typeof o['key'] !== 'string') continue;
     const auth = o['auth'];
-    out.push({ key: o['key'], usable: auth === 'signed_in' && o['work_eligible'] !== false, verified: auth === 'signed_in', signable: auth === 'signed_out' || auth === 'unknown' });
+    out.push({ key: o['key'], usable: auth === 'signed_in' && o['work_eligible'] !== false, verified: auth === 'signed_in', signable: auth === 'signed_out' || auth === 'unknown', signIn: o['sign_in_on'] === 'host' || o['sign_in_on'] === 'container' ? (o['sign_in_on'] as 'host' | 'container') : null });
   }
   return out;
 }
@@ -122,8 +123,15 @@ export interface ActionableStop {
   needs: string;
   floor_source: FloorSource;
   required_class: AssuranceClass;
-  actions: Array<{ id: 'sign_in'; seat: string } | { id: 'accept_stand_in'; allowed: boolean; why_not?: string } | { id: 'edit_directly'; allowed: boolean }>;
+  /** ONE working sign-in first (a seat Studio can sign in), then the other actions. */
+  actions: Array<{ id: 'sign_in'; seat: string; via: 'host' | 'container'; primary: true } | { id: 'accept_stand_in'; allowed: boolean; why_not?: string } | { id: 'edit_directly'; allowed: boolean }>;
+  /** other seats Studio can also sign in, behind details */
+  other_sign_in: Array<{ seat: string; via: 'host' | 'container' }>;
+  /** seats the Studio session cannot sign in (e.g. agy: a terminal login on the host): never an action, shown separately with the instruction */
+  manual_setup: Array<{ seat: string; instruction: string }>;
 }
+/** The order a missing second seat is offered in: a different provider than the usual claude lead first. */
+export const SIGN_IN_PREFERENCE = ['codex', 'claude', 'pi', 'opencode', 'copilot'];
 
 export interface Readiness {
   state: 'ready' | 'substitute' | 'blocked';
@@ -191,7 +199,10 @@ export function planReadiness(i: ReadinessInput): Readiness {
     }
     roles.push({ role, required, floor: floor?.cls ?? null, floorSource: floor?.source ?? 'none', requestedByProfile: requested, best, fill, state });
     if (state === 'blocked' && stop === null) {
-      const missingSeats = i.roster.filter((s) => !s.usable && s.signable && !parties.has(s.key)).map((s) => s.key);
+      const candidates = i.roster.filter((s) => !s.usable && s.signable && !parties.has(s.key));
+      const rank = (k: string): number => { const n = SIGN_IN_PREFERENCE.indexOf(k); return n < 0 ? 99 : n; };
+      const working = candidates.filter((s) => s.signIn !== null && s.signIn !== undefined).sort((a, b) => rank(a.key) - rank(b.key));
+      const manual = candidates.filter((s) => s.signIn === null || s.signIn === undefined);
       const standInAllowed = classRank(required) <= classRank('labelled_ok') && role !== 'qe';
       stop = {
         code: usable.length === 0 ? 'no_usable_seat' : required === 'independent' ? 'independent_review_missing' : 'review_class_unmet',
@@ -200,18 +211,20 @@ export function planReadiness(i: ReadinessInput): Readiness {
         floor_source: floor?.source ?? 'none',
         required_class: required,
         actions: [
-          ...missingSeats.map((seat) => ({ id: 'sign_in' as const, seat })),
+          ...(working[0] !== undefined ? [{ id: 'sign_in' as const, seat: working[0].key, via: working[0].signIn as 'host' | 'container', primary: true as const }] : []),
           standInAllowed
             ? { id: 'accept_stand_in' as const, allowed: true }
             : { id: 'accept_stand_in' as const, allowed: false, why_not: role === 'qe' ? 'a stand-in never replaces the QE verdict' : `${floor?.source ?? 'policy'} requires an independent ${role}` },
           { id: 'edit_directly' as const, allowed: i.workflow === 'apps-turn' },
         ],
+        other_sign_in: working.slice(1).map((w) => ({ seat: w.key, via: w.signIn as 'host' | 'container' })),
+        manual_setup: manual.map((m) => ({ seat: m.key, instruction: `${m.key} has no Studio sign-in: run its login in a terminal on the host, then re-check` })),
       };
     }
   }
   const worst: Readiness['state'] = roles.some((r) => r.state === 'blocked') ? 'blocked' : roles.some((r) => r.state === 'substitute') ? 'substitute' : 'ready';
   let line: string | null = null;
-  if (stop !== null) line = `${i.workflow}: the ${stop.role} needs ${stop.needs} (required by ${stop.floor_source}); ${stop.actions.filter((a) => a.id === 'sign_in').map((a) => `sign in ${(a as { seat: string }).seat}`).join(' or ') || 'no other seat can be signed in here'}`;
+  if (stop !== null) line = `${i.workflow}: the ${stop.role} needs ${stop.needs} (required by ${stop.floor_source}); ${stop.actions.filter((a) => a.id === 'sign_in').map((a) => `sign in ${(a as { seat: string }).seat}`).join(' or ') || 'no other seat can be signed in from Studio'}`;
   else if (worst === 'substitute') line = `${i.workflow}: a labelled stand-in will fill a role (consent needed); it never counts as independent`;
   return { state: worst, workflow: i.workflow, level, roles, stop, line };
 }

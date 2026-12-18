@@ -5,7 +5,7 @@ import {
 } from '../src/rigor-proto/policy.js';
 
 const policy: RigorPolicy = { workflow: {}, org: {} };
-const seat = (key: string, usable = true, signable = !usable): RosterSeat => ({ key, usable, verified: usable, signable });
+const seat = (key: string, usable = true, signable = !usable, signIn: 'host' | 'container' | null = usable ? null : key === 'agy' ? null : 'host'): RosterSeat => ({ key, usable, verified: usable, signable, signIn });
 const one = [seat('claude'), seat('codex', false), seat('agy', false)];
 const two = [seat('claude'), seat('codex')];
 
@@ -16,11 +16,30 @@ describe('independence rule (prototype)', () => {
     expect(r.stop?.code).toBe('independent_review_missing');
     expect(r.stop?.role).toBe('reviewer');
     expect(r.stop?.floor_source).toBe('workflow');
+    // ONE working sign-in first; agy (no Studio sign-in) is never an action
     const signIn = r.stop?.actions.filter((a) => a.id === 'sign_in').map((a) => (a as { seat: string }).seat);
-    expect(signIn).toEqual(['codex', 'agy']);
+    expect(signIn).toEqual(['codex']);
+    expect(r.stop?.manual_setup.map((m) => m.seat)).toEqual(['agy']);
+    expect(r.stop?.manual_setup[0]?.instruction).toMatch(/terminal/);
     const standIn = r.stop?.actions.find((a) => a.id === 'accept_stand_in') as { allowed: boolean; why_not?: string };
     expect(standIn.allowed).toBe(false);
     expect(standIn.why_not).toMatch(/independent reviewer/);
+  });
+
+  it('sign-in actions come only from seats the Studio session can sign in (roster sign_in_on), codex first, the rest behind details', () => {
+    const roster = [seat('claude'), seat('agy', false, true, null), seat('pi', false, true, 'host'), seat('copilot', false, true, 'container'), seat('codex', false, true, 'host'), seat('opencode', false, true, 'host')];
+    const r = planReadiness({ workflow: 'apps-turn', roster, lead: 'claude', parties: [], profile: 'auto', consent: null, policy });
+    const actions = r.stop!.actions.filter((a) => a.id === 'sign_in') as Array<{ seat: string; via: string; primary: boolean }>;
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({ seat: 'codex', via: 'host', primary: true });
+    expect(r.stop!.other_sign_in.map((x) => x.seat)).toEqual(['pi', 'opencode', 'copilot']);
+    expect(r.stop!.manual_setup.map((x) => x.seat)).toEqual(['agy']);
+    // every listed sign_in seat is one the session can perform; agy appears in no action
+    for (const a of [...actions, ...r.stop!.other_sign_in]) expect(a.seat).not.toBe('agy');
+    // a roster where NO seat can be signed in from Studio offers no sign_in action at all
+    const none = planReadiness({ workflow: 'apps-turn', roster: [seat('claude'), seat('agy', false, true, null)], lead: 'claude', parties: [], profile: 'auto', consent: null, policy });
+    expect(none.stop!.actions.some((a) => a.id === 'sign_in')).toBe(false);
+    expect(none.line).toMatch(/no other seat can be signed in from Studio/);
   });
 
   it('consent NEVER satisfies a declared independent requirement: same stop with consent saved', () => {
