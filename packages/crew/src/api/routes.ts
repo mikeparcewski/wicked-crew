@@ -252,6 +252,8 @@ import { BASE_SKILL_POLICIES, BASE_SKILL_REF_SHAPE, baseSkillRemedy } from '../s
 import { REQUIRED_GARDEN_VERSION } from '../skills/plugin-source.js';
 import type { EvalRunStore } from './eval-store.js';
 import { isSeatKeyList } from '../core/job-seats.js';
+import { eligibleRosterJson, seatUsable } from '../rigor-proto/policy.js';
+import { protoRigorEnabled } from '../rigor-proto/index.js';
 import { benchUnverifiedForApps, benchUnverifiedSeats, engineRosterJson, hasUnverifiedSeat, noEligibleSeatBody, parseNoEligibleSeat, toEngineSeat } from '../core/engine-roster.js';
 import { launchAssuranceNotice, readJudgeCoverage } from '../core/assurance.js';
 import { USE_STAND_INS_ACTION, consentFor, isStandInReview, noStandInsWhy, preflightRefusal, readPreflight, settingConsent } from '../core/stand-in.js';
@@ -2390,8 +2392,10 @@ export function registerRoutes(
         engine: adapter,
         roster: async () => {
           await rosterWithStanding.ready?.();
-          // (crew#2237) A publish's forced QE step is never handed a seat that was never signed in while one other seat can take it.
-          return benchUnverifiedForApps(JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined)), 1);
+          const launched = JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined));
+          // PROTOTYPE (proto/rigor-onecli): the dispatcher's pool is the resolver's usable seats (one predicate), not a count threshold.
+          // (crew#2237) default path: a publish's forced QE step is never handed a seat that was never signed in while one other seat can take it.
+          return protoRigorEnabled() ? eligibleRosterJson(launched) : benchUnverifiedForApps(launched, 1);
         },
         // (crew#2237) A publish takes stand-ins like an Apps turn (crew#2260): the saved consent rides the launch.
         standIns: async () => {
@@ -6118,6 +6122,12 @@ export function registerRoutes(
           scoped,
           admissionKind,
         );
+        // PROTOTYPE (proto/rigor-onecli): the chat pool is the resolver's usable seats (one predicate), so an unverified agy is never
+        // the seat an opener without `primary` lands on (the run of a Claude-only chat that failed with seatBenched/not_logged_in).
+        if (admission.ok && protoRigorEnabled() && !seatUsable(seat as unknown as Record<string, unknown>)) {
+          refused.push({ cliKey: key, reason: 'its login is not verified as signed in, so it is not offered a turn', source: 'scope' });
+          continue;
+        }
         if (admission.ok) clis.push(key);
         else refused.push({ cliKey: key, reason: admission.reason, source: admission.source });
       }

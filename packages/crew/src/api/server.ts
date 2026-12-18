@@ -13,6 +13,8 @@ import type { ConsiderationService } from '../decisions/consider.js';
 import { requestOrigin, shellCsp } from '../editors/csp.js';
 import { conformanceRuntimeRoot, exportEngineConformanceEnv, exportManagedChrome, managedChromium } from '../editors/conformance-runtime.js';
 import { launchRosterNaming, registerRoutes } from './routes.js';
+import { protoRigorEnabled, registerRigorProto } from '../rigor-proto/index.js';
+import { eligibleRosterJson } from '../rigor-proto/policy.js';
 import { sweepStagedDocuments } from './run-documents.js';
 import { APPS_ACTIONS_STATE_FILENAME, AppActionStore } from '../apps/actions/store.js';
 import { AppsRedescriber } from '../apps/exec/redescribe.js';
@@ -2943,7 +2945,9 @@ export async function createServer(
       engine: adapter,
       roster: async () => {
         await rosterWithStanding.ready?.();
-        return benchUnverifiedForApps(JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined)));
+        const launched = JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined));
+        // PROTOTYPE (proto/rigor-onecli): the dispatcher's pool is the resolver's usable seats (one predicate), not a count threshold.
+        return protoRigorEnabled() ? eligibleRosterJson(launched) : benchUnverifiedForApps(launched);
       },
       // DES-KNOWLEDGE-DATA-001 §9.3: the builder gets the app's project's knowledge package, as a chat there does.
       knowledge: new PackageKnowledge(dataGate, (m) => app.log.warn(m), {
@@ -3040,6 +3044,8 @@ export async function createServer(
       });
     },
   });
+  // PROTOTYPE (proto/rigor-onecli, never merged): flag-gated rigor layer; with WICKED_PROTO_RIGOR unset nothing registers.
+  if (protoRigorEnabled()) { registerRigorProto(app, crewStateHome()); app.log.warn('[rigor-proto] PROTOTYPE rigor layer is ON (WICKED_PROTO_RIGOR=1); not a product feature'); }
   const registered = registerRoutes(
     app,
     adapter,

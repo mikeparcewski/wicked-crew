@@ -21,6 +21,7 @@
  *    read-only, and the person answers the gate (re-check, or confirm or skip with a reason) or stops it (F22).
  */
 
+import { getRigorProto } from '../rigor-proto/index.js';
 import type { StandInConsent } from 'wicked-crew-api-types';
 import type { AppSpec, AppTurnRecord, AppTurnRule, CoreEvent, KnowledgeSummaryResponse, LaunchRunInput, SessionView } from '../core/types.js';
 import { readRules } from '../sources/policy/rules.js';
@@ -809,12 +810,18 @@ export class AppTurnService implements AppTurnLauncher {
     if (spec === undefined || input.projectId === undefined) throw new Error('a turn needs the app at head (an older store called the launcher)');
     const knowledge = await this.deps.knowledge.forApp({ projectId: input.projectId, slug: input.app, message: input.message });
     const summary = (await this.deps.knowledge.summaryForApp?.({ projectId: input.projectId })) ?? null;
-    const problem = turnProblem({ slug: input.app, name: input.name ?? spec.name, base: input.base, message: input.message, about: input.about, spec, recent: input.recent ?? [], knowledge, summary });
+    const protoExtras = await getRigorProto()?.problemExtras(`app:${input.app}`).catch(() => null) ?? null;
+    const baseProblem = turnProblem({ slug: input.app, name: input.name ?? spec.name, base: input.base, message: input.message, about: input.about, spec, recent: input.recent ?? [], knowledge, summary });
+    // PROTOTYPE (proto/rigor-onecli): escalation work and the handoff packet ride as their own fenced DATA sections after the task.
+    const problem = protoExtras === null ? baseProblem : `${baseProblem}\n\n${protoExtras}`;
     // (crew#2260) With two signed-in seats the judge has no third seat: the person's standing consent (the setting)
     // lets the engine seat a labelled stand-in for it; with none the turn still launches aware, so the engine says
     // so at its gate. Builder != reviewer is the engine's, untouched; a stand-in never replaces a QE verdict.
     const standIns = (await this.deps.standIns?.().catch(() => null)) ?? null;
+    // PROTOTYPE (proto/rigor-onecli): the job's recorded lead builds (the engine's `primary`); absent = the engine's own pick.
+    const protoLead = getRigorProto()?.leadFor(`app:${input.app}`) ?? null;
     await this.deps.engine.launchRun({
+      ...(protoLead !== null ? { primary: protoLead } : {}),
       ...(standIns !== null ? { standInAware: true, ...(standIns.consent !== undefined ? { standIn: standIns.consent } : {}) } : {}),
       problem,
       sessionId: input.runId,
