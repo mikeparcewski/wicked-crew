@@ -373,6 +373,19 @@ jobs:
   # crew's version is the train's version PR: it must have run `npm run stamp:api-types -- <X.Y.Z>`. This guard
   # fails it while the stamp can still be fixed, before any tag. `--remote origin` asks the remote whether
   # api-types-v<version> exists, because this checkout holds no tags. The same check runs again in release.yml.
+  # The mini helper scripts (verifier, PR check, release-leg fallback) are stdlib Python: their tests run on every PR.
+  mini-scripts:
+    name: mini helper script tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - run: python3 -I -m unittest discover -s scripts -p 'test_mini*.py'
+
   api-types-stamp:
     name: api-types stamp (version PRs)
     if: github.event_name == 'pull_request'
