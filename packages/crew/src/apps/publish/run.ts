@@ -27,7 +27,8 @@ export interface PublishDeps {
   /**
    * (crew#2237) The stand-in posture of a publish launch, as an Apps turn has it (crew#2260): `null` = this engine has no
    * stand-ins (launched as before); else the consent a person already gave (`standInReview: 'always'`) or `undefined`
-   * (asked each time: launched aware, so a short roster holds at the engine's stand-in gate instead of failing).
+   * (asked each time: launched aware; the engine still refuses a publish with fewer than two non-builder seats when no
+   * consent is saved, and crew answers 409 `launch_refused` with its words: turn on stand-in review in Settings).
    */
   standIns?: () => Promise<{ consent?: StandInConsent } | null>;
   registry: AppSourceRegistry | null;
@@ -169,9 +170,10 @@ export function publishProblem(p: Pick<StoredPublish, 'base' | 'tree' | 'digest'
     '',
     'Done when:',
     "- This run's persisted publish manifest matches the tree, digest, app version and audience above, and the publish check passed.",
-    "- An isolated QE reviewer, on a seat that built none of the app's turns, recorded a verdict on this tree, with the evidence the publish check named (its report and page shots).",
+    "- The QE evidence for this tree is in place for the isolated review: the publish check's report and page shots, on a seat that built none of the app's turns since the last publish.",
     '',
     'After delivery:',
+    "- The isolated QE reviewer's verdict is a PASS bound to this tree (the engine records it after this step; produce refuses without it).",
     '- The person gave consent at the consent gate before the image was produced.',
     '- The image was produced from exactly the tree the QE accepted.',
   ].join('\n');

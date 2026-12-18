@@ -102,10 +102,10 @@ describe('publish runs', () => {
     const problem = r.launched[0]!.problem;
     const sections = (label: string) => problem.slice(problem.indexOf(`${label}:`)).split('\n\n')[0]!;
     expect(sections('Done when')).toMatch(/manifest matches the tree/);
-    expect(sections('Done when')).toMatch(/isolated QE reviewer/);
-    expect(sections('Done when')).not.toMatch(/consent|image/i);
+    expect(sections('Done when')).toMatch(/QE evidence[\s\S]*since the last publish/);
+    expect(sections('Done when')).not.toMatch(/consent|image|verdict/i);
     expect(problem.indexOf('Done when:')).toBeLessThan(problem.indexOf('After delivery:'));
-    expect(sections('After delivery')).toMatch(/consent[\s\S]*image was produced/);
+    expect(sections('After delivery')).toMatch(/verdict[\s\S]*consent[\s\S]*image was produced/);
   });
 
   it('launches stand-in-aware with the person\'s saved consent, and still aware (no consent) when it is asked each time', async () => {
