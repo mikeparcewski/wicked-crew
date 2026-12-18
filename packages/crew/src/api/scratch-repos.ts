@@ -2,6 +2,7 @@
 // the person's own working repository (a run there would branch, commit and notes into it, and delivery would push from it).
 
 import { spawn } from 'node:child_process';
+import { gitChildEnv } from '../core/exec.js';
 import { lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -65,9 +66,9 @@ function dirBytes(dir: string, budget: number): number {
  */
 export async function prepareScratchRepos(scratchDir: string, sources: readonly string[], home: string = homedir()): Promise<string[]> {
   const made: string[] = [];
-  const env = { PATH: process.env['PATH'] ?? '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: 'file' };
+  const env = gitChildEnv({ PATH: process.env['PATH'] ?? '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: 'file' });
   const git = (args: string[], cwd?: string): Promise<string> => new Promise((res, rej) => {
-    const child = spawn('git', args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('git', args, { env: gitChildEnv(env), cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     let err = '';
     child.stdout.on('data', (d: Buffer) => { out += d.toString(); });
