@@ -13,6 +13,14 @@ mentioned only where a daemon release depends on them.
 ### Fixed
 
 - **Apps: a build turn on one usable seat plus a never-signed-in agy is refused up front, before a build is spent (Refs #2283, #2277, #2237).** A turn kept agy (which reads `unknown` until a credential file exists) unless three other seats could take work, so on a claude-only install it was counted as the reviewer or judge: the build ran (~228k input tokens), no judge could run, and the run stopped naming only an agy sign-in. A turn now benches agy as soon as one other seat can take work, so the engine's actionable 409 `launch_refused` ("1 usable seat: add a seat, or edit the app directly") fires first, and it names the seat left out (its sign-in could not be verified). Accepted trades: an agy whose login lives only in a keyring also reads `unknown` and is benched beside one verified seat; claude, codex and copilot keep the old rule (kept unless three others can take work) because they also read `unknown` after an inconclusive probe or a keychain-only login (crew#2236), so a launch that worked still does. A one-seat roster with the stand-in consent saved still refuses (landing with the stand-in judge on one seat is #2277). `POST /runs` is unchanged: it keeps using the engine's own signed-in count.
+### Added
+
+- A throwaway-copy recording can now connect and ask questions of an uploaded file: `POST /sources/:name/{test,check,ask,query}` join the scratch write list, and only for a SQLite upload (checked on the stored row each call; a source of any other kind answers 403 `scratch_source_refused`). `/ask` counts against the 30-turn cap. (Refs studio#1595)
+- `POST /projects/:id/demo` `scratch.fixtures: [{from, name}]`: up to five csv/sqlite/txt/md/pdf/pptx files (1 MiB each, 4 MiB total) copied out of the repository copies from one no-follow read, hashed from those bytes, kept beside `launch.json` (not in the scratch directory) and listed with their sha256 in `launch.json` and the brief. A recording attaches one by name only.
+
+### Security
+
+- A scratch daemon now sends `frame-ancestors 'self'` only (no Studio dev origin, no allowed origin): only the recorder's own stage page can frame it.
 
 ## [0.28.3] — 2026-12-18
 

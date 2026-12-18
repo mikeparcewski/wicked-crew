@@ -93,6 +93,7 @@ import { stepIdOf, WALKTHROUGH_AUTHOR_SUBDIR, walkthroughProofRoot } from '../co
 import { LOCAL_ACTOR } from './auth.js';
 import { ScratchCapError, startScratchDaemon, stopWhenDone, type ScratchHandle } from './scratch-daemon.js';
 import { prepareScratchRepos } from './scratch-repos.js';
+import { FixtureRefused, prepareScratchFixtures, type FixtureRecord } from './scratch-fixtures.js';
 import { RunHistoryUnreadable } from '../core/run-history.js';
 import type { AuditLog } from './audit.js';
 import { pairRemovedByOverride, resolveWalkthroughGate, walkthroughCheckStates, type WalkthroughGate } from '../qe/walkthrough-acceptance.js';
@@ -206,7 +207,7 @@ export interface DemoLaunchManifest {
   /** `studio: true` marks crew's own origin (Studio's pages): the recorder then admits crew's `/ws`, read-only. */
   /** `scratch.consent` is the person's consent as given at launch (the plan gate shows it; the receipt echoes it). It rides inside
    *  `target` because wicked-core rejects unknown TOP-LEVEL keys of launch.json and passes `target` through verbatim. */
-  target: { kind: 'crew_app'; id: string } | { kind: 'loopback_app'; studio?: true; scratch?: { id: string; pub: string; consent: { actor: string; at: string; repos: string[] } } };
+  target: { kind: 'crew_app'; id: string } | { kind: 'loopback_app'; studio?: true; scratch?: { id: string; pub: string; consent: { actor: string; at: string; repos: string[]; fixtures?: Array<{ name: string; sha256: string; bytes: number; from: string }> } } };
   live_data_to_models: boolean;
 }
 
@@ -354,7 +355,9 @@ export async function crewAppRowsMayReachModels(slug: string, deps: DemoRouteDep
 }
 
 /** The person's consent to record in a throwaway copy of Studio (governed write path): literal `true`, and the repositories it may register. */
-export const DemoScratchSchema = z.strictObject({ consent: z.literal(true), repos: z.array(z.string().trim().min(1).max(512)).max(5).optional(), cluster: z.literal(true).optional() });
+export const DemoScratchSchema = z.strictObject({ consent: z.literal(true), repos: z.array(z.string().trim().min(1).max(512)).max(5).optional(), cluster: z.literal(true).optional(),
+  /** Files the recording may attach: `from` is `<repository>/<path>` inside a named repository copy; `name` is what the storyline says. */
+  fixtures: z.array(z.strictObject({ from: z.string().trim().min(1).max(512), name: z.string().min(1).max(64) })).max(5).optional() });
 
 export const DemoLaunchSchema = z.strictObject({
   url: z.string().trim().superRefine(zod3Url).max(2048).refine((u) => /^https?:\/\//i.test(u), 'url must be http(s)'),
@@ -421,6 +424,7 @@ export async function demoLaunch(
   // team (auth-required) daemon never launches one: the recording would act for a person who signed in elsewhere.
   const runIdEarly = typeof extra.common?.['sessionId'] === 'string' ? (extra.common['sessionId'] as string) : randomUUID();
   let scratch: ScratchHandle | null = null;
+  let fixtures: FixtureRecord[] = [];
   if (scratchBody !== undefined) {
     // The person's consent comes from the Studio form on this route. A chat job's Go (or any proposal) builds its launch from words,
     // never from a tick the person made, so it never carries a scratch recording.
@@ -437,6 +441,14 @@ export async function demoLaunch(
     } catch (e) {
       return { code: 422, body: { error: `the throwaway Studio cannot take that repository: ${e instanceof Error ? e.message : String(e)}`, code: 'scratch_repo_refused' } };
     }
+    // Fixtures come out of those copies, hashed from the bytes copied, and live beside launch.json (outside the scratch directory).
+    try {
+      fixtures = scratchBody.fixtures === undefined ? [] : prepareScratchFixtures(join(demoRootDir(runIdEarly), 'fixtures'), dir, (scratchBody.repos ?? []).map((x) => basename(x)), scratchBody.fixtures);
+    } catch (e) {
+      await fsp.rm(join(demoRootDir(runIdEarly), 'fixtures'), { recursive: true, force: true });
+      if (e instanceof FixtureRefused) return { code: 422, body: { error: `the throwaway Studio cannot attach that file: ${e.message}`, code: 'scratch_fixture_refused' } };
+      throw e;
+    }
     // The copies show up where a first run looks for nearby repositories (the throwaway home's `code` folder), so the person (and the
     // video) picks one from the list instead of typing a path.
     try {
@@ -445,8 +457,13 @@ export async function demoLaunch(
     } catch { /* the list is a convenience: the copies are registered either way */ }
     try {
       scratch = await (deps.startScratch ?? ((o) => startScratchDaemon(o)))({ dir });
+      // The fixtures go when the daemon does (stop is called on every failure path below and when the run is over).
+      const stopDaemon = scratch.stop;
+      const fixturesDir = join(demoRootDir(runIdEarly), 'fixtures');
+      scratch.stop = async () => { try { await stopDaemon(); } finally { await fsp.rm(fixturesDir, { recursive: true, force: true }); } };
     } catch (e) {
       await fsp.rm(join(dir, 'repos'), { recursive: true, force: true });
+      await fsp.rm(join(demoRootDir(runIdEarly), 'fixtures'), { recursive: true, force: true });
       if (e instanceof ScratchCapError) return { code: 409, body: { error: e.message, code: 'scratch_cap' } };
       return { code: 503, body: { error: `could not start the throwaway Studio: ${e instanceof Error ? e.message : String(e)}`, code: 'scratch_unavailable' } };
     }
@@ -517,7 +534,7 @@ export async function demoLaunch(
   const manifest: DemoLaunchManifest = {
     app_origin: target.appOrigin,
     launch_path: target.launchPath,
-    target: crewApp !== null ? { kind: 'crew_app', id: crewApp } : scratch !== null ? { kind: 'loopback_app', studio: true, scratch: { id: scratch.id, pub: scratch.pub, consent: { actor: ctx.actor.id, at: new Date().toISOString(), repos: (scratchBody?.repos ?? []).map((x) => basename(x)) } } } : studio ? { kind: 'loopback_app', studio: true } : { kind: 'loopback_app' },
+    target: crewApp !== null ? { kind: 'crew_app', id: crewApp } : scratch !== null ? { kind: 'loopback_app', studio: true, scratch: { id: scratch.id, pub: scratch.pub, consent: { actor: ctx.actor.id, at: new Date().toISOString(), repos: (scratchBody?.repos ?? []).map((x) => basename(x)), ...(fixtures.length > 0 ? { fixtures } : {}) } } } : studio ? { kind: 'loopback_app', studio: true } : { kind: 'loopback_app' },
     live_data_to_models: live,
   };
   const runId = runIdEarly;
@@ -727,7 +744,7 @@ async function encodeDemoExport(
 }
 
 /** The brief the demo run reads (the problem statement stays one short line: worker prompts are capped). */
-export function demoBrief(root: string, b: { url: string; audience: string; show: string }, scratch?: { origin: string; actor: string; at: string; repos: string[] }): string {
+export function demoBrief(root: string, b: { url: string; audience: string; show: string }, scratch?: { origin: string; actor: string; at: string; repos: string[]; fixtures?: Array<{ name: string; sha256: string; bytes: number; from: string }> }): string {
   return [
     '# Demo brief',
     '',
@@ -740,6 +757,7 @@ export function demoBrief(root: string, b: { url: string; audience: string; show
       `Studio is running a second, empty, disposable copy at ${scratch.origin} just for this recording. Changes made there (adding a repository, sending a chat message, creating a document) touch nothing of yours; the copy's process stops when the run ends and its files are removed with it.`,
       `Consent: ${scratch.actor} agreed at ${scratch.at} (approving this plan confirms it).`,
       `Repositories it holds (copies, with no way back to the originals): ${scratch.repos.length === 0 ? 'none' : scratch.repos.join(', ')}.`,
+      `Files the recording may attach (crew's list; the recorder refuses any other name or any file whose bytes differ): ${(scratch.fixtures ?? []).length === 0 ? 'none' : (scratch.fixtures ?? []).map((x) => `${x.name} (${x.bytes} bytes, sha256 ${x.sha256.slice(0, 12)}, from ${x.from})`).join('; ')}.`,
       'It has no sign-ins of its own. A seat signed in there holds a copy of the person\'s login: anything typed into a chat can ask a seat to read it, so a take that shows such a request is a take to discard.',
       'It changes only what the throwaway copy holds; at most 30 chat turns and 5 runs are allowed, and the take stops there.',
       '',

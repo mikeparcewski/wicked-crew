@@ -1,6 +1,7 @@
 // The governed write path, launch half (DESIGN-WRITEPATH.md): a scratch Demo video starts its own throwaway daemon,
 // records the person's consent, and never lets a caller name the origin it writes to.
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -153,5 +154,47 @@ describe('a scratch Demo video launch', () => {
     const b = demoBrief('/plan', { url: 'http://127.0.0.1:1/', audience: 'a', show: 's' });
     expect(b).toContain('Read-only against the app');
     expect(b).not.toContain('throwaway');
+  });
+});
+
+describe('a scratch launch with fixtures (R-B F5)', () => {
+  const withFiles = (d: string, src: string[]): string[] => {
+    mkdirSync(join(d, 'repos', '1', 'data'), { recursive: true });
+    writeFileSync(join(d, 'repos', '1', 'data', 'people.csv'), 'name,age\nAna,16\n');
+    writeFileSync(join(d, 'repos', '1', 'notes.json'), '{}');
+    return src.map((x) => x.split('/').pop()!);
+  };
+  const body = (fixtures: unknown) => ({ ...scratchBody, scratch: { consent: true, repos: ['/work/a/fixture'], fixtures } });
+
+  it('copies the named file out of the repository copy, hashes it, records it in launch.json and the brief, beside the scratch directory', async () => {
+    const r = await go(body([{ from: 'fixture/data/people.csv', name: 'people.csv' }]), { startScratch: async () => handle(), prepareRepos: withFiles });
+    expect(r.out.code, JSON.stringify(r.out.body)).toBe(201);
+    const fx = r.manifest.target.scratch.consent.fixtures;
+    expect(fx).toEqual([{ name: 'people.csv', sha256: createHash('sha256').update('name,age\nAna,16\n').digest('hex'), bytes: 16, from: 'fixture/data/people.csv' }]);
+    expect(readFileSync(join(r.root!, 'fixtures', 'people.csv'), 'utf8')).toBe('name,age\nAna,16\n');
+    expect(r.brief).toContain(`people.csv (16 bytes, sha256 ${fx[0].sha256.slice(0, 12)}`);
+    expect(Object.keys(r.manifest).sort()).toEqual(['app_origin', 'launch_path', 'live_data_to_models', 'target']);
+  });
+  it('refuses a file outside the copies (no daemon started), a .json, and an unknown field; a chat job never carries one', async () => {
+    const startScratch = vi.fn(async () => handle());
+    for (const from of ['fixture/../../x.csv', 'fixture/notes.json', '/etc/hosts', 'elsewhere/data/people.csv']) {
+      const r = await go(body([{ from, name: 'f.csv' }]), { startScratch, prepareRepos: withFiles });
+      expect(r.out.code, from).toBe(422);
+      expect(r.out.body).toMatchObject({ code: 'scratch_fixture_refused' });
+    }
+    expect(startScratch).not.toHaveBeenCalled();
+    expect((await go(body([{ from: 'fixture/data/people.csv', name: 'f.csv', path: '/etc/passwd' }]), { startScratch, prepareRepos: withFiles })).out.code).toBe(400);
+    const chat = await go(body([{ from: 'fixture/data/people.csv', name: 'f.csv' }]), { startScratch, prepareRepos: withFiles }, { common: { sessionId: 'd-1' }, fromProposal: 'p1' });
+    expect(chat.out.body).toMatchObject({ code: 'scratch_not_from_chat' });
+  });
+  it('removes the fixtures when the daemon stops', async () => {
+    const stop = vi.fn(async () => {});
+    const h = handle(stop);
+    const r = await go(body([{ from: 'fixture/data/people.csv', name: 'people.csv' }]), { startScratch: async () => h, prepareRepos: withFiles });
+    expect(r.out.code).toBe(201);
+    expect(statSync(join(r.root!, 'fixtures', 'people.csv')).isFile()).toBe(true);
+    await h.stop();
+    expect(stop).toHaveBeenCalledOnce();
+    expect(existsSync(join(r.root!, 'fixtures'))).toBe(false);
   });
 });
