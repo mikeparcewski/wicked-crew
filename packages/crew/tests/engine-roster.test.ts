@@ -258,4 +258,18 @@ describe('benchUnverifiedForApps (crew#2237)', () => {
     expect(benchUnverifiedForApps(benchedOne)).toBe(benchedOne);
     expect(benchUnverifiedForApps('not json')).toBe('not json');
   });
+
+  it('a publish (minOthers 1) benches a never-signed-in seat once one other seat can take the QE step, and keeps a lone seat', async () => {
+    const { benchUnverifiedForApps, toEngineSeat } = await import('../src/core/engine-roster.js');
+    // One signed-in seat + a never-signed-in agy: the QE reviewer must not be agy (the c-fix-2237 1-seat failure).
+    const one = JSON.stringify([seat('claude', 'signed_in'), seat('agy', 'unknown'), seat('pi', 'signed_out', false)]);
+    const out = JSON.parse(benchUnverifiedForApps(one, 1)) as Array<Record<string, unknown>>;
+    expect(toEngineSeat(out[1])).toMatchObject({ health: { usable: false, reason: 'login unverified' } });
+    expect(toEngineSeat(out[0])).toMatchObject({ health: { usable: true } });
+    // The turn threshold is unchanged: the same roster is kept whole for a turn.
+    expect(benchUnverifiedForApps(one)).toBe(one);
+    // Nothing else can take work: the unverified seat is never the one benched away.
+    const lone = JSON.stringify([seat('claude', 'unknown'), seat('pi', 'signed_out', false)]);
+    expect(benchUnverifiedForApps(lone, 1)).toBe(lone);
+  });
 });

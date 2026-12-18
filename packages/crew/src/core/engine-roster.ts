@@ -217,8 +217,12 @@ function isUnverifiedBuiltin(s: Record<string, unknown>): boolean {
  * the only one left (a keychain-signed-in claude reads `unknown`; crew#2236 review: the bench left no judge). With
  * fewer than three others the roster is kept whole, as before. (A narrower bench of the QE slot alone would need the
  * engine's reviewer pick, which is core's; this is the crew-side cut.)
+ *
+ * A PUBLISH passes `minOthers = 1` (crew#2237): its forced QE step needs ONE signed-in seat that built none of the turns,
+ * and a short roster is covered by the person's stand-in consent (core#1974) or refused up front with the engine's words,
+ * where keeping an unverified seat handed the QE review to a seat that was never signed in and failed it after minutes.
  */
-export function benchUnverifiedForApps(clisJson: string): string {
+export function benchUnverifiedForApps(clisJson: string, minOthers: number = 3): string {
   let parsed: unknown;
   try {
     parsed = JSON.parse(clisJson);
@@ -232,7 +236,7 @@ export function benchUnverifiedForApps(clisJson: string): string {
     if (isUnverifiedBuiltin(r)) return false;
     return r['council_eligible'] !== false || r['work_eligible'] !== false;
   };
-  return parsed.filter(usable).length >= 3 ? benchUnverifiedSeats(clisJson) : clisJson;
+  return parsed.filter(usable).length >= minOthers ? benchUnverifiedSeats(clisJson) : clisJson;
 }
 
 /** Whether the roster carries a seat {@link benchUnverifiedSeats} leaves out. */
