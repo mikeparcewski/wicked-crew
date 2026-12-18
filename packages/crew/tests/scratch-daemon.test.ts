@@ -3,9 +3,12 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import { generateKeyPairSync } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ADVANCED_ENV_KEYS } from '../src/core/env-settings.js';
 import { afterEach, describe, expect, it } from 'vitest';
-import { SCRATCH_ALLOW, SCRATCH_DENY, assertScratchBoot, scratchPortRange, registerScratchMode, scratchEnv, scratchIdentityFromEnv, verifyAttest } from '../src/api/scratch-daemon.js';
+import { SCRATCH_ALLOW, SCRATCH_DENY, assertScratchBoot, scratchPortRange, startScratchDaemon, registerScratchMode, scratchEnv, scratchIdentityFromEnv, verifyAttest } from '../src/api/scratch-daemon.js';
 
 const kp = generateKeyPairSync('ed25519');
 const jwk = kp.privateKey.export({ format: 'jwk' });
@@ -19,7 +22,7 @@ afterEach(async () => { while (apps.length) await apps.pop()!.close(); });
 async function serve(env: NodeJS.ProcessEnv, exit = () => {}): Promise<{ app: FastifyInstance; origin: string }> {
   const app = Fastify({ logger: false });
   registerScratchMode(app, env, exit);
-  for (const [m, p] of [['POST', '/api/v1/repos'], ['POST', '/api/v1/chats'], ['POST', '/api/v1/terminals'], ['POST', '/api/v1/auth/tokens'], ['POST', '/api/v1/open'], ['POST', '/api/v1/scripts'], ['PUT', '/api/v1/presets/x'], ['POST', '/api/v1/skills'], ['POST', '/api/v1/runs/r1/deliver'], ['POST', '/api/v1/brand-new-thing'], ['POST', '/api/v1/runs']] as const) app.route({ method: m, url: p, handler: async () => ({ ok: true }) });
+  for (const [m, p] of [['POST', '/api/v1/repos'], ['POST', '/api/v1/chats'], ['POST', '/api/v1/terminals'], ['POST', '/api/v1/auth/tokens'], ['POST', '/api/v1/open'], ['POST', '/api/v1/scripts'], ['PUT', '/api/v1/presets/x'], ['POST', '/api/v1/skills'], ['POST', '/api/v1/runs/r1/deliver'], ['POST', '/api/v1/brand-new-thing'], ['POST', '/api/v1/runs'], ['PUT', '/api/v1/settings']] as const) app.route({ method: m, url: p, handler: async () => ({ ok: true }) });
   await app.listen({ port: 0, host: '127.0.0.1' });
   apps.push(app);
   return { app, origin: `http://127.0.0.1:${(app.server.address() as { port: number }).port}` };
@@ -77,21 +80,50 @@ describe('scratch daemon', () => {
     expect(await post('/api/v1/runs')).toBe(200);
   });
 
-  it('registers only the repositories the person consented to: not a path outside, not a URL nobody named', async () => {
-    const { origin } = await serve(envFor({ WICKED_SCRATCH_REPOS: JSON.stringify(['https://example.test/fixture.git', '/tmp/fixture']) }));
-    const add = async (body: unknown): Promise<number> => (await fetch(`${origin}/api/v1/repos`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })).status;
-    expect(await add({ gitUrl: 'https://example.test/fixture.git' })).toBe(200);
-    expect(await add({ name: 'f', rootPath: '/tmp/fixture' })).toBe(200);
-    expect(await add({ name: 'f', rootPath: '/tmp/fixture/sub' })).toBe(200);
-    expect(await add({ gitUrl: 'https://example.test/other.git' })).toBe(403);
-    expect(await add({ name: 'f', rootPath: '/tmp/fixture/../etc' })).toBe(403);
-    expect(await add({ name: 'f', rootPath: '/tmp/fixture-evil' })).toBe(403);
-    expect(await add({ name: 'f', rootPath: '/' })).toBe(403);
-    expect(await add({ name: 'f', rootPath: 'tmp/fixture' })).toBe(403);
-    expect(await add({})).toBe(403);
-    // Nothing consented: nothing registers.
-    const none = await serve(envFor());
-    expect((await fetch(`${none.origin}/api/v1/repos`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ gitUrl: 'https://example.test/fixture.git' }) })).status).toBe(403);
+  it('registers only the repositories the person consented to: real paths, no destination beside a URL, no symlink out', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'scratch-repos-'));
+    const fixture = join(base, 'fixture');
+    const secret = join(base, 'private-repo');
+    mkdirSync(join(fixture, 'sub'), { recursive: true });
+    mkdirSync(secret);
+    symlinkSync(secret, join(fixture, 'link'));
+    writeFileSync(join(fixture, 'file.txt'), 'x');
+    try {
+      const { origin } = await serve(envFor({ WICKED_SCRATCH_REPOS: JSON.stringify(['https://example.test/fixture.git', fixture]) }));
+      const add = async (body: unknown): Promise<number> => (await fetch(`${origin}/api/v1/repos`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).status;
+      expect(await add({ name: 'f', gitUrl: 'https://example.test/fixture.git' })).toBe(200);
+      expect(await add({ name: 'f', rootPath: fixture })).toBe(200);
+      expect(await add({ name: 'f', rootPath: join(fixture, 'sub') })).toBe(200);
+      expect(await add({ name: 'a', create: true })).toBe(200);
+      expect(await add({ name: 'f', gitUrl: 'https://example.test/other.git' })).toBe(403);
+      // A consented URL carries no destination of its own (it could be an existing private checkout).
+      expect(await add({ name: 'f', gitUrl: 'https://example.test/fixture.git', rootPath: secret })).toBe(403);
+      expect(await add({ name: 'a', create: true, rootPath: secret })).toBe(403);
+      // Lexical tricks and a symlink inside the consented directory that points out of it.
+      expect(await add({ name: 'f', rootPath: join(fixture, 'link') })).toBe(403);
+      expect(await add({ name: 'f', rootPath: `${fixture}/../private-repo` })).toBe(403);
+      expect(await add({ name: 'f', rootPath: `${fixture}-evil` })).toBe(403);
+      expect(await add({ name: 'f', rootPath: join(fixture, 'file.txt') })).toBe(403);
+      expect(await add({ name: 'f', rootPath: join(fixture, 'missing') })).toBe(403);
+      expect(await add({ name: 'f', rootPath: '/' })).toBe(403);
+      expect(await add({ name: 'f', rootPath: 'relative/path' })).toBe(403);
+      expect(await add({})).toBe(403);
+      // Nothing consented: nothing registers.
+      const none = await serve(envFor());
+      expect((await fetch(`${none.origin}/api/v1/repos`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: 'f', gitUrl: 'https://example.test/fixture.git' }) })).status).toBe(403);
+    } finally { rmSync(base, { recursive: true, force: true }); }
+  });
+
+  it('keeps the credential roots it was started with: settings that move them, widen inheritance or run things are refused', async () => {
+    const { origin } = await serve(envFor());
+    const put = async (body: unknown): Promise<number> => (await fetch(`${origin}/api/v1/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).status;
+    expect(await put({ worker_config_root: '/Users/alice/.wicked-worker' })).toBe(403);
+    expect(await put({ councilSize: 3, worker_config_root: '/x' })).toBe(403);
+    for (const k of ADVANCED_ENV_KEYS) expect(await put({ [k]: 'x' }), k).toBe(403);
+    expect(await put({ some_home_dir: '/x' })).toBe(403);
+    expect(await put([])).toBe(403);
+    expect(await put({ 'studio.setup.completedAt': '2026-12-18T00:00:00Z' })).toBe(200);
+    expect(await put({ councilSize: 3 })).toBe(200);
   });
 
   it('refuses to boot as a team daemon or off loopback, and arms nothing without a key', () => {
@@ -130,6 +162,19 @@ describe('scratch daemon', () => {
     for (const v of ['', '9329-9300', '80-90', '9300', 'a-b', '9300-70000']) expect(scratchPortRange({ WICKED_SCRATCH_PORT_RANGE: v }), v).toBeNull();
     expect(scratchPortRange({})).toBeNull();
   });
+
+  it('retries a child that exits before it proves itself, then gives up; it never signals a pid after the child exited', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'scratch-start-'));
+    const count = join(dir, 'count');
+    const cli = join(dir, 'dies.mjs');
+    writeFileSync(cli, `import fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(count)}, 'x'); process.exit(3);`);
+    try {
+      await expect(startScratchDaemon({ dir: join(dir, 's'), cli, waitMs: 5000, env: { PATH: process.env.PATH } })).rejects.toThrow(/exited/);
+      expect(readFileSync(count, 'utf8')).toBe('xxx');
+      // A scratch directory's state is removed with the failed start; its log stays.
+      expect(await import('node:fs').then((f) => f.existsSync(join(dir, 's', 'state')))).toBe(false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 30_000);
 
   it('exits at its TTL', async () => {
     let exited = 0;

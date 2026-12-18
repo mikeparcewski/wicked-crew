@@ -12,11 +12,13 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, verify, type JsonWebKey } from 'node:crypto';
 import { createServer as netServer } from 'node:net';
-import { mkdirSync, openSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, openSync, realpathSync, statSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance } from 'fastify';
 import { resolveAuthMode } from './auth.js';
+import { ADVANCED_ENV_KEYS } from '../core/env-settings.js';
 
 /** The message the scratch daemon signs: bound to the recorder's nonce, the daemon's own origin and the launch id. */
 export function attestMessage(nonce: string, origin: string, id: string): string {
@@ -60,6 +62,34 @@ function normalised(url: string): string | null {
     if (seg === '..') stack.pop(); else stack.push(seg);
   }
   return '/' + stack.join('/');
+}
+
+/** Whether a `PUT /settings` body touches nothing about credentials, roots, inheritance or execution (an unknown shape is refused). */
+export function settingsAllowed(body: unknown): boolean {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return false;
+  return Object.keys(body as Record<string, unknown>).every((k) => !ADVANCED_ENV_KEYS.includes(k as never) && k !== 'worker_config_root' && !/(root|home|path|dir|exec|inherit|env|token|secret|key|command|bin|cli|seat|credential)/i.test(k));
+}
+
+/**
+ * Whether a `POST /repos` body registers only what the person consented to. A git URL must be one named exactly and may
+ * carry no destination (crew picks it inside the scratch daemon); a directory must resolve, symlinks followed, to a
+ * directory inside a consented directory (compared as real paths, not strings); `create` makes an empty repository in the
+ * daemon's own apps root and takes neither.
+ */
+export function repoAllowed(body: unknown, consented: readonly string[]): boolean {
+  if (body === null || typeof body !== 'object') return false;
+  const b = body as Record<string, unknown>;
+  const url = b['gitUrl'];
+  const root = b['rootPath'];
+  if (b['create'] === true) return url === undefined && root === undefined;
+  if (typeof url === 'string') return root === undefined && consented.includes(url);
+  if (typeof root !== 'string' || !root.startsWith('/')) return false;
+  let real: string;
+  try { real = realpathSync(root); if (!statSync(real).isDirectory()) return false; } catch { return false; }
+  return consented.some((c) => {
+    if (!c.startsWith('/')) return false;
+    try { const rc = realpathSync(c); return real === rc || real.startsWith(rc.endsWith(sep) ? rc : rc + sep); } catch { return false; }
+  });
 }
 
 export interface ScratchIdentity { id: string; privateJwk: JsonWebKey; pub: string }
@@ -114,12 +144,15 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
   let consented: string[] = [];
   try { const j = JSON.parse(env[SCRATCH_ENV_REPOS] ?? '[]') as unknown; consented = Array.isArray(j) ? j.filter((x): x is string => typeof x === 'string') : []; } catch { consented = []; }
   app.addHook('preHandler', async (req, reply) => {
-    if (req.method.toUpperCase() !== 'POST' || normalised(req.url) !== '/api/v1/repos') return;
-    const b = (req.body ?? {}) as { gitUrl?: unknown; rootPath?: unknown };
-    const url = typeof b.gitUrl === 'string' ? b.gitUrl : null;
-    const root = typeof b.rootPath === 'string' ? normalised(b.rootPath.startsWith('/') ? b.rootPath : '/!') : null;
-    const ok = url !== null ? consented.includes(url) : root !== null && b.rootPath !== undefined && consented.some((c) => c.startsWith('/') && (root === normalised(c) || root.startsWith(`${normalised(c)}/`)));
-    if (!ok) return reply.code(403).send({ error: 'this repository is not one the recording was set up with', code: 'scratch_repo_not_consented' });
+    const p = normalised(req.url);
+    const m = req.method.toUpperCase();
+    if (m === 'POST' && p === '/api/v1/repos' && !repoAllowed(req.body, consented)) {
+      return reply.code(403).send({ error: 'this repository is not one the recording was set up with', code: 'scratch_repo_not_consented' });
+    }
+    // Settings that move where helpers find sign-ins or what they inherit would undo the isolation the daemon was started with.
+    if (m === 'PUT' && p === '/api/v1/settings' && !settingsAllowed(req.body)) {
+      return reply.code(403).send({ error: 'this setting is not changed in a recording\'s throwaway copy', code: 'scratch_setting_refused' });
+    }
   });
   app.get('/api/v1/scratch/attest', { config: { manifest: { responseType: 'ScratchAttest', statusCodes: [200, 400] } } }, async (req, reply) => {
     const c = (req.query as { c?: unknown }).c;
@@ -191,17 +224,32 @@ async function freePort(range: [number, number] | null): Promise<number> {
   throw new Error(`no free port in WICKED_SCRATCH_PORT_RANGE ${range[0]}-${range[1]}`);
 }
 
-const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+/** Directories a scratch daemon owns; removed (with everything in them) when it stops. `logs` stays: the request log is the receipt's companion. */
+const SCRATCH_DIRS = ['home', 'whome', 'worker', 'bus', 'state', 'state-demos', 'demos', 'run-documents'];
 
 /**
  * Start the scratch daemon under `dir` (all of its state lives there) and wait until it proves it is this launch's.
- * Rejects (and kills the child) when it does not within `waitMs`.
+ * A child that exits before it proves itself (a port taken between the pick and the bind) is retried on a new port, up
+ * to three times; anything else rejects and kills the child it spawned.
  */
 export async function startScratchDaemon(opts: { dir: string; repos?: string[]; ttlMs?: number; waitMs?: number; cli?: string; env?: NodeJS.ProcessEnv }): Promise<ScratchHandle> {
+  let last: unknown = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await startOnce(opts);
+    } catch (e) {
+      last = e;
+      if (!(e instanceof Error) || !/exited/.test(e.message)) break;
+    }
+  }
+  throw last instanceof Error ? last : new Error('the scratch daemon did not start');
+}
+
+async function startOnce(opts: { dir: string; repos?: string[]; ttlMs?: number; waitMs?: number; cli?: string; env?: NodeJS.ProcessEnv }): Promise<ScratchHandle> {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const pub = publicKey.export({ format: 'jwk' }).x as string;
   const id = randomBytes(12).toString('hex');
-  for (const d of ['home', 'whome', 'worker', 'bus', 'state', 'demos', 'run-documents', 'logs']) mkdirSync(join(opts.dir, d), { recursive: true });
+  for (const d of [...SCRATCH_DIRS, 'logs']) mkdirSync(join(opts.dir, d), { recursive: true });
   const port = await freePort(scratchPortRange(opts.env ?? process.env));
   const out = openSync(join(opts.dir, 'logs', 'scratch.log'), 'a', 0o600);
   const env = scratchEnv(opts.env ?? process.env, opts.dir, { id, jwk: privateKey.export({ format: 'jwk' }) }, process.pid, opts.ttlMs ?? SCRATCH_DEFAULT_TTL_MS, opts.repos ?? []);
@@ -209,20 +257,26 @@ export async function startScratchDaemon(opts: { dir: string; repos?: string[]; 
   const child: ChildProcess = spawn(process.execPath, [cli, 'serve', '--port', String(port), '--db', join(opts.dir, 'state', 'core.db')], { env, cwd: join(opts.dir, 'home'), stdio: ['ignore', out, out], detached: false });
   const pid = child.pid ?? 0;
   const origin = `http://127.0.0.1:${port}`;
+  // The handle is bound to THIS child: once it has exited its pid is never signalled again (the number may be reused).
+  let exited = false;
+  child.once('exit', () => { exited = true; });
+  const removeFiles = async (): Promise<void> => { for (const d of SCRATCH_DIRS) await rm(join(opts.dir, d), { recursive: true, force: true }).catch(() => {}); };
   const stop = async (): Promise<void> => {
-    if (pid === 0 || !alive(pid)) return;
-    // Only the child this call spawned: its pid, and only while it still answers as this launch's daemon.
-    if (await verifyAttest(origin, id, pub)) { try { process.kill(pid, 'SIGTERM'); } catch { /* gone */ } }
-    for (let i = 0; i < 50 && alive(pid); i++) await new Promise((r) => setTimeout(r, 100));
-    if (alive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+    if (!exited && pid !== 0) {
+      if (await verifyAttest(origin, id, pub)) { try { process.kill(pid, 'SIGTERM'); } catch { /* gone */ } }
+      for (let i = 0; i < 50 && !exited; i++) await new Promise((r) => setTimeout(r, 100));
+      if (!exited) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+    }
+    await removeFiles();
   };
   const deadline = Date.now() + (opts.waitMs ?? 90_000);
   while (Date.now() < deadline) {
-    if (child.exitCode !== null) throw new Error(`the scratch daemon exited (${child.exitCode}); see ${join(opts.dir, 'logs', 'scratch.log')}`);
+    if (exited || child.exitCode !== null) { await removeFiles(); throw new Error(`the scratch daemon exited (${child.exitCode}); see ${join(opts.dir, 'logs', 'scratch.log')}`); }
     if (await verifyAttest(origin, id, pub)) return { id, pub, origin, port, pid, dir: opts.dir, stop };
     await new Promise((r) => setTimeout(r, 500));
   }
-  try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+  if (!exited) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+  await removeFiles();
   throw new Error('the scratch daemon did not prove itself in time');
 }
 

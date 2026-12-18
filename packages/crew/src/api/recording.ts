@@ -428,6 +428,8 @@ export async function demoLaunch(
       return { code: 503, body: { error: `could not start the throwaway Studio: ${e instanceof Error ? e.message : String(e)}`, code: 'scratch_unavailable' } };
     }
   }
+  // Everything from here owns the daemon just started: a failure anywhere (a full disk, a failed write) stops it.
+  try {
   const demoUrl = scratch !== null ? `${scratch.origin}${startPath}` : parsed.data.url;
   const target = demoAppTarget(demoUrl);
   if (target === null) {
@@ -516,9 +518,6 @@ export async function demoLaunch(
       },
       { ...ctx, ...(extra.fromProposal !== undefined ? { fromProposal: extra.fromProposal } : {}) },
     );
-  } catch (e) {
-    await scratch?.stop();
-    throw e;
   } finally {
     demoLaunchRoots.delete(runId);
   }
@@ -532,6 +531,10 @@ export async function demoLaunch(
   // wicked-core#850: the launch's one-CLI assurance notice reaches the caller (codex r2 on crew#923).
   const { assuranceNotice } = launched.payload as { assuranceNotice?: unknown };
   return { code: 201, body: { runId, ...(assuranceNotice !== undefined ? { assuranceNotice } : {}) } };
+  } catch (e) {
+    await scratch?.stop();
+    throw e;
+  }
 }
 
 export const DemoScriptSchema = z.strictObject({ content: z.string().min(1) });
@@ -703,7 +706,7 @@ export function demoBrief(root: string, b: { url: string; audience: string; show
     ...(scratch === undefined ? [] : [
       '## This recording runs in a throwaway copy of Studio',
       '',
-      `Studio is running a second, empty, disposable copy at ${scratch.origin} just for this recording. Changes made there (adding a repository, sending a chat message, creating a document) touch nothing of yours and the copy is deleted when the run ends.`,
+      `Studio is running a second, empty, disposable copy at ${scratch.origin} just for this recording. Changes made there (adding a repository, sending a chat message, creating a document) touch nothing of yours; the copy's process stops when the run ends and its files are removed with it.`,
       `Consent: ${scratch.actor} agreed at ${scratch.at} (approving this plan confirms it).`,
       `Repositories it may add: ${scratch.repos.length === 0 ? 'none' : scratch.repos.join(', ')}.`,
       'It has no sign-ins of its own: a feature that needs a seat works only if the person signed one in there first.',
