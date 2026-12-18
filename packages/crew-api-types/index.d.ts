@@ -13652,8 +13652,13 @@ export interface CaptureResponse {
  * route's. The demo root is the run's only extra write root; a caller never names it.
  */
 export interface DemoLaunchBody {
-  /** The running app (http or https). The recorder is read-only against it. */
+  /** The running app (http or https). The recorder is read-only against it. With `scratch`: the PATH to start at
+   *  (e.g. `/repos`) on the throwaway Studio crew starts for the recording; never an origin. */
   url: string;
+  /** (governed write path) Record in a throwaway copy of Studio the daemon starts for this recording: writes are allowed
+   *  there only. `consent` must be literally `true` and is recorded on the plan; `repos` are the only repositories
+   *  (git URL or directory, at most 5) the copy may register. Refused on a daemon that requires sign-in. */
+  scratch?: { consent: true; repos?: string[] };
   audience: string;
   show: string;
   /** (api-types 0.192.0) As {@link LaunchRunBody.shape}: must name a card whose launch is `demo`. */

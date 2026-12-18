@@ -18,7 +18,7 @@ afterEach(async () => { while (apps.length) await apps.pop()!.close(); });
 async function serve(env: NodeJS.ProcessEnv, exit = () => {}): Promise<{ app: FastifyInstance; origin: string }> {
   const app = Fastify({ logger: false });
   registerScratchMode(app, env, exit);
-  for (const [m, p] of [['POST', '/api/v1/repos'], ['POST', '/api/v1/terminals'], ['POST', '/api/v1/auth/tokens']] as const) app.route({ method: m, url: p, handler: async () => ({ ok: true }) });
+  for (const [m, p] of [['POST', '/api/v1/repos'], ['POST', '/api/v1/chats'], ['POST', '/api/v1/terminals'], ['POST', '/api/v1/auth/tokens']] as const) app.route({ method: m, url: p, handler: async () => ({ ok: true }) });
   await app.listen({ port: 0, host: '127.0.0.1' });
   apps.push(app);
   return { app, origin: `http://127.0.0.1:${(app.server.address() as { port: number }).port}` };
@@ -49,15 +49,32 @@ describe('scratch daemon', () => {
   it('refuses credentials, terminals and code installs even from a caller on the scratch origin, allows ordinary writes', async () => {
     const { origin } = await serve(envFor());
     const post = async (p: string): Promise<number> => (await fetch(origin + p, { method: 'POST' })).status;
-    expect(await post('/api/v1/repos')).toBe(200);
+    expect(await post('/api/v1/chats')).toBe(200);
     expect(await post('/api/v1/terminals')).toBe(403);
     expect(await post('/api/v1/auth/tokens')).toBe(403);
     expect(await post('/%61pi/v1/auth/tokens')).toBe(403);
-    expect(await post('/api/v1/repos/../auth/tokens')).toBe(403);
+    expect(await post('/api/v1/chats/../auth/tokens')).toBe(403);
     expect(await post('/api/v1/seats/claude/container-login')).toBe(403);
     expect(await post('/api/v1/mcp/servers')).toBe(403);
     expect(await post('/api/v1/system/cluster/install')).toBe(403);
     expect(await post('/api/v1/projects/p/demo')).toBe(403);
+  });
+
+  it('registers only the repositories the person consented to: not a path outside, not a URL nobody named', async () => {
+    const { origin } = await serve(envFor({ WICKED_SCRATCH_REPOS: JSON.stringify(['https://example.test/fixture.git', '/tmp/fixture']) }));
+    const add = async (body: unknown): Promise<number> => (await fetch(`${origin}/api/v1/repos`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })).status;
+    expect(await add({ gitUrl: 'https://example.test/fixture.git' })).toBe(200);
+    expect(await add({ name: 'f', rootPath: '/tmp/fixture' })).toBe(200);
+    expect(await add({ name: 'f', rootPath: '/tmp/fixture/sub' })).toBe(200);
+    expect(await add({ gitUrl: 'https://example.test/other.git' })).toBe(403);
+    expect(await add({ name: 'f', rootPath: '/tmp/fixture/../etc' })).toBe(403);
+    expect(await add({ name: 'f', rootPath: '/tmp/fixture-evil' })).toBe(403);
+    expect(await add({ name: 'f', rootPath: '/' })).toBe(403);
+    expect(await add({ name: 'f', rootPath: 'tmp/fixture' })).toBe(403);
+    expect(await add({})).toBe(403);
+    // Nothing consented: nothing registers.
+    const none = await serve(envFor());
+    expect((await fetch(`${none.origin}/api/v1/repos`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ gitUrl: 'https://example.test/fixture.git' }) })).status).toBe(403);
   });
 
   it('refuses to boot as a team daemon or off loopback, and arms nothing without a key', () => {

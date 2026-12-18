@@ -91,6 +91,7 @@ import { API_PREFIX } from './api-prefix.js';
 import { coreUnitId } from './evidence.js';
 import { stepIdOf, WALKTHROUGH_AUTHOR_SUBDIR, walkthroughProofRoot } from '../core/walkthrough-root.js';
 import { LOCAL_ACTOR } from './auth.js';
+import { startScratchDaemon, stopWhenDone, type ScratchHandle } from './scratch-daemon.js';
 import { RunHistoryUnreadable } from '../core/run-history.js';
 import type { AuditLog } from './audit.js';
 import { pairRemovedByOverride, resolveWalkthroughGate, walkthroughCheckStates, type WalkthroughGate } from '../qe/walkthrough-acceptance.js';
@@ -202,8 +203,10 @@ export interface DemoLaunchManifest {
   app_origin: string;
   launch_path: string;
   /** `studio: true` marks crew's own origin (Studio's pages): the recorder then admits crew's `/ws`, read-only. */
-  target: { kind: 'crew_app'; id: string } | { kind: 'loopback_app'; studio?: true };
+  target: { kind: 'crew_app'; id: string } | { kind: 'loopback_app'; studio?: true; scratch?: { id: string; pub: string } };
   live_data_to_models: boolean;
+  /** A scratch recording's consent, as the person gave it at launch (the plan gate shows it; the receipt echoes it). */
+  consent?: { actor: string; at: string; repos: string[] };
 }
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
@@ -317,6 +320,10 @@ export interface DemoRouteDeps {
   siteHealth?: SiteHealth;
   /** (wicked-crew#2224) This daemon requires auth: its own pages and apps sit behind a sign-in the recorder cannot pass. */
   authRequired?: boolean;
+  /** (governed write path) Start the throwaway daemon for a scratch recording; absent: {@link startScratchDaemon}. */
+  startScratch?: (opts: { dir: string; repos: string[] }) => Promise<ScratchHandle>;
+  /** Whether a demo run is over (completed, failed, cancelled): its scratch daemon is then stopped. */
+  runIsDone?: (runId: string) => Promise<boolean>;
 }
 
 /** The built-in sources whose rows are crew's own (its runs, its knowledge): not a person's data source. */
@@ -343,6 +350,9 @@ export async function crewAppRowsMayReachModels(slug: string, deps: DemoRouteDep
   return true;
 }
 
+/** The person's consent to record in a throwaway copy of Studio (governed write path): literal `true`, and the repositories it may register. */
+export const DemoScratchSchema = z.strictObject({ consent: z.literal(true), repos: z.array(z.string().trim().min(1).max(512)).max(5).optional() });
+
 export const DemoLaunchSchema = z.strictObject({
   url: z.string().trim().superRefine(zod3Url).max(2048).refine((u) => /^https?:\/\//i.test(u), 'url must be http(s)'),
   audience: z.string().trim().min(1).max(2000),
@@ -352,6 +362,7 @@ export const DemoLaunchSchema = z.strictObject({
   reducedAssurance: z.boolean().optional(),
   /** (api-types 0.192.0, DES-CATALOG-002 §4.4) What this demo is the shape of (the Demo video card). */
   shape: LaunchShapeSchema.optional(),
+  scratch: DemoScratchSchema.optional(),
 });
 
 /** What a demo launches with besides its body: crew's own (a chat proposal's derived run id, its chat), never a client's. */
@@ -378,18 +389,49 @@ export async function demoLaunch(
   extra: DemoLaunchExtra = {},
   deps: DemoRouteDeps = {},
 ): Promise<{ code: number; body: unknown }> {
-  const parsed = DemoLaunchSchema.safeParse(body ?? {});
+  // A scratch launch names a START PATH on the throwaway Studio, not a URL: the origin does not exist yet and is never the
+  // caller's to name. The schema sees a placeholder origin; the real one is the daemon crew starts below.
+  const rawBody = (body ?? {}) as Record<string, unknown>;
+  const scratchRequested = rawBody['scratch'] !== undefined;
+  let startPath = '/';
+  let toParse: unknown = body ?? {};
+  if (scratchRequested) {
+    const u = typeof rawBody['url'] === 'string' ? rawBody['url'].trim() : '';
+    if (!/^\/[A-Za-z0-9._~%/?&=+-]*$/.test(u) || u.startsWith('//')) {
+      return { code: 400, body: { error: 'a scratch demo\'s `url` is the path to start at on the throwaway Studio, e.g. "/repos"' } };
+    }
+    startPath = u;
+    toParse = { ...rawBody, url: `http://127.0.0.1:1${u}` };
+  }
+  const parsed = DemoLaunchSchema.safeParse(toParse);
   if (!parsed.success) {
     return { code: 400, body: { error: 'Invalid demo body', details: parsed.error.issues } };
   }
+  const scratchBody = parsed.data.scratch;
   // The engine must record on the host (wicked-core's `demo_record` Tool): an engine without it would hand the
   // recording to a seat that cannot reach the app (wicked-core#1249). Refuse rather than launch a demo that can
   // never reach its review gate.
   if (deps.engineRecordsDemos !== undefined && !(await deps.engineRecordsDemos().catch(() => false))) {
     return { code: 501, body: { error: 'this wicked-core cannot record a demo on the host (no demo_record Tool): upgrade wicked-core-ts' } };
   }
-  const target = demoAppTarget(parsed.data.url);
+  // (governed write path) crew starts the throwaway daemon the recording will write to, under this run's demo root. A
+  // team (auth-required) daemon never launches one: the recording would act for a person who signed in elsewhere.
+  const runIdEarly = typeof extra.common?.['sessionId'] === 'string' ? (extra.common['sessionId'] as string) : randomUUID();
+  let scratch: ScratchHandle | null = null;
+  if (scratchBody !== undefined) {
+    if (deps.authRequired === true) {
+      return { code: 409, body: { error: 'a throwaway-Studio recording is not offered on a daemon that requires sign-in', code: 'demo_needs_auth' } };
+    }
+    try {
+      scratch = await (deps.startScratch ?? ((o) => startScratchDaemon(o)))({ dir: join(demoRootDir(runIdEarly), 'scratch'), repos: scratchBody.repos ?? [] });
+    } catch (e) {
+      return { code: 503, body: { error: `could not start the throwaway Studio: ${e instanceof Error ? e.message : String(e)}`, code: 'scratch_unavailable' } };
+    }
+  }
+  const demoUrl = scratch !== null ? `${scratch.origin}${startPath}` : parsed.data.url;
+  const target = demoAppTarget(demoUrl);
   if (target === null) {
+    await scratch?.stop();
     return {
       code: 400,
       body: { error: 'a demo records an app on this machine: use http://127.0.0.1:<port>/…, http://localhost:<port>/… or http://[::1]:<port>/… (the recorder reaches no other host), with no #fragment' },
@@ -398,8 +440,8 @@ export async function demoLaunch(
   // (DES-DEMO-RECORD-001 §3.7) What crew decides about the app, from its own state: whether it is one of crew's
   // apps (its one query and event stream are then the recorder's), and whether its rows may reach a model
   // (DES-APPS-001 S5: every source it reads passes the data gate's predicate for this run's project).
-  const crewApp = crewAppOf(target.appOrigin, target.launchPath, process.env['WICKED_CREW_URL']);
-  const studio = crewApp === null && studioOf(target.appOrigin, target.launchPath, process.env['WICKED_CREW_URL']);
+  const crewApp = scratch !== null ? null : crewAppOf(target.appOrigin, target.launchPath, process.env['WICKED_CREW_URL']);
+  const studio = scratch !== null || (crewApp === null && studioOf(target.appOrigin, target.launchPath, process.env['WICKED_CREW_URL']));
   // (wicked-crew#2224) On an auth-required daemon the recorder meets the sign-in wall of crew's own pages and apps: it
   // has no credential, so the take would fail late (`app_not_ready`) after the seats were spent. Refuse at launch.
   if ((crewApp !== null || studio) && deps.authRequired === true) {
@@ -423,6 +465,7 @@ export async function demoLaunch(
       published = null;
     }
     if (published !== null && published.queries > 0) {
+      await scratch?.stop();
       const crewUrl = process.env['WICKED_CREW_URL'];
       const inside = crewUrl !== undefined && crewUrl !== '' ? `${crewUrl.replace(/\/$/, '')}/apps/${published.id}` : `/apps/${published.id} on crew's own address`;
       return {
@@ -441,19 +484,19 @@ export async function demoLaunch(
   const manifest: DemoLaunchManifest = {
     app_origin: target.appOrigin,
     launch_path: target.launchPath,
-    target: crewApp !== null ? { kind: 'crew_app', id: crewApp } : studio ? { kind: 'loopback_app', studio: true } : { kind: 'loopback_app' },
+    target: crewApp !== null ? { kind: 'crew_app', id: crewApp } : scratch !== null ? { kind: 'loopback_app', studio: true, scratch: { id: scratch.id, pub: scratch.pub } } : studio ? { kind: 'loopback_app', studio: true } : { kind: 'loopback_app' },
     live_data_to_models: live,
+    ...(scratch !== null ? { consent: { actor: ctx.actor.id, at: new Date().toISOString(), repos: scratchBody?.repos ?? [] } } : {}),
   };
-  const derived = extra.common?.['sessionId'];
-  const runId = typeof derived === 'string' ? derived : randomUUID();
+  const runId = runIdEarly;
   const root = demoRootDir(runId);
   const plan = join(root, DEMO_PLAN_DIR);
   // Every directory a seat mounts must exist before the launch: the plan (write), the probe and, when the rows may
   // reach a model, the review sheets (read-only).
   for (const d of [plan, ...DEMO_TOOL_DIRS.map((t) => join(root, t))]) await fsp.mkdir(d, { recursive: true });
-  await fsp.writeFile(join(root, 'launch.json'), JSON.stringify(manifest, null, 2), 'utf8');
+  await fsp.writeFile(join(root, 'launch.json'), JSON.stringify(manifest, null, 2), { encoding: 'utf8', mode: 0o600 });
   const briefPath = join(plan, 'BRIEF.md');
-  await fsp.writeFile(briefPath, demoBrief(plan, parsed.data), 'utf8');
+  await fsp.writeFile(briefPath, demoBrief(plan, { ...parsed.data, url: demoUrl }, manifest.consent !== undefined ? { origin: scratch!.origin, ...manifest.consent } : undefined), 'utf8');
   demoLaunchRoots.set(runId, { root, write: plan, read: live ? [join(root, 'probe'), join(root, 'review')] : [join(root, 'probe')] });
   let launched: { statusCode: number; payload: unknown };
   try {
@@ -461,7 +504,7 @@ export async function demoLaunch(
       {
         // ONE path (the worker's only way to the brief; the brief names the root). crew#813 made it
         // follow the state home — studio masks the path where it prints the problem (studio#520).
-        problem: `Make a demo of ${parsed.data.url} with the wicked-garden-demo skill: follow the demo brief at ${briefPath} — its directory is the plan directory, where your files go; the app's page summary is in ${join(root, 'probe')}.`,
+        problem: `Make a demo of ${demoUrl} with the wicked-garden-demo skill: follow the demo brief at ${briefPath} — its directory is the plan directory, where your files go; the app's page summary is in ${join(root, 'probe')}.`,
         sessionId: runId,
         // Unfiled (studio's `default` mount) is no project to file into: the run launches unfiled.
         ...(projectId !== UNFILED_PROJECT ? { projectId } : {}),
@@ -474,13 +517,19 @@ export async function demoLaunch(
       },
       { ...ctx, ...(extra.fromProposal !== undefined ? { fromProposal: extra.fromProposal } : {}) },
     );
+  } catch (e) {
+    await scratch?.stop();
+    throw e;
   } finally {
     demoLaunchRoots.delete(runId);
   }
   if (launched.statusCode !== 201) {
+    await scratch?.stop();
     await fsp.rm(root, { recursive: true, force: true });
     return { code: launched.statusCode, body: launched.payload };
   }
+  // The throwaway daemon lives while the run does (its own TTL and parent watch cover a crash of this daemon).
+  if (scratch !== null) stopWhenDone(scratch, () => (deps.runIsDone !== undefined ? deps.runIsDone(runId) : Promise.resolve(false)));
   // wicked-core#850: the launch's one-CLI assurance notice reaches the caller (codex r2 on crew#923).
   const { assuranceNotice } = launched.payload as { assuranceNotice?: unknown };
   return { code: 201, body: { runId, ...(assuranceNotice !== undefined ? { assuranceNotice } : {}) } };
@@ -645,13 +694,22 @@ async function encodeDemoExport(
 }
 
 /** The brief the demo run reads (the problem statement stays one short line: worker prompts are capped). */
-export function demoBrief(root: string, b: { url: string; audience: string; show: string }): string {
+export function demoBrief(root: string, b: { url: string; audience: string; show: string }, scratch?: { origin: string; actor: string; at: string; repos: string[] }): string {
   return [
     '# Demo brief',
     '',
     `- **App:** ${b.url}`,
     `- **Plan directory:** ${root} (your files go here, nowhere else: the recording is the engine's)`,
     '',
+    ...(scratch === undefined ? [] : [
+      '## This recording runs in a throwaway copy of Studio',
+      '',
+      `Studio is running a second, empty, disposable copy at ${scratch.origin} just for this recording. Changes made there (adding a repository, sending a chat message, creating a document) touch nothing of yours and the copy is deleted when the run ends.`,
+      `Consent: ${scratch.actor} agreed at ${scratch.at} (approving this plan confirms it).`,
+      `Repositories it may add: ${scratch.repos.length === 0 ? 'none' : scratch.repos.join(', ')}.`,
+      'It has no sign-ins of its own: a feature that needs a seat works only if the person signed one in there first.',
+      '',
+    ]),
     '## Who it is for',
     '',
     b.audience,
@@ -665,9 +723,15 @@ export function demoBrief(root: string, b: { url: string; audience: string; show
     '- Use the wicked-garden-demo skill\'s `plan` action as its "In a crew Demo video run" section says: write',
     '  `script.md`, `chapters.json` and `storyline.json` (data, never a module). The engine records it on this',
     '  machine after the plan gate; nobody in the run records by hand.',
-    '- Read-only against the app: navigate, hover, scroll, open panels and type, but never submit,',
-    '  launch, approve, delete, create, cancel or save. The recorder blocks every write and fails the',
-    '  chapter; show a control without pressing it.',
+    ...(scratch !== undefined ? [
+      '- Do it as the person would, in the throwaway copy: type, press the buttons, answer what the product asks. The',
+      '  recorder lists every write it made. It still refuses sign-in, tokens, terminals, MCP servers and code installs:',
+      '  show those controls without pressing them. Add only the repositories named above.',
+    ] : [
+      '- Read-only against the app: navigate, hover, scroll, open panels and type, but never submit,',
+      '  launch, approve, delete, create, cancel or save. The recorder blocks every write and fails the',
+      '  chapter; show a control without pressing it.',
+    ]),
     '- Label synthetic data and simulated systems as such, in the script and on screen.',
     '- Measured numbers are timed on this app; anything else is labelled an estimate.',
     '',
