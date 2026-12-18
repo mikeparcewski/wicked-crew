@@ -13659,7 +13659,7 @@ export interface DemoLaunchBody {
    *  there only. `consent` must be literally `true` and is recorded on the plan; `repos` (at most 5 absolute paths of git working
    *  trees on this computer) are copied into the throwaway Studio with no remote: the copy never touches the original.
    *  Refused on a daemon that requires sign-in, from a chat job, and past two at once. */
-  scratch?: { consent: true; repos?: string[] };
+  scratch?: { consent: true; repos?: string[]; /** Also set up the throwaway Studio's own cluster (needs a scratch cluster context on the daemon), for a scenario that uses a seat. */ cluster?: true };
   audience: string;
   show: string;
   /** (api-types 0.192.0) As {@link LaunchRunBody.shape}: must name a card whose launch is `demo`. */

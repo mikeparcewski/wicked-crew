@@ -1,6 +1,6 @@
 // The governed write path, launch half (DESIGN-WRITEPATH.md): a scratch Demo video starts its own throwaway daemon,
 // records the person's consent, and never lets a caller name the origin it writes to.
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -64,6 +64,24 @@ describe('a scratch Demo video launch', () => {
       expect(r.out.code, JSON.stringify(scratch)).toBe(400);
     }
     expect(startScratch).not.toHaveBeenCalled();
+  });
+
+  it('sets up the throwaway daemon\'s own cluster only when the scenario asks, through the control call, and shows the copies as nearby repositories', async () => {
+    const control = vi.fn(async () => new Response('{}', { status: 200 }));
+    const prepared = vi.fn((d: string, src: string[]) => { mkdirSync(join(d, 'repos', '1'), { recursive: true }); return src.map((x) => x.split('/').pop()!); });
+    const h = () => ({ ...handle(), control: control as never });
+    const r = await go({ ...scratchBody, scratch: { consent: true, repos: ['/work/a/fixture'], cluster: true } }, { startScratch: async () => h(), prepareRepos: prepared });
+    expect(r.out.code, JSON.stringify(r.out.body)).toBe(201);
+    expect(control).toHaveBeenCalledWith('POST', '/api/v1/system/cluster/install');
+    expect(lstatSync(join(r.root!, 'scratch', 'home', 'code', 'fixture')).isSymbolicLink()).toBe(true);
+    control.mockClear();
+    await go(scratchBody, { startScratch: async () => h() });
+    expect(control).not.toHaveBeenCalled();
+    const stop = vi.fn(async () => {});
+    const failing = await go({ ...scratchBody, scratch: { consent: true, cluster: true } }, { startScratch: async () => ({ ...handle(stop), control: (async () => new Response('no', { status: 500 })) as never }) });
+    expect(failing.out.code).toBe(502);
+    expect(stop).toHaveBeenCalledOnce();
+    expect(failing.launched).toBe(0);
   });
 
   it('is refused from a chat job (a proposal carries no tick the person made), from a repository that cannot be copied, and past the live cap', async () => {

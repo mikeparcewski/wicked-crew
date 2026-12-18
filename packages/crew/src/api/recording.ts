@@ -61,7 +61,7 @@
 
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants as fsConstants, createReadStream, promises as fsp } from 'node:fs';
+import { constants as fsConstants, createReadStream, mkdirSync, promises as fsp, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, extname, join, relative, resolve, sep } from 'node:path';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
@@ -354,7 +354,7 @@ export async function crewAppRowsMayReachModels(slug: string, deps: DemoRouteDep
 }
 
 /** The person's consent to record in a throwaway copy of Studio (governed write path): literal `true`, and the repositories it may register. */
-export const DemoScratchSchema = z.strictObject({ consent: z.literal(true), repos: z.array(z.string().trim().min(1).max(512)).max(5).optional() });
+export const DemoScratchSchema = z.strictObject({ consent: z.literal(true), repos: z.array(z.string().trim().min(1).max(512)).max(5).optional(), cluster: z.literal(true).optional() });
 
 export const DemoLaunchSchema = z.strictObject({
   url: z.string().trim().superRefine(zod3Url).max(2048).refine((u) => /^https?:\/\//i.test(u), 'url must be http(s)'),
@@ -437,12 +437,26 @@ export async function demoLaunch(
     } catch (e) {
       return { code: 422, body: { error: `the throwaway Studio cannot take that repository: ${e instanceof Error ? e.message : String(e)}`, code: 'scratch_repo_refused' } };
     }
+    // The copies show up where a first run looks for nearby repositories (the throwaway home's `code` folder), so the person (and the
+    // video) picks one from the list instead of typing a path.
+    try {
+      mkdirSync(join(dir, 'home', 'code'), { recursive: true });
+      for (const [i, src] of (scratchBody.repos ?? []).entries()) symlinkSync(join(dir, 'repos', String(i + 1)), join(dir, 'home', 'code', basename(src)));
+    } catch { /* the list is a convenience: the copies are registered either way */ }
     try {
       scratch = await (deps.startScratch ?? ((o) => startScratchDaemon(o)))({ dir });
     } catch (e) {
       await fsp.rm(join(dir, 'repos'), { recursive: true, force: true });
       if (e instanceof ScratchCapError) return { code: 409, body: { error: e.message, code: 'scratch_cap' } };
       return { code: 503, body: { error: `could not start the throwaway Studio: ${e instanceof Error ? e.message : String(e)}`, code: 'scratch_unavailable' } };
+    }
+  }
+  // A scenario that needs a seat asks for the cluster: crew (never the page) installs the throwaway daemon's own gateway.
+  if (scratch !== null && scratchBody?.cluster === true) {
+    const r = await scratch.control('POST', '/api/v1/system/cluster/install').catch(() => null);
+    if (r === null || !r.ok) {
+      await scratch.stop();
+      return { code: 502, body: { error: 'the throwaway Studio could not set up its cluster (is a scratch cluster context configured?)', code: 'scratch_cluster_failed' } };
     }
   }
   // Everything from here owns the daemon just started: a failure anywhere (a full disk, a failed write) stops it.

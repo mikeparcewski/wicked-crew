@@ -324,7 +324,7 @@ async function startOnce(opts: StartOpts): Promise<ScratchHandle> {
   const control = randomBytes(24).toString('hex');
   for (const d of [...SCRATCH_DIRS, 'logs']) mkdirSync(join(opts.dir, d), { recursive: true });
   // git inside the daemon finds this file only: no credential helper, no includes.
-  writeFileSync(join(opts.dir, 'gitconfig'), '[credential]\n\thelper =\n', { mode: 0o600 });
+  writeFileSync(join(opts.dir, 'gitconfig'), '[credential]\n\thelper =\n[user]\n\tname = Scratch\n\temail = scratch@example.invalid\n', { mode: 0o600 });
   const base = opts.env ?? process.env;
   const port = await freePort(scratchPortRange(base));
   const out = openSync(join(opts.dir, 'logs', 'scratch.log'), 'a', 0o600);
