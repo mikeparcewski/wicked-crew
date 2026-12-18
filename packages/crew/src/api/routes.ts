@@ -2392,7 +2392,15 @@ export function registerRoutes(
         engine: adapter,
         roster: async () => {
           await rosterWithStanding.ready?.();
-          return benchUnverifiedForApps(JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined)));
+          // (crew#2237) A publish's forced QE step is never handed a seat that was never signed in while one other seat can take it.
+          return benchUnverifiedForApps(JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined)), 1);
+        },
+        // (crew#2237) A publish takes stand-ins like an Apps turn (crew#2260): the saved consent rides the launch.
+        standIns: async () => {
+          if (typeof adapter.supportsStandIns !== 'function' || !adapter.supportsStandIns()) return null;
+          const saved = await Promise.resolve().then(() => adapter.getSettings()).catch(() => undefined);
+          const consent = consentFor(false, saved?.standInReview, 'apps publish', Date.now(), saved?.standInConsent);
+          return consent === null ? {} : { consent };
         },
         registry: runtime.mcp ?? null,
         visibleSources: runtime.appsVisibleSources,
