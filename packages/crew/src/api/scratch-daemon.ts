@@ -44,7 +44,11 @@ export const SCRATCH_DENY: ReadonlyArray<RegExp> = [
   /^\/api\/v1\/skills\/(publish|[^/]+\/(files|replace)|support)(\/|$)/,
   /^\/api\/v1\/(projects\/[^/]+\/demo|runs\/[^/]+\/(demo|walkthrough))(\/|$)/,
   /^\/oauth(\/|$)/,
+  /^\/api\/v1\/runs\/[^/]+\/(deliver|redeliver|tracker-actions)$/,
+  /^\/api\/v1\/projects\/[^/]+\/product\/publish$/,
 ];
+/** The route families a scratch daemon takes writes on (the recorder guard's SCRATCH_ALLOW, kept in step): Studio's own flows. */
+export const SCRATCH_ALLOW = /^\/api\/v1\/(apps|campaigns|chats|decisions|desk|governance|insights|knowledge|learn|linked-issues|memory|persona|plans|projects|proposals|repos|runs|schedules|settings|sources|standing-orders|testing|watch|deliveries|voice\/dashboard|workflows\/catalog|mcp\/(policies\/preview|approvals|tools))(\/|$)/;
 
 function normalised(url: string): string | null {
   let p: string;
@@ -92,9 +96,18 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
     const m = req.method.toUpperCase();
     if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return;
     const p = normalised(req.url);
-    if (p === null || SCRATCH_DENY.some((re) => re.test(p))) {
+    if (p === null || SCRATCH_DENY.some((re) => re.test(p)) || !SCRATCH_ALLOW.test(p)) {
       return reply.code(403).send({ error: 'refused on a scratch daemon (a recording\'s throwaway copy): credentials, terminals, code installs and daemon control stay with the real daemon', code: 'scratch_refused' });
     }
+  });
+  // A write's answer vouches for its origin: the recorder sends a nonce and checks this signature on the answer, so a write
+  // that landed on some other daemon (a swapped port) is caught and fails the take.
+  app.addHook('onSend', async (req, reply, payload) => {
+    const n = req.headers['x-wicked-scratch-nonce'];
+    if (typeof n === 'string' && /^[0-9a-f]{16,64}$/.test(n)) {
+      reply.header('x-wicked-scratch-proof', sign(null, Buffer.from(`wicked-scratch-write|${n}|http://127.0.0.1:${req.socket.localPort}|${ident.id}`), key).toString('base64url'));
+    }
+    return payload;
   });
   // A recording must not read the person's disk or clone whatever a scenario names: `POST /repos` registers only a
   // repository the person consented to (exact git URL, or a path inside a consented directory).

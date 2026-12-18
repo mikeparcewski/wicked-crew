@@ -3,8 +3,9 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import { generateKeyPairSync } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
-import { assertScratchBoot, scratchPortRange, registerScratchMode, scratchEnv, scratchIdentityFromEnv, verifyAttest } from '../src/api/scratch-daemon.js';
+import { SCRATCH_ALLOW, SCRATCH_DENY, assertScratchBoot, scratchPortRange, registerScratchMode, scratchEnv, scratchIdentityFromEnv, verifyAttest } from '../src/api/scratch-daemon.js';
 
 const kp = generateKeyPairSync('ed25519');
 const jwk = kp.privateKey.export({ format: 'jwk' });
@@ -18,7 +19,7 @@ afterEach(async () => { while (apps.length) await apps.pop()!.close(); });
 async function serve(env: NodeJS.ProcessEnv, exit = () => {}): Promise<{ app: FastifyInstance; origin: string }> {
   const app = Fastify({ logger: false });
   registerScratchMode(app, env, exit);
-  for (const [m, p] of [['POST', '/api/v1/repos'], ['POST', '/api/v1/chats'], ['POST', '/api/v1/terminals'], ['POST', '/api/v1/auth/tokens']] as const) app.route({ method: m, url: p, handler: async () => ({ ok: true }) });
+  for (const [m, p] of [['POST', '/api/v1/repos'], ['POST', '/api/v1/chats'], ['POST', '/api/v1/terminals'], ['POST', '/api/v1/auth/tokens'], ['POST', '/api/v1/open'], ['POST', '/api/v1/scripts'], ['PUT', '/api/v1/presets/x'], ['POST', '/api/v1/skills'], ['POST', '/api/v1/runs/r1/deliver'], ['POST', '/api/v1/brand-new-thing'], ['POST', '/api/v1/runs']] as const) app.route({ method: m, url: p, handler: async () => ({ ok: true }) });
   await app.listen({ port: 0, host: '127.0.0.1' });
   apps.push(app);
   return { app, origin: `http://127.0.0.1:${(app.server.address() as { port: number }).port}` };
@@ -31,6 +32,18 @@ describe('scratch daemon', () => {
     // Another launch id, another key: never accepted.
     expect(await verifyAttest(origin, 'someone-elses-launch', pub)).toBe(false);
     expect(await verifyAttest(origin, ID, generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x as string)).toBe(false);
+  });
+
+  it('vouches for the answer to a write: the recorder\'s nonce comes back signed, bound to this socket\'s origin', async () => {
+    const { origin } = await serve(envFor());
+    const nonce = 'b'.repeat(32);
+    const r = await fetch(`${origin}/api/v1/chats`, { method: 'POST', headers: { 'x-wicked-scratch-nonce': nonce } });
+    const proof = r.headers.get('x-wicked-scratch-proof')!;
+    const { verify, createPublicKey } = await import('node:crypto');
+    const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: pub }, format: 'jwk' });
+    expect(verify(null, Buffer.from(`wicked-scratch-write|${nonce}|${origin}|${ID}`), key, Buffer.from(proof, 'base64url'))).toBe(true);
+    // No nonce, no proof; a refused write carries none of the daemon's other answers' worth either way.
+    expect((await fetch(`${origin}/api/v1/chats`, { method: 'POST' })).headers.get('x-wicked-scratch-proof')).toBeNull();
   });
 
   it('signs the socket origin, not a Host header the caller chose', async () => {
@@ -58,6 +71,10 @@ describe('scratch daemon', () => {
     expect(await post('/api/v1/mcp/servers')).toBe(403);
     expect(await post('/api/v1/system/cluster/install')).toBe(403);
     expect(await post('/api/v1/projects/p/demo')).toBe(403);
+    // Host effects and outside writes: a daemon route outside Studio's own flows is refused until both lists name it.
+    for (const p of ['/api/v1/open', '/api/v1/scripts', '/api/v1/skills', '/api/v1/runs/r1/deliver', '/api/v1/brand-new-thing']) expect(await post(p), p).toBe(403);
+    expect((await fetch(`${origin}/api/v1/presets/x`, { method: 'PUT' })).status).toBe(403);
+    expect(await post('/api/v1/runs')).toBe(200);
   });
 
   it('registers only the repositories the person consented to: not a path outside, not a URL nobody named', async () => {
@@ -135,5 +152,35 @@ describe('scratch daemon', () => {
     for (const k of ['WICKED_MCP_TOKEN', 'WICKED_CREW_URL', 'WICKED_CREW_AUTH', 'WICKED_RUNTIME', 'WICKED_STORE_URL', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GH_TOKEN', 'ANTHROPIC_API_KEY', 'AWS_SECRET_ACCESS_KEY']) expect(env[k], k).toBeUndefined();
     expect(Object.values(env).some((v) => v === '/real/home' || v === '/real/demos')).toBe(false);
     expect(env.WICKED_SCRATCH_PARENT_PID).toBe('4242');
+  });
+});
+
+// Real-shape check: the daemon's own route manifest (the writer of the routes), not a hand-made list.
+describe('scratch write list against the real route manifest', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../endpoint-manifest.json', import.meta.url), 'utf8')) as { endpoints: Array<{ method: string; path: string }> };
+  const writes = manifest.endpoints.filter((e) => e.method !== 'GET' && e.method !== 'HEAD' && e.method !== 'OPTIONS').map((e) => ({ m: e.method, p: e.path.replace(/:[A-Za-z]+/g, 'x').replace(/\*/g, 'x') }));
+  const refused = (path: string): boolean => SCRATCH_DENY.some((re) => re.test(path)) || !SCRATCH_ALLOW.test(path);
+  // Routes that open a file, run code, install code, sign in, move credentials, control the daemon or write outside it.
+  const MUST_REFUSE: Array<[string, string]> = [
+    ['POST', '/api/v1/open'], ['POST', '/api/v1/scripts'], ['PUT', '/api/v1/presets/x'], ['POST', '/api/v1/skills'], ['POST', '/api/v1/skills/publish'], ['PUT', '/api/v1/skills/x/files/x'],
+    ['POST', '/api/v1/editors'], ['POST', '/api/v1/editors/x/enabled'], ['POST', '/api/v1/editors/x/grants'], ['POST', '/api/v1/terminals'], ['POST', '/api/v1/auth/tokens'],
+    ['POST', '/api/v1/seats/x/container-login'], ['POST', '/api/v1/seats/x/login-callback'], ['POST', '/api/v1/seats/x/logout'], ['PUT', '/api/v1/local-models/x/secret'], ['PUT', '/api/v1/local-models'],
+    ['POST', '/api/v1/mcp/servers'], ['POST', '/api/v1/mcp/call'], ['POST', '/api/v1/mcp/oauth/signins'], ['POST', '/api/v1/mcp-inspect/sessions'], ['PUT', '/api/v1/mcp/servers/x/secret'],
+    ['POST', '/api/v1/system/restart'], ['POST', '/api/v1/system/cluster/install'], ['POST', '/api/v1/system/seat-images/rebuild'], ['POST', '/api/v1/sources/web/install'],
+    ['POST', '/api/v1/runs/x/deliver'], ['POST', '/api/v1/runs/x/redeliver'], ['POST', '/api/v1/runs/x/tracker-actions'], ['POST', '/api/v1/projects/x/product/publish'], ['POST', '/api/v1/projects/x/demo'],
+    ['POST', '/api/v1/voice/model'], ['POST', '/api/v1/voice/tts'], ['POST', '/api/v1/maintenance'], ['POST', '/api/v1/team/outbox/replay'], ['POST', '/api/v1/scratch/attest'],
+  ];
+  it('names every route it must refuse as a route the daemon really has, and refuses it', () => {
+    for (const [m, p] of MUST_REFUSE) {
+      if (m === 'POST' && p === '/api/v1/scratch/attest') continue; // only exists on a scratch daemon
+      expect(writes.some((w) => w.m === m && w.p === p), `${m} ${p} is in the route manifest`).toBe(true);
+      expect(refused(p), `${m} ${p} is refused`).toBe(true);
+    }
+  });
+  it('allows the writes Studio\'s own flows make (chat, repository, document, app, memory, steering, job)', () => {
+    for (const p of ['/api/v1/chats', '/api/v1/chats/x/messages', '/api/v1/repos', '/api/v1/repos/x/onboard', '/api/v1/projects', '/api/v1/projects/x/interactive/api/docs', '/api/v1/apps', '/api/v1/apps/x/publish', '/api/v1/apps/x/query', '/api/v1/memory/retire', '/api/v1/governance/steering/author', '/api/v1/runs', '/api/v1/runs/x/gate', '/api/v1/settings', '/api/v1/mcp/policies/preview', '/api/v1/testing/author']) {
+      expect(writes.some((w) => w.p === p), `${p} is in the route manifest`).toBe(true);
+      expect(refused(p), `${p} is allowed`).toBe(false);
+    }
   });
 });
