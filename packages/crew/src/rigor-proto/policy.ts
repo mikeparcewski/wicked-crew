@@ -24,7 +24,7 @@ export const LEVELS = ['light', 'standard', 'high', 'highest'] as const;
 export type Level = (typeof LEVELS)[number];
 export type Profile = 'auto' | 'low' | 'medium' | 'high';
 export type RoleId = 'builder' | 'reviewer' | 'judge' | 'qe';
-export type FloorSource = 'workflow' | 'org' | 'engine' | 'none';
+export type FloorSource = 'workflow' | 'org' | 'engine' | 'profile' | 'none';
 
 export const classRank = (c: AssuranceClass): number => CLASSES.indexOf(c);
 export const stricter = (a: AssuranceClass, b: AssuranceClass): AssuranceClass => (classRank(a) >= classRank(b) ? a : b);
@@ -98,9 +98,23 @@ export function seatsFromRoster(rows: unknown): RosterSeat[] {
     const o = r as Record<string, unknown>;
     if (typeof o['key'] !== 'string') continue;
     const auth = o['auth'];
-    out.push({ key: o['key'], usable: auth === 'signed_in' && o['work_eligible'] !== false, verified: auth === 'signed_in', signable: auth === 'signed_out' || auth === 'unknown', signIn: o['sign_in_on'] === 'host' || o['sign_in_on'] === 'container' ? (o['sign_in_on'] as 'host' | 'container') : null });
+    out.push({ key: o['key'], usable: seatUsable(o), verified: auth === 'signed_in', signable: auth === 'signed_out' || auth === 'unknown', signIn: o['sign_in_on'] === 'host' || o['sign_in_on'] === 'container' ? (o['sign_in_on'] as 'host' | 'container') : null });
   }
   return out;
+}
+
+/** ONE usability predicate: the resolver's `usable` and the dispatcher's pool are both this. A seat is usable only when its login is read as signed in AND the engine did not rule it out of work. */
+export function seatUsable(row: Record<string, unknown>): boolean {
+  return row['auth'] === 'signed_in' && row['work_eligible'] !== false;
+}
+
+/** The roster handed to the ENGINE for a prototype Apps launch: exactly the seats `planReadiness` counts. No thresholds (the 0.28.2 three-seat bench rule and the publish minOthers rule are replaced by this one predicate). */
+export function eligibleRosterJson(clisJson: string): string {
+  try {
+    const rows: unknown = JSON.parse(clisJson);
+    if (!Array.isArray(rows)) return clisJson;
+    return JSON.stringify(rows.filter((r) => typeof r === 'object' && r !== null && seatUsable(r as Record<string, unknown>)));
+  } catch { return clisJson; }
 }
 
 export interface Consent { scope: 'job' | 'always'; by: string }
@@ -123,6 +137,12 @@ export interface ActionableStop {
   needs: string;
   floor_source: FloorSource;
   required_class: AssuranceClass;
+  /** the workflow/org MINIMUM for this role (null = none); `profile_added` = the requirement is above it because of the chosen profile level */
+  minimum_class: AssuranceClass | null;
+  profile_added: boolean;
+  /** why it is needed, and how to change it: plain words, never a placeholder */
+  why: string;
+  how: string;
   /** ONE working sign-in first (a seat Studio can sign in), then the other actions. */
   actions: Array<{ id: 'sign_in'; seat: string; via: 'host' | 'container'; primary: true } | { id: 'accept_stand_in'; allowed: boolean; why_not?: string } | { id: 'edit_directly'; allowed: boolean }>;
   /** other seats Studio can also sign in, behind details */
@@ -203,18 +223,27 @@ export function planReadiness(i: ReadinessInput): Readiness {
       const rank = (k: string): number => { const n = SIGN_IN_PREFERENCE.indexOf(k); return n < 0 ? 99 : n; };
       const working = candidates.filter((s) => s.signIn !== null && s.signIn !== undefined).sort((a, b) => rank(a.key) - rank(b.key));
       const manual = candidates.filter((s) => s.signIn === null || s.signIn === undefined);
+      const profileAdded = floor === null || classRank(required) > classRank(floor.cls);
       const standInAllowed = classRank(required) <= classRank('labelled_ok') && role !== 'qe';
       stop = {
         code: usable.length === 0 ? 'no_usable_seat' : required === 'independent' ? 'independent_review_missing' : 'review_class_unmet',
         role,
         needs: required === 'independent' ? 'a signed-in agent that did not write this work' : 'a signed-in agent',
-        floor_source: floor?.source ?? 'none',
+        floor_source: profileAdded ? 'profile' : (floor?.source ?? 'none'),
         required_class: required,
+        minimum_class: floor?.cls ?? null,
+        profile_added: profileAdded,
+        why: profileAdded
+          ? `the ${i.profile} profile adds an independent ${role} on top of the workflow minimum (${floor?.cls ?? 'nothing'} for the ${role}); no usable seat is left that did not write this work or already fill another independent check`
+          : `the ${floor?.source ?? 'workflow'} minimum requires ${required === 'independent' ? 'an independent' : 'a'} ${role}, and no usable seat is left that did not write this work or already fill another independent check`,
+        how: profileAdded
+          ? `lower the profile to Medium or Low (the minimum does not need it), or sign in another agent${working[0] !== undefined ? ` (${working[0].key})` : ''}`
+          : `sign in another agent${working[0] !== undefined ? ` (${working[0].key})` : ''}; the minimum cannot be lowered`,
         actions: [
           ...(working[0] !== undefined ? [{ id: 'sign_in' as const, seat: working[0].key, via: working[0].signIn as 'host' | 'container', primary: true as const }] : []),
           standInAllowed
             ? { id: 'accept_stand_in' as const, allowed: true }
-            : { id: 'accept_stand_in' as const, allowed: false, why_not: role === 'qe' ? 'a stand-in never replaces the QE verdict' : `${floor?.source ?? 'policy'} requires an independent ${role}` },
+            : { id: 'accept_stand_in' as const, allowed: false, why_not: role === 'qe' ? 'a stand-in never replaces the QE verdict' : profileAdded ? `the ${i.profile} profile asks for an independent ${role}; lower the profile to allow a labelled stand-in` : `${floor?.source ?? 'policy'} requires an independent ${role}` },
           { id: 'edit_directly' as const, allowed: i.workflow === 'apps-turn' },
         ],
         other_sign_in: working.slice(1).map((w) => ({ seat: w.key, via: w.signIn as 'host' | 'container' })),
@@ -224,7 +253,7 @@ export function planReadiness(i: ReadinessInput): Readiness {
   }
   const worst: Readiness['state'] = roles.some((r) => r.state === 'blocked') ? 'blocked' : roles.some((r) => r.state === 'substitute') ? 'substitute' : 'ready';
   let line: string | null = null;
-  if (stop !== null) line = `${i.workflow}: the ${stop.role} needs ${stop.needs} (required by ${stop.floor_source}); ${stop.actions.filter((a) => a.id === 'sign_in').map((a) => `sign in ${(a as { seat: string }).seat}`).join(' or ') || 'no other seat can be signed in from Studio'}`;
+  if (stop !== null) line = `${i.workflow}: the ${stop.role} needs ${stop.needs} (${stop.profile_added ? 'added by the profile, not the minimum' : `required by ${stop.floor_source}`}); ${stop.actions.filter((a) => a.id === 'sign_in').map((a) => `sign in ${(a as { seat: string }).seat}`).join(' or ') || 'no other seat can be signed in from Studio'}`;
   else if (worst === 'substitute') line = `${i.workflow}: a labelled stand-in will fill a role (consent needed); it never counts as independent`;
   return { state: worst, workflow: i.workflow, level, roles, stop, line };
 }

@@ -252,6 +252,8 @@ import { BASE_SKILL_POLICIES, BASE_SKILL_REF_SHAPE, baseSkillRemedy } from '../s
 import { REQUIRED_GARDEN_VERSION } from '../skills/plugin-source.js';
 import type { EvalRunStore } from './eval-store.js';
 import { isSeatKeyList } from '../core/job-seats.js';
+import { eligibleRosterJson, seatUsable } from '../rigor-proto/policy.js';
+import { protoRigorEnabled } from '../rigor-proto/index.js';
 import { benchUnverifiedForApps, benchUnverifiedSeats, engineRosterJson, hasUnverifiedSeat, noEligibleSeatBody, parseNoEligibleSeat, toEngineSeat } from '../core/engine-roster.js';
 import { launchAssuranceNotice, readJudgeCoverage } from '../core/assurance.js';
 import { USE_STAND_INS_ACTION, consentFor, isStandInReview, noStandInsWhy, preflightRefusal, readPreflight, settingConsent } from '../core/stand-in.js';
@@ -2390,7 +2392,9 @@ export function registerRoutes(
         engine: adapter,
         roster: async () => {
           await rosterWithStanding.ready?.();
-          return benchUnverifiedForApps(JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined)));
+          const launched = JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined));
+          // PROTOTYPE (proto/rigor-onecli): the dispatcher's pool is the resolver's usable seats (one predicate), not a count threshold.
+          return protoRigorEnabled() ? eligibleRosterJson(launched) : benchUnverifiedForApps(launched);
         },
         registry: runtime.mcp ?? null,
         visibleSources: runtime.appsVisibleSources,
@@ -6110,6 +6114,12 @@ export function registerRoutes(
           scoped,
           admissionKind,
         );
+        // PROTOTYPE (proto/rigor-onecli): the chat pool is the resolver's usable seats (one predicate), so an unverified agy is never
+        // the seat an opener without `primary` lands on (the run of a Claude-only chat that failed with seatBenched/not_logged_in).
+        if (admission.ok && protoRigorEnabled() && !seatUsable(seat as unknown as Record<string, unknown>)) {
+          refused.push({ cliKey: key, reason: 'its login is not verified as signed in, so it is not offered a turn', source: 'scope' });
+          continue;
+        }
         if (admission.ok) clis.push(key);
         else refused.push({ cliKey: key, reason: admission.reason, source: admission.source });
       }

@@ -137,15 +137,20 @@ export interface EvidenceReport {
   escalations: Escalation[];
   missing: ActionableStop[];
   budget: { seconds: number; fresh_tokens: number; cache_read_tokens: number; units: number; attempts: number };
-  /** the floor held: no governing unit counted below the minimum for its role */
+  /** the floor held: nothing below the minimum was COUNTED as meeting it (an unproven or self review is listed, never counted) */
   floor_held: boolean;
+  /** per role the minimum requires independent: is there a counted independent unit yet? false = the requirement is UNMET (shown as missing, never faked) */
+  required_met: Record<string, boolean>;
   counts: { counted_as_independent: number; self: number; unverified: number; stand_in: number; machine: number };
 }
 
 export function buildReport(jobId: string, job: JobRecord, units: UnitActual[], minimum: EvidenceReport['minimum'], missing: ActionableStop[]): EvidenceReport {
   const independentNeeded = new Set(minimum.filter((m) => m.class === 'independent').map((m) => m.role));
   const roleKey = (r: string): RoleId | null => (r === 'review' ? 'reviewer' : r === 'judge' ? 'judge' : r === 'qe' ? 'qe' : null);
-  const floorHeld = units.every((x) => { const k = roleKey(x.role); return k === null || !independentNeeded.has(k) || x.counted_as_independent; });
+  const requiredMet: Record<string, boolean> = {};
+  for (const role of independentNeeded) requiredMet[role] = units.some((x) => roleKey(x.role) === role && x.counted_as_independent);
+  // the floor holds when no unit that is not provably independent was counted as independent (by construction counted === proven)
+  const floorHeld = units.every((x) => !x.counted_as_independent || x.evidence === 'E3');
   return {
     job: jobId, prototype: true,
     requested: { profile: job.profile, start: job.start, ceiling: job.ceiling, set_by: job.setBy, set_at: job.createdAt, segments: job.segments },
@@ -153,7 +158,7 @@ export function buildReport(jobId: string, job: JobRecord, units: UnitActual[], 
     actual: { units, parties: job.authored, lead: job.lead },
     advisory: job.advisory, handoffs: job.handoffs, escalations: job.escalations, missing,
     budget: { seconds: units.reduce((a, x) => a + (x.seconds ?? 0), 0), fresh_tokens: units.reduce((a, x) => a + (x.tokens?.fresh ?? 0), 0), cache_read_tokens: units.reduce((a, x) => a + (x.tokens?.cache_read ?? 0), 0), units: units.length, attempts: units.reduce((a, x) => a + (x.tokens?.attempts ?? 0), 0) },
-    floor_held: floorHeld,
+    floor_held: floorHeld, required_met: requiredMet,
     counts: { counted_as_independent: units.filter((x) => x.counted_as_independent).length, self: units.filter((x) => x.evidence === 'E1').length, unverified: units.filter((x) => x.evidence === 'unverified').length, stand_in: units.filter((x) => x.evidence === 'E2').length, machine: units.filter((x) => x.evidence === 'E0').length },
   };
 }

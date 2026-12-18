@@ -85,13 +85,14 @@ describe('token and time accounting counts every attempt', () => {
     expect(r.tokens?.partial).toBe(true);
   });
 
-  it('the report counts unverified apart and floor_held is false when an independent role is only unverified', () => {
+  it('the report counts unverified apart; the floor holds (nothing counted) and the independent requirement is reported UNMET', () => {
     const noGate = real.filter((e) => !(e.type === 'gateEvaluated' && e.ord === 3));
     const units = fold(noGate, ['claude']);
     const rep = buildReport('app:x', job(['claude']), units, [{ role: 'reviewer', class: 'independent', source: 'workflow' }], []);
     expect(rep.counts.unverified).toBe(1);
     expect(units.filter((x) => x.role === 'review')[0]!.counted_as_independent).toBe(false); // the build unit's real judge is separately, legitimately counted
-    expect(rep.floor_held).toBe(false);
+    expect(rep.floor_held).toBe(true);
+    expect(rep.required_met['reviewer']).toBe(false);
   });
 });
 

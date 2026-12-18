@@ -209,7 +209,7 @@ export class RigorProto {
     // the switch card warns against the ACTUAL planned role, from the same resolver
     const partiesAfter = [...new Set([...j.authored])];
     const warn = await this.readiness(jobId, undefined, body.to, partiesAfter);
-    const warning = warn.state === 'blocked' && warn.stop !== null ? { code: 'switch_leaves_nobody_independent', role: warn.stop.role, workflow: j.workflow, why: `${warn.stop.role} must be independent of the seats that wrote the work (${partiesAfter.join(', ') || 'none'}), and no other signed-in seat is left`, stop: warn.stop } : null;
+    const warning = warn.state === 'blocked' && warn.stop !== null ? { code: 'switch_leaves_nobody_independent', role: warn.stop.role, workflow: j.workflow, why: `${warn.stop.why}${partiesAfter.length > 0 ? ` (seats that wrote the work: ${partiesAfter.join(', ')})` : ''}`, how: warn.stop.how, stop: warn.stop } : null;
     const t0 = Date.now();
     let messages = (body.messages ?? []).map((x) => ({ kind: x.kind, text: x.text }));
     let newChat: string | null = null;
@@ -297,7 +297,7 @@ export class RigorProto {
     const minimum = (PLANNED_ROLES[j.workflow] ?? []).flatMap((role) => { const f = requirementsFor(this.policy(), j.workflow, role); return f === null ? [] : [{ role, class: f.cls, source: f.source }]; });
     const r = await this.readiness(jobId);
     for (const rec of j.records ?? []) {
-      units.push({ run: 'client-record', unit: units.length + 1, role: rec.role, seat: rec.seat, planned_seat: rec.seat, substituted: false, cli: rec.seat, model: null, model_unknown_reason: 'client-recorded', seconds: rec.seconds, tokens: rec.fresh_tokens === null ? null : { fresh: rec.fresh_tokens, cache_read: 0, out: 0, attempts: 1, partial: true }, evidence: rec.class, record: 'governing', counted_as_independent: false, proof: `${rec.class === 'E0' ? 'machine' : 'self'} evidence recorded by the client: ${rec.what}`, verdict: null, level: j.level });
+      units.push({ run: 'client-record', unit: units.length + 1, role: rec.role, seat: rec.seat, planned_seat: rec.seat, substituted: false, cli: rec.seat, model: null, model_unknown_reason: 'client-recorded', seconds: rec.seconds, tokens: rec.fresh_tokens === null ? null : { fresh: rec.fresh_tokens, cache_read: 0, out: 0, attempts: 1, partial: true }, evidence: rec.class, record: 'governing', counted_as_independent: false, proof: `${rec.class === 'E0' ? 'machine' : 'self'} evidence RECORDED BY THE CLIENT HARNESS (not an engine receipt): ${rec.what}`, verdict: null, level: j.level });
     }
     return buildReport(jobId, j, units, minimum, r.stop !== null ? [r.stop] : []);
   }
@@ -337,7 +337,9 @@ let instance: RigorProto | null = null;
 export const getRigorProto = (): RigorProto | null => instance;
 
 export function registerRigorProto(app: FastifyInstance, stateHome: string): RigorProto {
-  const rp = new RigorProto(app, join(stateHome, 'rigor-proto.json'), join(stateHome, 'rigor-policy.json'));
+  // NOT in the state home: the worker Read fence refuses a state home holding an entry it cannot classify (found on the first live run).
+  const dir = join(dirname(stateHome), 'rigor-proto');
+  const rp = new RigorProto(app, join(dir, 'rigor-proto.json'), join(dir, 'rigor-policy.json'));
   instance = rp;
   // The packet is the first-turn preface of a handed-off chat: prepended once, before validation.
   app.addHook('preValidation', async (req) => {

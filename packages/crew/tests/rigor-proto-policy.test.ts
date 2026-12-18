@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { benchUnverifiedForApps } from '../src/core/engine-roster.js';
 import {
-  autoEscalate, changeProfile, levelAtUnit, planReadiness, seatsFromRoster, startRigor,
+  eligibleRosterJson, autoEscalate, changeProfile, levelAtUnit, planReadiness, seatsFromRoster, startRigor,
   type RigorPolicy, type RosterSeat,
 } from '../src/rigor-proto/policy.js';
 
@@ -99,6 +100,62 @@ describe('independence rule (prototype)', () => {
   it('seatsFromRoster reads the daemon roster rows; an unverified seat is not usable', () => {
     const seats = seatsFromRoster([{ key: 'claude', auth: 'signed_in', work_eligible: true }, { key: 'agy', auth: 'unknown', work_eligible: false }, { key: 'pi', auth: 'signed_out', work_eligible: false }]);
     expect(seats.map((s) => [s.key, s.usable])).toEqual([['claude', true], ['agy', false], ['pi', false]]);
+  });
+});
+
+describe('one eligible roster for the dispatcher and the preflight (crew#2237 class)', () => {
+  // REAL SHAPE: the rows are GET /roster rows of the :9430 daemon with claude+codex signed in (keys trimmed to what is read)
+  const rows = [
+    { key: 'claude', auth: 'signed_in', work_eligible: true }, { key: 'agy', auth: 'unknown', work_eligible: false },
+    { key: 'codex', auth: 'signed_in', work_eligible: true }, { key: 'pi', auth: 'signed_out', work_eligible: false },
+    { key: 'copilot', auth: 'signed_out', work_eligible: false }, { key: 'opencode', auth: 'signed_out', work_eligible: false },
+  ];
+  it('the engine pool is exactly the resolver\'s usable seats: agy (unverified) and the signed-out seats are never handed to the engine', () => {
+    const pool = (JSON.parse(eligibleRosterJson(JSON.stringify(rows))) as Array<{ key: string }>).map((r) => r.key);
+    expect(pool).toEqual(['claude', 'codex']);
+    expect(seatsFromRoster(rows).filter((s) => s.usable).map((s) => s.key)).toEqual(pool);
+  });
+  it('holds on a two-seat roster (the 0.28.2 three-seat threshold would have kept agy in the pool)', () => {
+    expect(JSON.parse(eligibleRosterJson(JSON.stringify(rows.slice(0, 3)))).map((r: { key: string }) => r.key)).toEqual(['claude', 'codex']);
+  });
+  it('FAILS-WITHOUT-THE-FIX shape: the 0.28.2 bench rule keeps the unverified agy in a two-seat pool, which is how a signed-out seat was handed the review', () => {
+    const json = JSON.stringify(rows.slice(0, 3).map((r) => ({ ...r, council_eligible: r.work_eligible, health: { status: 'ok' } })));
+    const old = (JSON.parse(benchUnverifiedForApps(json)) as Array<{ key: string }>).map((r) => r.key);
+    expect(old).toContain('agy'); // fewer than three other seats: the roster is kept whole
+    expect(JSON.parse(eligibleRosterJson(json)).map((r: { key: string }) => r.key)).not.toContain('agy');
+  });
+  it('malformed input passes through untouched (the engine reports its own parse error)', () => {
+    expect(eligibleRosterJson('not json')).toBe('not json');
+  });
+});
+
+describe('stop wording: profile-added rigor is separate from the workflow minimum (Low/Auto/High on two seats)', () => {
+  const twoSeats = [seat('claude'), seat('codex'), seat('pi', false, true, 'host')];
+  const run = (profile: 'auto' | 'low' | 'high', level?: 'light' | 'high') => planReadiness({ workflow: 'apps-turn', roster: [seat('claude'), seat('codex')].concat(profile === 'high' ? [] : []), lead: 'claude', parties: [], profile, level, consent: { scope: 'always', by: 'p' }, policy });
+  it('Low and Auto on two seats are ready: the judge minimum is labelled_ok (a labelled stand-in under consent), nothing is blocked', () => {
+    for (const p of ['low', 'auto'] as const) { const r = run(p); expect(r.state).toBe('ready'); expect(r.stop).toBeNull(); expect(r.roles.find((x) => x.role === 'judge')?.fill?.evidence).toBe('E2'); }
+  });
+  it('High on two seats blocks on the judge, says the PROFILE added it (minimum labelled_ok), how to change it, and never prints (none)', () => {
+    const r = planReadiness({ workflow: 'apps-turn', roster: twoSeats.slice(0, 2), lead: 'claude', parties: [], profile: 'high', level: 'high', consent: { scope: 'always', by: 'p' }, policy });
+    expect(r.state).toBe('blocked');
+    const st = r.stop!;
+    expect(st.role).toBe('judge');
+    expect(st.profile_added).toBe(true);
+    expect(st.minimum_class).toBe('labelled_ok');
+    expect(st.floor_source).toBe('profile');
+    expect(st.why).toMatch(/high profile adds an independent judge on top of the workflow minimum \(labelled_ok/);
+    expect(st.how).toMatch(/lower the profile to Medium or Low/);
+    expect(`${st.why} ${st.how} ${r.line}`).not.toMatch(/\(none\)|none\)/);
+    const accept = st.actions.find((a) => a.id === 'accept_stand_in') as { allowed: boolean; why_not?: string };
+    expect(accept.allowed).toBe(false);
+    expect(accept.why_not).toMatch(/lower the high profile|lower the profile/);
+    expect(r.line).toMatch(/added by the profile, not the minimum/);
+  });
+  it('a workflow-minimum stop is NOT labelled profile-added (one seat, reviewer)', () => {
+    const r = planReadiness({ workflow: 'apps-turn', roster: [seat('claude'), seat('codex', false)], lead: 'claude', parties: [], profile: 'low', consent: null, policy });
+    expect(r.stop?.profile_added).toBe(false);
+    expect(r.stop?.floor_source).toBe('workflow');
+    expect(r.stop?.why).toMatch(/workflow minimum requires an independent reviewer/);
   });
 });
 
