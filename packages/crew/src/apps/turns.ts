@@ -21,6 +21,7 @@
  *    read-only, and the person answers the gate (re-check, or confirm or skip with a reason) or stops it (F22).
  */
 
+import { getRigorProto } from '../rigor-proto/index.js';
 import type { StandInConsent } from 'wicked-crew-api-types';
 import type { AppSpec, AppTurnRecord, AppTurnRule, CoreEvent, KnowledgeSummaryResponse, LaunchRunInput, SessionView } from '../core/types.js';
 import { readRules } from '../sources/policy/rules.js';
@@ -814,7 +815,10 @@ export class AppTurnService implements AppTurnLauncher {
     // lets the engine seat a labelled stand-in for it; with none the turn still launches aware, so the engine says
     // so at its gate. Builder != reviewer is the engine's, untouched; a stand-in never replaces a QE verdict.
     const standIns = (await this.deps.standIns?.().catch(() => null)) ?? null;
+    // PROTOTYPE (proto/rigor-onecli): the job's recorded lead builds (the engine's `primary`); absent = the engine's own pick.
+    const protoLead = getRigorProto()?.leadFor(`app:${input.app}`) ?? null;
     await this.deps.engine.launchRun({
+      ...(protoLead !== null ? { primary: protoLead } : {}),
       ...(standIns !== null ? { standInAware: true, ...(standIns.consent !== undefined ? { standIn: standIns.consent } : {}) } : {}),
       problem,
       sessionId: input.runId,

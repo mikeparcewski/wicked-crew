@@ -13,6 +13,7 @@ import type { ConsiderationService } from '../decisions/consider.js';
 import { requestOrigin, shellCsp } from '../editors/csp.js';
 import { conformanceRuntimeRoot, exportEngineConformanceEnv, exportManagedChrome, managedChromium } from '../editors/conformance-runtime.js';
 import { launchRosterNaming, registerRoutes } from './routes.js';
+import { protoRigorEnabled, registerRigorProto } from '../rigor-proto/index.js';
 import { sweepStagedDocuments } from './run-documents.js';
 import { APPS_ACTIONS_STATE_FILENAME, AppActionStore } from '../apps/actions/store.js';
 import { AppsRedescriber } from '../apps/exec/redescribe.js';
@@ -3040,6 +3041,8 @@ export async function createServer(
       });
     },
   });
+  // PROTOTYPE (proto/rigor-onecli, never merged): flag-gated rigor layer; with WICKED_PROTO_RIGOR unset nothing registers.
+  if (protoRigorEnabled()) { registerRigorProto(app, crewStateHome()); app.log.warn('[rigor-proto] PROTOTYPE rigor layer is ON (WICKED_PROTO_RIGOR=1); not a product feature'); }
   const registered = registerRoutes(
     app,
     adapter,

@@ -27,6 +27,7 @@
  * person's own processes (DES §7.3).
  */
 
+import { getRigorProto } from '../rigor-proto/index.js';
 import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { record, z } from '../zod.js';
@@ -513,7 +514,14 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
     if (!parsed.success) return badRequest(reply, parsed.error);
     if (parsed.data.targets.includes('teams')) return reply.code(400).send({ code: 'teams_not_offered', error: 'Teams publishing is not offered in this build' });
     try {
+      // PROTOTYPE (proto/rigor-onecli): one readiness resolver, an actionable stop instead of a late engine refusal.
+      const proto = getRigorProto();
+      if (proto !== null) {
+        const stop = await proto.beforeLaunch('apps-publish', `app:${slug}`);
+        if (stop !== null) return reply.code(409).send({ code: stop.stop.code, error: stop.readiness_line ?? 'a required independent check cannot be filled', stop: stop.stop });
+      }
       const p = await store.beginPublish(slug, { body: parsed.data as AppPublishBody, actor: actorOf(req) });
+      getRigorProto()?.noteLaunch(`app:${slug}`, 'apps-publish', p.runId);
       deps.audit.record('apps.publish.launched', actorOf(req), { runId: p.runId, detail: { app: slug, base: p.base, manifestDigest: p.digest } });
       return reply.code(202).send({ runId: p.runId, manifestDigest: p.digest });
     } catch (err) {
@@ -534,7 +542,14 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
       const parsed = AppTurnSchema.safeParse(req.body);
       if (!parsed.success) return badRequest(reply, parsed.error);
       try {
+        // PROTOTYPE (proto/rigor-onecli): the same resolver, before the engine refuses with a bare launch_refused.
+        const proto = getRigorProto();
+        if (proto !== null) {
+          const stop = await proto.beforeLaunch('apps-turn', `app:${slug}`);
+          if (stop !== null) return reply.code(409).send({ code: stop.stop.code, error: stop.readiness_line ?? 'a required independent review cannot be filled', stop: stop.stop });
+        }
         const turn = await store.beginTurn(slug, { base: parsed.data.base, message: parsed.data.message, about: parsed.data.about ?? [], actor: actorOf(req) });
+        getRigorProto()?.noteLaunch(`app:${slug}`, 'apps-turn', turn.runId);
         deps.audit.record('apps.turn.launched', actorOf(req), { runId: turn.runId, detail: { app: slug, base: turn.base } });
         return reply.code(202).send({ runId: turn.runId, turn });
       } catch (err) {

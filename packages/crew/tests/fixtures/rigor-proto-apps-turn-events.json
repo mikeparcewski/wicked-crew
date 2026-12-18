@@ -1,0 +1,573 @@
+[
+{
+"description": "build \u2014 Apps turn \u00b7 b2-twocli: Build a dashboard over the support_tickets source",
+"executorType": "agent",
+"gate": "auto",
+"hasValidatorPin": true,
+"ord": 1,
+"role": "creator",
+"seq": 17,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"skillRef": "wicked-garden-apps",
+"stage": "build",
+"ts": 1797569263385,
+"type": "unitPlanned"
+},
+{
+"description": "check \u2014 Apps turn \u00b7 b2-twocli: Build a dashboard over the support_tickets source",
+"executorType": "tool",
+"gate": "auto",
+"hasValidatorPin": false,
+"ord": 2,
+"role": "neutral",
+"seq": 18,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"skillRef": null,
+"stage": "recon",
+"ts": 1797569263385,
+"type": "unitPlanned"
+},
+{
+"description": "review \u2014 Apps turn \u00b7 b2-twocli: Build a dashboard over the support_tickets sourc",
+"executorType": "agent",
+"gate": "auto",
+"hasValidatorPin": true,
+"ord": 3,
+"role": "evaluator",
+"seq": 19,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"skillRef": "wicked-garden-apps",
+"stage": "review",
+"ts": 1797569263386,
+"type": "unitPlanned"
+},
+{
+"agreementPct": null,
+"cli": "claude",
+"degradedReason": "3 of 5 seats benched: agy (recent not_logged_in \u2014 launcher), pi (signed out \u2014 launcher), copilot (signed out \u2014 launcher)",
+"dissent": null,
+"distinctnessFallback": null,
+"ord": 1,
+"pool": null,
+"returned": null,
+"routingMethod": "teamed",
+"seatConstraint": null,
+"seated": null,
+"seq": 22,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569263446,
+"type": "unitDistributed"
+},
+{
+"agreementPct": null,
+"cli": "wicked-crew",
+"degradedReason": null,
+"dissent": null,
+"distinctnessFallback": null,
+"ord": 2,
+"pool": null,
+"returned": null,
+"routingMethod": "tool",
+"seatConstraint": null,
+"seated": null,
+"seq": 24,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569263446,
+"type": "unitDistributed"
+},
+{
+"agreementPct": null,
+"cli": "codex",
+"degradedReason": "3 of 5 seats benched: agy (recent not_logged_in \u2014 launcher), pi (signed out \u2014 launcher), copilot (signed out \u2014 launcher)",
+"dissent": null,
+"distinctnessFallback": null,
+"ord": 3,
+"pool": null,
+"returned": null,
+"routingMethod": "evaluator_distinct",
+"seatConstraint": null,
+"seated": null,
+"seq": 25,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569263446,
+"type": "unitDistributed"
+},
+{
+"ord": 1,
+"seq": 28,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569263475,
+"type": "unitExecuting"
+},
+{
+"at": 1797569300439,
+"attempt": 0,
+"costUsd": null,
+"inputTokens": 45931,
+"ord": 1,
+"outputTokens": 16,
+"seq": 35,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569300439,
+"type": "usageProgress"
+},
+{
+"at": 1797569302696,
+"attempt": 0,
+"costUsd": null,
+"inputTokens": 164425,
+"ord": 1,
+"outputTokens": 41,
+"seq": 47,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569303460,
+"type": "usageProgress"
+},
+{
+"at": 1797569306079,
+"attempt": 0,
+"costUsd": null,
+"inputTokens": 224737,
+"ord": 1,
+"outputTokens": 49,
+"seq": 48,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569306487,
+"type": "usageProgress"
+},
+{
+"at": 1797569317295,
+"attempt": 0,
+"costUsd": null,
+"inputTokens": 286957,
+"ord": 1,
+"outputTokens": 616,
+"seq": 51,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569317295,
+"type": "usageProgress"
+},
+{
+"attempt": 0,
+"cacheCreationTokens": 36710,
+"cacheReadTokens": 250235,
+"costUsd": 0.1987875,
+"inputTokens": 286957,
+"ord": 1,
+"outputTokens": 2690,
+"seq": 55,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569373077,
+"type": "cliUsage"
+},
+{
+"agentReasoning": "PASS \u2014 The worktree evidence shows changes to `apps.json` and new files under `q",
+"agentVerdict": "pass",
+"assurance": {
+"attempt": 0,
+"creator": "claude",
+"evaluator": null,
+"independence": "independent",
+"judge": "codex",
+"mode": "full",
+"ran": [
+"pinned_validator",
+"judge"
+],
+"required": [
+"distinct_evaluator"
+],
+"roles": [
+{
+"attempt": 0,
+"filled": "real",
+"ord": 1,
+"role": "judge",
+"seat": "codex",
+"standIn": null,
+"state": "answered",
+"subject": null
+}
+],
+"skipped": [
+{
+"detail": "the repository declares no checks the floor runs",
+"instrument": "repo_checks",
+"reason": "not_applicable"
+}
+],
+"tree": null
+},
+"combined": true,
+"denial": null,
+"denialReason": null,
+"deterministicPass": true,
+"evaluatorPass": true,
+"evaluatorPolicies": [],
+"evaluatorVerdict": null,
+"floorNote": null,
+"hasDeterministicFloor": true,
+"judgeCli": "codex",
+"judgeDistinct": true,
+"judgeSkippedReason": null,
+"ord": 1,
+"seq": 64,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569373105,
+"type": "gateEvaluated",
+"ungated": false,
+"ungatedReason": null
+},
+{
+"ord": 1,
+"seq": 66,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569373105,
+"type": "unitDone"
+},
+{
+"ord": 2,
+"seq": 68,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569373107,
+"type": "unitExecuting"
+},
+{
+"agentReasoning": null,
+"agentVerdict": null,
+"assurance": {
+"attempt": 0,
+"creator": "wicked-crew",
+"evaluator": null,
+"judge": null,
+"mode": "full",
+"ran": [],
+"required": [
+"distinct_evaluator"
+],
+"roles": [],
+"skipped": [],
+"tree": null
+},
+"combined": true,
+"denial": null,
+"denialReason": null,
+"deterministicPass": true,
+"evaluatorPass": true,
+"evaluatorPolicies": [],
+"evaluatorVerdict": null,
+"floorNote": null,
+"hasDeterministicFloor": false,
+"judgeCli": null,
+"judgeDistinct": null,
+"judgeSkippedReason": null,
+"ord": 2,
+"seq": 74,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569374138,
+"type": "gateEvaluated",
+"ungated": false,
+"ungatedReason": null
+},
+{
+"ord": 2,
+"seq": 76,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569374138,
+"type": "unitDone"
+},
+{
+"ord": 3,
+"seq": 78,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569374188,
+"type": "unitExecuting"
+},
+{
+"at": 1797569404372,
+"attempt": 0,
+"costUsd": null,
+"inputTokens": 105693,
+"ord": 3,
+"outputTokens": 1036,
+"seq": 94,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569404372,
+"type": "usageProgress"
+},
+{
+"attempt": 0,
+"cacheCreationTokens": 0,
+"cacheReadTokens": 71424,
+"costUsd": null,
+"inputTokens": 105693,
+"ord": 3,
+"outputTokens": 1036,
+"seq": 102,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569440418,
+"type": "cliUsage"
+},
+{
+"agentReasoning": "agent validator could not run \u2014 agent validation could not run: no eligible seat",
+"agentVerdict": "reject",
+"assurance": {
+"attempt": 0,
+"creator": "claude",
+"evaluator": "codex",
+"independence": "independent",
+"judge": null,
+"mode": "full",
+"ran": [
+"distinct_evaluator",
+"pinned_validator",
+"rule_check"
+],
+"required": [
+"distinct_evaluator"
+],
+"roles": [
+{
+"attempt": 0,
+"filled": "real",
+"ord": 3,
+"role": "evaluator",
+"seat": "codex",
+"standIn": null,
+"state": "answered",
+"subject": null
+},
+{
+"attempt": 0,
+"filled": "none",
+"ord": 3,
+"role": "judge",
+"seat": null,
+"standIn": null,
+"state": "failed",
+"subject": null
+}
+],
+"rules": [
+{
+"cite": "queries/open_count.sql:1 and queries/tickets_list.sql:1 use SQLite built-ins; the added queries do not duplicate a built-in capability.",
+"evidenceComplete": true,
+"evidenceKey": "d01f72fbe8b17c928d9c3e6c70f4e39bb4712406a34e1a4c42155777e22ef93e",
+"how": "judge",
+"judge": "codex",
+"judgeIds": [
+"codex"
+],
+"origin": "judge",
+"reason": "the change: queries/open_count.sql:1 and queries/tickets_list.sql:1 use SQLite built-ins; the added queries do not duplicate a built-in capability.; the step records: RECORD 1 says it \"looked at the task's spec shape and the support_tickets catalog and read rules\" and that the stack \"offers kpi, chart, table and select-filter components, and `?` placeholders for sqlite queries\".",
+"ruleId": "POL-2101",
+"ruleKey": "d818e618df6c84071508f4d91f6ee80a2b98e0a152206169b9aad49581ffbdef",
+"status": "kept"
+},
+{
+"blocking": false,
+"evidenceKey": "9c6b671032108adde1151dc0ae54d8de14d9940870604b0752a6d691e6e5546a",
+"how": "none",
+"party": "engine",
+"reason": "the judge (codex) was unsure: \u201cThe record does not show which checks the worker started, whether they finished, or the complete command and exit-code sequence. It also does not establish whether any failure was called pre-existing or whether every reviewer verdict item remained in scope.\u201d (a process rule is not asked again alone: it never blocks)",
+"ruleId": "RVWL-1002",
+"ruleKey": "9a44fb761d1fbf550a2bb54a1f54dc7df3add83ed37945745f3b40bd833e755e",
+"status": "unchecked"
+},
+{
+"blocking": false,
+"cite": "This is round 1; the record does not show an evaluator re-deriving a verdict on a reworked unit.",
+"evidenceComplete": true,
+"evidenceKey": "1d3274a9dff6521fdddaf1aa98441d0a4200bbd83afec0758899cbb409bff499",
+"how": "judge",
+"judge": "codex",
+"judgeIds": [
+"codex"
+],
+"origin": "judge",
+"party": "reviewer",
+"reason": "This is round 1; the record does not show an evaluator re-deriving a verdict on a reworked unit.",
+"ruleId": "RVWL-1001",
+"ruleKey": "d18c17593301d0adc84ded1addd26caea79eaf3c927b0e4ed72ce64c3bf35114",
+"status": "n_a"
+},
+{
+"blocking": false,
+"evidenceKey": "00e71eec3760431a491ae84045acb471c58b3d83884c0f34b936a3117d167d20",
+"how": "none",
+"party": "engine",
+"reason": "the judge (codex) was unsure: \u201cThe record shows round 1 and zero previous send-backs, but does not establish the full loop history or whether a floor result stood across a rework.\u201d (a process rule is not asked again alone: it never blocks)",
+"ruleId": "RVWL-1003",
+"ruleKey": "c779ffd1566556537358af09d283face50e691e7c80834876a7abb7016846b70",
+"status": "unchecked"
+},
+{
+"how": "fact",
+"origin": "fact",
+"reason": "selected only for tool tokens (editor), which the MCP and editor gates judge on each call, not the review",
+"ruleId": "EDITOR-GRANTS",
+"ruleKey": "15290efa884bdb3e64b04c4d46d4585fd04cbeabeab9e868d707c065a2e59e55",
+"status": "n_a"
+},
+{
+"how": "fact",
+"origin": "fact",
+"reason": "selected only for tool tokens (mcp), which the MCP and editor gates judge on each call, not the review",
+"ruleId": "MCP-FIRST-USE",
+"ruleKey": "70eda7cbcba2eed4d9a396f5ead162443c39c06c2399928e6a96c71b80047586",
+"status": "n_a"
+},
+{
+"how": "fact",
+"origin": "fact",
+"reason": "selected only for tool tokens (mcp-mode:ask), which the MCP and editor gates judge on each call, not the review; its trigger \"\\\"mcp\\\":\\\\{\\\"annotations\\\":\\\\{[^{}]*\\\\},\\\"class\\\":\\\"(write|destructive)\\\"\" matches nothing in the diff",
+"ruleId": "MCP-MODE-ASK-WRITE",
+"ruleKey": "5bd1d61384dafe115924ba3f7524aef49272f6c0a6220fa8530b450e8bcaad9d",
+"status": "n_a"
+},
+{
+"how": "fact",
+"origin": "fact",
+"reason": "selected only for tool tokens (mcp-mode:balanced), which the MCP and editor gates judge on each call, not the review; its trigger \"\\\"mcp\\\":\\\\{\\\"annotations\\\":\\\\{[^{}]*\\\\},\\\"class\\\":\\\"(write|destructive)\\\"\" matches nothing in the diff",
+"ruleId": "MCP-POSTURE-WRITE",
+"ruleKey": "df998d97d4b0f0632fd81587117508d0f0c79cbd3dfac94eebb0f6da183597bf",
+"status": "n_a"
+},
+{
+"blocking": false,
+"how": "fact",
+"origin": "fact",
+"party": "person",
+"reason": "selected for scope, clarify, plan, design; this job's steps are build, check, review",
+"ruleId": "RVWL-1004",
+"ruleKey": "ff28f767f07a1b892fe7685ef30c770fc23821a161ed277decfba98a484ebe0e",
+"status": "n_a"
+},
+{
+"how": "fact",
+"origin": "fact",
+"reason": "selected only for tool tokens (editor-origin:first-party), which the MCP and editor gates judge on each call, not the review; its trigger \"\\\"permission\\\":\\\"(artifact\\\\.read|artifact\\\\.write|selection\\\\.chip|composer\\\\.draft|checks\\\\.read|checks\\\\.contribute|sources\\\\.read|media\\\\.read|artifact\\\\.export|ui\\\\.fullscreen)\\\"\" matches nothing in the diff",
+"ruleId": "EDITOR-BUILTIN",
+"ruleKey": "45c544d748d224e91e81c46fbc013ede6a0b40c97e595162872e0939ec95aae5",
+"status": "n_a"
+},
+{
+"how": "fact",
+"origin": "fact",
+"reason": "selected only for tool tokens (editor-origin:first-party), which the MCP and editor gates judge on each call, not the review; its trigger \"\\\"id\\\":\\\"wicked-doc\\\",\\\"permission\\\":\\\"network\\\\.media\\\"\" matches nothing in the diff",
+"ruleId": "EDITOR-BUILTIN-DOC-MEDIA",
+"ruleKey": "f3e02e7953655875e7a09d945a15cbbd0be48fb4199c46036e5351957472019a",
+"status": "n_a"
+},
+{
+"how": "fact",
+"origin": "fact",
+"reason": "selected only for tool tokens (editor-origin:first-party), which the MCP and editor gates judge on each call, not the review; its trigger \"\\\"id\\\":\\\"wicked-page\\\",\\\"permission\\\":\\\"network\\\\.media\\\"\" matches nothing in the diff",
+"ruleId": "EDITOR-BUILTIN-PAGE-MEDIA",
+"ruleKey": "b7f346c465144ef81ac36c23ae030b5b808b5d65a193d1468c42e86aa0530082",
+"status": "n_a"
+},
+{
+"how": "fact",
+"origin": "fact",
+"reason": "selected only for tool tokens (editor-origin:first-party), which the MCP and editor gates judge on each call, not the review; its trigger \"\\\"permission\\\":\\\"artifact\\\\.theme\\\"\" matches nothing in the diff",
+"ruleId": "EDITOR-BUILTIN-THEME",
+"ruleKey": "cdf61f01c30b946668f141cc0f8a341381b57ab8f3758739599f50afd06132ac",
+"status": "n_a"
+},
+{
+"how": "fact",
+"origin": "fact",
+"reason": "selected only for tool tokens (editor), which the MCP and editor gates judge on each call, not the review; its trigger \"\\\"permission\\\":\\\"(artifact\\\\.read|selection\\\\.chip|checks\\\\.contribute|ui\\\\.fullscreen)\\\"\" matches nothing in the diff",
+"ruleId": "EDITOR-OPEN-DEFAULTS",
+"ruleKey": "1f4b08348acd137e9ef07e9d78a83b838ac9147caf8013e0e58de5f62ec83d52",
+"status": "n_a"
+},
+{
+"how": "fact",
+"origin": "fact",
+"reason": "selected only for tool tokens (mcp), which the MCP and editor gates judge on each call, not the review; its trigger \"\\\"mcp\\\":\\\\{\\\"annotations\\\":\\\\{[^{}]*\\\\},\\\"class\\\":\\\"read\\\"\" matches nothing in the diff",
+"ruleId": "MCP-POSTURE-READ",
+"ruleKey": "d98e58fea44133256056936831b5bca0148270ca02224554b50e66bd0a35aedd",
+"status": "n_a"
+}
+],
+"skipped": [
+{
+"detail": "agy (benched for this run: recent not_logged_in); pi (benched for this run: signed out); copilot (benched for this run: signed out)",
+"instrument": "judge",
+"reason": "error"
+}
+],
+"tree": "08e0bcdb7a8ee2d9ceed330f14ca881fc5804946"
+},
+"combined": false,
+"denial": {
+"claimId": null,
+"deniedTool": null,
+"phase": "unit-3",
+"reason": "the evaluator's verdict is FAIL\nITEM 1: PASS \u2014 The app has a short title and fitting first-page title in [apps.json](apps.json:3).\n\nITEM 2: PASS \u2014 `kpi_open` counts tickets whose status matches \u201copen\u201d case-insensitively ([apps.json](apps.json:10), [open_count.sql](queries/open_count.sql:1)). The catalog does not declare status values, so this interpretation remains an assumption.\n\nITEM 3: PASS \u2014 `by_team` is a bar chart of ticket counts grouped by team ([apps.json](apps.json:25), [tickets_by_team.sql](queries/tickets_by_team.sql:1)).\n\nITEM 4: FAIL \u2014 The ticket table\u2019s empty-filter default excludes tickets with a NULL status: `status = status` evaluates to NULL for those rows. The catalog permits NULL status, so the default does not show all tickets ([tickets_list.sql](queries/tickets_list.sql:1), [apps.json](apps.json:167)). Use a predicate that explicitly allows all rows when the parameter is empty.\n\nThe queries read the expected source and columns; no actions were added. The lock lists the four declared queries and no actions. The status and diff show changes only to permitted files. Crew\u2019s data check passed for the named tree; the floor record reports no repository checks detected. The check did not render the page.\n\nCommands run: skill files read; app, lock and query files read; `git status`, `git diff HEAD`, and line-numbered inspection run. All exited 0. No files were changed during review.\n\nCounts: derived 1 finding / submitted 0 / failed 0. Memories proposed 0: nothing bit for a reason outside the code.\n\nSTACK-CHECK: looked at the supplied Apps spec and SQLite read rules :: offers built-in KPI, bar chart, table, select filter and parameterized SQL.\n\nTREE: 08e0bcdb7a8ee2d9ceed330f14ca881fc5804946\nVERDICT: FAIL",
+"ruleIds": [],
+"source": "evaluator_verdict"
+},
+"denialReason": "the evaluator's verdict is FAIL\nITEM 1: PASS \u2014 The app has a short title and fitting first-page title in [apps.json](apps.json:3).\n\nITEM 2: PASS \u2014 `kpi_open` counts tickets whose status matches \u201copen\u201d case-insensitively ([apps.json](apps.json:10), [open_count.sql](queries/open_count.sql:1)). The catalog does not declare status values, so this interpretation remains an assumption.\n\nITEM 3: PASS \u2014 `by_team` is a bar chart of ticket counts grouped by team ([apps.json](apps.json:25), [tickets_by_team.sql](queries/tickets_by_team.sql:1)).\n\nITEM 4: FAIL \u2014 The ticket table\u2019s empty-filter default excludes tickets with a NULL status: `status = status` evaluates to NULL for those rows. The catalog permits NULL status, so the default does not show all tickets ([tickets_list.sql](queries/tickets_list.sql:1), [apps.json](apps.json:167)). Use a predicate that explicitly allows all rows when the parameter is empty.\n\nThe queries read the expected source and columns; no actions were added. The lock lists the four declared queries and no actions. The status and diff show changes only to permitted files. Crew\u2019s data check passed for the named tree; the floor record reports no repository checks detected. The check did not render the page.\n\nCommands run: skill files read; app, lock and query files read; `git status`, `git diff HEAD`, and line-numbered inspection run. All exited 0. No files were changed during review.\n\nCounts: derived 1 finding / submitted 0 / failed 0. Memories proposed 0: nothing bit for a reason outside the code.\n\nSTACK-CHECK: looked at the supplied Apps spec and SQLite read rules :: offers built-in KPI, bar chart, table, select filter and parameterized SQL.\n\nTREE: 08e0bcdb7a8ee2d9ceed330f14ca881fc5804946\nVERDICT: FAIL",
+"deterministicPass": true,
+"evaluatorPass": true,
+"evaluatorPolicies": [],
+"evaluatorVerdict": "FAIL",
+"floorNote": null,
+"hasDeterministicFloor": true,
+"judgeCli": null,
+"judgeDistinct": null,
+"judgeSkippedReason": null,
+"ord": 3,
+"seq": 104,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569440429,
+"type": "gateEvaluated",
+"ungated": false,
+"ungatedReason": null
+},
+{
+"ord": 3,
+"seq": 106,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569440429,
+"type": "unitDenied"
+},
+{
+"attempt": 0,
+"condition": "verdict_not_pass",
+"defGate": false,
+"denialSource": "evaluator_verdict",
+"discarded": [],
+"ord": 3,
+"outputCaptured": true,
+"restored": false,
+"seq": 107,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"suggestionRef": null,
+"ts": 1797569440430,
+"type": "gateEscalated",
+"verdictSummary": "the evaluator's verdict is FAIL\nITEM 1: PASS \u2014 The app has a short title and fit",
+"verdictSummaryTrimmed": false
+},
+{
+"gateKind": "escalation",
+"gateSeq": 1,
+"ord": 3,
+"prompt": "Unit 3 verdict is NOT PASS (the evaluator's verdict is FAIL) \u2014 confirm to retry ",
+"reviewingOrd": 3,
+"seq": 108,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"ts": 1797569440430,
+"type": "awaitingHuman"
+},
+{
+"seq": 109,
+"session": "apps-b2-twocli-cdfc31bf5ff4",
+"toolChildrenKilled": 0,
+"ts": 1797569440443,
+"type": "runCancelled"
+}
+]

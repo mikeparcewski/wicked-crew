@@ -1,0 +1,88 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { buildReport, foldUnits, type EvEvent, type JobRecord } from '../src/rigor-proto/evidence.js';
+
+// REAL SHAPE: events captured from a published 0.28.2 daemon's apps-turn run (GET /runs/:id/events), builder claude, review codex.
+const real = JSON.parse(readFileSync(new URL('./fixtures/rigor-proto-apps-turn-events.json', import.meta.url), 'utf8')) as EvEvent[];
+const job = (authored: string[]): JobRecord => ({ workflow: 'apps-turn', profile: 'auto', lead: authored[0] ?? 'claude', authored, consent: null, segments: [], escalations: [], level: 'high', start: 'high', ceiling: 'high', floorLevel: 'high', runs: [], handoffs: [], advisory: [], createdAt: 0, setBy: 'test' });
+const fold = (ev: EvEvent[], authored: string[]) => foldUnits('r1', ev, job(authored), () => 'high', 0);
+const review = (u: ReturnType<typeof fold>) => u.find((x) => x.role === 'review')!;
+
+describe('independence needs PROOF (priority 1)', () => {
+  it('real events: codex answered as a real evaluator and did not author: counted independent, with the proof line', () => {
+    const r = review(fold(real, ['claude']));
+    expect(r.evidence).toBe('E3');
+    expect(r.counted_as_independent).toBe(true);
+    expect(r.proof).toMatch(/answered real evaluator record by codex/);
+  });
+
+  it('distributed but no verdict (running or cancelled before the gate): unverified, NOT counted', () => {
+    const noGate = real.filter((e) => !(e.type === 'gateEvaluated' && e.ord === 3));
+    const r = review(fold(noGate, ['claude']));
+    expect(r.evidence).toBe('unverified');
+    expect(r.counted_as_independent).toBe(false);
+  });
+
+  it('denied unit: unverified, NOT counted', () => {
+    const denied = real.filter((e) => !(e.type === 'gateEvaluated' && e.ord === 3)).map((e) => (e.type === 'unitDone' && e.ord === 3 ? { ...e, type: 'unitDenied' } : e));
+    const r = review(fold(denied, ['claude']));
+    expect(r.counted_as_independent).toBe(false);
+  });
+
+  it('a gate whose assurance holds no answered record for the seat: unverified', () => {
+    const emptied = real.map((e) => (e.type === 'gateEvaluated' && e.ord === 3 ? { ...e, assurance: { ...(e['assurance'] as object), roles: [] } } : e));
+    const r = review(fold(emptied, ['claude']));
+    expect(r.evidence).toBe('unverified');
+    expect(r.counted_as_independent).toBe(false);
+  });
+
+  it('a record that is not state=answered does not count', () => {
+    const open = real.map((e) => (e.type === 'gateEvaluated' && e.ord === 3 ? { ...e, assurance: { ...(e['assurance'] as object), roles: [{ role: 'evaluator', seat: 'codex', filled: 'real', state: 'pending', ord: 3 }] } } : e));
+    expect(review(fold(open, ['claude'])).counted_as_independent).toBe(false);
+  });
+
+  it('a stand-in answered: E2, labelled, never counted as independent', () => {
+    const standIn = real.map((e) => (e.type === 'gateEvaluated' && e.ord === 3 ? { ...e, assurance: { ...(e['assurance'] as object), roles: [{ role: 'evaluator', seat: 'codex', filled: 'stand_in', state: 'answered', ord: 3 }] } } : e));
+    const r = review(fold(standIn, ['claude']));
+    expect(r.evidence).toBe('E2');
+    expect(r.counted_as_independent).toBe(false);
+  });
+
+  it('the reviewer also authored work in this job (switch after authoring): self, never counted', () => {
+    const r = review(fold(real, ['claude', 'codex']));
+    expect(r.evidence).toBe('E1');
+    expect(r.counted_as_independent).toBe(false);
+  });
+
+  it('a differently rostered author (reviewer is a third seat): counted only with its own answered record', () => {
+    const third = real.map((e) => (e.type === 'unitDistributed' && e.ord === 3 ? { ...e, cli: 'pi' } : e.type === 'gateEvaluated' && e.ord === 3 ? { ...e, assurance: { ...(e['assurance'] as object), roles: [{ role: 'evaluator', seat: 'codex', filled: 'real', state: 'answered', ord: 3 }] } } : e));
+    // distributed to pi but the answered record names codex: pi has no proof
+    expect(review(fold(third, ['claude'])).counted_as_independent).toBe(false);
+  });
+});
+
+describe('token and time accounting counts every attempt', () => {
+  it('sums all cliUsage rows of a unit, not the last one', () => {
+    const two = [...real, { ...(real.find((e) => e.type === 'cliUsage' && e.ord === 1) as EvEvent), attempt: 1 }];
+    const one = fold(real, ['claude']).find((x) => x.role === 'build')!;
+    const both = fold(two, ['claude']).find((x) => x.role === 'build')!;
+    expect(both.tokens!.attempts).toBe(2);
+    expect(both.tokens!.fresh).toBe(one.tokens!.fresh * 2);
+    expect(both.tokens!.cache_read).toBe(one.tokens!.cache_read * 2);
+  });
+
+  it('a unit with only progress rows reports partial tokens instead of null', () => {
+    const noUsage = real.filter((e) => !(e.type === 'cliUsage' && e.ord === 3));
+    const r = review(fold(noUsage, ['claude']));
+    expect(r.tokens?.partial).toBe(true);
+  });
+
+  it('the report counts unverified apart and floor_held is false when an independent role is only unverified', () => {
+    const noGate = real.filter((e) => !(e.type === 'gateEvaluated' && e.ord === 3));
+    const units = fold(noGate, ['claude']);
+    const rep = buildReport('app:x', job(['claude']), units, [{ role: 'reviewer', class: 'independent', source: 'workflow' }], []);
+    expect(rep.counts.unverified).toBe(1);
+    expect(rep.counts.counted_as_independent).toBe(0);
+    expect(rep.floor_held).toBe(false);
+  });
+});
