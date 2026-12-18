@@ -250,6 +250,13 @@ async function freePort(range: [number, number] | null): Promise<number> {
 
 /** Directories a scratch daemon owns; removed (with everything in them) when it stops. `logs` and `scratch.json` stay: the receipt's companions. */
 const SCRATCH_DIRS = ['home', 'whome', 'worker', 'bus', 'state', 'state-demos', 'demos', 'run-documents', 'repos'];
+const KEEP = new Set(['logs', 'scratch.json']);
+/** Remove everything a scratch daemon made, whatever it named it (the daemon adds siblings of its state home), except the receipt's companions. */
+async function wipeScratchDir(dir: string): Promise<void> {
+  let names: string[] = [];
+  try { names = readdirSync(dir); } catch { return; }
+  for (const n of names) if (!KEEP.has(n)) await rm(join(dir, n), { recursive: true, force: true }).catch(() => {});
+}
 const MAX_LIVE_SCRATCH = 2;
 const live = new Set<string>();
 
@@ -333,8 +340,7 @@ async function startOnce(opts: StartOpts): Promise<ScratchHandle> {
     if (base['WICKED_SCRATCH_KUBECONFIG'] !== undefined) {
       try { clusterCleanup(stateHome, base['WICKED_KUBECTL'] ?? 'kubectl', base['WICKED_SCRATCH_K8S_CONTEXT']); } catch { /* best effort: the boot sweep tries again */ }
     }
-    for (const d of SCRATCH_DIRS) await rm(join(opts.dir, d), { recursive: true, force: true }).catch(() => {});
-    await rm(join(opts.dir, 'gitconfig'), { force: true }).catch(() => {});
+    await wipeScratchDir(opts.dir);
     live.delete(opts.dir);
   };
   const stop = async (): Promise<void> => {
@@ -378,7 +384,7 @@ export async function sweepScratch(demosRoot: string, env: NodeJS.ProcessEnv = p
     if (rec.cluster === true && env['WICKED_SCRATCH_KUBECONFIG'] !== undefined) {
       try { clusterCleanup(join(dir, 'state'), env['WICKED_KUBECTL'] ?? 'kubectl', env['WICKED_SCRATCH_K8S_CONTEXT']); } catch { /* next boot */ }
     }
-    for (const d of SCRATCH_DIRS) await rm(join(dir, d), { recursive: true, force: true }).catch(() => {});
+    await wipeScratchDir(dir);
     await rm(join(dir, 'scratch.json'), { force: true }).catch(() => {});
     swept += 1;
   }
