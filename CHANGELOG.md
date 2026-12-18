@@ -10,6 +10,15 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Added
+
+- A throwaway-copy recording can now connect and ask questions of an uploaded file: `POST /sources/:name/{test,check,ask,query}` join the scratch write list, and only for a SQLite upload (checked on the stored row each call; a source of any other kind answers 403 `scratch_source_refused`). `/ask` counts against the 30-turn cap. (Refs studio#1595)
+- `POST /projects/:id/demo` `scratch.fixtures: [{from, name}]`: up to five csv/sqlite/txt/md/pdf/pptx files (1 MiB each, 4 MiB total) copied out of the repository copies from one no-follow read, hashed from those bytes, kept beside `launch.json` (not in the scratch directory) and listed with their sha256 in `launch.json` and the brief. A recording attaches one by name only.
+
+### Security
+
+- A scratch daemon now sends `frame-ancestors 'self'` only (no Studio dev origin, no allowed origin): only the recorder's own stage page can frame it.
+
 ## [0.28.3] — 2026-12-18
 
 Patch release on 0.28.2. Requires wicked-core-ts 0.19.1 exactly and bundles wicked-studio 0.24.1 exactly; wicked-crew-api-types moves to 0.244.0 (`DemoLaunchBody.scratch`, additive). What changed: a scratch daemon a demo recording can start and verify, with the governed demo write path (crew#2267, crew#2268; Studio side in wicked-studio 0.24.1), a build turn that names a source the project cannot see is refused with the action to take (crew#2273), and the Apps publish QE fixes (crew#2271, Refs #2237). Known limits and the certification status are those of 0.28.2 (not certified as unattended).

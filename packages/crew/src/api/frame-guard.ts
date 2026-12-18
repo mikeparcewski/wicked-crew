@@ -30,6 +30,7 @@
  */
 import type { ServerResponse } from 'node:http';
 import type { FastifyInstance } from 'fastify';
+import { scratchSourcesArmed } from '../sources/scratch-guard.js';
 import { STUDIO_DEV_ORIGINS, type OriginPolicy } from './origin-guard.js';
 
 export const X_FRAME_OPTIONS = 'SAMEORIGIN';
@@ -63,6 +64,8 @@ function isSerializedOrigin(entry: string): boolean {
  * exactly as allowed. An entry that is not a serialized origin is left out (it can't be an `Origin` the API accepts).
  */
 export function frameAncestors(policy: Pick<OriginPolicy, 'allowedOrigins'>): string {
+  // A recording's throwaway daemon is framed by its own stage page and nothing else: no dev server, no allowed origin.
+  if (scratchSourcesArmed()) return "frame-ancestors 'self'";
   const sources = new Set<string>();
   for (const origin of [...STUDIO_DEV_ORIGINS, ...(policy.allowedOrigins ?? [])]) {
     if (isSerializedOrigin(origin)) sources.add(origin);
@@ -76,7 +79,8 @@ export function frameAncestors(policy: Pick<OriginPolicy, 'allowedOrigins'>): st
  */
 export function guardUpgrades(wss: { on(event: 'headers', listener: (headers: string[]) => void): unknown }, directive: string): void {
   wss.on('headers', (headers) => {
-    headers.push(`X-Frame-Options: ${X_FRAME_OPTIONS}`, `Content-Security-Policy: ${directive}`);
+    // A scratch daemon arms after this is registered: say what its documents say.
+    headers.push(`X-Frame-Options: ${X_FRAME_OPTIONS}`, `Content-Security-Policy: ${scratchSourcesArmed() ? "frame-ancestors 'self'" : directive}`);
   });
 }
 
@@ -113,14 +117,15 @@ export function keepFrameGuard(raw: ServerResponse, csp: string | string[] | und
  */
 export function registerFrameGuard(app: FastifyInstance, policy: Pick<OriginPolicy, 'allowedOrigins'>): string {
   const directive = frameAncestors(policy);
+  // Read per response: a scratch daemon arms after this hook is registered, and then drops the dev and allowed origins.
   app.addHook('onRequest', async (_req, reply) => {
     reply.raw.setHeader('X-Frame-Options', X_FRAME_OPTIONS);
-    reply.raw.setHeader('Content-Security-Policy', directive);
+    reply.raw.setHeader('Content-Security-Policy', frameAncestors(policy));
   });
   app.addHook('onSend', async (_req, reply, payload) => {
     // `getHeader` falls back to the raw response, so an untouched reply reads back the guard's own
     // policy (already has frame-ancestors) and nothing changes.
-    const merged = mergeFrameAncestors(reply.getHeader('content-security-policy'), directive);
+    const merged = mergeFrameAncestors(reply.getHeader('content-security-policy'), frameAncestors(policy));
     reply.header('Content-Security-Policy', merged);
     if (reply.getHeader('x-frame-options') === undefined) reply.header('X-Frame-Options', X_FRAME_OPTIONS);
     return payload;

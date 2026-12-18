@@ -45,6 +45,7 @@ import type { SeatTurnInput, SeatTurnOutcome } from '../standing-orders/parse.js
 import { ASK_CELL_CHARS, ASK_DEADLINE_MS, ASK_QUESTION_MAX, ASK_RESULT_BYTES, ASK_ROW_CAP, ASK_STEP_ID, AskRunTokens, askCell, askPrompt, draftFromAnswer, draftHolds, rowsWithin } from './ask.js';
 import { pgPrivileges } from './catalog/postgres.js';
 import { testConnection } from './connection-test.js';
+import { scratchSourceGuard, scratchSourcesArmed } from './scratch-guard.js';
 import { policyCatalog, type SqlCatalog } from './catalog/types.js';
 import { crewSourceCatalog } from './crew-source.js';
 import { type DialOptions, DialRedirectRefusedError, DialRefusedError } from './dialer.js';
@@ -298,6 +299,7 @@ export function registerSourceRoutes(app: FastifyInstance, deps: SourceRouteDeps
       if (r === null) return reply;
       try {
         const src = await r.source(req.params.name);
+        scratchSourceGuard(src.config);
         if (src.description === null) return reply.code(409).send({ error: `${req.params.name} has not been described yet: describe it first`, code: 'not_described' });
         if (src.config.kind === 'graphql') {
           if (src.description.introspection === undefined) return reply.code(409).send({ error: 'describe the source again', code: 'not_described' });
@@ -430,7 +432,7 @@ export function registerSourceRoutes(app: FastifyInstance, deps: SourceRouteDeps
       if (r === null) return reply;
       try {
         // (DES-KNOWLEDGE-DATA-001 §6.3, §7.4) A Toolbox-runtime source is described through its own adapter.
-        if (deps.gate !== undefined && (await deps.gate.isToolbox(req.params.name))) {
+        if (deps.gate !== undefined && !scratchSourcesArmed() && (await deps.gate.isToolbox(req.params.name))) {
           const human = deps.actorOf(req).kind === 'human';
           const d = await deps.gate.describeToolbox(req.params.name);
           const testedAt = new Date().toISOString();
@@ -454,6 +456,7 @@ export function registerSourceRoutes(app: FastifyInstance, deps: SourceRouteDeps
    */
   const askable = async (r: McpRegistry, sourceName: string, req: FastifyRequest) => {
     const src = await r.source(sourceName);
+    scratchSourceGuard(src.config);
     if (src.config.kind !== 'sql') throw new McpRegistryError(400, 'not_sql', `${sourceName} is a GraphQL source: asking a question is for SQL sources; its test call reads it`);
     if (src.description === null) throw new McpRegistryError(409, 'not_described', `${sourceName} has not been described yet: test the connection first`);
     if (!src.enabled) throw new McpRegistryError(409, 'source_disabled', `${sourceName} is switched off: it reads nothing`);
@@ -610,6 +613,7 @@ export function registerSourceRoutes(app: FastifyInstance, deps: SourceRouteDeps
         // (A change that completes between this read and the connect still races it: every check here
         // is a snapshot, and no lock serializes runs with saves. A person's own two clicks, ms apart.)
         const now = await r.source(source);
+        scratchSourceGuard(now.config);
         const sameViews = JSON.stringify([...(now.config.viewsAllowed ?? [])].sort()) === JSON.stringify([...a.views].sort());
         if (now.descriptorHash !== a.src.descriptorHash || !now.enabled || !sameViews) {
           queried({ ok: false, refused: 'query_changed' });
