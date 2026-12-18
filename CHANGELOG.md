@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+## [0.28.3] — 2026-12-18
+
+Patch release on 0.28.2. Requires wicked-core-ts 0.19.1 exactly and bundles wicked-studio 0.24.1 exactly; wicked-crew-api-types moves to 0.244.0 (`DemoLaunchBody.scratch`, additive). What changed: a scratch daemon a demo recording can start and verify, with the governed demo write path (crew#2267, crew#2268; Studio side in wicked-studio 0.24.1), a build turn that names a source the project cannot see is refused with the action to take (crew#2273), and the Apps publish QE fixes (crew#2271, Refs #2237). Known limits and the certification status are those of 0.28.2 (not certified as unattended).
+
 ### Added
 
 - A scratch daemon for demo recordings: crew can start a second, throwaway daemon (own state home under the demo root, ephemeral loopback port, auth off, an allowlisted environment with no token or sign-in directory) that proves it is that daemon by signing a fresh challenge at `GET /api/v1/scratch/attest`, refuses to boot as a team or non-loopback daemon, refuses sign-in, terminal, MCP-server and code-install writes, and exits when its parent is gone or after two hours; a crashed daemon's leftovers are swept at the next boot. Nothing launches one yet (the demo launch comes next). Refs mikeparcewski/wicked-crew#2243
