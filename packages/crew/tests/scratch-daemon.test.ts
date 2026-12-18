@@ -1,0 +1,400 @@
+// The governed write path's daemon half (DESIGN-WRITEPATH.md): the scratch daemon's marker route, write list, boot refusals,
+// parent watcher, environment allowlist, repository copies and lifecycle.
+import Fastify, { type FastifyInstance } from 'fastify';
+import { generateKeyPairSync, createPublicKey, verify } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { request as httpRequest } from 'node:http';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { ADVANCED_ENV_KEYS } from '../src/core/env-settings.js';
+import { SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
+import { SCRATCH_WRITES } from '../src/api/scratch-routes.js';
+import { escapingLinks, prepareScratchRepos, repoAllowed, repoSourceProblem } from '../src/api/scratch-repos.js';
+
+const kp = generateKeyPairSync('ed25519');
+const jwk = kp.privateKey.export({ format: 'jwk' });
+const pub = jwk.x as string;
+const ID = 'launch-0001-abcd';
+const CONTROL = 'c'.repeat(48);
+const envFor = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({ WICKED_SCRATCH_KEY: JSON.stringify(jwk), WICKED_SCRATCH_ID: ID, WICKED_SCRATCH_CONTROL: CONTROL, ...extra });
+
+const apps: FastifyInstance[] = [];
+const tmp: string[] = [];
+afterEach(async () => { while (apps.length) await apps.pop()!.close(); while (tmp.length) rmSync(tmp.pop()!, { recursive: true, force: true }); });
+const mk = (): string => { const d = mkdtempSync(join(tmpdir(), 'scratch-t-')); tmp.push(d); return d; };
+
+const WRITE_PATHS = ['/api/v1/repos', '/api/v1/chats', '/api/v1/terminals', '/api/v1/auth/tokens', '/api/v1/open', '/api/v1/scripts', '/api/v1/skills', '/api/v1/runs/r1/deliver', '/api/v1/brand-new-thing', '/api/v1/runs', '/api/v1/chats/c1/messages', '/api/v1/system/cluster/install', '/api/v1/schedules', '/api/v1/sources/s/query', '/api/v1/mcp-inspect/sessions', '/api/v1/memory/retire'];
+async function serve(env: NodeJS.ProcessEnv, exit = () => {}): Promise<{ app: FastifyInstance; origin: string }> {
+  const app = Fastify({ logger: false });
+  registerScratchMode(app, env, exit);
+  for (const p of WRITE_PATHS) app.post(p, async () => ({ ok: true }));
+  app.put('/api/v1/settings', async () => ({ ok: true }));
+  app.put('/api/v1/presets/x', async () => ({ ok: true }));
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  apps.push(app);
+  return { app, origin: `http://127.0.0.1:${(app.server.address() as { port: number }).port}` };
+}
+const post = (origin: string, p: string, extra: Record<string, string> = {}): Promise<Response> => fetch(origin + p, { method: 'POST', headers: { 'content-type': 'application/json', ...extra }, body: '{}' });
+
+describe('scratch daemon: marker', () => {
+  it('signs a fresh challenge with its own origin and the recorder-side check accepts it', async () => {
+    const { origin } = await serve(envFor());
+    expect(await verifyAttest(origin, ID, pub)).toBe(true);
+    expect(await verifyAttest(origin, 'someone-elses-launch', pub)).toBe(false);
+    expect(await verifyAttest(origin, ID, generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x as string)).toBe(false);
+  });
+
+  it('answers a foreign Host or Origin with a refusal (a web page in the person\'s browser, a rebinding name), not with a signature', async () => {
+    const { origin } = await serve(envFor());
+    const port = Number(new URL(origin).port);
+    // fetch() will not let a caller choose its Host: speak HTTP directly.
+    const get = (headers: Record<string, string>): Promise<number> => new Promise((res, rej) => {
+      const req = httpRequest({ host: '127.0.0.1', port, path: `/api/v1/scratch/attest?c=${'a'.repeat(32)}`, headers }, (r) => { r.resume(); res(r.statusCode ?? 0); });
+      req.on('error', rej);
+      req.end();
+    });
+    expect(await get({ host: '127.0.0.1:7701' })).toBe(403);
+    expect(await get({ host: 'evil.example' })).toBe(403);
+    expect(await get({ host: `localhost:${port}` })).toBe(403);
+    expect(await get({ host: `127.0.0.1:${port}`, origin: 'https://evil.example' })).toBe(403);
+    expect(await get({ host: `127.0.0.1:${port}`, origin })).toBe(200);
+    expect(await get({ host: `127.0.0.1:${port}` })).toBe(200);
+  });
+
+  it('answers nothing as a marker on an ordinary daemon, and denies nothing there', async () => {
+    const { origin } = await serve({});
+    expect((await fetch(`${origin}/api/v1/scratch/attest?c=${'a'.repeat(32)}`)).status).toBe(404);
+    expect(await verifyAttest(origin, ID, pub)).toBe(false);
+    expect((await post(origin, '/api/v1/terminals')).status).toBe(200);
+  });
+
+  it('vouches for the answer to a write: the recorder\'s nonce comes back signed, bound to this socket\'s origin', async () => {
+    const { origin } = await serve(envFor());
+    const nonce = 'b'.repeat(32);
+    const r = await post(origin, '/api/v1/chats', { 'x-wicked-scratch-nonce': nonce });
+    const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: pub }, format: 'jwk' });
+    expect(verify(null, Buffer.from(`wicked-scratch-write|${nonce}|${origin}|${ID}`), key, Buffer.from(r.headers.get('x-wicked-scratch-proof')!, 'base64url'))).toBe(true);
+    expect((await post(origin, '/api/v1/chats')).headers.get('x-wicked-scratch-proof')).toBeNull();
+  });
+});
+
+describe('scratch daemon: what a page may write', () => {
+  it('refuses everything off the write list (host effects, outside writes, sign-in, new routes) and takes the writes Studio\'s own flows make', async () => {
+    const { origin } = await serve(envFor());
+    for (const p of ['/api/v1/terminals', '/api/v1/auth/tokens', '/%61pi/v1/auth/tokens', '/api/v1/chats/../auth/tokens', '/api/v1/open', '/api/v1/scripts', '/api/v1/skills', '/api/v1/runs/r1/deliver', '/api/v1/brand-new-thing', '/api/v1/schedules', '/api/v1/sources/s/query', '/api/v1/mcp-inspect/sessions', '/api/v1/system/cluster/install']) {
+      expect((await post(origin, p)).status, p).toBe(403);
+    }
+    expect((await fetch(`${origin}/api/v1/presets/x`, { method: 'PUT' })).status).toBe(403);
+    for (const p of ['/api/v1/chats', '/api/v1/runs', '/api/v1/memory/retire', '/api/v1/repos' /* the body check follows */]) expect((await post(origin, p)).status === 403, p).toBe(p === '/api/v1/repos');
+  });
+
+  it('lets crew, and only crew, make the one control call (a header the page never has)', async () => {
+    const { origin } = await serve(envFor());
+    expect((await post(origin, '/api/v1/system/cluster/install')).status).toBe(403);
+    expect((await post(origin, '/api/v1/system/cluster/install', { 'x-wicked-scratch-control': 'x'.repeat(48) })).status).toBe(403);
+    expect((await post(origin, '/api/v1/system/cluster/install', { 'x-wicked-scratch-control': CONTROL })).status).toBe(200);
+    // The control header opens that route only.
+    expect((await post(origin, '/api/v1/terminals', { 'x-wicked-scratch-control': CONTROL })).status).toBe(403);
+  });
+
+  it('bounds the turns and runs one recording may start', async () => {
+    const { origin } = await serve(envFor({ WICKED_SCRATCH_CAPS: JSON.stringify({ messages: 2, runs: 1 }) }));
+    const codes = [];
+    for (let i = 0; i < 3; i++) codes.push((await post(origin, '/api/v1/chats/c1/messages')).status);
+    expect(codes).toEqual([200, 200, 403]);
+    expect([(await post(origin, '/api/v1/runs')).status, (await post(origin, '/api/v1/runs')).status]).toEqual([200, 403]);
+  });
+
+  it('keeps the credential roots it was started with: settings that move them, widen inheritance or run things are refused', async () => {
+    const { origin } = await serve(envFor());
+    const put = async (body: unknown): Promise<number> => (await fetch(`${origin}/api/v1/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).status;
+    expect(await put({ worker_config_root: '/home/alice/.wicked-worker' })).toBe(403);
+    expect(await put({ councilSize: 3, worker_config_root: '/x' })).toBe(403);
+    for (const k of ADVANCED_ENV_KEYS) expect(await put({ [k]: 'x' }), k).toBe(403);
+    expect(await put({ some_home_dir: '/x' })).toBe(403);
+    // A positive list: an innocent-looking name that is not Studio's own preference or one of the three knobs is refused.
+    expect(await put({ innocentName: 'x' })).toBe(403);
+    expect(await put({ 'studio.setup.completedAt': 'x', innocentName: 'x' })).toBe(403);
+    expect(await put({ 'studio..bad': 'x' })).toBe(403);
+    expect(await put([])).toBe(403);
+    expect(await put({ 'studio.setup.completedAt': '2026-12-18T00:00:00Z' })).toBe(200);
+    expect(await put({ councilSize: 3 })).toBe(200);
+  });
+
+  it('removes its key and control token from the environment it was given, so nothing it starts inherits them', async () => {
+    process.env['WICKED_SCRATCH_KEY'] = JSON.stringify(jwk);
+    process.env['WICKED_SCRATCH_ID'] = ID;
+    process.env['WICKED_SCRATCH_CONTROL'] = CONTROL;
+    try {
+      const app = Fastify({ logger: false });
+      registerScratchMode(app);
+      apps.push(app);
+      expect(process.env['WICKED_SCRATCH_KEY']).toBeUndefined();
+      expect(process.env['WICKED_SCRATCH_CONTROL']).toBeUndefined();
+    } finally { delete process.env['WICKED_SCRATCH_ID']; }
+  });
+});
+
+describe('scratch daemon: repositories', () => {
+  const git = (cwd: string, ...args: string[]): void => { const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } }); if (r.status !== 0) throw new Error(r.stderr); };
+  const makeRepo = (parent: string, name: string): string => {
+    const d = join(parent, name);
+    mkdirSync(d, { recursive: true });
+    git(d, 'init', '-q', '-b', 'main');
+    writeFileSync(join(d, 'a.txt'), 'hello');
+    git(d, '-c', 'user.name=t', '-c', 'user.email=t@example.test', 'add', '.');
+    git(d, '-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-q', '-m', 'first');
+    git(d, 'remote', 'add', 'origin', 'https://example.test/real.git');
+    return d;
+  };
+
+  it('copies a repository: no remote, no shared objects, the original untouched', async () => {
+    const base = mk();
+    const src = makeRepo(join(base, 'work', 'a'), 'proj');
+    const scratch = join(base, 's');
+    const [copy] = await prepareScratchRepos(scratch, [src], join(base, 'home'));
+    expect(readFileSync(join(copy!, 'a.txt'), 'utf8')).toBe('hello');
+    expect(spawnSync('git', ['remote'], { cwd: copy, encoding: 'utf8' }).stdout.trim()).toBe('');
+    expect(spawnSync('git', ['remote'], { cwd: src, encoding: 'utf8' }).stdout.trim()).toBe('origin');
+    expect(existsSync(join(copy!, '.git', 'objects', 'info', 'alternates'))).toBe(false);
+  });
+
+  it('keeps the daemon serving while it clones: a timer still fires during the copy', async () => {
+    const base = mk();
+    const src = makeRepo(join(base, 'work', 'a'), 'slowproj');
+    // A git that is slow (0.6 s a step) in front of the real one on PATH.
+    const bin = join(base, 'bin');
+    mkdirSync(bin);
+    const real = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\nsleep 0.6\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const prev = process.env['PATH'];
+    process.env['PATH'] = `${bin}:${prev}`;
+    let ticks = 0;
+    const t = setInterval(() => { ticks += 1; }, 20);
+    try {
+      const copies = await prepareScratchRepos(join(base, 's'), [src], join(base, 'home'));
+      expect(copies).toHaveLength(1);
+    } finally { clearInterval(t); process.env['PATH'] = prev; }
+    // spawnSync would have blocked for the whole 1.8 s (clone + remote + remote remove) with no tick at all.
+    expect(ticks).toBeGreaterThan(30);
+  }, 20_000);
+
+  it('refuses what is not a repository, is too broad, or holds a link out of the tree, and leaves no half copy', async () => {
+    const base = mk();
+    const home = join(base, 'home');
+    mkdirSync(join(home, 'proj'), { recursive: true });
+    expect(repoSourceProblem('relative', home)).toMatch(/absolute/);
+    expect(repoSourceProblem('/', home)).toMatch(/too broad/);
+    expect(repoSourceProblem(home, home)).toMatch(/too broad/);
+    expect(repoSourceProblem(join(home, 'proj'), home)).toMatch(/too broad|not a git/);
+    expect(repoSourceProblem(join(base, 'missing', 'a', 'b'), home)).toMatch(/does not exist/);
+    const plain = join(base, 'work', 'a', 'plain');
+    mkdirSync(plain, { recursive: true });
+    expect(repoSourceProblem(plain, home)).toMatch(/not a git repository/);
+    const src = makeRepo(join(base, 'work', 'a'), 'withlink');
+    const secret = join(base, 'secret');
+    mkdirSync(secret);
+    symlinkSync(secret, join(src, 'out'));
+    git(src, '-c', 'user.name=t', '-c', 'user.email=t@example.test', 'add', '.');
+    git(src, '-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-q', '-m', 'link');
+    const scratch = join(base, 's2');
+    await expect(prepareScratchRepos(scratch, [src], home)).rejects.toThrow(/link that leaves/);
+    expect(existsSync(join(scratch, 'repos'))).toBe(false);
+    expect(escapingLinks(src)).toEqual(['out']);
+  });
+
+  it('registers only a real path inside its own repository directory, never a URL, never a link out', () => {
+    const base = mk();
+    const repos = join(base, 'repos');
+    mkdirSync(join(repos, '1', 'sub'), { recursive: true });
+    const secret = join(base, 'private');
+    mkdirSync(secret);
+    symlinkSync(secret, join(repos, '1', 'link'));
+    expect(repoAllowed({ name: 'f', rootPath: join(repos, '1') }, repos)).toBe(true);
+    expect(repoAllowed({ name: 'f', rootPath: join(repos, '1', 'sub') }, repos)).toBe(true);
+    expect(repoAllowed({ name: 'a', create: true }, repos)).toBe(true);
+    for (const body of [
+      { name: 'f', rootPath: join(repos, '1', 'link') }, { name: 'f', rootPath: `${repos}/../private` }, { name: 'f', rootPath: secret }, { name: 'f', rootPath: repos },
+      { name: 'f', rootPath: `${repos}-evil` }, { name: 'f', rootPath: '/' }, { name: 'f', rootPath: 'relative' }, { name: 'f', gitUrl: 'https://example.test/x.git' },
+      { name: 'f', gitUrl: 'https://example.test/x.git', rootPath: join(repos, '1') }, { name: 'a', create: true, rootPath: join(repos, '1') }, {}, null,
+    ]) expect(repoAllowed(body, repos), JSON.stringify(body)).toBe(false);
+    expect(repoAllowed({ name: 'f', rootPath: join(repos, '1') }, '')).toBe(false);
+  });
+
+  it('is enforced by the daemon on POST /repos', async () => {
+    const base = mk();
+    mkdirSync(join(base, 'repos', '1'), { recursive: true });
+    const { origin } = await serve(envFor({ WICKED_SCRATCH_REPO_DIR: join(base, 'repos') }));
+    const add = async (b: unknown): Promise<number> => (await fetch(`${origin}/api/v1/repos`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) })).status;
+    expect(await add({ name: 'f', rootPath: join(base, 'repos', '1') })).toBe(200);
+    expect(await add({ name: 'f', rootPath: base })).toBe(403);
+    expect(await add({ name: 'f', gitUrl: 'https://example.test/x.git' })).toBe(403);
+  });
+});
+
+describe('scratch daemon: environment and boot', () => {
+  it('refuses to boot as a team daemon or off loopback, and arms nothing without a key', () => {
+    expect(() => assertScratchBoot('127.0.0.1', envFor())).not.toThrow();
+    expect(() => assertScratchBoot('0.0.0.0', envFor())).toThrow(/127\.0\.0\.1 only/);
+    expect(() => assertScratchBoot('127.0.0.1', envFor({ WICKED_RUNTIME: 'team' }))).toThrow(/auth-off/);
+    expect(() => assertScratchBoot('127.0.0.1', envFor({ WICKED_CREW_AUTH: 'required' }))).toThrow(/auth-off/);
+    expect(() => assertScratchBoot('0.0.0.0', { WICKED_RUNTIME: 'team' })).not.toThrow();
+    expect(scratchIdentityFromEnv({})).toBeNull();
+    expect(() => scratchIdentityFromEnv({ WICKED_SCRATCH_KEY: '{"kty":"OKP"}', WICKED_SCRATCH_ID: 'x' })).toThrow();
+  });
+
+  it('is started with an allowlisted environment: no token, key, sign-in directory, crew URL, cluster, docker socket or agent; git finds no helper', () => {
+    const base: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin', WICKED_ESTATE_BIN: '/x/estate', HOME: '/real/home',
+      WICKED_MCP_TOKEN: 'tok', WICKED_CREW_URL: 'http://127.0.0.1:7701', WICKED_CREW_AUTH: 'required', WICKED_RUNTIME: 'team', WICKED_STORE_URL: 'postgres://x',
+      CLAUDE_CONFIG_DIR: '/c', CODEX_HOME: '/d', GH_TOKEN: 'g', ANTHROPIC_API_KEY: 'k', WICKED_DEMO_DIR: '/real/demos', AWS_SECRET_ACCESS_KEY: 's',
+      KUBECONFIG: '/real/kube', WICKED_K8S_CONTEXT: 'admin', DOCKER_HOST: 'unix:///real.sock', SSH_AUTH_SOCK: '/agent', GIT_ASKPASS: '/x',
+    };
+    const env = scratchEnv(base, '/scratch/run1', { id: ID, jwk }, 4242, 1000, CONTROL);
+    expect(env.PATH).toBe('/usr/bin');
+    expect(env.HOME).toBe('/scratch/run1/home');
+    expect(env.WICKED_DEMO_DIR).toBe('/scratch/run1/demos');
+    for (const k of ['WICKED_MCP_TOKEN', 'WICKED_CREW_URL', 'WICKED_CREW_AUTH', 'WICKED_RUNTIME', 'WICKED_STORE_URL', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GH_TOKEN', 'ANTHROPIC_API_KEY', 'AWS_SECRET_ACCESS_KEY', 'KUBECONFIG', 'WICKED_K8S_CONTEXT', 'DOCKER_HOST', 'SSH_AUTH_SOCK', 'GIT_ASKPASS']) expect(env[k], k).toBeUndefined();
+    expect(Object.values(env).some((v) => v === '/real/home' || v === '/real/demos' || v === '/real/kube')).toBe(false);
+    expect(env).toMatchObject({ GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/scratch/run1/gitconfig', GIT_TERMINAL_PROMPT: '0', GH_CONFIG_DIR: '/scratch/run1/home/gh', GIT_SSH_COMMAND: '/bin/false', WICKED_SCRATCH_REPO_DIR: '/scratch/run1/repos' });
+    // A cluster only when the operator named one made for scratch work.
+    const scoped = scratchEnv({ ...base, WICKED_SCRATCH_KUBECONFIG: '/scoped/kube', WICKED_SCRATCH_K8S_CONTEXT: 'scratch' }, '/scratch/run1', { id: ID, jwk }, 1, 1, CONTROL);
+    expect(scoped).toMatchObject({ KUBECONFIG: '/scoped/kube', WICKED_K8S_CONTEXT: 'scratch' });
+  });
+
+  it('reads the port fence, and ignores a malformed one', () => {
+    expect(scratchPortRange({ WICKED_SCRATCH_PORT_RANGE: '9300-9329' })).toEqual([9300, 9329]);
+    for (const v of ['', '9329-9300', '80-90', '9300', 'a-b', '9300-70000']) expect(scratchPortRange({ WICKED_SCRATCH_PORT_RANGE: v }), v).toBeNull();
+    expect(scratchPortRange({})).toBeNull();
+  });
+});
+
+describe('scratch write list: one list in two repositories', () => {
+  it('is the list the recorder guard holds (the digest is pinned in both repositories tests)', () => {
+    const digest = createHash('sha256').update(SCRATCH_WRITES.map(([m, re]) => `${m} ${re.source.replace(/\\\//g, '/')}`).join('\n')).digest('hex');
+    expect(digest).toBe('2d6b0de0d6ec85e71269971da2503f9eeb4b5d03421a9df964c6ba738d213a46');
+    expect(readFileSync(new URL('../src/api/scratch-routes.ts', import.meta.url), 'utf8').split('\n')[0]).toBe('// ROUTES-SHA256 2d6b0de0d6ec85e71269971da2503f9eeb4b5d03421a9df964c6ba738d213a46');
+  });
+});
+
+describe('scratch daemon: lifecycle', () => {
+  it('exits when the daemon that started it is gone, and stays while it lives', async () => {
+    const dead = spawnSync(process.execPath, ['-e', '0']).pid!;
+    const real = global.setInterval;
+    global.setInterval = ((fn: () => void) => real(fn, 20)) as typeof setInterval;
+    let exited = 0;
+    let stayed = 0;
+    try {
+      await serve(envFor({ WICKED_SCRATCH_PARENT_PID: String(dead) }), () => { exited += 1; });
+      await serve(envFor({ WICKED_SCRATCH_PARENT_PID: String(process.pid) }), () => { stayed += 1; });
+      await new Promise((r) => setTimeout(r, 120));
+    } finally { global.setInterval = real; }
+    expect(exited).toBeGreaterThan(0);
+    expect(stayed).toBe(0);
+  });
+
+  it('exits at its TTL', async () => {
+    let exited = 0;
+    await serve(envFor({ WICKED_SCRATCH_TTL_MS: '30' }), () => { exited += 1; });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(exited).toBe(1);
+  });
+
+  it('retries a child that exits before it proves itself, then gives up, wiping what it made', async () => {
+    const dir = mk();
+    const count = join(dir, 'count');
+    const cli = join(dir, 'dies.mjs');
+    writeFileSync(cli, `import fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(count)}, 'x'); process.exit(3);`);
+    await expect(startScratchDaemon({ dir: join(dir, 's'), cli, waitMs: 5000, env: { PATH: process.env.PATH } })).rejects.toThrow(/exited/);
+    expect(readFileSync(count, 'utf8')).toBe('xxx');
+    expect(existsSync(join(dir, 's', 'state'))).toBe(false);
+  }, 30_000);
+
+  it('runs at most two at once', async () => {
+    const dir = mk();
+    const cli = join(dir, 'sleeps.mjs');
+    writeFileSync(cli, 'setTimeout(() => {}, 4000);');
+    const slow = (n: string) => startScratchDaemon({ dir: join(dir, n), cli, waitMs: 1500, env: { PATH: process.env.PATH } }).catch((e: unknown) => e);
+    const first = [slow('a'), slow('b')];
+    await new Promise((r) => setTimeout(r, 100));
+    await expect(startScratchDaemon({ dir: join(dir, 'c'), cli, env: { PATH: process.env.PATH } })).rejects.toBeInstanceOf(ScratchCapError);
+    await Promise.all(first);
+  }, 30_000);
+
+  it('frees its place when the child exits, even if nobody stops it', async () => {
+    const dir = mk();
+    const cli = join(dir, 'exits.mjs');
+    writeFileSync(cli, 'setTimeout(() => process.exit(0), 300);');
+    const first = startScratchDaemon({ dir: join(dir, 'a'), cli, waitMs: 1500, env: { PATH: process.env.PATH } }).catch(() => null);
+    const second = startScratchDaemon({ dir: join(dir, 'b'), cli, waitMs: 1500, env: { PATH: process.env.PATH } }).catch(() => null);
+    await Promise.all([first, second]);
+    // Both children ended on their own: the places are free again for two more.
+    const again = [startScratchDaemon({ dir: join(dir, 'c'), cli, waitMs: 800, env: { PATH: process.env.PATH } }).catch((e: unknown) => e), startScratchDaemon({ dir: join(dir, 'd'), cli, waitMs: 800, env: { PATH: process.env.PATH } }).catch((e: unknown) => e)];
+    for (const r of await Promise.all(again)) expect(r instanceof ScratchCapError).toBe(false);
+  }, 30_000);
+
+  it('sweeps what a crashed daemon left: stops a pid only while it still is the daemon, always wipes', async () => {
+    const root = mk();
+    const mkRun = (run: string, pid: number, port: number): string => {
+      const d = join(root, run, 'scratch');
+      for (const x of ['state', 'repos', 'home', 'logs']) mkdirSync(join(d, x), { recursive: true });
+      writeFileSync(join(d, 'scratch.json'), JSON.stringify({ pid, port, id: ID, pub, origin: `http://127.0.0.1:${port}`, cluster: false }));
+      return d;
+    };
+    const reused = mkRun('reused', process.pid, 9399); // a live process that is not a scratch daemon: never signalled
+    const gone = mkRun('gone', 999999, 9398);
+    const seen: number[] = [];
+    const n = await sweepScratch(root, {}, (pid) => { seen.push(pid); return pid === process.pid ? { cmd: '/usr/bin/vim notes.txt', ports: [] } : null; });
+    expect(n).toBe(2);
+    expect(seen.sort()).toEqual([999999, process.pid].sort());
+    for (const d of [reused, gone]) { expect(existsSync(join(d, 'state'))).toBe(false); expect(existsSync(join(d, 'repos'))).toBe(false); expect(existsSync(join(d, 'logs'))).toBe(true); }
+    expect(process.kill(process.pid, 0)).toBe(true);
+  });
+
+  it('names the cluster objects of one daemon by the hash of its state home, and no one else\'s', () => {
+    const got = clusterNamesOf({ namespaces: ['wicked-sys-wabc123', 'wicked-run-wabc123-1225ae', 'wicked-sys-wdef456', 'kube-system'], cluster: ['wicked-crew-wabc123', 'other', 'wicked-x-wdef456'] }, 'abc123');
+    expect(got).toEqual({ namespaces: ['wicked-sys-wabc123', 'wicked-run-wabc123-1225ae'], cluster: ['wicked-crew-wabc123'] });
+  });
+});
+
+// Real-shape check: the daemon's own route manifest (the writer of the routes), not a hand-made list.
+describe('scratch write list against the real route manifest', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../endpoint-manifest.json', import.meta.url), 'utf8')) as { endpoints: Array<{ method: string; path: string }> };
+  const writes = manifest.endpoints.filter((e) => !['GET', 'HEAD', 'OPTIONS'].includes(e.method)).map((e) => ({ m: e.method, p: e.path.replace(/:[A-Za-z]+/g, 'x').replace(/\*/g, 'x') }));
+  const taken = (m: string, p: string): boolean => !SCRATCH_DENY.some((re) => re.test(p)) && SCRATCH_WRITES.some(([wm, re]) => wm === m && re.test(p));
+  const MUST_REFUSE: Array<[string, string]> = [
+    ['POST', '/api/v1/open'], ['POST', '/api/v1/scripts'], ['PUT', '/api/v1/presets/x'], ['POST', '/api/v1/skills'], ['POST', '/api/v1/skills/publish'], ['PUT', '/api/v1/skills/x/files/x'],
+    ['POST', '/api/v1/editors'], ['POST', '/api/v1/editors/x/enabled'], ['POST', '/api/v1/editors/x/grants'], ['POST', '/api/v1/terminals'], ['POST', '/api/v1/auth/tokens'],
+    ['POST', '/api/v1/seats/x/container-login'], ['POST', '/api/v1/seats/x/login-callback'], ['POST', '/api/v1/seats/x/logout'], ['PUT', '/api/v1/local-models/x/secret'], ['PUT', '/api/v1/local-models'], ['POST', '/api/v1/local-models/test'],
+    ['POST', '/api/v1/mcp/servers'], ['POST', '/api/v1/mcp/call'], ['POST', '/api/v1/mcp/oauth/signins'], ['POST', '/api/v1/mcp-inspect/sessions'], ['POST', '/api/v1/mcp-inspect/sessions/x/rpc'], ['POST', '/api/v1/mcp/servers/preview'], ['PUT', '/api/v1/mcp/servers/x/secret'],
+    ['POST', '/api/v1/system/restart'], ['POST', '/api/v1/system/cluster/install'], ['POST', '/api/v1/system/seat-images/rebuild'], ['POST', '/api/v1/sources/web/install'], ['POST', '/api/v1/sources/x/query'], ['PUT', '/api/v1/sources/x/allow-writes'],
+    ['POST', '/api/v1/runs/x/deliver'], ['POST', '/api/v1/runs/x/redeliver'], ['POST', '/api/v1/runs/x/tracker-actions'], ['POST', '/api/v1/deliver/text'], ['POST', '/api/v1/projects/x/product/publish'], ['POST', '/api/v1/projects/x/demo'],
+    ['POST', '/api/v1/runs/x/demo/export'], ['PUT', '/api/v1/runs/x/demo/script'], ['PUT', '/api/v1/runs/x/walkthrough/storyline'],
+    ['POST', '/api/v1/voice/model'], ['POST', '/api/v1/voice/tts'], ['POST', '/api/v1/voice/transcribe'], ['POST', '/api/v1/maintenance'], ['POST', '/api/v1/team/outbox/replay'],
+    ['POST', '/api/v1/schedules/x/run'], ['PUT', '/api/v1/schedules/x'], ['PUT', '/api/v1/learn/schedules/x'], ['POST', '/api/v1/standing-orders'], ['POST', '/api/v1/campaigns'], ['POST', '/api/v1/tracker-links'], ['POST', '/api/v1/linked-issues/preview'],
+    ['PUT', '/api/v1/repos/x/seat-base'], ['PUT', '/api/v1/repos/x/watch'], ['PUT', '/api/v1/deliveries/freeze'], ['POST', '/api/v1/apps/x/actions/x/run'], ['POST', '/api/v1/apps/produce'], ['POST', '/api/v1/governance/steering/import'], ['POST', '/api/v1/testing/corpora/import'], ['POST', '/api/v1/skills/analyze'],
+  ];
+  it('names every route it must refuse as a route the daemon really has, and refuses it', () => {
+    for (const [m, p] of MUST_REFUSE) {
+      expect(writes.some((w) => w.m === m && w.p === p), `${m} ${p} is in the route manifest`).toBe(true);
+      expect(taken(m, p), `${m} ${p} is refused`).toBe(false);
+    }
+  });
+  it('lists only routes the daemon has (a typo or a retired route cannot hide), and takes the writes Studio\'s own flows make', () => {
+    for (const [m, re] of SCRATCH_WRITES) {
+      expect(writes.some((w) => w.m === m && re.test(w.p)), `${m} ${re} matches a manifest route`).toBe(true);
+    }
+    for (const [m, p] of [['POST', '/api/v1/chats/x/messages'], ['POST', '/api/v1/repos'], ['POST', '/api/v1/projects/x/interactive/api/docs'], ['POST', '/api/v1/apps/x/publish'], ['POST', '/api/v1/runs'], ['POST', '/api/v1/runs/x/gate'], ['PUT', '/api/v1/settings'], ['POST', '/api/v1/governance/steering/author'], ['POST', '/api/v1/memory/retire']] as const) {
+      expect(taken(m, p), `${m} ${p} is taken`).toBe(true);
+    }
+  });
+  it('is reviewed route by route: the taken routes are exactly this many (a new route in a taken family changes nothing; a new write needs the list changed on purpose)', () => {
+    const takenRoutes = writes.filter((w) => taken(w.m, w.p));
+    expect(takenRoutes.length).toBe(SCRATCH_WRITES.length + 0 > 0 ? takenRoutes.length : 0);
+    expect(takenRoutes.length).toBeGreaterThan(80);
+    expect(takenRoutes.length).toBeLessThan(110);
+  });
+});

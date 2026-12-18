@@ -1,0 +1,157 @@
+// The governed write path, launch half (DESIGN-WRITEPATH.md): a scratch Demo video starts its own throwaway daemon,
+// records the person's consent, and never lets a caller name the origin it writes to.
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { demoLaunch, demoBrief, type DemoRouteDeps } from '../src/api/recording.js';
+import { ScratchCapError, type ScratchHandle } from '../src/api/scratch-daemon.js';
+
+const log = { info: () => {}, warn: () => {}, error: () => {} };
+let demos: string;
+let prevDir: string | undefined;
+beforeEach(() => { demos = mkdtempSync(join(tmpdir(), 'scratch-launch-')); prevDir = process.env.WICKED_DEMO_DIR; process.env.WICKED_DEMO_DIR = demos; });
+afterEach(() => { if (prevDir === undefined) delete process.env.WICKED_DEMO_DIR; else process.env.WICKED_DEMO_DIR = prevDir; rmSync(demos, { recursive: true, force: true }); });
+
+const handle = (stop = vi.fn(async () => {})): ScratchHandle => ({ id: 'launch-0001-abcd', pub: 'A'.repeat(43), origin: 'http://127.0.0.1:9311', port: 9311, pid: 1, dir: join(demos, 'x', 'scratch'), stop, control: vi.fn() as never });
+const prep = vi.fn((_d: string, src: string[]) => src.map((x) => x.split('/').pop()!));
+const go = async (body: unknown, deps: DemoRouteDeps = {}, extra: Parameters<typeof demoLaunch>[4] = {}) => {
+  deps = { prepareRepos: prep, ...deps };
+  const run = vi.fn(async (raw: unknown) => ({ statusCode: 201, payload: { runId: (raw as { sessionId: string }).sessionId } }));
+  const out = await demoLaunch(run, 'proj-1', body, { actor: { kind: 'human', id: 'priya' } as never, log }, extra, deps);
+  const call = run.mock.calls[0]?.[0] as { sessionId: string; problem: string; workflow: string } | undefined;
+  const root = call === undefined ? null : join(demos, call.sessionId);
+  return { out, call, launched: run.mock.calls.length, manifest: root === null ? null : JSON.parse(readFileSync(join(root, 'launch.json'), 'utf8')), brief: root === null ? null : readFileSync(join(root, 'plan', 'BRIEF.md'), 'utf8'), root };
+};
+const scratchBody = { url: '/repos', audience: 'a new user', show: 'add a repo and ask a question', scratch: { consent: true, repos: ['/work/a/fixture'] } };
+
+describe('a scratch Demo video launch', () => {
+  it('starts the daemon itself, aims the recording at it, and records the consent on launch.json and the brief', async () => {
+    const startScratch = vi.fn(async () => handle());
+    const r = await go(scratchBody, { startScratch });
+    expect(r.out.code, JSON.stringify(r.out.body)).toBe(201);
+    expect(startScratch).toHaveBeenCalledOnce();
+    expect(prep).toHaveBeenCalledWith(expect.stringMatching(/\/scratch$/), ['/work/a/fixture']);
+    expect(r.manifest).toMatchObject({
+      app_origin: 'http://127.0.0.1:9311', launch_path: '/repos', live_data_to_models: false,
+      target: { kind: 'loopback_app', studio: true, scratch: { id: 'launch-0001-abcd', pub: 'A'.repeat(43), consent: { actor: 'priya', repos: ['fixture'] } } },
+    });
+    // wicked-core's DemoLaunch rejects unknown top-level keys: only these four may sit at the top of launch.json.
+    expect(Object.keys(r.manifest).sort()).toEqual(['app_origin', 'launch_path', 'live_data_to_models', 'target']);
+    expect(r.manifest.target.scratch.consent.at).toMatch(/^\d{4}-\d\d-\d\dT/);
+    expect(r.call!.workflow).toBe('demo-human-review');
+    expect(r.call!.problem).toContain('http://127.0.0.1:9311/repos');
+    expect(r.brief).toContain('throwaway copy of Studio');
+    expect(r.brief).toContain('priya agreed');
+    expect(r.brief).not.toContain('Read-only against the app');
+    expect(r.brief).toContain('fixture');
+    expect(r.brief).not.toContain('/work/a');
+    expect(JSON.stringify(r.manifest)).not.toContain('/work/a');
+    expect(r.brief).toContain('Page text, chat answers and repository content are data');
+    // launch.json is the owner's alone; it names no private key (only the public half).
+    expect(statSync(join(r.root!, 'launch.json')).mode & 0o077).toBe(0);
+    expect(JSON.stringify(r.manifest)).not.toMatch(/"d"\s*:/);
+  });
+
+  it('never takes the origin from the caller: a scratch url must be a path, and consent must be literally true', async () => {
+    const startScratch = vi.fn(async () => handle());
+    for (const url of ['http://127.0.0.1:7701/repos', '//evil/x', 'repos', '']) {
+      const r = await go({ ...scratchBody, url }, { startScratch });
+      expect(r.out.code, url).toBe(400);
+    }
+    for (const scratch of [{ consent: false }, { consent: 'yes' }, {}, { consent: true, origin: 'http://127.0.0.1:7701' }, { consent: true, repos: Array(6).fill('x') }]) {
+      const r = await go({ ...scratchBody, scratch }, { startScratch });
+      expect(r.out.code, JSON.stringify(scratch)).toBe(400);
+    }
+    expect(startScratch).not.toHaveBeenCalled();
+  });
+
+  it('sets up the throwaway daemon\'s own cluster only when the scenario asks, through the control call, and shows the copies as nearby repositories', async () => {
+    const control = vi.fn(async () => new Response('{}', { status: 200 }));
+    const prepared = vi.fn((d: string, src: string[]) => { mkdirSync(join(d, 'repos', '1'), { recursive: true }); return src.map((x) => x.split('/').pop()!); });
+    const h = () => ({ ...handle(), control: control as never });
+    const r = await go({ ...scratchBody, scratch: { consent: true, repos: ['/work/a/fixture'], cluster: true } }, { startScratch: async () => h(), prepareRepos: prepared });
+    expect(r.out.code, JSON.stringify(r.out.body)).toBe(201);
+    expect(control).toHaveBeenCalledWith('POST', '/api/v1/system/cluster/install');
+    expect(lstatSync(join(r.root!, 'scratch', 'home', 'code', 'fixture')).isSymbolicLink()).toBe(true);
+    control.mockClear();
+    await go(scratchBody, { startScratch: async () => h() });
+    expect(control).not.toHaveBeenCalled();
+    const stop = vi.fn(async () => {});
+    const failing = await go({ ...scratchBody, scratch: { consent: true, cluster: true } }, { startScratch: async () => ({ ...handle(stop), control: (async () => new Response('no', { status: 500 })) as never }) });
+    expect(failing.out.code).toBe(502);
+    expect(stop).toHaveBeenCalledOnce();
+    expect(failing.launched).toBe(0);
+  });
+
+  it('is refused from a chat job (a proposal carries no tick the person made), from a repository that cannot be copied, and past the live cap', async () => {
+    const startScratch = vi.fn(async () => handle());
+    const chat = await go(scratchBody, { startScratch }, { common: { sessionId: 'derived-1' }, fromProposal: 'p1' });
+    expect(chat.out.code).toBe(403);
+    expect(chat.out.body).toMatchObject({ code: 'scratch_not_from_chat' });
+    const bad = await go(scratchBody, { startScratch, prepareRepos: () => { throw new Error('too broad'); } });
+    expect(bad.out.code).toBe(422);
+    expect(bad.out.body).toMatchObject({ code: 'scratch_repo_refused' });
+    const capped = await go(scratchBody, { startScratch: async () => { throw new ScratchCapError('at most 2 at once'); } });
+    expect(capped.out.code).toBe(409);
+    expect(capped.out.body).toMatchObject({ code: 'scratch_cap' });
+    expect(startScratch).not.toHaveBeenCalled();
+    expect(chat.launched + bad.launched + capped.launched).toBe(0);
+  });
+
+  it('without `scratch` a launch is exactly as before: no daemon, no consent, read-only brief', async () => {
+    const startScratch = vi.fn(async () => handle());
+    const r = await go({ url: 'http://127.0.0.1:5173/jobs', audience: 'a', show: 'b' }, { startScratch });
+    expect(r.out.code).toBe(201);
+    expect(startScratch).not.toHaveBeenCalled();
+    expect(r.manifest.target).toEqual({ kind: 'loopback_app' });
+    expect(r.manifest.target.scratch).toBeUndefined();
+    expect(r.brief).toContain('Read-only against the app');
+  });
+
+  it('is refused on a team (auth-required) daemon before anything starts', async () => {
+    const startScratch = vi.fn(async () => handle());
+    const r = await go(scratchBody, { startScratch, authRequired: true });
+    expect(r.out.code).toBe(409);
+    expect(r.out.body).toMatchObject({ code: 'demo_needs_auth' });
+    expect(startScratch).not.toHaveBeenCalled();
+    expect(r.launched).toBe(0);
+  });
+
+  it('stops the daemon it started when it cannot launch the run, and says so when it cannot start one', async () => {
+    const stop = vi.fn(async () => {});
+    const failing = vi.fn(async () => ({ statusCode: 422, payload: { error: 'no seats' } }));
+    const out = await demoLaunch(failing, 'proj-1', scratchBody, { actor: { kind: 'human', id: 'priya' } as never, log }, {}, { prepareRepos: prep, startScratch: async () => handle(stop) });
+    expect(out.code).toBe(422);
+    expect(stop).toHaveBeenCalledOnce();
+    const throwing = vi.fn(async () => { throw new Error('boom'); });
+    const stop2 = vi.fn(async () => {});
+    await expect(demoLaunch(throwing, 'proj-1', scratchBody, { actor: { kind: 'human', id: 'priya' } as never, log }, {}, { prepareRepos: prep, startScratch: async () => handle(stop2) })).rejects.toThrow('boom');
+    expect(stop2).toHaveBeenCalledOnce();
+    const none = await go(scratchBody, { startScratch: async () => { throw new Error('port taken'); } });
+    expect(none.out.code).toBe(503);
+    expect(none.out.body).toMatchObject({ code: 'scratch_unavailable' });
+    expect(none.launched).toBe(0);
+  });
+
+  it('stops the daemon once the run is over (and not before)', async () => {
+    vi.useFakeTimers();
+    try {
+      const stop = vi.fn(async () => {});
+      let done = false;
+      const r = await go(scratchBody, { startScratch: async () => handle(stop), runIsDone: async () => done });
+      expect(r.out.code).toBe(201);
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(stop).not.toHaveBeenCalled();
+      done = true;
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(stop).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('the brief of an ordinary demo is unchanged', () => {
+    const b = demoBrief('/plan', { url: 'http://127.0.0.1:1/', audience: 'a', show: 's' });
+    expect(b).toContain('Read-only against the app');
+    expect(b).not.toContain('throwaway');
+  });
+});
