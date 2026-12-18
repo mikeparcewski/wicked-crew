@@ -25,11 +25,12 @@ import type { StandInConsent } from 'wicked-crew-api-types';
 import type { AppSpec, AppTurnRecord, AppTurnRule, CoreEvent, KnowledgeSummaryResponse, LaunchRunInput, SessionView } from '../core/types.js';
 import { readRules } from '../sources/policy/rules.js';
 import type { GateSource } from '../knowledge/gate/sources.js';
+import { agentMay } from '../knowledge/gate/access.js';
 import { type KnowledgePackage, knowledgePackageFor, packageJson } from '../knowledge/package.js';
 import { type KnowledgeSummaryDeps, projectKnowledge } from '../knowledge/summary.js';
 import type { AppFiles } from './check.js';
 import { APPS_SELF_CHECK_MAX, type AppsCheckUnit } from './self-check.js';
-import type { AppStore, AppTurnLauncher, AppTurnSettlement } from './store.js';
+import { AppStoreError, type AppStore, type AppTurnLauncher, type AppTurnSettlement } from './store.js';
 import { lostFrom, wholeFrom } from '../core/run-history.js';
 
 export { packageJson, type KnowledgePackage };
@@ -65,6 +66,12 @@ export interface KnowledgeProvider {
    * suggestions read); `null` = it could not be read. Absent = this crew builds no knowledge query.
    */
   summaryForApp?(input: { projectId: string }): Promise<KnowledgeSummaryResponse | null>;
+  /**
+   * (crew#2272) The names of sources the person's message names that exist but are not shared with `projectId`, so
+   * the builder cannot see them (a CSV uploaded for the app is shared with no project until a person turns it on).
+   * Absent = this crew checks nothing.
+   */
+  unsharedNamed?(input: { projectId: string; message: string }): Promise<string[]>;
 }
 
 /** The provider every turn uses: the knowledge package of the app's project (one mechanism for chats, runs, apps). */
@@ -82,6 +89,21 @@ export class PackageKnowledge implements KnowledgeProvider {
     } catch (err) {
       this.log(`[apps] the knowledge summary could not be read for a turn: ${err instanceof Error ? err.message : String(err)}`);
       return null;
+    }
+  }
+
+  async unsharedNamed(input: { projectId: string; message: string }): Promise<string[]> {
+    try {
+      const said = input.message.toLowerCase();
+      const named = (name: string): boolean => {
+        const at = said.indexOf(name.toLowerCase());
+        if (at < 0) return false;
+        const word = /[A-Za-z0-9_]/;
+        return !word.test(said[at - 1] ?? ' ') && !word.test(said[at + name.length] ?? ' ');
+      };
+      return (await this.gate.sources()).filter((s) => s.enabled && named(s.name) && !agentMay(s.access, s, input.projectId, 'see')).map((s) => s.name).sort();
+    } catch {
+      return [];
     }
   }
 
@@ -442,9 +464,17 @@ const ENDED_WORDS: Record<string, string> = {
   step_failed: 'a step could not finish',
   no_change: 'the builder made no change (it may have declined)',
   launch_refused: 'the run could not start',
+  source_not_shared: 'a source it names is not shared with the app\'s project',
   git_identity: 'no git identity resolved for the app\'s repository, so it did not start',
   cancelled: 'it was stopped',
 };
+
+/** (crew#2272) The refusal for a named source the app's project may not see, with the exact action. */
+export function unsharedWords(names: readonly string[], projectId: string): string {
+  const list = names.map((n) => `"${n}"`).join(', ');
+  const one = names.length === 1;
+  return `${one ? `The source ${list} is` : `The sources ${list} are`} not shared with this app's project, so the builder cannot see ${one ? 'it' : 'them'}. Share ${one ? 'it' : 'them'} with the project (Data sources, the source's Agents switch, or PUT /api/v1/sources/${one ? names[0]! : '<name>'}/agents {"projects":["${projectId}"]}), then send the message again.`;
+}
 
 /** One earlier turn as data: the person's words, then crew's record of how it ended. */
 function turnHistoryEntry(t: AppTurnRecord): Record<string, unknown> {
@@ -807,6 +837,10 @@ export class AppTurnService implements AppTurnLauncher {
   async launch(input: { runId: string; app: string; repoId: string; base: number; message: string; about: string[]; actor: { id: string } ; projectId?: string; name?: string; spec?: AppSpec; recent?: AppTurnRecord[] }): Promise<void> {
     const spec = input.spec;
     if (spec === undefined || input.projectId === undefined) throw new Error('a turn needs the app at head (an older store called the launcher)');
+    // (crew#2272) A source the message names that the project may not see is the person's switch to turn on: say so
+    // here, before a builder who cannot see it writes an empty page and a reviewer fails it.
+    const unshared = (await this.deps.knowledge.unsharedNamed?.({ projectId: input.projectId, message: input.message }).catch(() => [])) ?? [];
+    if (unshared.length > 0) throw new AppStoreError(409, 'source_not_shared', unsharedWords(unshared, input.projectId));
     const knowledge = await this.deps.knowledge.forApp({ projectId: input.projectId, slug: input.app, message: input.message });
     const summary = (await this.deps.knowledge.summaryForApp?.({ projectId: input.projectId })) ?? null;
     const problem = turnProblem({ slug: input.app, name: input.name ?? spec.name, base: input.base, message: input.message, about: input.about, spec, recent: input.recent ?? [], knowledge, summary });
