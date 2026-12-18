@@ -36,12 +36,58 @@ permissions:
   pull-requests: write
 
 jobs:
+  # OPT-IN Mac mini leg for the macOS test (repo variable MINI_RELEASE_ON_MINI == 'true'; default off = hosted, unchanged).
+  # The pinned private test workflow runs the tag's commit (must be an ancestor of main) on the mini and `mini_test.py`
+  # verifies it (pinned workflow sha, nonce, digest, exact steps). Verified pass: the release's macOS test leg is dropped
+  # from os_matrix (the mini result replaced it). Mini unavailable: hosted macOS runs as before. Verified FAIL or an
+  # integrity problem: this job is red and `release` does not run. The token is in `mini-release` (tags v* only).
+  mini-test:
+    if: ${{ vars.MINI_RELEASE_ON_MINI == 'true' }}
+    runs-on: ubuntu-latest
+    environment: mini-release
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      state: ${{ steps.mini.outputs.state }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - name: Run crew-macos-test on the mini for the tag commit and verify
+        id: mini
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.MINI_DISPATCH_TOKEN }}
+          MINI_WORKFLOW_SHA: ${{ vars.MINI_WORKFLOW_SHA }}
+          MINI_REPO: ${{ vars.MINI_REPO }}
+        run: |
+          set +e
+          python3 scripts/mini_test.py run --workflow crew-macos-test.yml \
+            --step toolchain --step fetch-core --step core-addon --step install --step link-core \
+            --step sandbox-smoke --step build --step test --step apps-server \
+            --start-timeout 600 --total-timeout 3600 \
+            --sha "$GITHUB_SHA" --ref refs/heads/main
+          rc=$?
+          set -e
+          case "$rc" in
+            0)  echo "state=pass" >> "$GITHUB_OUTPUT" ;;
+            10) echo "state=unavailable" >> "$GITHUB_OUTPUT"
+                echo "::warning::the Mac mini was unavailable; the release macOS test runs on the hosted runner" ;;
+            40) echo "::error::verified on the Mac mini: a macOS test step failed; the release is blocked"; exit 1 ;;
+            *)  echo "::error::mini result failed verification or is misconfigured (exit $rc); the release is blocked"; exit "$rc" ;;
+          esac
+
   release:
+    needs: mini-test
+    # mini-test is skipped when the opt-in is off; a skipped need must not skip the release (wicked-core#2273).
+    if: ${{ !cancelled() && (needs.mini-test.result == 'success' || needs.mini-test.result == 'skipped') }}
     uses: mikeparcewski/wicked-ci/.github/workflows/node-release.yml@2346ba60a182b51b936804846f659784f6755181 # v1.2.0
     with:
       package_name: wicked-crew
       publish_working_dir: packages/crew
-      os_matrix: '["ubuntu-latest", "macos-latest"]'
+      # Hosted macOS unless the mini verified the macOS test for this exact commit.
+      os_matrix: ${{ needs.mini-test.outputs.state == 'pass' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]' }}
       version_dirs: |
         .
         packages/crew
