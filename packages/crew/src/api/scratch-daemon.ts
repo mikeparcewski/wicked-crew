@@ -207,6 +207,17 @@ export async function verifyAttest(origin: string, id: string, pub: string, fetc
  */
 const INHERIT = ['PATH', 'LANG', 'TMPDIR', 'USER', 'LOGNAME', 'SHELL', 'WICKED_ESTATE_BIN', 'WICKED_ESTATE_MCP_EXE', 'WICKED_CREW_SKILLS_SOURCE', 'WICKED_DEMO_DEPS', 'PLAYWRIGHT_BROWSERS_PATH'];
 
+/** The boot estate store crew's child-env helper restores is the real daemon's, never the throwaway one's. */
+export function dropBootEstateStore(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  delete env[ESTATE_DB_ENGINE_ENV];
+  return env;
+}
+
+/** Cluster cleanup runs only for a daemon given its own cluster AND an explicit context: without a context kubectl would use the real daemon's current one. */
+export function clusterCleanupWanted(base: NodeJS.ProcessEnv): boolean {
+  return base['WICKED_SCRATCH_KUBECONFIG'] !== undefined && base['WICKED_SCRATCH_K8S_CONTEXT'] !== undefined && base['WICKED_SCRATCH_K8S_CONTEXT'] !== '';
+}
+
 export function scratchEnv(base: NodeJS.ProcessEnv, dir: string, ident: { id: string; jwk: JsonWebKey }, parentPid: number, ttlMs: number, control: string, caps = SCRATCH_DEFAULT_CAPS): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const k of INHERIT) if (base[k] !== undefined) env[k] = base[k];
@@ -335,7 +346,7 @@ async function startOnce(opts: StartOpts): Promise<ScratchHandle> {
   // The scrubbed environment above goes through crew's child-env helper like every child crew starts (it only removes: the governance
   // and Azure DevOps credentials); the boot estate store the helper restores is this daemon's, never the throwaway one's.
   const childEnv = childEnvWithBootEstateDb(env);
-  delete childEnv[ESTATE_DB_ENGINE_ENV];
+  dropBootEstateStore(childEnv);
   const child: ChildProcess = spawn(process.execPath, [cli, 'serve', '--port', String(port), '--db', join(stateHome, 'core.db')], { env: childEnv, cwd: join(opts.dir, 'home'), stdio: ['ignore', out, out], detached: false });
   const pid = child.pid ?? 0;
   const origin = `http://127.0.0.1:${port}`;
@@ -345,7 +356,7 @@ async function startOnce(opts: StartOpts): Promise<ScratchHandle> {
   let exited = false;
   child.once('exit', () => { exited = true; live.delete(opts.dir); });
   const wipe = async (): Promise<void> => {
-    if (base['WICKED_SCRATCH_KUBECONFIG'] !== undefined) {
+    if (clusterCleanupWanted(base)) {
       try { clusterCleanup(stateHome, base['WICKED_KUBECTL'] ?? 'kubectl', base['WICKED_SCRATCH_K8S_CONTEXT']); } catch { /* best effort: the boot sweep tries again */ }
     }
     await wipeScratchDir(opts.dir);
@@ -389,7 +400,7 @@ export async function sweepScratch(demosRoot: string, env: NodeJS.ProcessEnv = p
     if (p !== null && /node/.test(p.cmd) && /\bserve\b/.test(p.cmd) && p.ports.includes(rec.port) && (await verifyAttest(rec.origin, rec.id, rec.pub))) {
       try { process.kill(rec.pid, 'SIGTERM'); } catch { /* gone */ }
     }
-    if (rec.cluster === true && env['WICKED_SCRATCH_KUBECONFIG'] !== undefined) {
+    if (rec.cluster === true && clusterCleanupWanted(env)) {
       try { clusterCleanup(join(dir, 'state'), env['WICKED_KUBECTL'] ?? 'kubectl', env['WICKED_SCRATCH_K8S_CONTEXT']); } catch { /* next boot */ }
     }
     await wipeScratchDir(dir);

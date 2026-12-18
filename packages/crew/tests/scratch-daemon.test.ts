@@ -9,8 +9,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { childEnvWithBootEstateDb } from '../src/core/governance-store.js';
 import { ADVANCED_ENV_KEYS } from '../src/core/env-settings.js';
-import { SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
+import { clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
 import { SCRATCH_WRITES } from '../src/api/scratch-routes.js';
 import { escapingLinks, prepareScratchRepos, repoAllowed, repoSourceProblem } from '../src/api/scratch-repos.js';
 
@@ -396,5 +397,29 @@ describe('scratch write list against the real route manifest', () => {
     expect(takenRoutes.length).toBe(SCRATCH_WRITES.length + 0 > 0 ? takenRoutes.length : 0);
     expect(takenRoutes.length).toBeGreaterThan(80);
     expect(takenRoutes.length).toBeLessThan(110);
+  });
+});
+
+describe('scratch daemon: the final spawn env and cluster cleanup (R-B delta3 lows)', () => {
+  const daemonEnv: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH, KUBECONFIG: '/real/kube', DOCKER_HOST: 'unix:///real.sock', WICKED_ESTATE_DB: 'postgres://u:p@h/db',
+    AZURE_DEVOPS_EXT_PAT: 'x', SSH_AUTH_SOCK: '/agent', WICKED_CREW_URL: 'http://127.0.0.1:7701',
+  };
+  const make = (base: NodeJS.ProcessEnv): NodeJS.ProcessEnv => dropBootEstateStore(childEnvWithBootEstateDb(scratchEnv(base, '/tmp/scratch-x', { id: 'i', jwk: { kty: 'OKP', crv: 'Ed25519', x: 'a', d: 'b' } }, 1, 1000, 'ctl')));
+  it('hands the child no estate store, no cluster, no credential, and keeps the key', () => {
+    const e = make(daemonEnv);
+    expect(e['WICKED_ESTATE_DB']).toBeUndefined();
+    expect(e['KUBECONFIG']).toBeUndefined();
+    expect(e['DOCKER_HOST']).toBeUndefined();
+    expect(e['AZURE_DEVOPS_EXT_PAT']).toBeUndefined();
+    expect(e['SSH_AUTH_SOCK']).toBeUndefined();
+    expect(e['WICKED_CREW_URL']).toBeUndefined();
+    expect(e['WICKED_SCRATCH_KEY']).toBeDefined();
+  });
+  it('cleans the cluster only when a kubeconfig AND a context were named for scratch work', () => {
+    expect(clusterCleanupWanted({})).toBe(false);
+    expect(clusterCleanupWanted({ WICKED_SCRATCH_KUBECONFIG: '/k' })).toBe(false);
+    expect(clusterCleanupWanted({ WICKED_SCRATCH_KUBECONFIG: '/k', WICKED_SCRATCH_K8S_CONTEXT: '' })).toBe(false);
+    expect(clusterCleanupWanted({ WICKED_SCRATCH_KUBECONFIG: '/k', WICKED_SCRATCH_K8S_CONTEXT: 'scratch' })).toBe(true);
   });
 });
