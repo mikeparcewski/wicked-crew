@@ -62,6 +62,13 @@ jobs:
           MINI_WORKFLOW_SHA: ${{ vars.MINI_WORKFLOW_SHA }}
           MINI_REPO: ${{ vars.MINI_REPO }}
         run: |
+          echo "::add-mask::$MINI_REPO"  # the private repo name must not appear in this public log
+          # No dispatch credential (secret missing or empty) is "unavailable", never a blocked release: hosted macOS runs.
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "state=unavailable" >> "$GITHUB_OUTPUT"
+            echo "::warning::no mini dispatch credential is configured; the release macOS test runs on the hosted runner"
+            exit 0
+          fi
           set +e
           python3 scripts/mini_test.py run --workflow crew-macos-test.yml \
             --step toolchain --step fetch-core --step core-addon --step install --step link-core \
