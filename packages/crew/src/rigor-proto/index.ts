@@ -303,7 +303,8 @@ export class RigorProto {
       units.push({ run: 'client-record', unit: units.length + 1, role: rec.role, seat: rec.seat, planned_seat: rec.seat, substituted: false, cli: rec.seat, model: null, model_unknown_reason: 'client-recorded', seconds: rec.seconds, tokens: rec.fresh_tokens === null ? null : { fresh: rec.fresh_tokens, cache_read: 0, out: 0, attempts: 1, partial: true }, evidence: rec.class, record: 'governing', counted_as_independent: false, proof: `${rec.class === 'E0' ? 'machine' : 'self'} evidence RECORDED BY THE CLIENT HARNESS (not an engine receipt): ${rec.what}`, verdict: null, level: j.level });
     }
     const pub = jobId.startsWith('app:') && units.some((u) => u.role === 'build') ? (await this.readiness(jobId, 'apps-publish')).stop : null;
-    return buildReport(jobId, j, units, minimum, r.stop !== null ? [r.stop] : [], pub);
+    const pubR = jobId.startsWith('app:') && units.some((u) => u.role === 'build') ? await this.readiness(jobId, 'apps-publish') : null;
+    return buildReport(jobId, j, units, minimum, r.stop !== null ? [r.stop] : [], pub, [...r.omitted.map((o) => ({ ...o, workflow: r.workflow })), ...(pubR?.omitted ?? []).map((o) => ({ ...o, workflow: 'apps-publish' }))]);
   }
 
   /** The existing gate payload plus a compact block. consequential keeps the strong card. */

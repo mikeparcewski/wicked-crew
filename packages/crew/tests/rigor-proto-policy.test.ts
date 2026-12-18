@@ -77,24 +77,34 @@ describe('independence rule (prototype)', () => {
     const ask = planReadiness({ workflow: 'apps-publish', roster: solo, lead: 'claude', parties: [], profile: 'low', consent: null, policy });
     // QE is independent-only: stand-in never replaces it
     expect(ask.stop?.role).toBe('qe');
-    const org: RigorPolicy = { workflow: { 'apps-publish': { qe: 'labelled_ok', reviewer: 'labelled_ok' } }, org: {} };
+    const org: RigorPolicy = { workflow: { 'apps-publish': { qe: 'labelled_ok', judge: 'labelled_ok' } }, org: {} };
     const sub = planReadiness({ workflow: 'apps-publish', roster: solo, lead: 'claude', parties: [], profile: 'low', consent: null, policy: org });
-    expect(sub.roles.find((x) => x.role === 'reviewer')?.state).toBe('substitute');
+    expect(sub.roles.find((x) => x.role === 'judge')?.state).toBe('substitute');
     const ok = planReadiness({ workflow: 'apps-publish', roster: solo, lead: 'claude', parties: [], profile: 'low', consent: { scope: 'job', by: 'p' }, policy: org });
-    const judge = ok.roles.find((x) => x.role === 'reviewer')!;
+    const judge = ok.roles.find((x) => x.role === 'judge')!;
     expect(judge.fill?.evidence).toBe('E2');
     expect(judge.fill?.counted_as_independent).toBe(false);
   });
 
-  it('publish after a seat-built turn on two seats: the engine needs QE + a second reviewer that built none; the resolver says so up front (matches the 0.28.2 launch refusal)', () => {
-    const r = planReadiness({ workflow: 'apps-publish', roster: two, lead: 'claude', parties: ['claude'], profile: 'auto', consent: { scope: 'always', by: 'p' }, policy });
-    expect(r.roles.find((x) => x.role === 'qe')?.fill?.seat).toBe('codex');
+  it('publish on two seats after a seat-built turn (main with crew#2271): the QE takes the other seat, the QE judge is a labelled stand-in under consent; without consent it is a substitute, never independent', () => {
+    const base = { workflow: 'apps-publish', roster: two, lead: 'claude', parties: ['claude'], profile: 'auto' as const, policy };
+    const withConsent = planReadiness({ ...base, consent: { scope: 'always', by: 'p' } });
+    expect(withConsent.state).toBe('ready');
+    expect(withConsent.roles.find((x) => x.role === 'qe')?.fill).toEqual({ seat: 'codex', evidence: 'E3', counted_as_independent: true });
+    expect(withConsent.roles.find((x) => x.role === 'judge')?.fill).toMatchObject({ evidence: 'E2', counted_as_independent: false });
+    expect(planReadiness({ ...base, consent: null }).state).toBe('substitute');
+  });
+
+  it('an explicit org policy that requires an independent QE judge blocks on two seats and says which publishing role and why (strict independence kept)', () => {
+    const orgPol: RigorPolicy = { workflow: {}, org: { 'apps-publish': { judge: 'independent' } } };
+    const r = planReadiness({ workflow: 'apps-publish', roster: [...two, seat('pi', false, true, 'host')], lead: 'claude', parties: ['claude'], profile: 'auto', consent: { scope: 'always', by: 'p' }, policy: orgPol });
     expect(r.state).toBe('blocked');
-    expect(r.stop?.role).toBe('reviewer');
-    expect(r.stop?.code).toBe('independent_review_missing');
-    const three = planReadiness({ workflow: 'apps-publish', roster: [...two, seat('pi')], lead: 'claude', parties: ['claude'], profile: 'auto', consent: null, policy });
-    expect(three.state).toBe('ready');
-    expect(new Set(three.roles.map((x) => x.fill?.seat)).size).toBe(2); // distinct seats
+    expect(r.stop?.role).toBe('judge');
+    expect(r.stop?.role_label).toBe("the QE's judge");
+    expect(r.stop?.floor_source).toBe('org');
+    expect(r.stop?.why).toMatch(/the forced QE check and the QE's judge on two different seats that built none of the turns/);
+    expect(r.stop?.detail).toEqual({ writers: ['claude'], usable_not_writing: ['codex'], seats_needed_not_writing: 2 });
+    expect(r.stop?.actions.find((a) => a.id === 'sign_in')).toMatchObject({ seat: 'pi' });
   });
 
   it('seatsFromRoster reads the daemon roster rows; an unverified seat is not usable', () => {
@@ -131,7 +141,7 @@ describe('one eligible roster for the dispatcher and the preflight (crew#2237 cl
 
 describe('stop wording: profile-added rigor is separate from the workflow minimum (Low/Auto/High on two seats)', () => {
   const twoSeats = [seat('claude'), seat('codex'), seat('pi', false, true, 'host')];
-  const run = (profile: 'auto' | 'low' | 'high', level?: 'light' | 'high') => planReadiness({ workflow: 'apps-turn', roster: [seat('claude'), seat('codex')].concat(profile === 'high' ? [] : []), lead: 'claude', parties: [], profile, level, consent: { scope: 'always', by: 'p' }, policy });
+  const run = (profile: 'auto' | 'low' | 'high', level?: 'light' | 'high') => planReadiness({ workflow: 'apps-turn', roster: [seat('claude'), seat('codex')].concat(profile === 'high' ? [] : []), lead: 'claude', parties: [], profile, ...(level !== undefined ? { level } : {}), consent: { scope: 'always', by: 'p' }, policy });
   it('Low and Auto on two seats are ready: the judge minimum is labelled_ok (a labelled stand-in under consent), nothing is blocked', () => {
     for (const p of ['low', 'auto'] as const) { const r = run(p); expect(r.state).toBe('ready'); expect(r.stop).toBeNull(); expect(r.roles.find((x) => x.role === 'judge')?.fill?.evidence).toBe('E2'); }
   });
@@ -159,17 +169,28 @@ describe('stop wording: profile-added rigor is separate from the workflow minimu
   });
 });
 
-describe('publish stop names the publishing role and why two seats leave it unfilled', () => {
-  it('claude built, codex is the only other seat: the QE takes codex, the QE reviewer has nobody; the words say so', () => {
-    const r = planReadiness({ workflow: 'apps-publish', roster: [seat('claude'), seat('codex'), seat('pi', false, true, 'host')], lead: 'claude', parties: ['claude'], profile: 'auto', consent: { scope: 'always', by: 'p' }, policy });
-    const st = r.stop!;
-    expect(st.role).toBe('reviewer');
-    expect(st.role_label).toBe("the QE's reviewer");
-    expect(st.why).toMatch(/needs two seats that built none of the turns/);
-    expect(st.why).toMatch(/claude built the app, 1 usable seat\(s\) did not \(codex\)/);
-    expect(st.detail).toEqual({ writers: ['claude'], usable_not_writing: ['codex'], seats_needed_not_writing: 2 });
-    expect(r.line).toMatch(/^apps-publish: the QE's reviewer needs/);
-    expect(st.actions.find((a) => a.id === 'sign_in')).toMatchObject({ seat: 'pi' });
+describe('Auto chooses among the seats that exist (the minimum is kept, the optional independent judge is omitted and recorded)', () => {
+  const pub = (profile: 'auto' | 'high', level: 'light' | 'standard' | 'high') => planReadiness({ workflow: 'apps-publish', roster: [seat('claude'), seat('codex')], lead: 'claude', parties: ['claude'], profile, level, consent: { scope: 'always', by: 'p' }, policy });
+  it('Auto raised to high by a publish/failing-check trigger still uses the consented labelled stand-in for the judge on two seats and records the omission', () => {
+    const r = pub('auto', 'high');
+    expect(r.state).toBe('ready');
+    expect(r.stop).toBeNull();
+    expect(r.roles.find((x) => x.role === 'qe')?.fill).toMatchObject({ seat: 'codex', evidence: 'E3', counted_as_independent: true });
+    expect(r.roles.find((x) => x.role === 'judge')?.fill).toMatchObject({ evidence: 'E2', counted_as_independent: false });
+    expect(r.omitted).toHaveLength(1);
+    expect(r.omitted[0]).toMatchObject({ role: 'judge', wanted: 'independent', kept: 'labelled_ok' });
+  });
+  it('an explicit High profile keeps its strict behaviour: it blocks with the profile-added stop', () => {
+    const r = pub('high', 'high');
+    expect(r.state).toBe('blocked');
+    expect(r.stop?.profile_added).toBe(true);
+    expect(r.omitted).toEqual([]);
+  });
+  it('Auto never relaxes a TRUE minimum: an org-required independent judge still stops', () => {
+    const orgPol: RigorPolicy = { workflow: {}, org: { 'apps-publish': { judge: 'independent' } } };
+    const r = planReadiness({ workflow: 'apps-publish', roster: [seat('claude'), seat('codex')], lead: 'claude', parties: ['claude'], profile: 'auto', level: 'high', consent: { scope: 'always', by: 'p' }, policy: orgPol });
+    expect(r.state).toBe('blocked');
+    expect(r.omitted).toEqual([]);
   });
 });
 
@@ -195,6 +216,16 @@ describe('floor rule (prototype)', () => {
     s = autoEscalate(s, { publishGate: true }, 5);
     expect(s.level).toBe('high'); // ceiling
     expect(s.escalations.map((e) => e.trigger)).toEqual(['failing_check', 'policy_hit']);
+  });
+
+  it('the publish gate raises Auto once per job: a repeated publish attempt does not ratchet the level', () => {
+    const lean: RigorPolicy = { workflow: { chat: { builder: 'self_ok' } }, org: {} };
+    let s = startRigor(lean, 'chat', 'auto');
+    s = autoEscalate(s, { publishGate: true }, 2);
+    s = autoEscalate(s, { publishGate: true }, 3);
+    s = autoEscalate(s, { publishGate: true }, 4);
+    expect(s.level).toBe('standard');
+    expect(s.escalations.filter((e) => e.trigger === 'publish_gate')).toHaveLength(1);
   });
 
   it('a missing seat is never an escalation trigger', () => {

@@ -51,8 +51,9 @@ export interface RigorPolicy {
 /** Built-in workflow minimums, from what the engine already refuses today (apps/turns.ts landing check; QE is never a stand-in). */
 export const BUILTIN_WORKFLOW_MINIMUM: Record<string, Requirements> = {
   'apps-turn': { builder: 'self_ok', reviewer: 'independent', judge: 'labelled_ok' },
-  // the engine's own publish rule (seen as launch_refused on 0.28.2): the QE runs on one seat that built none of the turns and is reviewed on ANOTHER such seat
-  'apps-publish': { builder: 'self_ok', qe: 'independent', reviewer: 'independent' },
+  // the engine's publish rule as of main with crew#2271: the forced QE runs on a seat that built none of the turns; the QE's judge may be a LABELLED stand-in
+  // under the person's consent (0.28.2 refused with "1 such seat" instead). An org/workflow policy can still require the judge independent.
+  'apps-publish': { builder: 'self_ok', qe: 'independent', judge: 'labelled_ok' },
   chat: { builder: 'self_ok' },
 };
 
@@ -68,11 +69,11 @@ export function requirementsFor(policy: RigorPolicy, workflow: string, role: Rol
 /** The roles in each workflow's own words. */
 const ROLE_LABEL: Record<string, Record<string, string>> = {
   'apps-turn': { reviewer: 'the turn reviewer', judge: 'the judge' },
-  'apps-publish': { qe: 'the forced QE check', reviewer: "the QE's reviewer" },
+  'apps-publish': { qe: 'the forced QE check', judge: "the QE's judge", reviewer: "the QE's reviewer" },
 };
 export const PLANNED_ROLES: Record<string, RoleId[]> = {
   'apps-turn': ['builder', 'reviewer', 'judge'],
-  'apps-publish': ['qe', 'reviewer'],
+  'apps-publish': ['qe', 'judge'],
   chat: ['builder'],
 };
 
@@ -168,6 +169,8 @@ export interface Readiness {
   level: Level;
   roles: RoleReadiness[];
   stop: ActionableStop | null;
+  /** Optional rigor Auto wanted but could not seat (no distinct seat left): the true minimum was kept and the omission is recorded, never a stop. */
+  omitted: Array<{ role: RoleId; wanted: AssuranceClass; kept: AssuranceClass; why: string }>;
   /** One quiet line, null when nothing needs saying. */
   line: string | null;
 }
@@ -192,14 +195,21 @@ export function planReadiness(i: ReadinessInput): Readiness {
   const spec = PROFILES[i.profile];
   const level = maxLevel(i.level ?? spec.start, spec.start);
   const roles: RoleReadiness[] = [];
+  const omitted: Readiness['omitted'] = [];
   const taken = new Set<string>(); // an independent seat fills ONE role: roles that must be independent of each other need distinct seats
   let stop: ActionableStop | null = null;
   for (const role of PLANNED_ROLES[i.workflow] ?? []) {
     const floor = requirementsFor(i.policy, i.workflow, role);
     const requested = LEVEL_CLASS[level];
     // FLOOR RULE: the effective requirement is never below the floor, whatever the profile or Auto asked for.
-    const required = floor === null ? requested : stricter(floor.cls, requested);
+    let required = floor === null ? requested : stricter(floor.cls, requested);
     const independentSeat = usable.find((s) => !parties.has(s.key) && !taken.has(s.key));
+    // AUTO chooses among the seats that exist: rigor ABOVE the minimum that no distinct seat can fill is omitted (and recorded), the minimum is kept.
+    // Explicit Low/Medium/High keep their strict behaviour; a minimum (workflow/org) is never relaxed.
+    if (i.profile === 'auto' && independentSeat === undefined && floor !== null && classRank(required) > classRank(floor.cls) && role !== 'builder') {
+      omitted.push({ role, wanted: required, kept: floor.cls, why: `Auto asked for an independent ${role} above the ${floor.source} minimum (${floor.cls}); no usable seat is left that did not write this work or fill another independent check, so the minimum is kept` });
+      required = floor.cls;
+    }
     let best: EvidenceClass = 'E0';
     if (independentSeat !== undefined) best = 'E3';
     else if (usable.length > 0 && role !== 'builder') best = 'E2';
@@ -245,7 +255,7 @@ export function planReadiness(i: ReadinessInput): Readiness {
         role_label: ROLE_LABEL[i.workflow]?.[role] ?? role,
         detail: { writers: [...parties], usable_not_writing: usable.filter((s) => !parties.has(s.key)).map((s) => s.key), seats_needed_not_writing: i.workflow === 'apps-publish' ? 2 : 1 },
         why: i.workflow === 'apps-publish' && !profileAdded
-          ? `a publish needs two seats that built none of the turns: one runs ${ROLE_LABEL['apps-publish']!['qe']}, a second is ${ROLE_LABEL['apps-publish']!['reviewer']}. ${[...parties].join(', ') || 'a seat'} built the app, ${usable.filter((s) => !parties.has(s.key)).length} usable seat(s) did not (${usable.filter((s) => !parties.has(s.key)).map((s) => s.key).join(', ') || 'none'}), so ${ROLE_LABEL['apps-publish']![role] ?? role} has no distinct seat left`
+          ? `this publish is required to have ${ROLE_LABEL['apps-publish']!['qe']} and ${ROLE_LABEL['apps-publish']![role] ?? role} on two different seats that built none of the turns. ${[...parties].join(', ') || 'a seat'} built the app, ${usable.filter((s) => !parties.has(s.key)).length} usable seat(s) did not (${usable.filter((s) => !parties.has(s.key)).map((s) => s.key).join(', ') || 'none'}), so ${ROLE_LABEL['apps-publish']![role] ?? role} has no distinct seat left`
           : profileAdded
           ? `the ${i.profile} profile adds an independent ${role} on top of the workflow minimum (${floor?.cls ?? 'nothing'} for the ${role}); no usable seat is left that did not write this work or already fill another independent check`
           : `the ${floor?.source ?? 'workflow'} minimum requires ${required === 'independent' ? 'an independent' : 'a'} ${role}, and no usable seat is left that did not write this work or already fill another independent check`,
@@ -268,7 +278,7 @@ export function planReadiness(i: ReadinessInput): Readiness {
   let line: string | null = null;
   if (stop !== null) line = `${i.workflow}: ${stop.role_label} needs ${stop.needs} (${stop.profile_added ? 'added by the profile, not the minimum' : `required by ${stop.floor_source}`}); ${stop.actions.filter((a) => a.id === 'sign_in').map((a) => `sign in ${(a as { seat: string }).seat}`).join(' or ') || 'no other seat can be signed in from Studio'}`;
   else if (worst === 'substitute') line = `${i.workflow}: a labelled stand-in will fill a role (consent needed); it never counts as independent`;
-  return { state: worst, workflow: i.workflow, level, roles, stop, line };
+  return { state: worst, workflow: i.workflow, level, roles, stop, omitted, line };
 }
 
 // ---------- Auto engine ----------
@@ -332,7 +342,8 @@ export function autoEscalate(s: RigorState, sig: Signals, atUnit: number): Rigor
   };
   if (sig.policyHit) bump('policy_hit', sig.policyHit);
   if (sig.failingCheck) bump('failing_check', sig.failingCheck);
-  if (sig.publishGate) bump('publish_gate', 'publish is consequential: the QE and judge classes rise to the publish requirement');
+  // the publish gate is ONE trigger per job: a second publish attempt must not raise the level again
+  if (sig.publishGate && !s.escalations.some((e) => e.trigger === 'publish_gate')) bump('publish_gate', 'publish is consequential: the QE and judge classes rise to the publish requirement');
   // sig.missingSeats is deliberately ignored: a missing seat narrows what Auto can choose, it is never a trigger.
   return { ...s, level, escalations, segments };
 }

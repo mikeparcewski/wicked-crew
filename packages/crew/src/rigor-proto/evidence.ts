@@ -137,6 +137,8 @@ export interface EvidenceReport {
   handoffs: JobRecord['handoffs'];
   escalations: Escalation[];
   missing: ActionableStop[];
+  /** optional rigor Auto wanted but could not seat (the minimum was kept): recorded, not a failure */
+  omitted: Array<{ role: string; wanted: string; kept: string; why: string; workflow?: string }>;
   /** `build_only` until a publish run exists: this report must not imply a publish passed */
   scope: 'build_only' | 'build_and_publish';
   publish: { state: 'none' | 'refused' | 'launched'; attempts: NonNullable<JobRecord['publishAttempts']>; readiness_stop: ActionableStop | null };
@@ -148,7 +150,7 @@ export interface EvidenceReport {
   counts: { counted_as_independent: number; self: number; unverified: number; stand_in: number; machine: number };
 }
 
-export function buildReport(jobId: string, job: JobRecord, units: UnitActual[], minimum: EvidenceReport['minimum'], missing: ActionableStop[], publishStop: ActionableStop | null = null): EvidenceReport {
+export function buildReport(jobId: string, job: JobRecord, units: UnitActual[], minimum: EvidenceReport['minimum'], missing: ActionableStop[], publishStop: ActionableStop | null = null, omitted: Array<{ role: string; wanted: string; kept: string; why: string; workflow?: string }> = []): EvidenceReport {
   const launched = job.runs.some((r) => r.workflow === 'apps-publish');
   const attempts = job.publishAttempts ?? [];
   const independentNeeded = new Set(minimum.filter((m) => m.class === 'independent').map((m) => m.role));
@@ -163,6 +165,7 @@ export function buildReport(jobId: string, job: JobRecord, units: UnitActual[], 
     minimum, consent: job.consent,
     actual: { units, parties: job.authored, lead: job.lead },
     advisory: job.advisory, handoffs: job.handoffs, escalations: job.escalations, missing: [...missing, ...(publishStop !== null && !launched ? [publishStop] : [])],
+    omitted,
     scope: launched ? 'build_and_publish' : 'build_only', publish: { state: launched ? 'launched' : attempts.length > 0 ? 'refused' : 'none', attempts, readiness_stop: publishStop },
     budget: { seconds: units.reduce((a, x) => a + (x.seconds ?? 0), 0), fresh_tokens: units.reduce((a, x) => a + (x.tokens?.fresh ?? 0), 0), cache_read_tokens: units.reduce((a, x) => a + (x.tokens?.cache_read ?? 0), 0), units: units.length, attempts: units.reduce((a, x) => a + (x.tokens?.attempts ?? 0), 0) },
     floor_held: floorHeld, required_met: requiredMet,
