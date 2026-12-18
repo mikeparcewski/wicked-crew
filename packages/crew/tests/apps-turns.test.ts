@@ -387,11 +387,13 @@ describe('apps turns: check, land, refuse', () => {
     // The receipt exactly as a two-seat engine run wrote it (live run, review unit, stand-in judge): the legacy fields are
     // null by design once a stand-in took part, the seats are in `roles`.
     const standInReceipt = (tree: string) => ({ ...JSON.parse(STAND_IN_RECEIPT_JSON) as Record<string, unknown>, tree });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the receipt is edited loosely by each case
     const settle = async (msg: string, edit: (r: Record<string, any>) => void) => {
       const runId = first ?? (await s.call('POST', '/apps/escalations/turns', { base: 2, message: msg })).body['runId'] as string;
       first = null;
       const c = await s.store.checkTurn('escalations', runId, { tree: snapshotTree(root, builtFiles()) });
       s.outputs.set(`${runId}:build`, '- Added chart `chart-priority`');
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- same loose receipt
       const r = standInReceipt((c as { tree: string }).tree) as Record<string, any>;
       edit(r);
       s.set(runId, 'completed', { review: { status: 'done', assurance: r } });
