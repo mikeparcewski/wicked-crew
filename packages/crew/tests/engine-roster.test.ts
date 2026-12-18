@@ -234,42 +234,61 @@ describe('benchUnverifiedSeats (crew#2230)', () => {
   });
 });
 
-describe('benchUnverifiedForApps (crew#2237)', () => {
+describe('benchUnverifiedForApps (crew#2237, crew#2283)', () => {
   const seat = (key: string, auth: string, eligible = true): Record<string, unknown> => ({ key, auth, council_eligible: eligible, work_eligible: eligible });
+  const usableOf = async (json: string) => {
+    const { toEngineSeat } = await import('../src/core/engine-roster.js');
+    return (JSON.parse(json) as Array<Record<string, unknown>>).map((x) => (toEngineSeat(x) as { health?: { usable?: boolean } }).health?.usable);
+  };
 
-  it('leaves a never-signed-in seat out of an Apps launch while three other seats can take work (builder, reviewer, judge)', async () => {
-    const { benchUnverifiedForApps, toEngineSeat } = await import('../src/core/engine-roster.js');
-    const out = JSON.parse(benchUnverifiedForApps(JSON.stringify([seat('claude', 'signed_in'), seat('agy', 'unknown'), seat('codex', 'signed_in'), seat('copilot', 'signed_in')]))) as Array<Record<string, unknown>>;
-    expect(toEngineSeat(out[1])).toMatchObject({ health: { usable: false, reason: 'login unverified' } });
-    expect(toEngineSeat(out[0])).toMatchObject({ health: { usable: true } });
+  it('a TURN benches agy as soon as one other seat can take work, so claude + never-signed-in agy is refused up front (crew#2283)', async () => {
+    const { benchForAppsTurn } = await import('../src/core/engine-roster.js');
+    expect(await usableOf(benchForAppsTurn(JSON.stringify([seat('claude', 'signed_in'), seat('agy', 'unknown')])))).toEqual([true, false]);
+    expect(await usableOf(benchForAppsTurn(JSON.stringify([seat('claude', 'signed_in'), seat('codex', 'signed_in'), seat('agy', 'unknown')])))).toEqual([true, true, false]);
   });
 
-  it('keeps every seat when fewer than three others could take the work (2 vs 3 boundary; a claude+codex+unverified roster keeps the third seat)', async () => {
-    const { benchUnverifiedForApps } = await import('../src/core/engine-roster.js');
-    const two = JSON.stringify([seat('claude', 'signed_in'), seat('agy', 'unknown')]);
-    expect(benchUnverifiedForApps(two)).toBe(two);
-    // claude + codex signed in, a third seat (e.g. a keychain-signed-in one) reads unknown: only two others, so it stays.
-    const three = JSON.stringify([seat('claude', 'signed_in'), seat('codex', 'signed_in'), seat('copilot', 'unknown')]);
-    expect(benchUnverifiedForApps(three)).toBe(three);
-    // Exactly two verified others beside the unknown seat: kept. Three: benched.
-    const twoOthers = JSON.stringify([seat('claude', 'signed_in'), seat('codex', 'signed_in'), seat('agy', 'unknown'), seat('pi', 'signed_out', false)]);
-    expect(benchUnverifiedForApps(twoOthers)).toBe(twoOthers);
-    const benchedOne = JSON.stringify([seat('claude', 'signed_in'), seat('pi', 'signed_out', false), seat('agy', 'unknown')]);
-    expect(benchUnverifiedForApps(benchedOne)).toBe(benchedOne);
-    expect(benchUnverifiedForApps('not json')).toBe('not json');
+  it('a TURN keeps a claude/codex/copilot that reads unknown (inconclusive probe, keychain login) while fewer than three others can take work: a launch that worked on 0.28.3 still does', async () => {
+    const { benchForAppsTurn } = await import('../src/core/engine-roster.js');
+    for (const roster of [
+      JSON.stringify([seat('claude', 'unknown'), seat('codex', 'signed_in')]),
+      JSON.stringify([seat('claude', 'signed_in'), seat('copilot', 'unknown')]),
+      JSON.stringify([seat('claude', 'unknown'), seat('codex', 'signed_in'), seat('pi', 'signed_out', false)]),
+    ]) expect(benchForAppsTurn(roster)).toBe(roster);
+    // a lone seat, and agy beside nothing that can work, are kept whole
+    const lone = JSON.stringify([seat('agy', 'unknown'), seat('pi', 'signed_out', false)]);
+    expect(benchForAppsTurn(lone)).toBe(lone);
+    expect(benchForAppsTurn('not json')).toBe('not json');
   });
 
-  it('a publish (minOthers 1) benches a never-signed-in seat once one other seat can take the QE step, and keeps a lone seat', async () => {
-    const { benchUnverifiedForApps, toEngineSeat } = await import('../src/core/engine-roster.js');
-    // One signed-in seat + a never-signed-in agy: the QE reviewer must not be agy (the c-fix-2237 1-seat failure).
+  it('a TURN with three verified others benches every unverified seat (builder, reviewer, judge are all verified)', async () => {
+    const { benchForAppsTurn } = await import('../src/core/engine-roster.js');
+    expect(await usableOf(benchForAppsTurn(JSON.stringify([seat('claude', 'signed_in'), seat('agy', 'unknown'), seat('codex', 'signed_in'), seat('copilot', 'signed_in'), seat('pi', 'unknown')])))).toEqual([true, false, true, true, false]);
+  });
+
+  it('a PUBLISH (one other seat) benches any never-signed-in seat once one other seat can take the QE step, and keeps a lone seat', async () => {
+    const { benchUnverifiedForApps, APPS_PUBLISH_MIN_OTHERS, benchedSeatReasons } = await import('../src/core/engine-roster.js');
     const one = JSON.stringify([seat('claude', 'signed_in'), seat('agy', 'unknown'), seat('pi', 'signed_out', false)]);
-    const out = JSON.parse(benchUnverifiedForApps(one, 1)) as Array<Record<string, unknown>>;
-    expect(toEngineSeat(out[1])).toMatchObject({ health: { usable: false, reason: 'login unverified' } });
-    expect(toEngineSeat(out[0])).toMatchObject({ health: { usable: true } });
-    // The turn threshold is unchanged: the same roster is kept whole for a turn.
-    expect(benchUnverifiedForApps(one)).toBe(one);
-    // Nothing else can take work: the unverified seat is never the one benched away.
+    const out = benchUnverifiedForApps(one, APPS_PUBLISH_MIN_OTHERS);
+    expect(await usableOf(out)).toEqual([true, false, false]);
+    expect(benchedSeatReasons(out)).toEqual([{ key: 'agy', reason: 'login unverified' }]);
+    expect(benchedSeatReasons('not json')).toEqual([]);
     const lone = JSON.stringify([seat('claude', 'unknown'), seat('pi', 'signed_out', false)]);
     expect(benchUnverifiedForApps(lone, 1)).toBe(lone);
+  });
+
+  it('(contract) the engine words its up-front launch refusal the way crew matches it', async () => {
+    const { ENGINE_LAUNCH_REFUSED } = await import('../src/core/engine-roster.js');
+    const { createRequire } = await import('node:module');
+    const { existsSync, readdirSync, readFileSync } = await import('node:fs');
+    const { dirname, join } = await import('node:path');
+    const req = createRequire(import.meta.url);
+    const platform = join(dirname(dirname(req.resolve('wicked-core-ts/package.json'))), `wicked-core-ts-${process.platform}-${process.arch}`);
+    if (!existsSync(platform)) return; // no native build for this host: nothing to read
+    const node = readdirSync(platform).find((f) => f.endsWith('.node'));
+    if (node === undefined) return;
+    const text = readFileSync(join(platform, node)).toString('latin1');
+    expect(text).toContain('launch is refused: ');
+    expect(text).toContain('a turn is reviewed by a seat distinct from its builder, and this roster has ');
+    expect(ENGINE_LAUNCH_REFUSED.test('the `apps-turn` launch is refused: a turn is reviewed by a seat distinct from its builder, and this roster has 1 usable seat')).toBe(true);
   });
 });

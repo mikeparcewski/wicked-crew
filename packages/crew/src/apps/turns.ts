@@ -32,6 +32,7 @@ import type { AppFiles } from './check.js';
 import { APPS_SELF_CHECK_MAX, type AppsCheckUnit } from './self-check.js';
 import { AppStoreError, type AppStore, type AppTurnLauncher, type AppTurnSettlement } from './store.js';
 import { lostFrom, wholeFrom } from '../core/run-history.js';
+import { ENGINE_LAUNCH_REFUSED, benchedSeatReasons } from '../core/engine-roster.js';
 
 export { packageJson, type KnowledgePackage };
 
@@ -848,16 +849,29 @@ export class AppTurnService implements AppTurnLauncher {
     // lets the engine seat a labelled stand-in for it; with none the turn still launches aware, so the engine says
     // so at its gate. Builder != reviewer is the engine's, untouched; a stand-in never replaces a QE verdict.
     const standIns = (await this.deps.standIns?.().catch(() => null)) ?? null;
-    await this.deps.engine.launchRun({
-      ...(standIns !== null ? { standInAware: true, ...(standIns.consent !== undefined ? { standIn: standIns.consent } : {}) } : {}),
-      problem,
-      sessionId: input.runId,
-      clisJson: await this.deps.roster(),
-      workflow: 'apps-turn',
-      repoRef: input.repoId,
-      projectId: input.projectId,
-      humanConfirm: 'none',
-    });
+    const clisJson = await this.deps.roster();
+    try {
+      await this.deps.engine.launchRun({
+        ...(standIns !== null ? { standInAware: true, ...(standIns.consent !== undefined ? { standIn: standIns.consent } : {}) } : {}),
+        problem,
+        sessionId: input.runId,
+        clisJson,
+        workflow: 'apps-turn',
+        repoRef: input.repoId,
+        projectId: input.projectId,
+        humanConfirm: 'none',
+      });
+    } catch (err) {
+      // (crew#2283) The engine's refusal counts the seats it was handed; say which seat crew left out and why, so the stop
+      // names the real cause (a seat nobody verified is not a checker), not only the count.
+      const benched = benchedSeatReasons(clisJson);
+      if (err instanceof Error && benched.length > 0 && ENGINE_LAUNCH_REFUSED.test(err.message)) {
+        // The engine's words are cut BEFORE the cause is appended, so the store's own length cap can never take the cause.
+        const engine = err.message.slice(0, 1500).replace(/[\s.]+$/u, '');
+        throw new Error(`${engine}. Not counted: ${benched.map((x) => `${x.key} (${x.reason}: its sign-in could not be verified here; sign it in, or re-check it on the Agents page, then send your message again)`).join(', ')}.`);
+      }
+      throw err;
+    }
     this.log(`[apps] turn ${input.runId} of ${input.app} launched on v${input.base}`);
   }
 

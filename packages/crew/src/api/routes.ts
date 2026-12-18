@@ -252,7 +252,7 @@ import { BASE_SKILL_POLICIES, BASE_SKILL_REF_SHAPE, baseSkillRemedy } from '../s
 import { REQUIRED_GARDEN_VERSION } from '../skills/plugin-source.js';
 import type { EvalRunStore } from './eval-store.js';
 import { isSeatKeyList } from '../core/job-seats.js';
-import { benchUnverifiedForApps, benchUnverifiedSeats, engineRosterJson, hasUnverifiedSeat, noEligibleSeatBody, parseNoEligibleSeat, toEngineSeat } from '../core/engine-roster.js';
+import { APPS_PUBLISH_MIN_OTHERS, benchUnverifiedForApps, benchUnverifiedSeats, engineRosterJson, hasUnverifiedSeat, noEligibleSeatBody, parseNoEligibleSeat, toEngineSeat } from '../core/engine-roster.js';
 import { launchAssuranceNotice, readJudgeCoverage } from '../core/assurance.js';
 import { USE_STAND_INS_ACTION, consentFor, isStandInReview, noStandInsWhy, preflightRefusal, readPreflight, settingConsent } from '../core/stand-in.js';
 import { launchPosture, type PostureFacts } from '../core/launch-posture.js';
@@ -2393,7 +2393,7 @@ export function registerRoutes(
         roster: async () => {
           await rosterWithStanding.ready?.();
           // (crew#2237) A publish's forced QE step is never handed a seat that was never signed in while one other seat can take it.
-          return benchUnverifiedForApps(JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined)), 1);
+          return benchUnverifiedForApps(JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined)), APPS_PUBLISH_MIN_OTHERS);
         },
         // (crew#2237) A publish takes stand-ins like an Apps turn (crew#2260): the saved consent rides the launch.
         standIns: async () => {
