@@ -273,6 +273,23 @@ describe('apps turns: the builder\'s task', () => {
     expect(blocks[1]).not.toContain('41234');
   });
 
+  // crew#2272: an uploaded CSV is shared with no project until a person turns it on; the refusal says so.
+  it('refuses a turn that names a source the project may not see, with the action, and launches when it is shared or not named', async () => {
+    const unshared = gateSource('tickets_unshared', { projects: [] });
+    const shared = gateSource('tickets_shared', { projects: ['p1'] });
+    const s = setup({ knowledge: new PackageKnowledge({ sources: async () => [unshared, shared] }) });
+    await s.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' });
+    const refused = await s.call('POST', '/apps/escalations/turns', { base: 1, message: 'Build a dashboard over the tickets_unshared source: a KPI with the number of tickets.', about: [] });
+    expect(refused.status).toBe(409);
+    expect(refused.body['code']).toBe('source_not_shared');
+    expect(String(refused.body['error'])).toMatch(/"tickets_unshared" is not shared with this app's project[\s\S]*PUT \/api\/v1\/sources\/tickets_unshared\/agents \{"projects":\["p1"\]\}/);
+    expect(s.launched).toHaveLength(0);
+    // A name inside a longer word is not a mention; a source the project may see is fine.
+    const ok = await s.call('POST', '/apps/escalations/turns', { base: 1, message: 'Chart the tickets_unshared_archive rows and tickets_shared by team', about: [] });
+    expect(ok.status, JSON.stringify(ok.body)).toBe(202);
+    expect(s.launched).toHaveLength(1);
+  });
+
   it('the launched builder gets relevant structure and the read-rule index only for described dialects', async () => {
     const cat = builderCatalog();
     const sources = [
