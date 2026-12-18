@@ -158,12 +158,24 @@ export function scratchEnv(base: NodeJS.ProcessEnv, dir: string, ident: { id: st
 
 export interface ScratchHandle { id: string; pub: string; origin: string; port: number; pid: number; dir: string; stop: () => Promise<void> }
 
-async function freePort(): Promise<number> {
-  return new Promise((res, rej) => {
+/** `WICKED_SCRATCH_PORT_RANGE=9300-9329` fences the ports a scratch daemon may take (default: any free loopback port). */
+export function scratchPortRange(env: NodeJS.ProcessEnv = process.env): [number, number] | null {
+  const m = /^(\d{2,5})-(\d{2,5})$/.exec(env['WICKED_SCRATCH_PORT_RANGE'] ?? '');
+  if (m === null) return null;
+  const lo = Number(m[1]);
+  const hi = Number(m[2]);
+  return lo >= 1024 && hi >= lo && hi <= 65535 ? [lo, hi] : null;
+}
+
+async function freePort(range: [number, number] | null): Promise<number> {
+  const tryPort = (port: number): Promise<number> => new Promise((res, rej) => {
     const s = netServer();
     s.once('error', rej);
-    s.listen(0, '127.0.0.1', () => { const a = s.address(); const p = typeof a === 'object' && a ? a.port : 0; s.close(() => res(p)); });
+    s.listen(port, '127.0.0.1', () => { const a = s.address(); const p = typeof a === 'object' && a ? a.port : 0; s.close(() => res(p)); });
   });
+  if (range === null) return tryPort(0);
+  for (let p = range[0]; p <= range[1]; p++) { try { return await tryPort(p); } catch { /* taken */ } }
+  throw new Error(`no free port in WICKED_SCRATCH_PORT_RANGE ${range[0]}-${range[1]}`);
 }
 
 const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -177,7 +189,7 @@ export async function startScratchDaemon(opts: { dir: string; repos?: string[]; 
   const pub = publicKey.export({ format: 'jwk' }).x as string;
   const id = randomBytes(12).toString('hex');
   for (const d of ['home', 'whome', 'worker', 'bus', 'state', 'demos', 'run-documents', 'logs']) mkdirSync(join(opts.dir, d), { recursive: true });
-  const port = await freePort();
+  const port = await freePort(scratchPortRange(opts.env ?? process.env));
   const out = openSync(join(opts.dir, 'logs', 'scratch.log'), 'a', 0o600);
   const env = scratchEnv(opts.env ?? process.env, opts.dir, { id, jwk: privateKey.export({ format: 'jwk' }) }, process.pid, opts.ttlMs ?? SCRATCH_DEFAULT_TTL_MS, opts.repos ?? []);
   const cli = opts.cli ?? fileURLToPath(new URL('../cli/index.js', import.meta.url));

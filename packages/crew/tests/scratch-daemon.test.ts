@@ -4,7 +4,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { generateKeyPairSync } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
-import { assertScratchBoot, registerScratchMode, scratchEnv, scratchIdentityFromEnv, verifyAttest } from '../src/api/scratch-daemon.js';
+import { assertScratchBoot, scratchPortRange, registerScratchMode, scratchEnv, scratchIdentityFromEnv, verifyAttest } from '../src/api/scratch-daemon.js';
 
 const kp = generateKeyPairSync('ed25519');
 const jwk = kp.privateKey.export({ format: 'jwk' });
@@ -106,6 +106,12 @@ describe('scratch daemon', () => {
       await new Promise((r) => setTimeout(r, 120));
     } finally { global.setInterval = real; }
     expect(stayed).toBe(0);
+  });
+
+  it('reads the port fence, and ignores a malformed one', () => {
+    expect(scratchPortRange({ WICKED_SCRATCH_PORT_RANGE: '9300-9329' })).toEqual([9300, 9329]);
+    for (const v of ['', '9329-9300', '80-90', '9300', 'a-b', '9300-70000']) expect(scratchPortRange({ WICKED_SCRATCH_PORT_RANGE: v }), v).toBeNull();
+    expect(scratchPortRange({})).toBeNull();
   });
 
   it('exits at its TTL', async () => {
