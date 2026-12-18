@@ -2394,7 +2394,15 @@ export function registerRoutes(
           await rosterWithStanding.ready?.();
           const launched = JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined));
           // PROTOTYPE (proto/rigor-onecli): the dispatcher's pool is the resolver's usable seats (one predicate), not a count threshold.
-          return protoRigorEnabled() ? eligibleRosterJson(launched) : benchUnverifiedForApps(launched);
+          // (crew#2237) default path: a publish's forced QE step is never handed a seat that was never signed in while one other seat can take it.
+          return protoRigorEnabled() ? eligibleRosterJson(launched) : benchUnverifiedForApps(launched, 1);
+        },
+        // (crew#2237) A publish takes stand-ins like an Apps turn (crew#2260): the saved consent rides the launch.
+        standIns: async () => {
+          if (typeof adapter.supportsStandIns !== 'function' || !adapter.supportsStandIns()) return null;
+          const saved = await Promise.resolve().then(() => adapter.getSettings()).catch(() => undefined);
+          const consent = consentFor(false, saved?.standInReview, 'apps publish', Date.now(), saved?.standInConsent);
+          return consent === null ? {} : { consent };
         },
         registry: runtime.mcp ?? null,
         visibleSources: runtime.appsVisibleSources,
