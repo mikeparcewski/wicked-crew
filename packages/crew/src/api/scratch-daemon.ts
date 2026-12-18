@@ -408,6 +408,8 @@ export async function sweepScratch(demosRoot: string, env: NodeJS.ProcessEnv = p
     }
     await wipeScratchDir(dir);
     await rm(join(dir, 'scratch.json'), { force: true }).catch(() => {});
+    // The fixtures beside launch.json (repository content copied for this recording) go with it.
+    await rm(join(demosRoot, run, 'fixtures'), { recursive: true, force: true }).catch(() => {});
     swept += 1;
   }
   return swept;

@@ -20,6 +20,17 @@ afterEach(() => rmSync(top, { recursive: true, force: true }));
 const go = (req: Array<{ from: string; name: string }>) => prepareScratchFixtures(fx, scratch, ['demo'], req);
 
 describe('scratch fixtures', () => {
+  it('refuses a file whose path is swapped for a link after the bytes were read (nothing is copied)', () => {
+    expect(() => prepareScratchFixtures(fx, scratch, ['demo'], [{ from: 'demo/data/people.csv', name: 'people.csv' }], (full) => {
+      rmSync(full); symlinkSync(join(top, 'outside.csv'), full);
+    })).toThrow(/changed while it was read/);
+    expect(existsSync(join(fx, 'people.csv'))).toBe(false);
+  });
+  it('refuses a file replaced by another file (new inode) after the read', () => {
+    expect(() => prepareScratchFixtures(fx, scratch, ['demo'], [{ from: 'demo/data/people.csv', name: 'people.csv' }], (full) => {
+      rmSync(full); writeFileSync(full, 'name,age\nEve,99\n');
+    })).toThrow(FixtureRefused);
+  });
   it('copies one file and records the hash of the bytes it copied, beside (not inside) the scratch directory', () => {
     const [r] = go([{ from: 'demo/data/people.csv', name: 'people.csv' }]);
     const bytes = readFileSync(join(fx, 'people.csv'));

@@ -79,7 +79,8 @@ export function frameAncestors(policy: Pick<OriginPolicy, 'allowedOrigins'>): st
  */
 export function guardUpgrades(wss: { on(event: 'headers', listener: (headers: string[]) => void): unknown }, directive: string): void {
   wss.on('headers', (headers) => {
-    headers.push(`X-Frame-Options: ${X_FRAME_OPTIONS}`, `Content-Security-Policy: ${directive}`);
+    // A scratch daemon arms after this is registered: say what its documents say.
+    headers.push(`X-Frame-Options: ${X_FRAME_OPTIONS}`, `Content-Security-Policy: ${scratchSourcesArmed() ? "frame-ancestors 'self'" : directive}`);
   });
 }
 

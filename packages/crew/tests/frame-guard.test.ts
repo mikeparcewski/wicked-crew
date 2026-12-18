@@ -201,6 +201,15 @@ describe('a scratch daemon (a recording\'s throwaway copy) is framed by its own 
       expect(after.headers['content-security-policy']).toBe("frame-ancestors 'self'");
       expect(frameAncestors({ allowedOrigins: ['https://skin.example'] })).toBe("frame-ancestors 'self'");
     } finally { disarmScratchSourcesForTest(); await a.close(); }
+    // The WebSocket 101 says the same as the documents (it is computed when the upgrade is answered).
+    const { armScratchSources: arm, disarmScratchSourcesForTest: disarm } = await import('../src/sources/scratch-guard.js');
+    let listener: ((h: string[]) => void) | null = null;
+    guardUpgrades({ on: (_e: 'headers', l: (h: string[]) => void) => { listener = l; } }, frameAncestors({ allowedOrigins: null }));
+    const h1: string[] = []; listener!(h1);
+    arm(); const h2: string[] = []; listener!(h2); disarm();
+    expect(h1.join()).toContain('4200');
+    expect(h2.join()).toContain("Content-Security-Policy: frame-ancestors 'self'");
+    expect(h2.join()).not.toContain('4200');
     expect(frameAncestors({ allowedOrigins: null })).toBe(DEV);
   });
 });

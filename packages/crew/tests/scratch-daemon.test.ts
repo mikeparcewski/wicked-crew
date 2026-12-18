@@ -345,6 +345,7 @@ describe('scratch daemon: lifecycle', () => {
       writeFileSync(join(d, 'scratch.json'), JSON.stringify({ pid, port, id: ID, pub, origin: `http://127.0.0.1:${port}`, cluster: false }));
       return d;
     };
+    mkdirSync(join(root, 'reused', 'fixtures'), { recursive: true }); writeFileSync(join(root, 'reused', 'fixtures', 'p.csv'), 'a,b\n');
     const reused = mkRun('reused', process.pid, 9399); // a live process that is not a scratch daemon: never signalled
     const gone = mkRun('gone', 999999, 9398);
     const seen: number[] = [];
@@ -352,6 +353,7 @@ describe('scratch daemon: lifecycle', () => {
     expect(n).toBe(2);
     expect(seen.sort()).toEqual([999999, process.pid].sort());
     for (const d of [reused, gone]) { expect(existsSync(join(d, 'state'))).toBe(false); expect(existsSync(join(d, 'repos'))).toBe(false); expect(existsSync(join(d, 'logs'))).toBe(true); }
+    expect(existsSync(join(root, 'reused', 'fixtures'))).toBe(false); // repository content copied for the recording goes too
     expect(process.kill(process.pid, 0)).toBe(true);
   });
 
