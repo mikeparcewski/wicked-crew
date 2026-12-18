@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Added
+
+- A scratch daemon for demo recordings: crew can start a second, throwaway daemon (own state home under the demo root, ephemeral loopback port, auth off, an allowlisted environment with no token or sign-in directory) that proves it is that daemon by signing a fresh challenge at `GET /api/v1/scratch/attest`, refuses to boot as a team or non-loopback daemon, refuses sign-in, terminal, MCP-server and code-install writes, and exits when its parent is gone or after four hours. Nothing launches one yet (the demo launch comes next). Refs mikeparcewski/wicked-crew#2243
+
 ## [0.28.2] — 2026-12-18
 
 Patch release on 0.28.1. Requires wicked-core-ts 0.19.1 exactly and bundles wicked-studio 0.24.0 exactly; wicked-crew-api-types stays 0.243.0 (no contract change). What changed: a two-seat Apps turn with a stand-in judge now lands under stand-in review `always` (crew#2261, crew#2262), and under `ask` the turn ends `stand_in_needed` and says what to do. Known limits are unchanged from 0.28.1; one follow-up is open: an in-chat stand-in choice for `ask`, so the person can answer from the chat instead of Settings. The certification status is that of 0.28.0 (not certified as unattended).

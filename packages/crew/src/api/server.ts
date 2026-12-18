@@ -32,6 +32,7 @@ import { InstallConsent, installUnitResolver } from './install-consent.js';
 import { corsAllowed, refuseRequest } from './origin-guard.js';
 import { guardUpgrades, registerFrameGuard } from './frame-guard.js';
 import { registerServerErrorBody } from './server-error-body.js';
+import { assertScratchBoot, registerScratchMode } from './scratch-daemon.js';
 import { registerUiTextScrub } from './ui-text.js';
 import { API_PREFIX } from './api-prefix.js';
 import { AuditLog } from './audit.js';
@@ -2707,6 +2708,8 @@ export async function createServer(
   // crew#1359: a 500 answers a code and a generic message (the detail stays in the log); other 5xx bodies lose any
   // absolute file path. One hook over every route, thrown errors included (server-error-body.ts).
   registerServerErrorBody(app);
+  // A recording's throwaway daemon (env-armed; a no-op on every ordinary daemon): its marker route and write deny list.
+  registerScratchMode(app);
 
   app.addHook('onRequest', async (req, reply) => {
     const origin = req.headers.origin;
@@ -3539,6 +3542,7 @@ export async function startServer(
   host = '127.0.0.1',
   options?: CreateServerOptions,
 ): Promise<StartedServer> {
+  assertScratchBoot(host);
   const app = await createServer(adapter, options);
   // crew#1429: staged document folders whose run the engine never took (a launch that died after staging).
   try {
