@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { oidcAddressPolicy } from '../../api/auth.js';
+import type { StandInConsent } from 'wicked-crew-api-types';
 import type { AppActionGrant, AppPublished, AppPublishManifest, LaunchRunInput, SessionView } from '../../core/types.js';
 import { DialRefusedError, dialFetch, validateAllowRanges } from '../../sources/dialer.js';
 import { projectMaySee, type AppSourceRegistry } from '../exec/sources.js';
@@ -23,6 +24,12 @@ export interface PublishDeps {
     runView(runId: string): Promise<SessionView | undefined>;
   };
   roster: () => Promise<string>;
+  /**
+   * (crew#2237) The stand-in posture of a publish launch, as an Apps turn has it (crew#2260): `null` = this engine has no
+   * stand-ins (launched as before); else the consent a person already gave (`standInReview: 'always'`) or `undefined`
+   * (asked each time: launched aware, so a short roster holds at the engine's stand-in gate instead of failing).
+   */
+  standIns?: () => Promise<{ consent?: StandInConsent } | null>;
   registry: AppSourceRegistry | null;
   /** The sources a project may see now, and the app's project (crew#1533): the manifest refuses any other source. */
   visibleSources: (projectId: string | null) => Promise<ReadonlySet<string>>;
@@ -146,6 +153,30 @@ async function discoveryOf(identity: ManifestInput['body']['identity']): Promise
   return { endpoints: d.endpoints, ...(d.why !== null ? { endpointsWhy: d.why } : {}) };
 }
 
+/**
+ * (crew#2237) The publish run's intent. The QE step's evaluator judges every requirement the intent names, so a bare
+ * sentence ("require QE acceptance and consent, then produce its image") made it FAIL the QE phase on consent and the
+ * image, which run after it. The intent states what the QE phase can show (`Done when`) and what only a later step
+ * can (`After delivery`, answered DEFERRED by the engine's review contract, never FAIL). Neither list lifts a failing
+ * part: the QE verdict itself is still the isolated QE reviewer's, and produce still refuses without it.
+ */
+export function publishProblem(p: Pick<StoredPublish, 'base' | 'tree' | 'digest' | 'manifest'>): string {
+  return [
+    `Publish app ${JSON.stringify(p.manifest.app.slug)} v${p.base}.`,
+    `Tree: ${p.tree}`,
+    `Manifest digest: ${p.digest}`,
+    `Audience: ${publishAudience(p.manifest)}`,
+    '',
+    'Done when:',
+    "- This run's persisted publish manifest matches the tree, digest, app version and audience above, and the publish check passed.",
+    "- An isolated QE reviewer, on a seat that built none of the app's turns, recorded a verdict on this tree, with the evidence the publish check named (its report and page shots).",
+    '',
+    'After delivery:',
+    '- The person gave consent at the consent gate before the image was produced.',
+    '- The image was produced from exactly the tree the QE accepted.',
+  ].join('\n');
+}
+
 export class PublishService implements AppPublisher {
   constructor(private readonly deps: PublishDeps) {}
 
@@ -157,10 +188,15 @@ export class PublishService implements AppPublisher {
   }
 
   async launch(p: StoredPublish, input: { repoId: string; projectId: string; excludeSeats: string[] }): Promise<void> {
+    // (crew#2237) With one or two signed-in seats a publish has no distinct QE reviewer or judge seat: the person's
+    // saved consent lets the engine seat a labelled stand-in (core#1974); with none the launch is still aware, so the
+    // engine says so at its gate. Builder exclusion and every QE verdict stay the engine's, untouched.
+    const standIns = (await this.deps.standIns?.().catch(() => null)) ?? null;
     await this.deps.engine.launchRun({
+      ...(standIns !== null ? { standInAware: true, ...(standIns.consent !== undefined ? { standIn: standIns.consent } : {}) } : {}),
       sessionId: p.runId, workflow: 'apps-publish', repoRef: input.repoId, projectId: input.projectId,
       humanConfirm: 'none', excludeSeats: input.excludeSeats, clisJson: await this.deps.roster(),
-      problem: `Publish app ${JSON.stringify(p.manifest.app.slug)} v${p.base}.\nTree: ${p.tree}\nManifest digest: ${p.digest}\nAudience: ${publishAudience(p.manifest)}\nCheck this run's persisted manifest, require QE acceptance and consent, then produce its image.`,
+      problem: publishProblem(p),
     });
   }
 

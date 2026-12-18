@@ -39,7 +39,7 @@ beforeEach(() => {
 
 const body = (base = 1, extra: Partial<AppPublishBody> = {}): AppPublishBody => ({ base, targets: ['site'], site: { origin: 'http://localhost:8080' }, identity: null, audience: { kind: 'public' }, ...extra });
 
-async function rig() {
+async function rig(standIns?: () => Promise<{ consent?: { by: string } } | null>) {
   const launched: LaunchRunInput[] = [];
   const states = new Map<string, string>();
   const tokens: Record<string, { runId: string; phase: string }> = {};
@@ -48,6 +48,7 @@ async function rig() {
     verifyUnitToken: async (token) => tokens[token] ?? null,
     publish: {
       registry: null, visibleSources: async () => new Set<string>(), projectOf: () => null, grantOf: () => null, roster: async () => '[{"key":"judge"}]',
+      ...(standIns !== undefined ? { standIns: standIns as never } : {}),
       engine: {
         launchRun: async (input) => {
           expect(h.store.publishOf(input.sessionId)).not.toBeNull();
@@ -93,6 +94,37 @@ async function reviewed(h: Harness, builder: string) {
 }
 
 describe('publish runs', () => {
+  // crew#2237: the QE evaluator judges every requirement of the intent, so what only a later step can show is named as such.
+  it('writes the intent with a Done-when list for the QE phase and an After-delivery list for consent and produce', async () => {
+    const r = await rig();
+    await reviewed(r.h, 'alpha');
+    await r.publish();
+    const problem = r.launched[0]!.problem;
+    const sections = (label: string) => problem.slice(problem.indexOf(`${label}:`)).split('\n\n')[0]!;
+    expect(sections('Done when')).toMatch(/manifest matches the tree/);
+    expect(sections('Done when')).toMatch(/isolated QE reviewer/);
+    expect(sections('Done when')).not.toMatch(/consent|image/i);
+    expect(problem.indexOf('Done when:')).toBeLessThan(problem.indexOf('After delivery:'));
+    expect(sections('After delivery')).toMatch(/consent[\s\S]*image was produced/);
+  });
+
+  it('launches stand-in-aware with the person\'s saved consent, and still aware (no consent) when it is asked each time', async () => {
+    const always = await rig(async () => ({ consent: { by: 'always' } }));
+    await reviewed(always.h, 'alpha');
+    await always.publish();
+    expect(always.launched[0]).toMatchObject({ standInAware: true, standIn: { by: 'always' }, excludeSeats: ['alpha'] });
+    const ask = await rig(async () => ({}));
+    await reviewed(ask.h, 'alpha');
+    await ask.publish();
+    expect(ask.launched[0]!.standInAware).toBe(true);
+    expect(ask.launched[0]!.standIn).toBeUndefined();
+    const none = await rig(async () => null);
+    await reviewed(none.h, 'alpha');
+    await none.publish();
+    expect(none.launched[0]!.standInAware).toBeUndefined();
+    expect(none.launched[0]!.standIn).toBeUndefined();
+  });
+
   it('answers 202, persists the exact manifest before launch and excludes every builder since the last publish', async () => {
     const r = await rig();
     await reviewed(r.h, 'alpha');
