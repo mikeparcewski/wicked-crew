@@ -7,6 +7,7 @@ const real = JSON.parse(readFileSync(new URL('./fixtures/rigor-proto-apps-turn-e
 const job = (authored: string[]): JobRecord => ({ workflow: 'apps-turn', profile: 'auto', lead: authored[0] ?? 'claude', authored, consent: null, segments: [], escalations: [], level: 'high', start: 'high', ceiling: 'high', floorLevel: 'high', runs: [], handoffs: [], advisory: [], createdAt: 0, setBy: 'test' });
 const fold = (ev: EvEvent[], authored: string[]) => foldUnits('r1', ev, job(authored), () => 'high', 0);
 const review = (u: ReturnType<typeof fold>) => u.find((x) => x.role === 'review')!;
+const judgeRows = (u: ReturnType<typeof fold>) => u.filter((x) => x.role === 'judge');
 
 describe('independence needs PROOF (priority 1)', () => {
   it('real events: codex answered as a real evaluator and did not author: counted independent, with the proof line', () => {
@@ -56,8 +57,15 @@ describe('independence needs PROOF (priority 1)', () => {
 
   it('a differently rostered author (reviewer is a third seat): counted only with its own answered record', () => {
     const third = real.map((e) => (e.type === 'unitDistributed' && e.ord === 3 ? { ...e, cli: 'pi' } : e.type === 'gateEvaluated' && e.ord === 3 ? { ...e, assurance: { ...(e['assurance'] as object), roles: [{ role: 'evaluator', seat: 'codex', filled: 'real', state: 'answered', ord: 3 }] } } : e));
-    // distributed to pi but the answered record names codex: pi has no proof
-    expect(review(fold(third, ['claude'])).counted_as_independent).toBe(false);
+    // distributed (planned) to pi but the ANSWERED record names codex: the actual seat is codex, shown as a substitution
+    const r = review(fold(third, ['claude']));
+    expect(r.planned_seat).toBe('pi');
+    expect(r.seat).toBe('codex');
+    expect(r.substituted).toBe(true);
+    expect(r.counted_as_independent).toBe(true);
+    // and a planned seat that never answered gets no credit when NO record exists
+    const none = third.map((e) => (e.type === 'gateEvaluated' && e.ord === 3 ? { ...e, assurance: { ...(e['assurance'] as object), roles: [] } } : e));
+    expect(review(fold(none, ['claude'])).counted_as_independent).toBe(false);
   });
 });
 
@@ -82,7 +90,25 @@ describe('token and time accounting counts every attempt', () => {
     const units = fold(noGate, ['claude']);
     const rep = buildReport('app:x', job(['claude']), units, [{ role: 'reviewer', class: 'independent', source: 'workflow' }], []);
     expect(rep.counts.unverified).toBe(1);
-    expect(rep.counts.counted_as_independent).toBe(0);
+    expect(units.filter((x) => x.role === 'review')[0]!.counted_as_independent).toBe(false); // the build unit's real judge is separately, legitimately counted
     expect(rep.floor_held).toBe(false);
+  });
+});
+
+describe('planned versus actual seat and stand-in judges (real receipt: planned agy, answered codex + a codex stand-in judge)', () => {
+  const agyPlanned = real.map((e) => (e.type === 'unitDistributed' && e.ord === 3 ? { ...e, cli: 'agy' } : e.type === 'gateEvaluated' && e.ord === 3 ? { ...e, assurance: { ...(e['assurance'] as object), roles: [{ role: 'evaluator', seat: 'codex', filled: 'real', state: 'answered', ord: 3 }, { role: 'judge', seat: 'codex~1', filled: 'stand_in', state: 'answered', ord: 3 }] } } : e));
+  it('the evaluator that answered is credited, the planned seat is kept, and the stand-in judge is E2 and not counted', () => {
+    const u = fold(agyPlanned, ['claude']);
+    expect(review(u).seat).toBe('codex');
+    expect(review(u).planned_seat).toBe('agy');
+    expect(review(u).counted_as_independent).toBe(true);
+    const sj = judgeRows(u).find((x) => x.seat === 'codex~1')!;
+    expect(sj.evidence).toBe('E2');
+    expect(sj.counted_as_independent).toBe(false);
+  });
+  it('a stand-in of a party seat never counts, even labelled real elsewhere', () => {
+    const u = fold(agyPlanned, ['claude', 'codex']);
+    expect(review(u).counted_as_independent).toBe(false);
+    expect(judgeRows(u).every((x) => !x.counted_as_independent)).toBe(true);
   });
 });

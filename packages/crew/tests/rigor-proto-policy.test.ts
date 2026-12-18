@@ -31,9 +31,13 @@ describe('independence rule (prototype)', () => {
 
   it('two seats: the other seat fills the reviewer as independent and is counted', () => {
     const r = planReadiness({ workflow: 'apps-turn', roster: two, lead: 'claude', parties: [], profile: 'auto', consent: null, policy });
-    expect(r.state).toBe('ready');
     const rev = r.roles.find((x) => x.role === 'reviewer')!;
     expect(rev.fill).toEqual({ seat: 'codex', evidence: 'E3', counted_as_independent: true });
+    // the judge has no third seat: a labelled stand-in, which needs the person's consent (the two-seat judge, crew#2260)
+    expect(r.state).toBe('substitute');
+    expect(r.roles.find((x) => x.role === 'judge')?.fill?.counted_as_independent).toBe(false);
+    const withConsent = planReadiness({ workflow: 'apps-turn', roster: two, lead: 'claude', parties: [], profile: 'auto', consent: { scope: 'always', by: 'p' }, policy });
+    expect(withConsent.state).toBe('ready');
   });
 
   it('negative arm: both seats authored (switch after authoring) -> nobody is independent, strict review stops, self is never counted', () => {
@@ -53,13 +57,24 @@ describe('independence rule (prototype)', () => {
     const ask = planReadiness({ workflow: 'apps-publish', roster: solo, lead: 'claude', parties: [], profile: 'low', consent: null, policy });
     // QE is independent-only: stand-in never replaces it
     expect(ask.stop?.role).toBe('qe');
-    const org: RigorPolicy = { workflow: { 'apps-publish': { qe: 'labelled_ok' } }, org: {} };
+    const org: RigorPolicy = { workflow: { 'apps-publish': { qe: 'labelled_ok', reviewer: 'labelled_ok' } }, org: {} };
     const sub = planReadiness({ workflow: 'apps-publish', roster: solo, lead: 'claude', parties: [], profile: 'low', consent: null, policy: org });
-    expect(sub.roles.find((x) => x.role === 'judge')?.state).toBe('substitute');
+    expect(sub.roles.find((x) => x.role === 'reviewer')?.state).toBe('substitute');
     const ok = planReadiness({ workflow: 'apps-publish', roster: solo, lead: 'claude', parties: [], profile: 'low', consent: { scope: 'job', by: 'p' }, policy: org });
-    const judge = ok.roles.find((x) => x.role === 'judge')!;
+    const judge = ok.roles.find((x) => x.role === 'reviewer')!;
     expect(judge.fill?.evidence).toBe('E2');
     expect(judge.fill?.counted_as_independent).toBe(false);
+  });
+
+  it('publish after a seat-built turn on two seats: the engine needs QE + a second reviewer that built none; the resolver says so up front (matches the 0.28.2 launch refusal)', () => {
+    const r = planReadiness({ workflow: 'apps-publish', roster: two, lead: 'claude', parties: ['claude'], profile: 'auto', consent: { scope: 'always', by: 'p' }, policy });
+    expect(r.roles.find((x) => x.role === 'qe')?.fill?.seat).toBe('codex');
+    expect(r.state).toBe('blocked');
+    expect(r.stop?.role).toBe('reviewer');
+    expect(r.stop?.code).toBe('independent_review_missing');
+    const three = planReadiness({ workflow: 'apps-publish', roster: [...two, seat('pi')], lead: 'claude', parties: ['claude'], profile: 'auto', consent: null, policy });
+    expect(three.state).toBe('ready');
+    expect(new Set(three.roles.map((x) => x.fill?.seat)).size).toBe(2); // distinct seats
   });
 
   it('seatsFromRoster reads the daemon roster rows; an unverified seat is not usable', () => {
@@ -71,10 +86,13 @@ describe('independence rule (prototype)', () => {
 describe('floor rule (prototype)', () => {
   it('Auto and Low start lean but never below the workflow floor', () => {
     const s = startRigor(policy, 'apps-turn', 'auto');
-    expect(s.start).toBe('high'); // the apps-turn reviewer floor is independent -> high
-    const low = startRigor(policy, 'apps-turn', 'low');
-    expect(low.start).toBe('high');
-    expect(low.ceiling).toBe('high');
+    expect(s.start).toBe('light'); // lean discretionary level ...
+    expect(s.floorLevel).toBe('high'); // ... with the floor reported beside it
+    const lowR = planReadiness({ workflow: 'apps-turn', roster: [seat('claude'), seat('codex')], lead: 'claude', parties: [], profile: 'low', level: 'light', consent: null, policy });
+    // ... and the REQUIRED class never drops below the workflow floor, whatever level Auto/Low sits at
+    expect(lowR.roles.find((x) => x.role === 'reviewer')?.required).toBe('independent');
+    const autoR = planReadiness({ workflow: 'apps-turn', roster: [seat('claude'), seat('codex')], lead: 'claude', parties: [], profile: 'auto', level: 'light', consent: null, policy });
+    expect(autoR.roles.find((x) => x.role === 'reviewer')?.required).toBe('independent');
   });
 
   it('Auto starts lean where the floor allows and escalates one band per listed trigger, to the ceiling', () => {
@@ -97,8 +115,8 @@ describe('floor rule (prototype)', () => {
   });
 
   it('org policy can only raise: an org "independent" requirement beats a low profile and consent', () => {
-    const orgPolicy: RigorPolicy = { workflow: {}, org: { 'apps-publish': { judge: 'independent' } } };
-    const r = planReadiness({ workflow: 'apps-publish', roster: [seat('claude')], lead: 'claude', parties: [], profile: 'low', consent: { scope: 'always', by: 'p' }, policy: orgPolicy });
+    const orgPolicy: RigorPolicy = { workflow: {}, org: { 'apps-turn': { judge: 'independent' } } };
+    const r = planReadiness({ workflow: 'apps-turn', roster: [seat('claude'), seat('codex')], lead: 'claude', parties: [], profile: 'low', consent: { scope: 'always', by: 'p' }, policy: orgPolicy });
     const judge = r.roles.find((x) => x.role === 'judge')!;
     expect(judge.required).toBe('independent');
     expect(judge.floorSource).toBe('org');

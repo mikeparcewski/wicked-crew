@@ -1,0 +1,74 @@
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import Fastify from 'fastify';
+import { describe, expect, it } from 'vitest';
+import { RigorProto } from '../src/rigor-proto/index.js';
+import type { EvEvent } from '../src/rigor-proto/evidence.js';
+
+// REAL SHAPE: the run events are a published 0.28.2 daemon's own (a reviewer FAIL that cancelled the turn); the roster rows keep the real keys.
+const failed = JSON.parse(readFileSync(new URL('./fixtures/rigor-proto-apps-turn-events.json', import.meta.url), 'utf8')) as EvEvent[];
+const roster = [{ key: 'claude', auth: 'signed_in', work_eligible: true }, { key: 'codex', auth: 'signed_in', work_eligible: true }, { key: 'agy', auth: 'unknown', work_eligible: false }];
+
+async function service(status: string, events: EvEvent[]) {
+  const app = Fastify();
+  app.get('/api/v1/roster', async () => ({ roster }));
+  app.get('/api/v1/settings', async () => ({ settings: {} }));
+  app.get('/api/v1/runs/:id', async () => ({ run: { session: { status } } }));
+  app.get('/api/v1/runs/:id/events', async () => ({ events }));
+  await app.ready();
+  const dir = mkdtempSync(join(tmpdir(), 'rigor-proto-'));
+  return new RigorProto(app, join(dir, 'r.json'), join(dir, 'policy.json'));
+}
+
+describe('Auto escalation DERIVED BY THE SERVICE from a real failed check', () => {
+  it('a finished run whose review failed raises Auto one band, names the finding, and the next turn carries it as acceptance work; the floor is unchanged', async () => {
+    const rp = await service('cancelled', failed);
+    const j = await rp.job('app:b2');
+    expect(j.level).toBe('light');
+    rp.noteLaunch('app:b2', 'apps-turn', 'run-1');
+    const extrasBefore = await rp.problemExtras('app:b2');
+    expect(extrasBefore).not.toBeNull();
+    const after = await rp.job('app:b2');
+    expect(after.level).toBe('standard');
+    expect(after.escalations.map((e) => e.trigger)).toEqual(['failing_check']);
+    expect(after.escalations[0]!.why).toMatch(/not a pass/);
+    expect(extrasBefore).toMatch(/ESCALATION \(failing_check; level standard\)/);
+    expect(extrasBefore).toMatch(/FAIL/);
+    // the floor is intact: the reviewer is still required independent at the escalated level
+    const r = await rp.readiness('app:b2');
+    expect(r.roles.find((x) => x.role === 'reviewer')?.required).toBe('independent');
+    // folding is once per run: asking again does not escalate again
+    await rp.problemExtras('app:b2');
+    expect((await rp.job('app:b2')).escalations).toHaveLength(1);
+  });
+
+  it('a passing finished run escalates nothing and adds no work', async () => {
+    const pass = failed.filter((e) => e.type !== 'gateEscalated' && e.type !== 'awaitingHuman').map((e) => (e.type === 'gateEvaluated' ? { ...e, agentVerdict: 'pass', deterministicPass: true } : e));
+    const rp = await service('completed', pass);
+    await rp.job('app:ok');
+    rp.noteLaunch('app:ok', 'apps-turn', 'run-1');
+    expect(await rp.problemExtras('app:ok')).toBeNull();
+    expect((await rp.job('app:ok')).escalations).toEqual([]);
+  });
+
+  it('a run still executing is not folded (no trigger from a half-finished run)', async () => {
+    const rp = await service('executing', failed);
+    await rp.job('app:run');
+    rp.noteLaunch('app:run', 'apps-turn', 'run-1');
+    await rp.problemExtras('app:run');
+    expect((await rp.job('app:run')).escalations).toEqual([]);
+  });
+});
+
+describe('client-recorded evidence is self or machine only', () => {
+  it('refuses to record E2/E3 and never counts a recorded self review as independent', async () => {
+    const rp = await service('completed', []);
+    expect((await rp.addRecord('app:solo', { class: 'E3', role: 'review', seat: 'codex', what: 'x' })).http).toBe(400);
+    expect((await rp.addRecord('app:solo', { class: 'E2', role: 'judge', seat: 'claude', what: 'x' })).http).toBe(400);
+    expect((await rp.addRecord('app:solo', { class: 'E1', role: 'review', seat: 'claude', what: 'my own review of my own spec' })).http).toBe(200);
+    const rep = await rp.evidence('app:solo');
+    expect(rep.counts.counted_as_independent).toBe(0);
+    expect(rep.counts.self).toBe(1);
+  });
+});

@@ -51,7 +51,8 @@ export interface RigorPolicy {
 /** Built-in workflow minimums, from what the engine already refuses today (apps/turns.ts landing check; QE is never a stand-in). */
 export const BUILTIN_WORKFLOW_MINIMUM: Record<string, Requirements> = {
   'apps-turn': { builder: 'self_ok', reviewer: 'independent', judge: 'labelled_ok' },
-  'apps-publish': { builder: 'self_ok', qe: 'independent', judge: 'labelled_ok' },
+  // the engine's own publish rule (seen as launch_refused on 0.28.2): the QE runs on one seat that built none of the turns and is reviewed on ANOTHER such seat
+  'apps-publish': { builder: 'self_ok', qe: 'independent', reviewer: 'independent' },
   chat: { builder: 'self_ok' },
 };
 
@@ -66,7 +67,7 @@ export function requirementsFor(policy: RigorPolicy, workflow: string, role: Rol
 /** Plan roles of a workflow (what it will actually ask for): a seat that fills none of them is never mentioned. */
 export const PLANNED_ROLES: Record<string, RoleId[]> = {
   'apps-turn': ['builder', 'reviewer', 'judge'],
-  'apps-publish': ['qe', 'judge'],
+  'apps-publish': ['qe', 'reviewer'],
   chat: ['builder'],
 };
 
@@ -154,13 +155,14 @@ export function planReadiness(i: ReadinessInput): Readiness {
   const spec = PROFILES[i.profile];
   const level = maxLevel(i.level ?? spec.start, spec.start);
   const roles: RoleReadiness[] = [];
+  const taken = new Set<string>(); // an independent seat fills ONE role: roles that must be independent of each other need distinct seats
   let stop: ActionableStop | null = null;
   for (const role of PLANNED_ROLES[i.workflow] ?? []) {
     const floor = requirementsFor(i.policy, i.workflow, role);
     const requested = LEVEL_CLASS[level];
     // FLOOR RULE: the effective requirement is never below the floor, whatever the profile or Auto asked for.
     const required = floor === null ? requested : stricter(floor.cls, requested);
-    const independentSeat = usable.find((s) => !parties.has(s.key));
+    const independentSeat = usable.find((s) => !parties.has(s.key) && !taken.has(s.key));
     let best: EvidenceClass = 'E0';
     if (independentSeat !== undefined) best = 'E3';
     else if (usable.length > 0 && role !== 'builder') best = 'E2';
@@ -174,6 +176,7 @@ export function planReadiness(i: ReadinessInput): Readiness {
       state = lead !== undefined ? 'ready' : 'blocked';
     } else if (independentSeat !== undefined) {
       fill = { seat: independentSeat.key, evidence: 'E3', counted_as_independent: true };
+      taken.add(independentSeat.key);
       state = 'ready';
     } else if (satisfies('E2', required) && usable.length > 0 && role !== 'qe') {
       // a labelled stand-in: allowed only by a person's consent; never independent
@@ -238,13 +241,24 @@ export function floorLevelOf(policy: RigorPolicy, workflow: string): Level {
   return l;
 }
 
+/**
+ * `level` is the DISCRETIONARY rigor (what Auto adds beyond the floor); it starts at the profile's start and is NOT clamped up
+ * to the floor. The FLOOR is applied where requirements are resolved (`planReadiness`: required = stricter(floor, level class)),
+ * so a lean level never lowers a required class, and `floorLevel` is reported beside it.
+ */
 export function startRigor(policy: RigorPolicy, workflow: string, profile: Profile, atUnit = 1): RigorState {
   const spec = PROFILES[profile];
   const floorLevel = floorLevelOf(policy, workflow);
-  const start = maxLevel(spec.start, floorLevel);
-  const ceiling = maxLevel(spec.ceiling, floorLevel); // a ceiling below the floor is raised to it: the floor wins
-  return { profile, start, ceiling, floorLevel, level: start, segments: [{ from_unit: atUnit, level: start, by: 'start', profile, reason: start !== spec.start ? `${profile} starts at ${spec.start}; raised to the ${floorLevel} floor` : `${profile} start` }], escalations: [] };
+  return { profile, start: spec.start, ceiling: spec.ceiling, floorLevel, level: spec.start, segments: [{ from_unit: atUnit, level: spec.start, by: 'start', profile, reason: `${profile} start (floor ${floorLevel} holds for required classes)` }], escalations: [] };
 }
+
+/** What a level adds beyond the floor (the changed WORK an escalation buys). */
+export const EXTRAS: Record<Level, string[]> = {
+  light: [],
+  standard: ['carry_forward_failed_findings'],
+  high: ['carry_forward_failed_findings', 'advisory_second_opinion_before_publish'],
+  highest: ['carry_forward_failed_findings', 'advisory_second_opinion_before_publish'],
+};
 
 export interface Signals { policyHit?: string | null; failingCheck?: string | null; publishGate?: boolean; missingSeats?: string[] }
 

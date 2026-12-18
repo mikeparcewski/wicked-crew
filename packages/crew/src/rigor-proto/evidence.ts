@@ -24,13 +24,18 @@ export interface JobRecord {
   advisory: Array<{ id: string; seat: string; question: string; at: number; thread: string | null; kind: 'advisory'; counted: false }>;
   createdAt: number;
   setBy: string;
+  /** self/machine records a client POSTed (E0/E1 only; the service refuses to store anything that claims more) */
+  records?: Array<{ at: number; class: 'E0' | 'E1'; role: string; seat: string; what: string; seconds: number | null; fresh_tokens: number | null }>;
 }
 
 export interface UnitActual {
   run: string;
   unit: number;
   role: string;
+  /** the seat that ACTUALLY answered (from the answered assessor record); the planned one is `planned_seat` */
   seat: string;
+  planned_seat: string;
+  substituted: boolean;
   cli: string;
   model: null;
   model_unknown_reason: string;
@@ -82,27 +87,40 @@ export function foldUnits(runId: string, ev: readonly EvEvent[], job: JobRecord,
     let evidence: UnitActual['evidence'];
     let counted = false;
     let proof: string;
+    let actualSeat = x.seat;
+    const answered = x.assessors.filter((r) => r.state === 'answered');
+    const baseOf = (k: string): string => k.split('~')[0]!;
+    const classify = (rec: AssessorRow): { evidence: UnitActual['evidence']; counted: boolean; proof: string } => {
+      if (rec.filled === 'stand_in') return { evidence: 'E2', counted: false, proof: `a labelled stand-in (${rec.seat}) answered the ${rec.role}: never independent` };
+      if (rec.filled !== 'real') return { evidence: 'unverified', counted: false, proof: `record filled=${rec.filled}` };
+      if (job.authored.includes(baseOf(rec.seat))) return { evidence: 'E1', counted: false, proof: `${rec.seat} authored work in this job: its ${rec.role} is self, never counted` };
+      return { evidence: 'E3', counted: true, proof: `answered real ${rec.role} record by ${rec.seat}, who did not author work in this job` };
+    };
     if (isTool) { evidence = 'E0'; proof = 'machine check'; }
     else if (builder) { evidence = 'E1'; proof = 'the builder: authored this work (self)'; }
     else {
-      // INDEPENDENCE needs PROOF: an ANSWERED, REAL (not stand-in) assessor record for THIS seat on THIS unit, and the seat
-      // not a party (author) of the job. Distribution alone proves nothing (the unit may have been denied, cancelled, or never answered).
-      const rec = x.assessors.find((r) => r.seat === x.seat && r.state === 'answered');
-      if (rec === undefined) { evidence = 'unverified'; proof = x.denied === true ? 'the unit was denied before an answered record' : x.gateSeen === true ? 'the gate holds no answered record for this seat' : 'no verdict recorded (running, cancelled before the verdict, or no assurance block)'; }
-      else if (rec.filled === 'stand_in') { evidence = 'E2'; proof = 'a labelled stand-in answered: never independent'; }
-      else if (rec.filled !== 'real') { evidence = 'unverified'; proof = `record filled=${rec.filled}`; }
-      else if (job.authored.includes(x.seat)) { evidence = 'E1'; proof = `${x.seat} authored work in this job: its review is self, never counted`; }
-      else { evidence = 'E3'; counted = true; proof = `answered real ${rec.role} record by ${x.seat}, who did not author work in this job`; }
+      // INDEPENDENCE needs PROOF: an ANSWERED, REAL (not stand-in) assessor record on THIS unit. Distribution alone proves nothing
+      // (the unit may have been denied, cancelled, or never answered), and the seat that answered may differ from the planned one.
+      const own = answered.find((r) => r.role === 'evaluator' || r.role === 'qe') ?? answered.find((r) => r.role === 'judge');
+      if (own === undefined) { evidence = 'unverified'; proof = x.denied === true ? 'the unit was denied before an answered record' : x.gateSeen === true ? 'the gate holds no answered record for this unit' : 'no verdict recorded (running, cancelled before the verdict, or no assurance block)'; }
+      else { const c = classify(own); evidence = c.evidence; counted = c.counted; proof = c.proof; actualSeat = own.seat; }
     }
     let tokens: UnitActual['tokens'] = null;
     if (x.usage.length > 0) tokens = { fresh: x.usage.reduce((a, r) => a + r.i - r.r + r.w, 0), cache_read: x.usage.reduce((a, r) => a + r.r, 0), out: x.usage.reduce((a, r) => a + r.w, 0), attempts: x.usage.length, partial: false };
     else if (x.progress.size > 0) { const ps = [...x.progress.values()]; tokens = { fresh: ps.reduce((a, r) => a + r.i + r.w, 0), cache_read: 0, out: ps.reduce((a, r) => a + r.w, 0), attempts: ps.length, partial: true }; }
     out.push({
-      run: runId, unit, role: x.role, seat: x.seat, cli: x.seat, model: null,
+      run: runId, unit, role: x.role, seat: actualSeat, planned_seat: x.seat, substituted: actualSeat !== x.seat, cli: actualSeat, model: null,
       model_unknown_reason: 'not recorded by the engine (cliUsage carries no model or effort)',
       seconds: x.tStart !== undefined && x.tEnd !== undefined ? Math.round((x.tEnd - x.tStart) / 1000) : null,
       tokens, evidence, record: 'governing', counted_as_independent: counted, proof, verdict: x.verdict ?? null, level: levelAt(unit),
     });
+    // the OTHER answered assessors of this unit's gate (e.g. the judge of the build, a stand-in judge of the review) are governing records too
+    for (const rec of answered) {
+      if (!isTool && !builder && (rec.role === 'evaluator' || rec.role === 'qe') && rec.seat === actualSeat) continue;
+      if (!builder && rec.role === 'judge' && evidence !== 'unverified' && rec.seat === actualSeat && (answered.find((r) => r.role === 'evaluator' || r.role === 'qe') === undefined)) continue;
+      const c = classify(rec);
+      out.push({ run: runId, unit, role: rec.role, seat: rec.seat, planned_seat: rec.seat, substituted: false, cli: rec.seat, model: null, model_unknown_reason: 'not recorded by the engine', seconds: null, tokens: null, evidence: c.evidence, record: 'governing', counted_as_independent: c.counted, proof: c.proof, verdict: null, level: levelAt(unit) });
+    }
   }
   return out;
 }
