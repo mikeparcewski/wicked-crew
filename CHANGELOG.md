@@ -12,7 +12,7 @@ mentioned only where a daemon release depends on them.
 
 ### Added
 
-- A scratch daemon for demo recordings: crew can start a second, throwaway daemon (own state home under the demo root, ephemeral loopback port, auth off, an allowlisted environment with no token or sign-in directory) that proves it is that daemon by signing a fresh challenge at `GET /api/v1/scratch/attest`, refuses to boot as a team or non-loopback daemon, refuses sign-in, terminal, MCP-server and code-install writes, and exits when its parent is gone or after four hours. Nothing launches one yet (the demo launch comes next). Refs mikeparcewski/wicked-crew#2243
+- A scratch daemon for demo recordings: crew can start a second, throwaway daemon (own state home under the demo root, ephemeral loopback port, auth off, an allowlisted environment with no token or sign-in directory) that proves it is that daemon by signing a fresh challenge at `GET /api/v1/scratch/attest`, refuses to boot as a team or non-loopback daemon, refuses sign-in, terminal, MCP-server and code-install writes, and exits when its parent is gone or after two hours; a crashed daemon's leftovers are swept at the next boot. Nothing launches one yet (the demo launch comes next). Refs mikeparcewski/wicked-crew#2243
 
 ## [0.28.2] — 2026-12-18
 
