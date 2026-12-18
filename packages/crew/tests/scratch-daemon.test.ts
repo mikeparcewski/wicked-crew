@@ -9,8 +9,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { childEnvWithBootEstateDb } from '../src/core/governance-store.js';
 import { ADVANCED_ENV_KEYS } from '../src/core/env-settings.js';
-import { SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
+import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
 import { SCRATCH_WRITES } from '../src/api/scratch-routes.js';
 import { escapingLinks, prepareScratchRepos, repoAllowed, repoSourceProblem } from '../src/api/scratch-repos.js';
 
@@ -396,5 +397,49 @@ describe('scratch write list against the real route manifest', () => {
     expect(takenRoutes.length).toBe(SCRATCH_WRITES.length + 0 > 0 ? takenRoutes.length : 0);
     expect(takenRoutes.length).toBeGreaterThan(80);
     expect(takenRoutes.length).toBeLessThan(110);
+  });
+});
+
+describe('scratch daemon: the final spawn env and cluster cleanup (R-B delta3/4 lows)', () => {
+  const BOOT = '/real/estate.db';
+  const daemonEnv: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH, KUBECONFIG: '/real/kube', DOCKER_HOST: 'unix:///real.sock', WICKED_ESTATE_DB: 'postgres://u:p@h/db',
+    AZURE_DEVOPS_EXT_PAT: 'x', SSH_AUTH_SOCK: '/agent', WICKED_CREW_URL: 'http://127.0.0.1:7701',
+  };
+  const ident = { id: 'i', jwk: { kty: 'OKP', crv: 'Ed25519', x: 'a', d: 'b' } };
+  const scratch = (base: NodeJS.ProcessEnv): NodeJS.ProcessEnv => scratchEnv(base, '/tmp/scratch-x', ident, 1, 1000, 'ctl');
+  // The spawn site's exact sequence, with the boot estate store named explicitly (the helper reads it from process.env once at import).
+  const finalEnv = (base: NodeJS.ProcessEnv): { before: NodeJS.ProcessEnv; after: NodeJS.ProcessEnv } => {
+    const before = childEnvWithBootEstateDb(scratch(base), BOOT);
+    return { before, after: dropBootEstateStore({ ...before }) };
+  };
+  it('the helper restores the real estate store and the drop removes it (mutation: delete the drop and this fails)', () => {
+    const { before, after } = finalEnv(daemonEnv);
+    expect(before['WICKED_ESTATE_DB']).toBe(BOOT);
+    expect(after['WICKED_ESTATE_DB']).toBeUndefined();
+  });
+  it('hands the child no cluster, no credential, no crew URL, and keeps the key', () => {
+    const e = finalEnv(daemonEnv).after;
+    for (const k of ['KUBECONFIG', 'DOCKER_HOST', 'AZURE_DEVOPS_EXT_PAT', 'SSH_AUTH_SOCK', 'WICKED_CREW_URL', 'WICKED_ESTATE_DB']) expect(e[k], k).toBeUndefined();
+    expect(e['WICKED_SCRATCH_KEY']).toBeDefined();
+  });
+  it('gives the daemon a cluster only when a kubeconfig AND a context are both named', () => {
+    expect(scratch({ ...daemonEnv, WICKED_SCRATCH_KUBECONFIG: '/k' })['KUBECONFIG']).toBeUndefined();
+    expect(scratch({ ...daemonEnv, WICKED_SCRATCH_K8S_CONTEXT: 'c' })['KUBECONFIG']).toBeUndefined();
+    const both = scratch({ ...daemonEnv, WICKED_SCRATCH_KUBECONFIG: '/k', WICKED_SCRATCH_K8S_CONTEXT: 'c' });
+    expect(both['KUBECONFIG']).toBe('/k');
+    expect(both['WICKED_K8S_CONTEXT']).toBe('c');
+  });
+  it('cleans the cluster only when a kubeconfig AND a context were named for scratch work', () => {
+    expect(clusterCleanupWanted({})).toBe(false);
+    expect(clusterCleanupWanted({ WICKED_SCRATCH_KUBECONFIG: '/k' })).toBe(false);
+    expect(clusterCleanupWanted({ WICKED_SCRATCH_KUBECONFIG: '/k', WICKED_SCRATCH_K8S_CONTEXT: '' })).toBe(false);
+    expect(clusterCleanupWanted({ WICKED_SCRATCH_KUBECONFIG: '/k', WICKED_SCRATCH_K8S_CONTEXT: 'scratch' })).toBe(true);
+  });
+  it('every cleanup kubectl call names the scratch kubeconfig and context', () => {
+    const calls: string[][] = [];
+    clusterCleanup('/state/x', 'kubectl', 'scratch', '/scratch/kube', (a) => { calls.push(a); return ''; });
+    expect(calls.length).toBeGreaterThan(0);
+    for (const c of calls) expect(c.slice(0, 4)).toEqual(['--kubeconfig', '/scratch/kube', '--context', 'scratch']);
   });
 });
