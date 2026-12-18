@@ -10,9 +10,15 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+## [0.28.4] — 2026-12-18
+
+Patch release on 0.28.3. Requires wicked-core-ts 0.19.1 exactly and bundles wicked-studio 0.24.2 exactly; wicked-crew-api-types stays at 0.244.0 (no contract change). What changed: an Apps build turn on one usable seat is refused up front instead of spending a build (crew#2284, Refs #2283), the governed demo recorder can connect and ask questions of an uploaded SQLite file and attach fixtures in a throwaway copy (crew#2285; Studio side in wicked-studio 0.24.2), and the demo scratch daemon's cleanup and spawn environment are tightened (crew#2282). Known limits and the certification status are those of 0.28.2 (not certified as unattended).
+
 ### Fixed
 
 - **Apps: a build turn on one usable seat plus a never-signed-in agy is refused up front, before a build is spent (Refs #2283, #2277, #2237).** A turn kept agy (which reads `unknown` until a credential file exists) unless three other seats could take work, so on a claude-only install it was counted as the reviewer or judge: the build ran (~228k input tokens), no judge could run, and the run stopped naming only an agy sign-in. A turn now benches agy as soon as one other seat can take work, so the engine's actionable 409 `launch_refused` ("1 usable seat: add a seat, or edit the app directly") fires first, and it names the seat left out (its sign-in could not be verified). Accepted trades: an agy whose login lives only in a keyring also reads `unknown` and is benched beside one verified seat; claude, codex and copilot keep the old rule (kept unless three others can take work) because they also read `unknown` after an inconclusive probe or a keychain-only login (crew#2236), so a launch that worked still does. A one-seat roster with the stand-in consent saved still refuses (landing with the stand-in judge on one seat is #2277). `POST /runs` is unchanged: it keeps using the engine's own signed-in count.
+- A demo's scratch daemon reaches a cluster only when both a scratch kubeconfig and its context are named, and every cleanup `kubectl` call names that kubeconfig as well as the context, so a throwaway copy can never fall back to the real daemon's current context. The final spawn environment is tested: no estate store, `KUBECONFIG`, `DOCKER_HOST`, Azure DevOps credential, agent socket or crew URL reaches the throwaway daemon. (crew#2282)
+
 ### Added
 
 - A throwaway-copy recording can now connect and ask questions of an uploaded file: `POST /sources/:name/{test,check,ask,query}` join the scratch write list, and only for a SQLite upload (checked on the stored row each call; a source of any other kind answers 403 `scratch_source_refused`). `/ask` counts against the 30-turn cap. (Refs studio#1595)
