@@ -17,6 +17,7 @@
  * agent seat could move it; nothing crew serves reads `main`).
  */
 
+import { ENGINE_LAUNCH_REFUSED } from '../core/engine-roster.js';
 import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
@@ -804,7 +805,7 @@ export class AppStore {
         }
         // (crew#2237) An engine refusal of the launch itself (too few usable seats for a distinct reviewer) is the
         // person's to act on, not a daemon fault: a 409 with the engine's words, as the other refusals above.
-        if (!(err instanceof AppStoreError) && err instanceof Error && /\blaunch is refused\b/.test(err.message)) throw new AppStoreError(409, 'launch_refused', err.message.slice(0, 2000));
+        if (!(err instanceof AppStoreError) && err instanceof Error && ENGINE_LAUNCH_REFUSED.test(err.message)) throw new AppStoreError(409, 'launch_refused', err.message.slice(0, 2000));
         throw err;
       } finally {
         this.launching.delete(runId);

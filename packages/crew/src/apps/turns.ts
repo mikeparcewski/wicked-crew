@@ -32,7 +32,7 @@ import type { AppFiles } from './check.js';
 import { APPS_SELF_CHECK_MAX, type AppsCheckUnit } from './self-check.js';
 import { AppStoreError, type AppStore, type AppTurnLauncher, type AppTurnSettlement } from './store.js';
 import { lostFrom, wholeFrom } from '../core/run-history.js';
-import { benchedSeatReasons } from '../core/engine-roster.js';
+import { ENGINE_LAUNCH_REFUSED, benchedSeatReasons } from '../core/engine-roster.js';
 
 export { packageJson, type KnowledgePackage };
 
@@ -865,8 +865,10 @@ export class AppTurnService implements AppTurnLauncher {
       // (crew#2283) The engine's refusal counts the seats it was handed; say which seat crew left out and why, so the stop
       // names the real cause (a seat nobody verified is not a checker), not only the count.
       const benched = benchedSeatReasons(clisJson);
-      if (err instanceof Error && benched.length > 0 && /\blaunch is refused\b/.test(err.message)) {
-        throw new Error(`${err.message.replace(/[\s.]+$/u, '')}. Not counted: ${benched.map((x) => `${x.key} (${x.reason}: it has never signed in here, so it cannot be a builder's reviewer or judge until it does)`).join(', ')}.`);
+      if (err instanceof Error && benched.length > 0 && ENGINE_LAUNCH_REFUSED.test(err.message)) {
+        // The engine's words are cut BEFORE the cause is appended, so the store's own length cap can never take the cause.
+        const engine = err.message.slice(0, 1500).replace(/[\s.]+$/u, '');
+        throw new Error(`${engine}. Not counted: ${benched.map((x) => `${x.key} (${x.reason}: its sign-in could not be verified here; sign it in, or re-check it on the Agents page, then send your message again)`).join(', ')}.`);
       }
       throw err;
     }

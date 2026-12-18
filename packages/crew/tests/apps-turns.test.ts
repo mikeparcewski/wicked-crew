@@ -21,7 +21,7 @@ import type { McpCallResponse } from '../src/core/types.js';
 import { registerAppRoutes } from '../src/apps/routes.js';
 import { AppStore, type AppRepoRegistry } from '../src/apps/store.js';
 import { APPS_SELF_CHECK_COMMAND, AppTurnService, PackageKnowledge, SPEC_SHAPE_GUIDE, appsUnitResolver, brokenRulesOf, builderLines, changeLine, engineGateWords, parkedRefusal, lastParagraph, packageJson, reasonNamingRules, refusalWords, turnProblem, type AppTurnServiceDeps, type KnowledgePackage, type TurnEngine } from '../src/apps/turns.js';
-import { benchUnverifiedForApps, toEngineSeat } from '../src/core/engine-roster.js';
+import { ENGINE_LAUNCH_REFUSED, benchForAppsTurn, toEngineSeat } from '../src/core/engine-roster.js';
 import { APPS_GIT_IDENTITY } from '../src/apps/git-identity.js';
 import { readRules } from '../src/sources/policy/rules.js';
 import { builderCatalog } from './fixtures/apps-sources/builder-catalog.js';
@@ -1550,7 +1550,7 @@ describe('apps turns: a git identity for the seats\' commits (crew#2138)', () =>
   // (crew#2283) The roster is built the way the daemon builds it (the same bench the judge dispatch and a publish use),
   // and the engine double refuses the way the real engine does when it counts fewer than two usable seats.
   const seatRow = (key: string, auth: string) => ({ key, auth, council_eligible: true, work_eligible: true });
-  const asAppsRoster = (...seats: Array<ReturnType<typeof seatRow>>) => benchUnverifiedForApps(JSON.stringify(seats));
+  const asAppsRoster = (...seats: Array<ReturnType<typeof seatRow>>) => benchForAppsTurn(JSON.stringify(seats));
 
   it('(crew#2283) one usable seat plus a never-signed-in seat: the turn is refused up front (409) naming the seat and why, and no build unit is started', async () => {
     const roster = asAppsRoster(seatRow('claude', 'signed_in'), seatRow('agy', 'unknown'));
@@ -1578,6 +1578,39 @@ describe('apps turns: a git identity for the seats\' commits (crew#2138)', () =>
     expect(s.launched[0]).toMatchObject({ standInAware: true, standIn: consent });
     const sent = JSON.parse(s.launched[0]!.clisJson!) as unknown[];
     expect(sent.map((x) => (toEngineSeat(x) as { health?: { usable?: boolean } }).health?.usable)).toEqual([true, true, false]);
+  });
+
+  it('(crew#2283, R-B F1) a claude whose probe was inconclusive (reads unknown) beside a signed-in codex still launches: the 0.28.3 launch is kept; so does a keychain-only copilot beside claude', async () => {
+    for (const roster of [
+      asAppsRoster(seatRow('claude', 'unknown'), seatRow('codex', 'signed_in')),
+      asAppsRoster(seatRow('claude', 'signed_in'), seatRow('copilot', 'unknown')),
+    ]) {
+      const s = setup({ roster });
+      s.ctl.minUsable = 2;
+      await startTurn(s, 'add a chart', []);
+      expect(s.launched).toHaveLength(1);
+      expect(s.launched[0]!.clisJson).toBe(roster);
+      expect((JSON.parse(roster) as unknown[]).map((x) => (toEngineSeat(x) as { health?: { usable?: boolean } }).health?.usable)).toEqual([true, true]);
+    }
+  });
+
+  it('(crew#2283, L2) one seat plus never-signed-in agy still refuses with the saved stand-in consent (a one-seat landing with the stand-in judge is #2277)', async () => {
+    const consent = { scope: 'always', by: 'a person (human)', at: 1, via: 'setting' } as const;
+    const s = setup({ roster: asAppsRoster(seatRow('claude', 'signed_in'), seatRow('agy', 'unknown')), standIns: async () => ({ consent }) });
+    s.ctl.minUsable = 2;
+    await s.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' });
+    const res = await s.call('POST', '/apps/escalations/turns', { base: 1, message: 'add a chart' });
+    expect(res.status).toBe(409);
+    expect(s.launched).toHaveLength(0);
+  });
+
+  it('(crew#2283, R-B F2) a long engine refusal never loses the named cause to the 2000-character cap', async () => {
+    const s = setup({ roster: asAppsRoster(seatRow('claude', 'signed_in'), seatRow('agy', 'unknown')) });
+    await s.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' });
+    s.ctl.launchError = `the \`apps-turn\` launch is refused: ${'x'.repeat(5000)}`;
+    const res = await s.call('POST', '/apps/escalations/turns', { base: 1, message: 'add a chart' });
+    expect(res.status).toBe(409);
+    expect(JSON.stringify(res.body)).toContain('Not counted: agy');
   });
 
   it('(crew#2283) two signed-in seats and no unverified one launch exactly as before (nothing benched, nothing renamed)', async () => {
