@@ -21,6 +21,7 @@ import { resolveAuthMode } from './auth.js';
 import { SCRATCH_WRITES } from './scratch-routes.js';
 import { repoAllowed } from './scratch-repos.js';
 import { ADVANCED_ENV_KEYS } from '../core/env-settings.js';
+import { ESTATE_DB_ENGINE_ENV, childEnvWithBootEstateDb } from '../core/governance-store.js';
 import { gatewayNamespace } from './cluster-status.js';
 
 /** The message the scratch daemon signs: bound to the recorder's nonce, the daemon's own origin and the launch id. */
@@ -303,7 +304,7 @@ export function clusterNamesOf(listing: { namespaces: string[]; cluster: string[
 }
 
 /** Best-effort removal of those objects (only when the daemon was given a cluster at all); returns how many were deleted. */
-export function clusterCleanup(stateHome: string, kubectl: string, context: string | undefined, run: (args: string[]) => string | null = (args) => { const r = spawnSync(kubectl, args, { encoding: 'utf8', timeout: 60_000 }); return r.status === 0 ? r.stdout : null; }): number {
+export function clusterCleanup(stateHome: string, kubectl: string, context: string | undefined, run: (args: string[]) => string | null = (args) => { const r = spawnSync(kubectl, args, { encoding: 'utf8', timeout: 60_000, env: childEnvWithBootEstateDb(process.env) }); return r.status === 0 ? r.stdout : null; }): number {
   const hash = gatewayNamespace(stateHome).slice('wicked-sys-w'.length);
   const ctx = context !== undefined ? ['--context', context] : [];
   const names = (kinds: string): string[] => (run([...ctx, 'get', kinds, '-o', 'name']) ?? '').split('\n').map((x) => x.trim().replace(/^[^/]+\//, '')).filter(Boolean);
@@ -331,7 +332,11 @@ async function startOnce(opts: StartOpts): Promise<ScratchHandle> {
   const env = scratchEnv(base, opts.dir, { id, jwk: privateKey.export({ format: 'jwk' }) }, process.pid, opts.ttlMs ?? SCRATCH_DEFAULT_TTL_MS, control, opts.caps);
   const cli = opts.cli ?? fileURLToPath(new URL('../cli/index.js', import.meta.url));
   const stateHome = join(opts.dir, 'state');
-  const child: ChildProcess = spawn(process.execPath, [cli, 'serve', '--port', String(port), '--db', join(stateHome, 'core.db')], { env, cwd: join(opts.dir, 'home'), stdio: ['ignore', out, out], detached: false });
+  // The scrubbed environment above goes through crew's child-env helper like every child crew starts (it only removes: the governance
+  // and Azure DevOps credentials); the boot estate store the helper restores is this daemon's, never the throwaway one's.
+  const childEnv = childEnvWithBootEstateDb(env);
+  delete childEnv[ESTATE_DB_ENGINE_ENV];
+  const child: ChildProcess = spawn(process.execPath, [cli, 'serve', '--port', String(port), '--db', join(stateHome, 'core.db')], { env: childEnv, cwd: join(opts.dir, 'home'), stdio: ['ignore', out, out], detached: false });
   const pid = child.pid ?? 0;
   const origin = `http://127.0.0.1:${port}`;
   // What a boot sweep needs to find this daemon again if its parent dies; no secret in it (the public key only).
@@ -396,9 +401,9 @@ export async function sweepScratch(demosRoot: string, env: NodeJS.ProcessEnv = p
 
 /** The command line and listening ports of a pid (`ps`, `lsof`): null when no such process. */
 function processInfo(pid: number): { cmd: string; ports: number[] } | null {
-  const ps = spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
+  const ps = spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8', env: childEnvWithBootEstateDb(process.env) });
   if (ps.status !== 0 || ps.stdout.trim() === '') return null;
-  const ls = spawnSync('lsof', ['-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN', '-Fn', '-P'], { encoding: 'utf8' });
+  const ls = spawnSync('lsof', ['-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN', '-Fn', '-P'], { encoding: 'utf8', env: childEnvWithBootEstateDb(process.env) });
   const ports = [...ls.stdout.matchAll(/^n.*:(\d+)$/gm)].map((m) => Number(m[1]));
   return { cmd: ps.stdout.trim(), ports };
 }

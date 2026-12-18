@@ -139,7 +139,7 @@ describe('scratch daemon: what a page may write', () => {
 });
 
 describe('scratch daemon: repositories', () => {
-  const git = (cwd: string, ...args: string[]): void => { const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } }); if (r.status !== 0) throw new Error(r.stderr); };
+  const git = (cwd: string, ...args: string[]): void => { const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } }); if (r.status !== 0) throw new Error(r.stderr); };
   const makeRepo = (parent: string, name: string): string => {
     const d = join(parent, name);
     mkdirSync(d, { recursive: true });
