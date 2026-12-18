@@ -32,7 +32,7 @@ import { InstallConsent, installUnitResolver } from './install-consent.js';
 import { corsAllowed, refuseRequest } from './origin-guard.js';
 import { guardUpgrades, registerFrameGuard } from './frame-guard.js';
 import { registerServerErrorBody } from './server-error-body.js';
-import { assertScratchBoot, registerScratchMode } from './scratch-daemon.js';
+import { assertScratchBoot, registerScratchMode, scratchIdentityFromEnv, sweepScratch } from './scratch-daemon.js';
 import { registerUiTextScrub } from './ui-text.js';
 import { API_PREFIX } from './api-prefix.js';
 import { AuditLog } from './audit.js';
@@ -3543,6 +3543,8 @@ export async function startServer(
   options?: CreateServerOptions,
 ): Promise<StartedServer> {
   assertScratchBoot(host);
+  // A recording's throwaway daemon an earlier run of this daemon left behind (it crashed): stopped and wiped (never from a scratch daemon itself).
+  if (scratchIdentityFromEnv() === null) void import('./recording.js').then((r) => sweepScratch(r.demoRootsBesideStateHome())).catch(() => {});
   const app = await createServer(adapter, options);
   // crew#1429: staged document folders whose run the engine never took (a launch that died after staging).
   try {

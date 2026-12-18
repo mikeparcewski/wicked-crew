@@ -13656,8 +13656,9 @@ export interface DemoLaunchBody {
    *  (e.g. `/repos`) on the throwaway Studio crew starts for the recording; never an origin. */
   url: string;
   /** (governed write path) Record in a throwaway copy of Studio the daemon starts for this recording: writes are allowed
-   *  there only. `consent` must be literally `true` and is recorded on the plan; `repos` are the only repositories
-   *  (git URL or directory, at most 5) the copy may register. Refused on a daemon that requires sign-in. */
+   *  there only. `consent` must be literally `true` and is recorded on the plan; `repos` (at most 5 absolute paths of git working
+   *  trees on this computer) are copied into the throwaway Studio with no remote: the copy never touches the original.
+   *  Refused on a daemon that requires sign-in, from a chat job, and past two at once. */
   scratch?: { consent: true; repos?: string[] };
   audience: string;
   show: string;
