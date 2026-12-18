@@ -406,7 +406,7 @@ describe('scratch daemon: the final spawn env and cluster cleanup (R-B delta3/4 
     PATH: process.env.PATH, KUBECONFIG: '/real/kube', DOCKER_HOST: 'unix:///real.sock', WICKED_ESTATE_DB: 'postgres://u:p@h/db',
     AZURE_DEVOPS_EXT_PAT: 'x', SSH_AUTH_SOCK: '/agent', WICKED_CREW_URL: 'http://127.0.0.1:7701',
   };
-  const ident = { id: 'i', jwk: { kty: 'OKP', crv: 'Ed25519', x: 'a', d: 'b' } as JsonWebKey };
+  const ident = { id: 'i', jwk: { kty: 'OKP', crv: 'Ed25519', x: 'a', d: 'b' } };
   const scratch = (base: NodeJS.ProcessEnv): NodeJS.ProcessEnv => scratchEnv(base, '/tmp/scratch-x', ident, 1, 1000, 'ctl');
   // The spawn site's exact sequence, with the boot estate store named explicitly (the helper reads it from process.env once at import).
   const finalEnv = (base: NodeJS.ProcessEnv): { before: NodeJS.ProcessEnv; after: NodeJS.ProcessEnv } => {
