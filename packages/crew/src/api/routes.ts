@@ -6693,8 +6693,10 @@ export function registerRoutes(
     }
     return { chatId: id, lead, scope, resumed: { at, ...receipt } };
     } finally {
-      if (chatResumes.get(id) === token) chatResumes.delete(id);
-      legacyResumes.delete(id);
+      if (chatResumes.get(id) === token) {
+        chatResumes.delete(id);
+        legacyResumes.delete(id);
+      }
     }
   });
 
