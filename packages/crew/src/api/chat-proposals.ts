@@ -1859,6 +1859,16 @@ export class ChatProposals {
       if (lost.length > 0) {
         return { code: 409, body: { code: 'helper_unavailable', error: `${lost.join(' and ')} can't work now; pick another helper`, view: viewOf(folded) } };
       }
+      // A one-seat card is planned again at Go: the seat's models, the engine's stand-in support and the pins may have
+      // moved since the card was drawn, and a card never launches on a plan it no longer holds.
+      const check = resolution.helpers.check;
+      if (check !== undefined && resolution.helpers.seats.length === 1) {
+        const op = kind === 'refine' ? 'refine' : 'create';
+        const again = this.deps.sameSeatCheck !== undefined && this.deps.standInsFor?.(PROPOSAL_WORKFLOWS[op]) === true ? await this.deps.sameSeatCheck(resolution.helpers.seats[0]!).catch(() => null) : null;
+        if (again === null || !again.ok || again.writerModel !== check.writerModel || again.reviewerModel !== check.reviewerModel) {
+          return { code: 409, body: { code: 'helper_unavailable', error: `${again !== null && !again.ok ? again.blocker : "this helper's models changed"}; check the card again`, view: viewOf(folded) } };
+        }
+      }
     }
     // A job's seats can still work: Go never launches with fewer of them than the proposal names (codex r2).
     if (kind === 'job' && resolution.seats !== undefined && resolution.seats.keys.length > 0) {
@@ -2762,7 +2772,7 @@ export class ChatProposals {
       const name = this.deps.rosterEligible().find((s) => s.key === key)?.name ?? key;
       const plan = await this.deps.sameSeatCheck(key).catch((): SameSeatPlan => ({ ok: false, blocker: `${name}'s models could not be read` }));
       if (plan.ok) {
-        return { helpers: { seats: [key], label: `${name}: writes, then a same CLI / different-model check of the page (not an independent review)`, check: { kind: 'same_cli_different_model', writerModel: plan.writerModel, reviewerModel: plan.reviewerModel } }, block: null, ...(refusal !== undefined ? { seatsUnread: true } : {}) };
+        return { helpers: { seats: [key], label: `${name}: writes, then a same CLI / different-model check of the page (not an independent review; the writing run's own check is not model-checked yet)`, check: { kind: 'same_cli_different_model', writerModel: plan.writerModel, reviewerModel: plan.reviewerModel } }, block: null, ...(refusal !== undefined ? { seatsUnread: true } : {}) };
       }
       return { helpers: null, block: `${NEEDS_HELPER}: ${plan.blocker}. Sign in a second helper.`, ...(refusal !== undefined ? { seatsUnread: true } : {}) };
     }

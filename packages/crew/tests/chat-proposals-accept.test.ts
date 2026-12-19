@@ -468,11 +468,30 @@ describe('the accept flow', () => {
     expect(p.blocked).toBeNull();
     expect(p.helpers).toEqual({
       seats: ['claude'],
-      label: 'Claude Code: writes, then a same CLI / different-model check of the page (not an independent review)',
+      label: 'Claude Code: writes, then a same CLI / different-model check of the page (not an independent review; the writing run\'s own check is not model-checked yet)',
       check: { kind: 'same_cli_different_model', writerModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5' },
     });
     expect((await r.svc.decide('c1', p.pid, { decision: 'go' }, ME, 'i1')).code).toBe(200);
     expect(r.launcher.launched[0]!.resolution.helpers?.seats).toEqual(['claude']);
+  });
+
+  it('Go plans the one-seat card again: a seat whose models moved, or an engine that stopped taking stand-ins, refuses; two seats launch as before with the check wired', async () => {
+    const r = rig();
+    r.roster = [{ key: 'claude', name: 'Claude Code' }];
+    r.oneSeat = { standIns: true, plan: { ok: true, writerModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5' } };
+    const p = (await propose(r, 'c1', chatWith(r, 'c1'), { entry: 'presentation', title: 'Deck' }))!;
+    r.oneSeat = { standIns: true, plan: { ok: true, writerModel: 'claude-sonnet-5-5', reviewerModel: 'claude-haiku-5-5' } };
+    expect((await r.svc.decide('c1', p.pid, { decision: 'go' }, ME, 'i1')).body).toMatchObject({ code: 'helper_unavailable', error: "this helper's models changed; check the card again" });
+    r.oneSeat = { standIns: false, plan: { ok: true, writerModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5' } };
+    expect((await r.svc.decide('c1', p.pid, { decision: 'go' }, ME, 'i1')).body).toMatchObject({ code: 'helper_unavailable' });
+    expect(r.launcher.launched).toHaveLength(0);
+    const two = rig();
+    two.oneSeat = { standIns: true, plan: { ok: false, blocker: 'never consulted with two helpers' } };
+    const q = (await propose(two, 'c1', chatWith(two, 'c1'), { entry: 'presentation', title: 'Deck' }))!;
+    expect(q.helpers?.seats).toHaveLength(2);
+    expect(q.helpers?.check).toBeUndefined();
+    expect((await two.svc.decide('c1', q.pid, { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    expect(two.launcher.launched).toHaveLength(1);
   });
 
   it('one helper with no second model, or an engine that takes no stand-ins for the job, stays blocked with the reason (never a same-model check)', async () => {
