@@ -118,7 +118,7 @@ export async function appsHarness(opts: { extra?: (app: FastifyInstance, h: Pick
   registerSourceRoutes(app, { registry, audit, actorOf, rowWriteGrants: writePath });
   const stageFile = join(dir, 'daemon-apps-stages.json');
   const stages = new AppStageStore(stageFile, opts.now);
-  const stageService = new AppStageService({ stages, basis: (slug, action, version) => writePath.stageBasis(slug, action, version), headVersion: async (slug) => (await store.detail(slug)).head.version, audit, apply: stageApplyOver({ stages, writePath, actions, store, executor }), ...(opts.now !== undefined ? { now: opts.now } : {}) });
+  const stageService = new AppStageService({ stages, basis: (slug, action, version) => writePath.stageBasis(slug, action, version), headVersion: async (slug) => (await store.detail(slug)).head.version, audit, apply: stageApplyOver({ writePath, actions, store, executor }), ...(opts.now !== undefined ? { now: opts.now } : {}) });
   registerAppRoutes(app, { store, audit, executor, writePath, stages: stageService, ...opts.routes });
   await opts.extra?.(app, { registry, store, audit, executor });
   await app.ready();

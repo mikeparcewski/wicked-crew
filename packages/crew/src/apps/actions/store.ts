@@ -54,6 +54,8 @@ export interface ActionRecord {
   /** A caller-owned Idempotency-Key and what it is bound to (sha256 of app, action and bound params): one key, one write. */
   idempotencyKey?: string;
   keyBinding?: string;
+  /** Prepared by a stage's preview: it runs only through that stage's approve (set at prepare, never after). */
+  stageOwned?: true;
   /** The actor id that prepared it; only they may run or read it. */
   viewer: string;
   state: AppActionState;
