@@ -12,6 +12,10 @@ mentioned only where a daemon release depends on them.
 
 ### Changed
 
+- A demo recording's throwaway daemon takes `POST /editors` (an editor pack that crew placed in the daemon's own `editor-packs` directory: no approvals, no link leaving the pack), `POST /editors/:id/enabled` and `DELETE /editors/:id`; per-editor grants and entry grants stay denied.
+
+### Changed
+
 - A demo recording's throwaway daemon takes `PUT /runs/:id/demo/script` and `POST /runs/:id/demo/export` (capped at 4 exports) for a demo run the copy already holds; `POST /projects/:id/demo`, the document import and the walkthrough routes stay denied (crew#2292).
 
 ### Changed

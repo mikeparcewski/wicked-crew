@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { childEnvWithBootEstateDb } from '../src/core/governance-store.js';
 import { ADVANCED_ENV_KEYS } from '../src/core/env-settings.js';
-import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, campaignNodes, SCRATCH_EXPORT_CAP, restPreviewAllowed, restSaveAllowed, SCRATCH_REST_FIXTURE_PATH, REST_FIXTURE_ROWS, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
+import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, campaignNodes, editorInstallAllowed, SCRATCH_EXPORT_CAP, restPreviewAllowed, restSaveAllowed, SCRATCH_REST_FIXTURE_PATH, REST_FIXTURE_ROWS, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
 import { SCRATCH_WRITES } from '../src/api/scratch-routes.js';
 import { escapingLinks, prepareScratchRepos, repoAllowed, repoSourceProblem } from '../src/api/scratch-repos.js';
 
@@ -225,6 +225,56 @@ describe('scratch daemon: review and export of a demo run the copy holds (flow d
   });
 });
 
+describe('scratch daemon: editor pack install (flow d, integration 4)', () => {
+  it('installs only a pack crew placed in the editor-packs directory: no approvals, no other path, no link out', () => {
+    const base = mk();
+    const packs = join(base, 'editor-packs'); mkdirSync(packs);
+    const pack = join(packs, 'demo-pack'); mkdirSync(pack); writeFileSync(join(pack, 'manifest.json'), '{}');
+    const outside = join(base, 'elsewhere'); mkdirSync(outside); writeFileSync(join(outside, 'manifest.json'), '{}');
+    expect(editorInstallAllowed({ packRoot: pack }, packs)).toBe(true);
+    expect(editorInstallAllowed({ packRoot: pack, enabled: false }, packs)).toBe(true);
+    const linked = join(packs, 'linked-pack'); mkdirSync(linked); symlinkSync(outside, join(linked, 'out'));
+    const viaLink = join(packs, 'link-to-outside'); symlinkSync(outside, viaLink);
+    const bad: Array<[string, unknown, string]> = [
+      ['a pack outside the directory', { packRoot: outside }, packs],
+      ['the directory itself', { packRoot: packs }, packs],
+      ['a link to a directory outside', { packRoot: viaLink }, packs],
+      ['a pack holding a link that leaves it', { packRoot: linked }, packs],
+      ['a relative path', { packRoot: 'editor-packs/demo-pack' }, packs],
+      ['an approval smuggled in', { packRoot: pack, approve: { skills: ['x'], blocks: [], digest: 'd' } }, packs],
+      ['another key', { packRoot: pack, force: true }, packs],
+      ['a non-boolean enabled', { packRoot: pack, enabled: 'yes' }, packs],
+      ['no directory configured', { packRoot: pack }, ''],
+      ['a missing pack', { packRoot: join(packs, 'nope') }, packs],
+      ['not an object', 'x', packs],
+    ];
+    for (const [why, body, dir] of bad) expect(editorInstallAllowed(body, dir), why).toBe(false);
+  });
+  it('through the daemon: install, enable and remove are taken behind the guard; per-editor grants and entry grants stay denied', async () => {
+    const base = mk(); const packs = join(base, 'editor-packs'); mkdirSync(packs);
+    const pack = join(packs, 'demo-pack'); mkdirSync(pack);
+    const app = Fastify({ logger: false });
+    registerScratchMode(app, envFor({ WICKED_SCRATCH_EDITOR_PACKS: packs }));
+    app.post('/api/v1/editors', async () => ({ ok: true }));
+    app.post('/api/v1/editors/e1/enabled', async () => ({ ok: true }));
+    app.delete('/api/v1/editors/e1', async () => ({ ok: true }));
+    app.post('/api/v1/editors/e1/grants', async () => ({ ok: true }));
+    app.post('/api/v1/editors/e1/1.0.0/entry-grant', async () => ({ ok: true }));
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    apps.push(app);
+    const origin = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
+    const send = (m: string, p: string, body: unknown = {}): Promise<Response> => fetch(origin + p, { method: m, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    expect((await send('POST', '/api/v1/editors', { packRoot: pack })).status).toBe(200);
+    const refused = await send('POST', '/api/v1/editors', { packRoot: base });
+    expect(refused.status).toBe(403);
+    expect(((await refused.json()) as { code: string }).code).toBe('scratch_editor_refused');
+    expect((await send('POST', '/api/v1/editors/e1/enabled', { enabled: true })).status).toBe(200);
+    expect((await send('DELETE', '/api/v1/editors/e1')).status).toBe(200);
+    expect((await send('POST', '/api/v1/editors/e1/grants')).status).toBe(403);
+    expect((await send('POST', '/api/v1/editors/e1/1.0.0/entry-grant')).status).toBe(403);
+  });
+});
+
 describe('scratch daemon: what a page may write', () => {
   it('refuses everything off the write list (host effects, outside writes, sign-in, new routes) and takes the writes Studio\'s own flows make', async () => {
     const { origin } = await serve(envFor());
@@ -419,8 +469,8 @@ describe('scratch daemon: environment and boot', () => {
 describe('scratch write list: one list in two repositories', () => {
   it('is the list the recorder guard holds (the digest is pinned in both repositories tests)', () => {
     const digest = createHash('sha256').update(SCRATCH_WRITES.map(([m, re]) => `${m} ${re.source.replace(/\\\//g, '/')}`).join('\n')).digest('hex');
-    expect(digest).toBe('ef016419336f34cdc24cc50d94ad51300b1ef7d011e65443c57479f9d9308f65');
-    expect(readFileSync(new URL('../src/api/scratch-routes.ts', import.meta.url), 'utf8').split('\n')[0]).toBe('// ROUTES-SHA256 ef016419336f34cdc24cc50d94ad51300b1ef7d011e65443c57479f9d9308f65');
+    expect(digest).toBe('a187156288bdbfff086f5a4d23c0293a77cd1575f3a6ab0f61395f86a5c4b3e5');
+    expect(readFileSync(new URL('../src/api/scratch-routes.ts', import.meta.url), 'utf8').split('\n')[0]).toBe('// ROUTES-SHA256 a187156288bdbfff086f5a4d23c0293a77cd1575f3a6ab0f61395f86a5c4b3e5');
   });
 });
 
@@ -513,7 +563,7 @@ describe('scratch write list against the real route manifest', () => {
   const taken = (m: string, p: string): boolean => !SCRATCH_DENY.some((re) => re.test(p)) && SCRATCH_WRITES.some(([wm, re]) => wm === m && re.test(p));
   const MUST_REFUSE: Array<[string, string]> = [
     ['POST', '/api/v1/open'], ['POST', '/api/v1/scripts'], ['PUT', '/api/v1/presets/x'], ['POST', '/api/v1/skills'], ['POST', '/api/v1/skills/publish'], ['PUT', '/api/v1/skills/x/files/x'],
-    ['POST', '/api/v1/editors'], ['POST', '/api/v1/editors/x/enabled'], ['POST', '/api/v1/editors/x/grants'], ['POST', '/api/v1/terminals'], ['POST', '/api/v1/auth/tokens'],
+    ['POST', '/api/v1/editors/x/grants'], ['POST', '/api/v1/editors/x/x/entry-grant'], ['POST', '/api/v1/terminals'], ['POST', '/api/v1/auth/tokens'],
     ['POST', '/api/v1/seats/x/container-login'], ['POST', '/api/v1/seats/x/login-callback'], ['POST', '/api/v1/seats/x/logout'], ['PUT', '/api/v1/local-models/x/secret'], ['PUT', '/api/v1/local-models'], ['POST', '/api/v1/local-models/test'],
     ['POST', '/api/v1/mcp/call'], ['POST', '/api/v1/mcp/oauth/signins'], ['POST', '/api/v1/mcp-inspect/sessions'], ['POST', '/api/v1/mcp-inspect/sessions/x/rpc'], ['PUT', '/api/v1/mcp/servers/x/secret'],
     ['POST', '/api/v1/system/restart'], ['POST', '/api/v1/system/cluster/install'], ['POST', '/api/v1/system/seat-images/rebuild'], ['POST', '/api/v1/sources/web/install'], ['POST', '/api/v1/sources/x/describe'], ['PUT', '/api/v1/sources/x/allow-writes'],
