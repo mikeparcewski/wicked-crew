@@ -17,7 +17,7 @@ const S = (name: string, nullable = false) => ({ name, type: 'string' as const, 
 const queries: AppQuery[] = [
   { id: 'open_items', source: 'harbor', kind: 'rest', rowPath: '$.data.items[*]', output: [S('id'), S('title'), S('owner')] },
   { id: 'notes', source: 'estate', kind: 'recall', output: [S('title'), S('content'), S('cite')] },
-  { id: 'by_key', source: 'harbor', kind: 'rest', params: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'] }, rowPath: '$.data.items[*]', output: [S('id'), S('title')] },
+  { id: 'by_key', source: 'harbor', kind: 'rest', params: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'] }, rowPath: '$.data.items[*]', output: [S('id'), S('title'), S('key', true)] },
 ];
 const texts = {
   open_items: JSON.stringify({ tool: 'listTasks', args: { status: { kind: 'literal', value: 'open' } } }),
@@ -32,7 +32,7 @@ const followup: AppAction = {
   args: { title: { kind: 'param', name: 'title' }, owner: { kind: 'viewer', claim: 'email' } },
   params: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
   description: 'Creates one follow-up task in the project tracker',
-  reconcile: { query: 'by_key', param: 'key' },
+  reconcile: { query: 'by_key', param: 'key', field: 'key' },
 };
 
 // The knowledge the app's project may see, as estate answers it (crew re-checks visibility before release).
@@ -64,6 +64,11 @@ describe('weekly review journey (W2, W4-W8)', () => {
     await fx?.close();
   });
   const posts = () => fx.hits.filter((x: { method: string }) => x.method === 'POST');
+  /** What a person does: open the preview, read it, approve with its digest. */
+  const approveShown = async (id: string) => {
+    const pv = (await h.call('POST', `/apps/weekly/stages/${id}/preview`)).body as { preview?: { digest: string } };
+    return h.call('POST', `/apps/weekly/stages/${id}/approve`, pv.preview !== undefined ? { preview: pv.preview.digest } : undefined);
+  };
   const read = async (query: string) => {
     const r = await h.call('POST', '/apps/weekly/query', { version, query });
     expect(r.status, JSON.stringify(r.body)).toBe(200);
@@ -97,7 +102,7 @@ describe('weekly review journey (W2, W4-W8)', () => {
     const s2 = await stage();
     expect(s2).toMatchObject({ attempt: 2, state: 'staged' });
     expect(s2.key).not.toBe(s1.key);
-    const a = await h.call('POST', `/apps/weekly/stages/${s2.id}/approve`);
+    const a = await approveShown(s2.id);
     expect(a.status, JSON.stringify(a.body)).toBe(200);
     expect(a.body).toMatchObject({ outcome: 'applied', stage: { state: 'applied' } });
     expect(posts()).toHaveLength(1);
@@ -109,7 +114,7 @@ describe('weekly review journey (W2, W4-W8)', () => {
     expect((await h.call('GET', `/apps/weekly/stages/${s2.id}`)).body).toMatchObject({ state: 'applied' });
     expect((await h.call('POST', `/apps/weekly/stages/${s2.id}/approve`)).body).toMatchObject({ outcome: 'already_applied', result: { id: taskId } });
     // Restart: stores reopened from disk, the same confirmation.
-    const svc = new AppStageService({ stages: new AppStageStore(h.stageFile), basis: (x, y, z) => h.writePath.stageBasis(x, y, z), audit: h.audit, apply: stageApplyOver({ writePath: h.writePath, actions: h.actions, store: h.store, executor: h.executor }) });
+    const svc = new AppStageService({ stages: new AppStageStore(h.stageFile), basis: (x, y, z) => h.writePath.stageBasis(x, y, z), headVersion: async (x) => (await h.store.detail(x)).head.version, audit: h.audit, apply: stageApplyOver({ writePath: h.writePath, actions: h.actions, store: h.store, executor: h.executor }) });
     expect(await svc.approve('weekly', s2.id, actor)).toMatchObject({ outcome: 'already_applied', result: { id: taskId } });
     // Staging the same params again after it happened answers the applied stage; it never makes a second key.
     expect(await stage()).toMatchObject({ id: s2.id, state: 'applied' });
@@ -124,7 +129,7 @@ describe('weekly review journey (W2, W4-W8)', () => {
     const s = ((await h.call('POST', '/apps/weekly/actions/create_followup/stage', { version, params: { title }, conversation: 'chat-weekly' })).body as unknown as AppStageResponse).stage;
     const before = posts().length;
     fx.setMode({ failAfterCommit: true });
-    expect((await h.call('POST', `/apps/weekly/stages/${s.id}/approve`)).body).toMatchObject({ code: 'outcome_unknown' });
+    expect((await approveShown(s.id)).body).toMatchObject({ code: 'outcome_unknown' });
     fx.setMode({ failAfterCommit: false });
     expect((await h.call('POST', `/apps/weekly/stages/${s.id}/approve`)).body).toMatchObject({ code: 'outcome_unknown' });
     expect(posts().length - before).toBe(1);
