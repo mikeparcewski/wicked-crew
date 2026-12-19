@@ -271,7 +271,7 @@ const ApiActionSchema = z.strictObject({
   params: ParamsSchema.optional(),
   description: z.string().max(500).optional(),
   /** A read that finds what this write made by its idempotency key (a staged write's reconcile). */
-  reconcile: z.strictObject({ query: namedId, param: z.string().regex(PARAM_RE) }).optional(),
+  reconcile: z.strictObject({ query: namedId, param: z.string().regex(PARAM_RE), field: column }).optional(),
 });
 
 const RowWriteActionSchema = z.strictObject({
@@ -665,6 +665,7 @@ export function checkSpec(spec: AppSpec): AppCheckFinding[] {
         const rq = queries.get(a.reconcile.query);
         if (rq === undefined) push('unknown_query', [...path, 'reconcile', 'query'], `reconcile names query ${JSON.stringify(a.reconcile.query)}, which this app does not have`);
         else if (!own(rq.params?.properties ?? {}, a.reconcile.param)) push('unknown_param', [...path, 'reconcile', 'param'], `reconcile names parameter ${JSON.stringify(a.reconcile.param)}, which query ${rq.id} does not declare`);
+        else if (!rq.output.some((c) => c.name === a.reconcile!.field)) push('unknown_column', [...path, 'reconcile', 'field'], `reconcile names column ${JSON.stringify(a.reconcile.field)}, which query ${rq.id} does not output: it must carry the idempotency key the write was sent with`);
       }
     } else {
       for (const [k, v] of Object.entries(a.set ?? {})) values.push([[...path, 'set', k], v]);

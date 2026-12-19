@@ -19727,7 +19727,7 @@ export interface AppApiAction {
    * A read that finds what this write made by its idempotency key: `query` is one of the app's queries and `param` the
    * parameter that takes the key. A staged write whose outcome is unknown is checked with it (never re-sent).
    */
-  reconcile?: { query: string; param: string };
+  reconcile?: { query: string; param: string; /** The query's output column that holds the idempotency key: a row counts only if it carries the stage's key there. */ field: string };
 }
 
 /**
@@ -20368,6 +20368,8 @@ export interface AppStageView {
   reason?: string;
   record?: string;
   result?: unknown;
+  /** The prepared request the person was shown; approve must echo `preview.digest`. `card` is the same card a prepare answers (method, path, every argument, who). */
+  preview?: { digest: string; card: AppActionCard; expiresAt: number };
   createdAt: number;
   updatedAt: number;
 }
@@ -20384,6 +20386,11 @@ export interface AppStageOutcomeResponse {
   outcome: 'applied' | 'already_applied' | 'failed' | 'unknown' | 'not_applied';
   reason?: string;
   result?: unknown;
+}
+
+/** `POST /apps/:app/stages/:sid/approve` body: the digest of the preview the person was shown. */
+export interface AppStageApproveBody {
+  preview?: string;
 }
 
 /** `POST /apps/:app/stages/:sid/reconcile` body: absent = look the write up by the stage's key; `person` = the person's own statement. */
