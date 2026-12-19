@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { probeCommand } from '../api/seat-probe.js';
+import { childEnvWithBootEstateDb } from '../core/governance-store.js';
 import { resolveOnPath } from '../api/seat-version.js';
 
 /**
@@ -54,7 +55,9 @@ function readFrames(
   onFrame: (frame: Frame, send: (frame: Frame) => void) => AgentModelCatalog | undefined,
 ): Promise<AgentModelCatalog> {
   const path = [env['PATH'], '/opt/homebrew/bin', '/usr/local/bin', join(homedir(), '.local/bin')].filter(Boolean).join(delimiter);
-  const childEnv = { ...env, PATH: path };
+  // The child never receives the daemon's own credentials (crew#1843 / crew#495): the seat's probe env goes through crew's
+  // child-env helper, which drops them.
+  const childEnv = childEnvWithBootEstateDb({ ...env, PATH: path });
   const binary = resolveOnPath(cmd, childEnv);
   if (binary === null) return Promise.reject(new Error('CLI is missing'));
   return new Promise((resolve, reject) => {
