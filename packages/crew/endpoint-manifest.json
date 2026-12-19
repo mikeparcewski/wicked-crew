@@ -270,10 +270,11 @@
     {
       "method": "POST",
       "path": "/api/v1/apps/:app/stages/:sid/approve",
-      "requestType": null,
+      "requestType": "AppStageApproveBody",
       "responseType": "AppStageOutcomeResponse",
       "statusCodes": [
         200,
+        400,
         403,
         404,
         409,
@@ -290,6 +291,19 @@
         403,
         404,
         409
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/apps/:app/stages/:sid/preview",
+      "requestType": null,
+      "responseType": "AppStageView",
+      "statusCodes": [
+        200,
+        403,
+        404,
+        409,
+        501
       ]
     },
     {

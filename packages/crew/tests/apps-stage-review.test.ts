@@ -39,7 +39,12 @@ describe('the pre-write independent review', () => {
   });
   const posts = () => fx.hits.filter((x: { method: string }) => x.method === 'POST').length;
   const stage = async (title: string) => ((await h.call('POST', '/apps/review/actions/create_followup/stage', { version, params: { title } })).body as unknown as AppStageResponse).stage;
-  const approve = (id: string) => h.call('POST', `/apps/review/stages/${id}/approve`);
+  /** What a person does: open the preview, read it, approve with its digest. */
+  const approve = async (id: string) => {
+    const cur = (await h.call('GET', `/apps/review/stages/${id}`)).body as unknown as AppStageView;
+    const pv = cur.state === 'staged' ? ((await h.call('POST', `/apps/review/stages/${id}/preview`)).body as { preview?: { digest: string } }) : null;
+    return h.call('POST', `/apps/review/stages/${id}/approve`, pv?.preview !== undefined ? { preview: pv.preview.digest } : undefined);
+  };
   const review = (id: string, as: 'priya' | 'seat' = 'priya') => h.call('POST', `/apps/review/stages/${id}/review`, undefined, as);
   const pass: StageReviewResult = { verdict: 'pass', seat: 'codex', model: 'gpt-5.6-sol', modelSource: 'provider_report', contextKind: 'fresh', standIn: false, runId: 'rev-1' };
 
