@@ -75,6 +75,12 @@ import { DEFAULT_BASE_SKILL_REF, type BaseSkillPolicy } from '../skills/base-ski
 
 /** The daemon's launch-run input (mapped by the adapter onto the addon's `LaunchOptions`). */
 export interface LaunchRunInput {
+  /**
+   * Set ONLY by the Apps turn launcher (`apps/turns.ts`) when the person chose the one-seat turn. `CoreAdapter.launchRun` refuses
+   * the `apps-turn-solo` preset without it, so no other launcher (a run, a schedule, a chat job, a proposal) can start it. Never read
+   * from a request body.
+   */
+  appsOneSeat?: true;
   /** Free-text problem, decomposed into ordered work units. */
   problem: string;
   /** Stable run id. */

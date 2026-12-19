@@ -893,7 +893,7 @@ export class AppTurnService implements AppTurnLauncher {
         sessionId: input.runId,
         clisJson,
         workflow: input.solo === true ? 'apps-turn-solo' : 'apps-turn',
-        ...(input.solo === true ? { reducedAssurance: true } : {}),
+        ...(input.solo === true ? { reducedAssurance: true, appsOneSeat: true as const } : {}),
         repoRef: input.repoId,
         projectId: input.projectId,
         humanConfirm: 'none',
