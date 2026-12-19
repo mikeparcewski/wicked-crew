@@ -12,7 +12,7 @@ mentioned only where a daemon release depends on them.
 
 ### Changed
 
-- A demo recording's throwaway daemon takes `POST /editors` for an editor pack that crew placed in the daemon's own `editor-packs` directory. The install uses a read-only, hashed COPY of the pack made inside the daemon's home; a pack with a link, hardlink or special file, with blocks, skills or a run plugin, or whose editor declares a permission is refused, so the install writes no grant. No approvals. `POST /editors/:id/enabled` and `DELETE /editors/:id`; per-editor grants and entry grants stay denied.
+- A demo recording's throwaway daemon takes `POST /editors` for an editor pack that crew placed in the daemon's own `editor-packs` directory. The install uses a hashed COPY of the pack made inside the daemon's home, made read-only (which stops other users and accidents, not a process running as the same user; the hash is logged, not re-checked at install); a pack with a link, hardlink or special file, with blocks, skills or a run plugin, or whose editor declares a permission is refused, so the install writes no grant. No approvals. `POST /editors/:id/enabled` and `DELETE /editors/:id`; per-editor grants and entry grants stay denied.
 
 ### Changed
 

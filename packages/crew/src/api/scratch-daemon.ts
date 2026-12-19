@@ -186,7 +186,9 @@ export function editorInstallAllowed(body: unknown, packsDir: string): boolean {
  * check on the original would be a check of a directory the handler re-resolves later. Refuses any link, hardlink or special
  * file anywhere in the pack (`.git` included), and any pack that would make the install write a grant: an editor that declares a
  * permission (the install consent writes `mcp.session` for it), a run plugin (its observe topics are granted), blocks, or
- * skills. Returns the staged root and the sha256 over every path and byte of the copy.
+ * skills. Returns the staged root and the sha256 over every path and byte of the copy (logged, not re-checked at install).
+ * Known limits: `copyFileSync` follows a symlink swapped in after the `lstat`; the number and size of staged installs is not capped;
+ * the skills check does not normalise `./skills`, `Skills` or `../x` (the install handler still refuses all of these with a 409).
  */
 export function stageEditorPack(packRoot: string, stagingDir: string): { ok: true; root: string; sha256: string } | { ok: false; why: string } {
   const files: string[] = [];
@@ -227,7 +229,8 @@ export function stageEditorPack(packRoot: string, stagingDir: string): { ok: tru
     if (eds.some((e) => Array.isArray(e.permissions) && e.permissions.length > 0)) throw new Error('an editor that declares a permission would be granted it by the install');
     const skillsDir = typeof manifest.skills_dir === 'string' ? manifest.skills_dir : 'skills';
     if (files.some((f) => f.startsWith(skillsDir.replace(/\/+$/, '') + '/'))) throw new Error('skills need an approval a recording does not give');
-    // Read-only, so nothing that can reach the daemon's home rewrites it between this check and the install handler's read.
+    // Read-only (0500/0400) makes an accidental or different-user write fail; it does NOT stop a process running as this same user
+    // (it can chmod). The sha256 of the copy is logged at staging and is NOT re-checked when the handler reads the copy.
     for (const r of [...files].reverse()) chmodSync(join(staged, r), 0o400);
     const dirs = new Set<string>(); for (const r of files) { let d = dirname(r); while (d !== '.') { dirs.add(d); d = dirname(d); } }
     for (const d of [...dirs].sort((x, y) => y.length - x.length)) chmodSync(join(staged, d), 0o500);
