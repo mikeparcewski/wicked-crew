@@ -82,6 +82,28 @@ describe('scratch daemon: marker', () => {
   });
 });
 
+describe('scratch daemon: proof on hijacked replies', () => {
+  it('signs an answer a route writes straight to the socket (the interactive fork/export proxy), and replaces a forged proof from upstream', async () => {
+    const env = envFor();
+    const app = Fastify({ logger: false });
+    registerScratchMode(app, env);
+    // The shape of the interactive proxy's answer: reply.hijack(), then raw.writeHead(status, headers) with the upstream's headers.
+    app.post('/api/v1/chats/c1/messages', async (_req, reply) => {
+      reply.hijack();
+      reply.raw.writeHead(200, { 'content-type': 'application/json', 'x-wicked-scratch-proof': 'forged-by-upstream' });
+      reply.raw.end('{"ok":true}');
+    });
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    apps.push(app);
+    const origin = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
+    const nonce = 'd'.repeat(32);
+    const r = await post(origin, '/api/v1/chats/c1/messages', { 'x-wicked-scratch-nonce': nonce });
+    expect(r.status).toBe(200);
+    const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: pub }, format: 'jwk' });
+    expect(verify(null, Buffer.from(`wicked-scratch-write|${nonce}|${origin}|${ID}`), key, Buffer.from(r.headers.get('x-wicked-scratch-proof')!, 'base64url'))).toBe(true);
+  });
+});
+
 describe('scratch daemon: what a page may write', () => {
   it('refuses everything off the write list (host effects, outside writes, sign-in, new routes) and takes the writes Studio\'s own flows make', async () => {
     const { origin } = await serve(envFor());

@@ -145,11 +145,33 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
   });
   // A write's answer vouches for its origin: the recorder sends a nonce and checks this signature on the answer, so a write
   // that landed on some other daemon (a swapped port) is caught and fails the take.
-  app.addHook('onSend', async (req, reply, payload) => {
+  const PROOF_HEADER = 'x-wicked-scratch-proof';
+  const proofFor = (req: import('fastify').FastifyRequest): string | null => {
     const n = req.headers['x-wicked-scratch-nonce'];
-    if (typeof n === 'string' && /^[0-9a-f]{16,64}$/.test(n)) {
-      reply.header('x-wicked-scratch-proof', sign(null, Buffer.from(`wicked-scratch-write|${n}|http://127.0.0.1:${req.socket.localPort}|${ident.id}`), key).toString('base64url'));
-    }
+    if (typeof n !== 'string' || !/^[0-9a-f]{16,64}$/.test(n)) return null;
+    return sign(null, Buffer.from(`wicked-scratch-write|${n}|http://127.0.0.1:${req.socket.localPort}|${ident.id}`), key).toString('base64url');
+  };
+  // A hijacked reply (the interactive proxy's fork/export answers) skips onSend and writes its own headers: sign at the raw
+  // response instead, and drop any proof an upstream sent, so the proof is always this daemon's own.
+  app.addHook('onRequest', async (req, reply) => {
+    const proof = proofFor(req);
+    if (proof === null) return;
+    const raw = reply.raw;
+    const writeHead = raw.writeHead.bind(raw) as (...a: unknown[]) => unknown;
+    (raw as { writeHead: unknown }).writeHead = (...a: unknown[]): unknown => {
+      const h = a[a.length - 1];
+      if (h !== null && typeof h === 'object' && !Array.isArray(h)) {
+        for (const k of Object.keys(h as Record<string, unknown>)) if (k.toLowerCase() === PROOF_HEADER) delete (h as Record<string, unknown>)[k];
+      } else if (Array.isArray(h)) {
+        for (let i = h.length - 2; i >= 0; i -= 2) if (typeof h[i] === 'string' && (h[i] as string).toLowerCase() === PROOF_HEADER) h.splice(i, 2);
+      }
+      raw.setHeader(PROOF_HEADER, proof);
+      return writeHead(...a);
+    };
+  });
+  app.addHook('onSend', async (req, reply, payload) => {
+    const proof = proofFor(req);
+    if (proof !== null) reply.header(PROOF_HEADER, proof);
     return payload;
   });
   app.addHook('preHandler', async (req, reply) => {
