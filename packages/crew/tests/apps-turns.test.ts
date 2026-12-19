@@ -132,7 +132,7 @@ function fakeEngine() {
   return { engine, views, outputs, launched, cancelled, set, emit, events, ctl };
 }
 
-function setup(opts: { executor?: Parameters<typeof registerAppRoutes>[1]['executor']; reviewRequirement?: AppTurnServiceDeps['reviewRequirement']; roster?: string; standIns?: AppTurnServiceDeps['standIns']; knowledge?: PackageKnowledge; auth?: boolean; verify?: (t: string) => Promise<{ runId: string; phase: string } | null> } = {}) {
+function setup(opts: { previewTextMax?: number; executor?: Parameters<typeof registerAppRoutes>[1]['executor']; reviewRequirement?: AppTurnServiceDeps['reviewRequirement']; roster?: string; standIns?: AppTurnServiceDeps['standIns']; knowledge?: PackageKnowledge; auth?: boolean; verify?: (t: string) => Promise<{ runId: string; phase: string } | null> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'apps-turns-'));
   dirs.push(dir);
   const e = fakeEngine();
@@ -145,7 +145,7 @@ function setup(opts: { executor?: Parameters<typeof registerAppRoutes>[1]['execu
     knowledge: opts.knowledge ?? new PackageKnowledge({ sources: async () => [] }),
     store: () => store,
   });
-  store = new AppStore({ stateFile: join(dir, 'daemon-apps.json'), appsRoot: join(dir, 'apps'), registry: fakeRegistry(), sourceStage: fakeStage(), turns: service });
+  store = new AppStore({ stateFile: join(dir, 'daemon-apps.json'), appsRoot: join(dir, 'apps'), registry: fakeRegistry(), sourceStage: fakeStage(), turns: service, ...(opts.previewTextMax !== undefined ? { previewTextMax: opts.previewTextMax } : {}) });
   service.attach();
   // crew#1780: the event path settles a turn in the background (AppTurnService.attach calls settleTurn and does not
   // wait). The tests await the settlements the LAST emitted event started, instead of polling against a fixed timeout.
@@ -1976,8 +1976,8 @@ describe('apps turns: the one-seat turn (explicit choice, person acceptance, no 
   describe('the preview of a turn waiting for acceptance (read-only, human only, pinned to the candidate)', () => {
     const queryCalls: Array<Record<string, unknown>> = [];
     const executor = { runQuery: async (i: Record<string, unknown>) => { queryCalls.push(i); return { columns: [], rows: [], truncated: false, hasMore: false, ms: 0, cachedAt: null }; } } as never;
-    const held = async () => {
-      const s = setup({ roster: '[{"key":"claude"}]', reviewRequirement: floor, auth: true, executor });
+    const held = async (extra: { previewTextMax?: number } = {}) => {
+      const s = setup({ ...extra, roster: '[{"key":"claude"}]', reviewRequirement: floor, auth: true, executor });
       const created = await s.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' }, 'human');
       expect(created.status).toBe(201);
       await s.call('POST', '/apps/escalations/edits', { base: 1, ops: [{ op: 'spec', spec: spec('Escalations') }, { op: 'query-text', query: 'open_count', text: 'select count(*) as open from support.tickets' }] }, 'human');
@@ -2001,6 +2001,21 @@ describe('apps turns: the one-seat turn (explicit choice, person acceptance, no 
       expect(JSON.stringify((await s.call('GET', '/apps/escalations', undefined, 'human')).body)).toBe(before);
       expect(readFileSync(join(s.dir, 'daemon-apps.json'), 'utf8')).toBe(stateBefore);
       expect(((await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, 'human')).body as unknown as { candidate: { digest: string } }).candidate.digest).toBe(p.candidate.digest);
+    });
+
+    it('a candidate whose query texts are too large to be shown is not acceptable: the preview says so and accept refuses even its digest', async () => {
+      const { s, runId } = await held({ previewTextMax: 50 });
+      const p = (await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, 'human')).body as unknown as { acceptable: boolean; candidate: { truncated: boolean; queryText: Record<string, string>; digest: string } };
+      expect(p.candidate.truncated).toBe(true);
+      expect(p.candidate.queryText).toEqual({});
+      expect(p.acceptable).toBe(false);
+      const r = await s.call('POST', `/apps/escalations/turns/${runId}/accept`, { expectedDigest: p.candidate.digest }, 'human');
+      expect(r.status).toBe(409);
+      expect(r.body).toMatchObject({ code: 'preview_truncated' });
+      const d = (await s.call('GET', '/apps/escalations', undefined, 'human')).body.app;
+      expect(d.head.version).toBe(2);
+      expect(d.turns![0]).toMatchObject({ state: 'awaiting_acceptance' });
+      expect((await s.call('POST', `/apps/escalations/turns/${runId}/discard`, undefined, 'human')).status).toBe(200);
     });
 
     it('is human only: an agent seat gets 403 on the preview and on a preview read', async () => {

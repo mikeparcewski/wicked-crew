@@ -209,7 +209,12 @@ export interface AppRepoRegistry {
   idTaken(id: string): Promise<boolean>;
 }
 
+/** The most query text a turn preview shows in full (UTF-8 bytes of all the candidate's query files together). */
+export const PREVIEW_TEXT_MAX = 512 * 1024;
+
 export interface AppStoreOptions {
+  /** TESTS: a smaller {@link PREVIEW_TEXT_MAX}. */
+  previewTextMax?: number;
   /** `<state home>/daemon-apps.json`. */
   stateFile: string;
   /** Where app repos are made (`~/.wicked/apps`). */
@@ -246,6 +251,8 @@ export class AppStore {
   publisher: AppPublisher | null = null;
   private readonly registry: AppRepoRegistry;
 
+  private readonly previewTextMax: number;
+
   constructor(opts: AppStoreOptions) {
     this.stateFile = opts.stateFile;
     this.appsRoot = opts.appsRoot;
@@ -253,6 +260,7 @@ export class AppStore {
     this.now = opts.now ?? Date.now;
     this.log = opts.log ?? (() => undefined);
     this.sourceStage = opts.sourceStage ?? null;
+    this.previewTextMax = opts.previewTextMax ?? PREVIEW_TEXT_MAX;
     this.turns = opts.turns ?? null;
     this.state = this.read();
   }
@@ -857,6 +865,8 @@ export class AppStore {
       if (expectedDigest === undefined) throw new AppStoreError(409, 'digest_required', 'accept names the preview you were shown (expectedDigest, from GET .../turns/:runId/preview); nothing landed');
       const shown = t.checkedTree === null || t.checkedTree === undefined ? null : await this.files(a, t.checkedTree);
       if (shown === null || candidateDigest(t.checkedTree!, shown.spec, shown.queryText) !== expectedDigest) throw new AppStoreError(409, 'preview_stale', 'what you were shown is not what would land (the candidate is not the one you previewed); open the preview again; nothing landed');
+      // A candidate whose query texts were too large to be SHOWN in full cannot be accepted by its digest: no one saw all of it.
+      if (Object.values(shown.queryText).reduce((n, x) => n + Buffer.byteLength(x, 'utf8'), 0) > this.previewTextMax) throw new AppStoreError(409, 'preview_truncated', 'this change is too large to be shown in full, so it cannot be accepted from a preview; discard it and ask for a smaller change; nothing landed');
       return this.landTurnLocked(a, { runId, commit: t.checked ?? '', builder: rec.builder ?? '', reviewer: '', summary: rec.summary ?? '', ...(rec.change !== null ? { change: rec.change } : {}), acceptedBy: actor.id });
     });
   }
@@ -884,7 +894,7 @@ export class AppStore {
    * objects, never the head), the version it started on and the head now. Read-only: nothing is written. Anything but a one-seat
    * turn in `awaiting_acceptance` is `409 not_awaiting_acceptance`.
    */
-  async turnCandidate(slug: string, runId: string): Promise<{ files: AppFiles; tree: string; commit: string; base: number; head: number; builder: string; summary: string | null; change: string | null; check: AppCheckSummary | null }> {
+  async turnCandidate(slug: string, runId: string): Promise<{ truncated: boolean; files: AppFiles; tree: string; commit: string; base: number; head: number; builder: string; summary: string | null; change: string | null; check: AppCheckSummary | null }> {
     const a = this.app(slug);
     const rec = (a.turnLog ?? []).find((r) => r.runId === runId);
     if (rec === undefined) throw new AppStoreError(404, 'unknown_turn', `${slug} has no turn ${runId}`);
@@ -894,7 +904,9 @@ export class AppStore {
     }
     await this.requireGit();
     const tree = t.checkedTree!;
-    return { files: await this.files(a, tree), tree, commit: t.checked, base: t.base, head: this.head(a).version, builder: rec.builder ?? '', summary: rec.summary, change: rec.change, check: t.checkedSummary };
+    const files = await this.files(a, tree);
+    const truncated = Object.values(files.queryText).reduce((n, x) => n + Buffer.byteLength(x, 'utf8'), 0) > this.previewTextMax;
+    return { truncated, files, tree, commit: t.checked, base: t.base, head: this.head(a).version, builder: rec.builder ?? '', summary: rec.summary, change: rec.change, check: t.checkedSummary };
   }
 
   /** The turn's run ended (any outcome): the app is editable again. Idempotent; another run's end is ignored. */

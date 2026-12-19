@@ -638,7 +638,6 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
   );
 
   // What the person is asked to accept (read-only, HUMAN only): the CANDIDATE's checked spec and queries, and reads pinned to it.
-  const PREVIEW_TEXT_MAX = 512 * 1024;
   const turnOf = (req: FastifyRequest): string => String((req.params as { runId?: string }).runId ?? '');
   app.get(`${V}/apps/:app/turns/:runId/preview`, { config: { manifest: { responseType: 'AppTurnPreview', statusCodes: [200, 403, 404, 409] } } }, async (req, reply) => {
     if (!humanOnly(req, reply, 'preview a turn waiting for acceptance')) return reply;
@@ -647,11 +646,10 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
     try {
       const c = await store.turnCandidate(slug, turnOf(req));
       const texts = c.files.queryText;
-      const bytes = Object.values(texts).reduce((n, t) => n + Buffer.byteLength(t, 'utf8'), 0);
-      const truncated = bytes > PREVIEW_TEXT_MAX;
+      const truncated = c.truncated;
       const digest = candidateDigest(c.tree, c.files.spec, texts);
       return {
-        runId: turnOf(req), app: slug, state: 'awaiting_acceptance', base: c.base, head: c.head, headMoved: c.head !== c.base, acceptable: c.head === c.base,
+        runId: turnOf(req), app: slug, state: 'awaiting_acceptance', base: c.base, head: c.head, headMoved: c.head !== c.base, acceptable: c.head === c.base && !c.truncated,
         candidate: { tree: c.tree, commit: c.commit, digest, spec: c.files.spec, queries: c.files.spec.queries.map((q) => ({ id: q.id, kind: q.kind, source: q.source, ...(q.description !== undefined ? { description: q.description } : {}) })), queryText: truncated ? {} : texts, check: c.check, truncated },
         lands: { receipt: 'accepted', reviewer: null, label: 'accepted by the person, no independent review' },
         builder: c.builder, summary: c.summary, change: c.change,
