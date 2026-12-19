@@ -16,6 +16,7 @@ import { launchRosterNaming, registerRoutes } from './routes.js';
 import { sweepStagedDocuments } from './run-documents.js';
 import { APPS_ACTIONS_STATE_FILENAME, AppActionStore } from '../apps/actions/store.js';
 import { APPS_STAGES_STATE_FILENAME, AppStageStore } from '../apps/actions/stages.js';
+import { CONVERSATION_LINEAGE_FILENAME, ConversationLineage } from '../apps/actions/lineage.js';
 import { AppsRedescriber } from '../apps/exec/redescribe.js';
 import { AppsSourceStage } from '../apps/exec/source-stage.js';
 import { APPS_STATE_FILENAME, AppStore, defaultAppsRoot } from '../apps/store.js';
@@ -2923,6 +2924,7 @@ export async function createServer(
   let appStore: AppStore | null = null;
   let appActions: AppActionStore | null = null;
   let appStages: AppStageStore | null = null;
+  let conversationLineage: ConversationLineage | null = null;
   try {
     appStore = new AppStore({
       stateFile: join(crewStateHome(), APPS_STATE_FILENAME),
@@ -2990,6 +2992,11 @@ export async function createServer(
       appStages = new AppStageStore(join(crewStateHome(), APPS_STAGES_STATE_FILENAME));
     } catch (err) {
       // A damaged stage file turns staged writes off, not Apps: the real cause is logged.
+      app.log.error(`[apps] ${err instanceof Error ? err.message : String(err)}`);
+    }
+    try {
+      conversationLineage = new ConversationLineage(join(crewStateHome(), CONVERSATION_LINEAGE_FILENAME));
+    } catch (err) {
       app.log.error(`[apps] ${err instanceof Error ? err.message : String(err)}`);
     }
   } catch (err) {
@@ -3141,6 +3148,7 @@ export async function createServer(
       ...(appsVerifyUnitToken !== undefined ? { appsVerifyUnitToken } : {}),
       ...(appStore !== null && appActions !== null ? { appsActions: appActions } : {}),
       ...(appStore !== null && appStages !== null ? { appsStages: appStages } : {}),
+      ...(appStore !== null && conversationLineage !== null ? { appsLineage: conversationLineage } : {}),
       // DES-MCP-TOOLS-001 S3: the broker's call path over that registry.
       mcpBroker,
       // DES-KNOWLEDGE-DATA-001 §7: the data gate, its registry store and its read record.

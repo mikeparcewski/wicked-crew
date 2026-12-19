@@ -29,6 +29,7 @@ import type { AppExecutor } from '../exec/executor.js';
 import type { AppStore } from '../store.js';
 import { AppWriteError, type AppWritePath } from './write-path.js';
 import { type AppActionStore, writeJsonDurable } from './store.js';
+import type { ConversationLineage } from './lineage.js';
 
 export const APPS_STAGES_STATE_FILENAME = 'daemon-apps-stages.json';
 
@@ -39,8 +40,10 @@ export interface StageRecord {
   version: number | null;
   tree: string;
   actionHash: string;
-  /** The conversation (chat id for now) or null. */
+  /** The conversation the person named (a chat id) or null. */
   conversation: string | null;
+  /** The lineage root of that conversation when it was staged (older stages: absent = `conversation`). The key is scoped by it. */
+  lineageRoot?: string | null;
   /** The actor id that staged it; only they may read, decline or approve it. */
   viewer: string;
   params: Record<string, unknown>;
@@ -175,7 +178,7 @@ export class StageTx {
   /** Every stage of one scope, app and action, newest attempt first. */
   of(scope: { app: string; action: string; viewer: string; conversation: string | null; paramsSha: string }): StageRecord[] {
     return Object.values(this.state.stages)
-      .filter((s) => s.app === scope.app && s.action === scope.action && s.viewer === scope.viewer && s.conversation === scope.conversation && s.paramsSha === scope.paramsSha)
+      .filter((s) => s.app === scope.app && s.action === scope.action && s.viewer === scope.viewer && (s.lineageRoot ?? s.conversation) === scope.conversation && s.paramsSha === scope.paramsSha)
       .sort((a, b) => b.attempt - a.attempt);
   }
 
@@ -219,6 +222,8 @@ export interface AppStageDeps {
    * stand-in state come from `receiptOf` (the engine's receipt of the review run), never from the reviewer's own answer.
    */
   review?: { requirement: () => Promise<string>; reviewer?: StageReviewer; receiptOf?: (runId: string) => Promise<StageReviewReceipt | null>; authorsOf: (app: string) => string[] | null };
+  /** Which chat continues which (per person): a stage is scoped by the lineage root, so a continuing chat answers the same stage. */
+  lineage?: Pick<ConversationLineage, 'rootOf'>;
   /** The accepted version the app is at NOW (an approve compares the stage with it, not with the version it was staged on). */
   headVersion?: (app: string) => Promise<number | string>;
   /** Approve and reconcile need the write path and the executor; absent = those routes answer 501. */
@@ -305,7 +310,8 @@ export class AppStageService {
     const basis = await this.deps.basis(app, action, input.version);
     const params = JSON.parse(canonicalJson(input.params ?? {})) as Record<string, unknown>;
     const paramsSha = sha(canonicalJson(params));
-    const conversation = input.conversation ?? null;
+    const named = input.conversation ?? null;
+    const conversation = named === null ? null : (this.deps.lineage?.rootOf(input.actor.id, named) ?? named);
     // The key is scoped by the AUTHENTICATED person and the conversation they name: a client-supplied conversation alone never
     // decides whose write a key is.
     const scope = `${input.actor.id}|${conversation ?? ''}`;
@@ -320,7 +326,7 @@ export class AppStageService {
         tx.update(last, { state: 'superseded', reason: 'the app or action changed after it was staged' });
       }
       const attempt = Math.max(last?.attempt ?? 0, tx.mark(markScope)) + 1;
-      const rec = tx.add({ app, action, version: basis.version, tree: basis.tree, actionHash: basis.actionHash, conversation, viewer: input.actor.id, params, paramsSha, digest, key: keyOf(scope, app, action, paramsSha, attempt), attempt, state: 'staged', createdAt: this.now(), updatedAt: this.now(), epoch: this.deps.stages.epoch }, markScope);
+      const rec = tx.add({ app, action, version: basis.version, tree: basis.tree, actionHash: basis.actionHash, conversation: named, lineageRoot: conversation, viewer: input.actor.id, params, paramsSha, digest, key: keyOf(scope, app, action, paramsSha, attempt), attempt, state: 'staged', createdAt: this.now(), updatedAt: this.now(), epoch: this.deps.stages.epoch }, markScope);
       return { stage: structuredClone(rec), created: true, superseded: last !== undefined && last.state === 'superseded' ? structuredClone(last) : null };
     });
     if (out.superseded !== null) this.audit('apps.stage.superseded', input.actor, out.superseded);

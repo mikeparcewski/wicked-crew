@@ -20359,6 +20359,8 @@ export interface AppStageView {
   version: number | null;
   tree: string;
   conversation: string | null;
+  /** The lineage root of `conversation`: the id the key is scoped by (equal to `conversation` when it continues nothing). */
+  conversationId?: string | null;
   state: AppStageState;
   /** The Idempotency-Key every prepare of this stage sends. */
   key: string;
@@ -20394,6 +20396,41 @@ export interface AppStageReview {
   runId: string | null;
   reason?: string;
   at: number;
+}
+
+/** `POST /conversations/:chat/lineage` body: `chat` continues `parent` (a model switch that opened a new chat), as the person says. */
+export interface ConversationLineageBody {
+  parent: string;
+}
+
+/** `GET`/`POST /conversations/:chat/lineage` 200: the lineage root is the conversation id a staged write is scoped by. */
+export interface ConversationLineageResponse {
+  conversationId: string;
+  /** root ... the chat asked about. */
+  chain: string[];
+}
+
+/**
+ * One row of the assignments read model (`GET /apps/:app/assignments`): who ran which role on which artifact, derived from
+ * receipts and stage records. `model` is null and `modelSource` `unknown` where nothing reported it (never guessed).
+ */
+export interface AppAssignment {
+  role: 'builder' | 'reviewer' | 'acceptor' | 'writer';
+  seat: string | null;
+  /** `acceptor` / `writer`: the person. */
+  acceptedBy?: string;
+  model: string | null;
+  modelSource: 'provider_report' | 'explicit_pin' | 'unknown';
+  evidenceClass: 'E0' | 'E1' | 'E2' | 'E3' | 'E4' | 'none';
+  artifactRef: { app: string; version: number | null; tree: string };
+  stage: { id: string; state: AppStageState; key: string; digest: string } | null;
+  conversationId: string | null;
+  runId: string | null;
+}
+
+/** `GET /apps/:app/assignments` 200 (HUMAN; the person's own stages). */
+export interface AppAssignmentsResponse {
+  assignments: AppAssignment[];
 }
 
 /** `POST /apps/:app/actions/:id/stage` 200. `created: false` = the same params were already staged (that stage). */

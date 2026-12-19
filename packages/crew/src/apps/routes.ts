@@ -39,6 +39,8 @@ import { APP_SLUG_RE, AppStore, AppStoreError, type AppListKey } from './store.j
 import { QUERY_TEXT_MAX_BYTES } from './check.js';
 import { AppWriteError, type AppWritePath } from './actions/write-path.js';
 import type { AppStageService, StageRecord } from './actions/stages.js';
+import { type ConversationLineage, CONVERSATION_ID_RE } from './actions/lineage.js';
+import { assignmentsOf } from './assignments.js';
 import { AppExecError, type AppExecutor } from './exec/executor.js';
 import { AppGitError } from './git.js';
 import { appDetailFor, appRefusalFor, appVersionReadFor, type AppRefusal } from './views.js';
@@ -69,6 +71,8 @@ export interface AppRoutesDeps {
   writePath?: AppWritePath;
   /** (weekly review) Staged writes; absent = the stage routes are not served. */
   stages?: AppStageService;
+  /** (weekly review) Which chat continues which; absent = no lineage routes and every chat is its own root. */
+  lineage?: ConversationLineage;
   publish?: PublishDeps;
 }
 
@@ -182,6 +186,7 @@ export const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
 export const AppActionPrepareSchema = z.strictObject({ version, params: record(z.string(), z.unknown()).optional(), idempotencyKey: z.string().regex(IDEMPOTENCY_KEY_RE, 'an idempotency key is 8-64 of A-Z a-z 0-9 _ -').optional() });
 // `z.guid()`: any 8-4-4-4-12 hex id, as zod 3's `.uuid()` accepted (zod 4's `z.uuid()` also checks the RFC variant).
 export const AppStageSchema = z.strictObject({ version, params: record(z.string(), z.unknown()).optional(), conversation: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/, 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -').optional() });
+export const ConversationLineageSchema = z.strictObject({ parent: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/, 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -') });
 export const AppStageApproveSchema = z.strictObject({ preview: z.string().regex(/^[0-9a-f]{64}$/).optional() });
 export const AppStageReconcileSchema = z.strictObject({ person: z.enum(['applied', 'not_applied']).optional() });
 export const AppActionRunSchema = z.strictObject({ record: z.guid() });
@@ -459,7 +464,7 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
     });
     const stages = deps.stages;
     if (stages !== undefined) {
-      const view = (s: StageRecord) => ({ id: s.id, app: s.app, action: s.action, version: s.version, tree: s.tree, conversation: s.conversation, state: s.state, key: s.key, attempt: s.attempt, digest: s.digest, params: s.params, ...(s.reason !== undefined ? { reason: s.reason } : {}), ...(s.record !== undefined ? { record: s.record } : {}), ...(s.result !== undefined ? { result: s.result } : {}), ...(s.preview !== undefined ? { preview: s.preview } : {}), ...(s.review !== undefined ? { review: s.review } : {}), createdAt: s.createdAt, updatedAt: s.updatedAt });
+      const view = (s: StageRecord) => ({ id: s.id, app: s.app, action: s.action, version: s.version, tree: s.tree, conversation: s.conversation, ...(s.lineageRoot !== undefined ? { conversationId: s.lineageRoot } : {}), state: s.state, key: s.key, attempt: s.attempt, digest: s.digest, params: s.params, ...(s.reason !== undefined ? { reason: s.reason } : {}), ...(s.record !== undefined ? { record: s.record } : {}), ...(s.result !== undefined ? { result: s.result } : {}), ...(s.preview !== undefined ? { preview: s.preview } : {}), ...(s.review !== undefined ? { review: s.review } : {}), createdAt: s.createdAt, updatedAt: s.updatedAt });
       const sid = (req: FastifyRequest): string => String((req.params as { sid?: string }).sid ?? '');
       app.post(`${V}/apps/:app/actions/:id/stage`, { config: { manifest: { requestType: 'AppStageBody', responseType: 'AppStageResponse', statusCodes: [200, 400, 403, 404, 409] } } }, async (req, reply) => {
         if (!humanOnly(req, reply, 'stage a write')) return reply;
@@ -539,6 +544,13 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         } catch (err) {
           return fail(reply, err);
         }
+      });
+      app.get(`${V}/apps/:app/assignments`, { config: { manifest: { responseType: 'AppAssignmentsResponse', statusCodes: [200, 403, 404] } } }, async (req, reply) => {
+        if (!humanOnly(req, reply, 'read the assignments of an app')) return reply;
+        const slug = slugOf(req, reply);
+        if (slug === null) return reply;
+        const actor = actorOf(req);
+        return { assignments: assignmentsOf({ app: slug, receipts: store.receiptList(slug), stages: stages.list(slug, actor), rootOf: (chat) => deps.lineage?.rootOf(actor.id, chat) ?? chat, actor }) };
       });
       app.post(`${V}/apps/:app/stages/:sid/decline`, { config: { manifest: { responseType: 'AppStageView', statusCodes: [200, 403, 404, 409] } } }, async (req, reply) => {
         if (!humanOnly(req, reply, 'decline a staged write')) return reply;
@@ -673,6 +685,29 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
       return fail(reply, err);
     }
   });
+
+  // Which chat continues which (a model switch that opened a new chat). HUMAN only; kept per person.
+  if (deps.lineage !== undefined) {
+    const lineage = deps.lineage;
+    const chatOf = (req: FastifyRequest): string => String((req.params as { chat?: string }).chat ?? '');
+    const answer = (actor: Actor, chat: string) => ({ conversationId: lineage.rootOf(actor.id, chat), chain: lineage.chain(actor.id, chat) });
+    app.get(`${V}/conversations/:chat/lineage`, { config: { manifest: { responseType: 'ConversationLineageResponse', statusCodes: [200, 400, 403] } } }, async (req, reply) => {
+      if (!humanOnly(req, reply, 'read a conversation lineage')) return reply;
+      if (!CONVERSATION_ID_RE.test(chatOf(req))) return refuse(reply, 400, { code: 'bad_request', error: 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -' });
+      return answer(actorOf(req), chatOf(req));
+    });
+    app.post(`${V}/conversations/:chat/lineage`, { config: { manifest: { requestType: 'ConversationLineageBody', responseType: 'ConversationLineageResponse', statusCodes: [200, 400, 403, 409] } } }, async (req, reply) => {
+      if (!humanOnly(req, reply, 'link a conversation to the one it continues')) return reply;
+      const parsed = ConversationLineageSchema.safeParse(req.body);
+      if (!parsed.success) return badRequest(reply, parsed.error);
+      try {
+        lineage.link(actorOf(req).id, chatOf(req), parsed.data.parent);
+        return answer(actorOf(req), chatOf(req));
+      } catch (err) {
+        return fail(reply, err);
+      }
+    });
+  }
 
   // WORKER-FACING (bearer-exempt, `isUnitTokenRoute`): the capability token in the body is the credential,
   // verified on every call. Nothing here reads `req.actor`.

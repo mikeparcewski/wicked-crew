@@ -156,6 +156,17 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/apps/:app/assignments",
+      "requestType": null,
+      "responseType": "AppAssignmentsResponse",
+      "statusCodes": [
+        200,
+        403,
+        404
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/apps/:app/calls",
       "requestType": null,
       "responseType": "AppCallRecordsResponse",
@@ -707,6 +718,29 @@
       "requestType": null,
       "responseType": null,
       "statusCodes": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/conversations/:chat/lineage",
+      "requestType": null,
+      "responseType": "ConversationLineageResponse",
+      "statusCodes": [
+        200,
+        400,
+        403
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/conversations/:chat/lineage",
+      "requestType": "ConversationLineageBody",
+      "responseType": "ConversationLineageResponse",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        409
+      ]
     },
     {
       "method": "GET",

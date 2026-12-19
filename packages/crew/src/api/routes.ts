@@ -502,6 +502,7 @@ import { broadcast } from '../events/bus.js';
 import type { AppActionStore } from '../apps/actions/store.js';
 import { AppWritePath } from '../apps/actions/write-path.js';
 import { AppStageService, type AppStageStore, stageApplyOver, writeReviewRequirementFromEnv } from '../apps/actions/stages.js';
+import type { ConversationLineage } from '../apps/actions/lineage.js';
 import { AppExecutor } from '../apps/exec/executor.js';
 import { localViewerOf, type Viewer } from '../apps/exec/viewer.js';
 import type { Actor, Actor as AppsActor } from '../core/types.js';
@@ -1793,6 +1794,8 @@ interface RuntimeServices {
   appsActions?: AppActionStore;
   /** (weekly review) Staged writes' durable store; absent = no stage routes. */
   appsStages?: AppStageStore;
+  /** (weekly review) Which chat continues which. */
+  appsLineage?: ConversationLineage;
   /** (K2b) Who a viewer is (email, name) for viewer-bound parameters; default: the global git identity for the local actor. */
   appsViewerOf?: (actor: AppsActor) => Promise<Viewer>;
   /** The eval RUN history store behind `/testing/evals[/:id]` — `createServer` builds one over the
@@ -2391,6 +2394,7 @@ export function registerRoutes(
     appsWritePath !== undefined && runtime.appsStages !== undefined
       ? new AppStageService({
           stages: runtime.appsStages,
+          ...(runtime.appsLineage !== undefined ? { lineage: runtime.appsLineage } : {}),
           basis: (slug, action, version) => appsWritePath.stageBasis(slug, action, version),
           headVersion: async (slug) => (await runtime.apps!.detail(slug)).head.version,
           audit,
@@ -2426,6 +2430,7 @@ export function registerRoutes(
       ...(appsExecutor !== undefined ? { executor: appsExecutor } : {}),
       ...(appsWritePath !== undefined ? { writePath: appsWritePath } : {}),
       ...(appsStages !== undefined ? { stages: appsStages } : {}),
+      ...(runtime.appsLineage !== undefined ? { lineage: runtime.appsLineage } : {}),
       ...(runtime.appsVerifyUnitToken !== undefined ? { verifyUnitToken: runtime.appsVerifyUnitToken } : {}),
       ...(typeof adapter.projectsSupported === 'function' && adapter.projectsSupported()
         ? { projectExists: async (id: string) => (await adapter.projectGet(id)) !== null }

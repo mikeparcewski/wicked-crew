@@ -606,6 +606,11 @@ export class AppStore {
     return [...seats];
   }
 
+  /** Every receipt of the app, flat (the assignments read model). */
+  receiptList(slug: string): AppReceipt[] {
+    return Object.values(this.app(slug).receipts).flat().map((r) => structuredClone(r));
+  }
+
   /** The first accepted receipt `tree` holds in this app, or `null`. */
   acceptedReceipt(slug: string, tree: string): AppReceipt | null {
     const a = this.app(slug);
