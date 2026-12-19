@@ -38,6 +38,7 @@ import { APP_NAMED_ID_RE, parseSpec } from './spec.js';
 import { APP_SLUG_RE, AppStore, AppStoreError, type AppListKey } from './store.js';
 import { QUERY_TEXT_MAX_BYTES } from './check.js';
 import { AppWriteError, type AppWritePath } from './actions/write-path.js';
+import type { AppStageService, StageRecord } from './actions/stages.js';
 import { AppExecError, type AppExecutor } from './exec/executor.js';
 import { AppGitError } from './git.js';
 import { appDetailFor, appRefusalFor, appVersionReadFor, type AppRefusal } from './views.js';
@@ -66,6 +67,8 @@ export interface AppRoutesDeps {
   executor?: AppExecutor;
   /** (K2b) The write path; absent = the action routes answer 501 after the human check. */
   writePath?: AppWritePath;
+  /** (weekly review) Staged writes; absent = the stage routes are not served. */
+  stages?: AppStageService;
   publish?: PublishDeps;
 }
 
@@ -178,6 +181,7 @@ export const AppsProduceSchema = z.strictObject({ token: z.string().min(1).max(4
 export const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
 export const AppActionPrepareSchema = z.strictObject({ version, params: record(z.string(), z.unknown()).optional(), idempotencyKey: z.string().regex(IDEMPOTENCY_KEY_RE, 'an idempotency key is 8-64 of A-Z a-z 0-9 _ -').optional() });
 // `z.guid()`: any 8-4-4-4-12 hex id, as zod 3's `.uuid()` accepted (zod 4's `z.uuid()` also checks the RFC variant).
+export const AppStageSchema = z.strictObject({ version, params: record(z.string(), z.unknown()).optional(), conversation: z.string().min(1).max(128).optional() });
 export const AppActionRunSchema = z.strictObject({ record: z.guid() });
 export const AppActionGrantSchema = z.strictObject({ version });
 export const AppsCheckSchema = z.union([
@@ -451,6 +455,52 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         return fail(reply, err);
       }
     });
+    const stages = deps.stages;
+    if (stages !== undefined) {
+      const view = (s: StageRecord) => ({ id: s.id, app: s.app, action: s.action, version: s.version, tree: s.tree, conversation: s.conversation, state: s.state, key: s.key, attempt: s.attempt, digest: s.digest, params: s.params, ...(s.reason !== undefined ? { reason: s.reason } : {}), ...(s.record !== undefined ? { record: s.record } : {}), ...(s.result !== undefined ? { result: s.result } : {}), createdAt: s.createdAt, updatedAt: s.updatedAt });
+      const sid = (req: FastifyRequest): string => String((req.params as { sid?: string }).sid ?? '');
+      app.post(`${V}/apps/:app/actions/:id/stage`, { config: { manifest: { requestType: 'AppStageBody', responseType: 'AppStageResponse', statusCodes: [200, 400, 403, 404, 409] } } }, async (req, reply) => {
+        if (!humanOnly(req, reply, 'stage a write')) return reply;
+        const slug = slugOf(req, reply);
+        if (slug === null) return reply;
+        const id = actionId(req, reply);
+        if (id === null) return reply;
+        const parsed = AppStageSchema.safeParse(req.body);
+        if (!parsed.success) return badRequest(reply, parsed.error);
+        try {
+          const out = await stages.stage(slug, id, { version: parsed.data.version, ...(parsed.data.params !== undefined ? { params: parsed.data.params } : {}), ...(parsed.data.conversation !== undefined ? { conversation: parsed.data.conversation } : {}), actor: actorOf(req) });
+          return { stage: view(out.stage), created: out.created };
+        } catch (err) {
+          return fail(reply, err);
+        }
+      });
+      app.get(`${V}/apps/:app/stages`, { config: { manifest: { responseType: 'AppStageList', statusCodes: [200, 403, 404] } } }, async (req, reply) => {
+        if (!humanOnly(req, reply, 'read staged writes')) return reply;
+        const slug = slugOf(req, reply);
+        if (slug === null) return reply;
+        return { stages: stages.list(slug, actorOf(req)).map(view) };
+      });
+      app.get(`${V}/apps/:app/stages/:sid`, { config: { manifest: { responseType: 'AppStageView', statusCodes: [200, 403, 404] } } }, async (req, reply) => {
+        if (!humanOnly(req, reply, 'read a staged write')) return reply;
+        const slug = slugOf(req, reply);
+        if (slug === null) return reply;
+        try {
+          return view(stages.view(slug, sid(req), actorOf(req)));
+        } catch (err) {
+          return fail(reply, err);
+        }
+      });
+      app.post(`${V}/apps/:app/stages/:sid/decline`, { config: { manifest: { responseType: 'AppStageView', statusCodes: [200, 403, 404, 409] } } }, async (req, reply) => {
+        if (!humanOnly(req, reply, 'decline a staged write')) return reply;
+        const slug = slugOf(req, reply);
+        if (slug === null) return reply;
+        try {
+          return view(await stages.decline(slug, sid(req), actorOf(req)));
+        } catch (err) {
+          return fail(reply, err);
+        }
+      });
+    }
     app.post(`${V}/apps/:app/actions/:id/run`, { config: { manifest: { requestType: 'AppActionRunBody', responseType: 'AppActionRunResponse', statusCodes: codes } } }, async (req, reply) => {
       if (!humanOnly(req, reply, 'run an action')) return reply;
       const slug = slugOf(req, reply);

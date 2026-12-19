@@ -240,6 +240,15 @@ export class AppWritePath {
     return gone;
   }
 
+  /**
+   * What a stage binds to (apps/actions/stages.ts): the accepted version's tree and the action's hash, read now. It sends
+   * and prepares nothing; the action must exist and have been checked in that version (the same refusals as prepare).
+   */
+  async stageBasis(app: string, id: string, version: number | string): Promise<{ version: number | null; tree: string; actionHash: string }> {
+    const { at, action } = await this.actionAt(app, version, id);
+    return { version: at.version, tree: at.tree, actionHash: actionHash(action) };
+  }
+
   getGrant(app: string, id: string): AppActionGrant | null {
     return this.deps.actions.grant(app, id);
   }
