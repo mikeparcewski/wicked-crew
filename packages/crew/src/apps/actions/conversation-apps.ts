@@ -87,6 +87,15 @@ export class ConversationApps {
     }
   }
 
+  /** The chat `person` associated with turn `run` (the newest such record), or `null`. */
+  chatOfRun(person: string, run: string): string | null {
+    let best: { chat: string; at: number } | null = null;
+    for (const c of this.state.people[person] ?? []) {
+      for (const a of c.apps) for (const r of a.runs) if (r.runId === run && (best === null || r.at >= best.at)) best = { chat: c.chat, at: r.at };
+    }
+    return best?.chat ?? null;
+  }
+
   /** Every app `person` associated with ANY of `chats` (a lineage), newest first, runs merged. */
   list(person: string, chats: ReadonlySet<string>): ConversationAppRow[] {
     const merged = new Map<string, ConversationAppRow>();

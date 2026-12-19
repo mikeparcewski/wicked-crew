@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { ConversationApps, MAX_APPS, MAX_CHATS, MAX_RUNS } from '../src/apps/actions/conversation-apps.js';
-import type { ConversationAppsResponse } from '../src/core/types.js';
+import { assignmentsOf } from '../src/apps/assignments.js';
+import type { AppAssignmentsResponse, ConversationAppsResponse } from '../src/core/types.js';
 import { appsHarness } from './support/apps-harness.js';
 
 describe('the association store', () => {
@@ -98,6 +99,37 @@ describe('the routes (human only, per person, across a lineage)', () => {
       expect((await h.call('GET', '/conversations/chat-1/apps', undefined, 'seat')).status).toBe(403);
       // Per person.
       expect(((await h.call('GET', '/conversations/chat-1/apps', undefined, 'sam')).body as unknown as ConversationAppsResponse).apps).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+describe('the assignments rows carry the conversation their turn was started from (the live shape: builder and acceptor, run associated by #2319)', () => {
+  const actor = { id: 'priya', kind: 'human' as const, trust: 'operator' as const };
+  const receipts = [{ kind: 'accepted' as const, tree: 't4', version: 4, at: 4, actor, acceptance: { runId: 'apps-harbor-45ba', builder: 'claude', acceptedBy: 'priya' } }];
+
+  it('pure: the run resolves through the association to the lineage root; a run with no association stays null; a model nobody recorded stays null/unknown', () => {
+    const rows = assignmentsOf({ app: 'harbor', actor, stages: [], receipts, rootOf: (c) => (c === 'chat-2' ? 'chat-1' : c), chatOfRun: (r) => (r === 'apps-harbor-45ba' ? 'chat-2' : null) });
+    expect(rows.map((r) => [r.role, r.seat, r.conversationId])).toEqual([['builder', 'claude', 'chat-1'], ['acceptor', null, 'chat-1']]);
+    expect(rows[0]).toMatchObject({ model: null, modelSource: 'unknown' });
+    expect(assignmentsOf({ app: 'harbor', actor, stages: [], receipts, rootOf: (c) => c, chatOfRun: () => null }).map((r) => r.conversationId)).toEqual([null, null]);
+  });
+
+  it('through the routes: the run is associated, then GET /apps/:app/assignments shows the lineage root on builder and acceptor', async () => {
+    const h = await appsHarness();
+    try {
+      await h.newApp('harbor');
+      // The app holds an accepted one-seat version and its turn on record (as the store writes them on landing).
+      const stored = (h.store as unknown as { app: (s: string) => { turnLog?: unknown[]; receipts: Record<string, unknown[]> } }).app('harbor');
+      stored.turnLog = [{ runId: 'apps-harbor-45ba', state: 'landed' }];
+      stored.receipts['t4'] = receipts;
+      expect((await h.call('POST', '/conversations/chat-2/lineage', { parent: 'chat-1' })).status).toBe(200);
+      expect((await h.call('POST', '/conversations/chat-2/apps', { app: 'harbor', run: 'apps-harbor-45ba' })).status).toBe(200);
+      const res = (await h.call('GET', '/apps/harbor/assignments')).body as unknown as AppAssignmentsResponse;
+      const mine = res.assignments.filter((a) => a.runId === 'apps-harbor-45ba');
+      expect(mine.map((a) => [a.role, a.conversationId])).toEqual([['builder', 'chat-1'], ['acceptor', 'chat-1']]);
+      expect(mine[0]).toMatchObject({ seat: 'claude', model: null, modelSource: 'unknown' });
     } finally {
       await h.close();
     }

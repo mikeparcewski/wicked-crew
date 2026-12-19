@@ -554,7 +554,7 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         const slug = slugOf(req, reply);
         if (slug === null) return reply;
         const actor = actorOf(req);
-        return { assignments: assignmentsOf({ app: slug, receipts: store.receiptList(slug), stages: stages.list(slug, actor), rootOf: (chat) => deps.lineage?.rootOf(actor.id, chat) ?? chat, actor }) };
+        return { assignments: assignmentsOf({ app: slug, receipts: store.receiptList(slug), stages: stages.list(slug, actor), rootOf: (chat) => deps.lineage?.rootOf(actor.id, chat) ?? chat, actor, ...(deps.conversationApps !== undefined ? { chatOfRun: (runId: string) => deps.conversationApps!.chatOfRun(actor.id, runId) } : {}) }) };
       });
       app.post(`${V}/apps/:app/stages/:sid/decline`, { config: { manifest: { responseType: 'AppStageView', statusCodes: [200, 403, 404, 409] } } }, async (req, reply) => {
         if (!humanOnly(req, reply, 'decline a staged write')) return reply;
