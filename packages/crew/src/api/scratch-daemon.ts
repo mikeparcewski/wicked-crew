@@ -172,7 +172,8 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
     }
   });
   // A write's answer vouches for its origin: the recorder sends a nonce and checks this signature on the answer, so a write
-  // that landed on some other daemon (a swapped port) is caught and fails the take.
+  // that landed on some other daemon (a swapped port) is caught and fails the take. The signature binds the nonce, origin and
+  // daemon id, NOT the response status or body: the recorder must read the status itself.
   app.addHook('onSend', async (req, reply, payload) => {
     const n = req.headers['x-wicked-scratch-nonce'];
     if (typeof n === 'string' && /^[0-9a-f]{16,64}$/.test(n)) {
@@ -202,6 +203,8 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
     if (m === 'POST' && p === '/api/v1/campaigns') {
       const n = campaignNodes(req.body);
       if (n === null) return refuse(reply, 'a recording\'s campaign is agent scenarios on named repository copies, at most ' + SCRATCH_CAMPAIGN_NODES + ' runs, with the default helpers', 'scratch_campaign_refused');
+      // Resuming a campaign starts nothing new: the engine re-derives the ready set from persisted statuses and never re-runs a
+      // completed node (wicked-core lib.rs resume_campaign), so the node count spent here at launch is the whole bill.
       used.runs += n;
       if (used.runs > caps.runs) return refuse(reply, 'this recording has used its runs', 'scratch_cap');
     }
