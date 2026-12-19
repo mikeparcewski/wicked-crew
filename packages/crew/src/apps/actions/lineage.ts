@@ -57,6 +57,14 @@ export class ConversationLineage {
     return out;
   }
 
+  /** Every chat of the lineage `chat` belongs to, as `person` linked them: the root, every chat that continues it, and `chat` itself. */
+  membersOf(person: string, chat: string): Set<string> {
+    const root = this.rootOf(person, chat);
+    const members = new Set<string>([root, chat]);
+    for (const c of Object.keys(Object.hasOwn(this.state.links, person) ? this.state.links[person]! : {})) if (this.rootOf(person, c) === root) members.add(c);
+    return members;
+  }
+
   /** `chat` continues `parent`, as `person` says. Idempotent; refuses a second parent, a cycle, a bad id, a chain too deep. */
   link(person: string, chat: string, parent: string): void {
     for (const id of [chat, parent]) if (!CONVERSATION_ID_RE.test(id)) throw new AppWriteError(400, 'bad_conversation', 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -');

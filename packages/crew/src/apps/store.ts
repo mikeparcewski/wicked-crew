@@ -606,6 +606,11 @@ export class AppStore {
     return [...seats];
   }
 
+  /** Whether `runId` is a turn of `slug` on record (running, landed, refused...). */
+  hasTurn(slug: string, runId: string): boolean {
+    return this.has(slug) && (this.app(slug).turnLog ?? []).some((r) => r.runId === runId);
+  }
+
   /** Every receipt of the app, flat (the assignments read model). */
   receiptList(slug: string): AppReceipt[] {
     return Object.values(this.app(slug).receipts).flat().map((r) => structuredClone(r));

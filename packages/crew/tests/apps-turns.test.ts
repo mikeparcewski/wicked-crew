@@ -132,7 +132,7 @@ function fakeEngine() {
   return { engine, views, outputs, launched, cancelled, set, emit, events, ctl };
 }
 
-function setup(opts: { reviewRequirement?: AppTurnServiceDeps['reviewRequirement']; roster?: string; standIns?: AppTurnServiceDeps['standIns']; knowledge?: PackageKnowledge; auth?: boolean; verify?: (t: string) => Promise<{ runId: string; phase: string } | null> } = {}) {
+function setup(opts: { conversationApps?: import('../src/apps/actions/conversation-apps.js').ConversationApps; reviewRequirement?: AppTurnServiceDeps['reviewRequirement']; roster?: string; standIns?: AppTurnServiceDeps['standIns']; knowledge?: PackageKnowledge; auth?: boolean; verify?: (t: string) => Promise<{ runId: string; phase: string } | null> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'apps-turns-'));
   dirs.push(dir);
   const e = fakeEngine();
@@ -173,7 +173,7 @@ function setup(opts: { reviewRequirement?: AppTurnServiceDeps['reviewRequirement
   apps.push(app);
   const tokens: Record<string, Actor> = { human: HUMAN, agent: AGENT };
   if (opts.auth === true) registerAuthHooks(app, { mode: 'required', verifiers: [{ name: 'test', verify: async (t) => tokens[t] ?? null }], allowedOrigins: null });
-  registerAppRoutes(app, { store, audit: { record: vi.fn() }, ...(opts.verify !== undefined ? { verifyUnitToken: opts.verify } : {}) });
+  registerAppRoutes(app, { store, audit: { record: vi.fn() }, ...(opts.conversationApps !== undefined ? { conversationApps: opts.conversationApps } : {}), ...(opts.verify !== undefined ? { verifyUnitToken: opts.verify } : {}) });
   const call = async (method: 'GET' | 'POST', url: string, payload?: unknown, token?: string) => {
     const res = await app.inject({ method, url: `/api/v1${url}`, ...(payload !== undefined ? { payload: payload as object } : {}), ...(token !== undefined ? { headers: { authorization: `Bearer ${token}` } } : {}) });
     return { status: res.statusCode, body: res.json() as Record<string, unknown> & { app: AppDetail; code?: string } };
@@ -1963,5 +1963,24 @@ describe('apps turns: the one-seat turn (explicit choice, person acceptance, no 
     bad.emit({ type: 'sessionCompleted', session: r2 });
     await bad.settled(r2);
     expect((await bad.call('GET', '/apps/escalations')).body.app.turns![0]).toMatchObject({ state: 'refused', code: 'not_checked' });
+  });
+});
+
+describe('a Build App turn started from a conversation remembers the app against it', () => {
+  it('records (person, chat, app, run) when the turn is accepted for launch; a bad conversation id is refused; another chat sees nothing', async () => {
+    const { ConversationApps } = await import('../src/apps/actions/conversation-apps.js');
+    const dir = mkdtempSync(join(tmpdir(), 'turn-conv-'));
+    dirs.push(dir);
+    const assoc = new ConversationApps(join(dir, 'a.json'));
+    const s = setup({ auth: true, conversationApps: assoc });
+    await s.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' }, 'human');
+    await s.call('POST', '/apps/escalations/edits', { base: 1, ops: [{ op: 'spec', spec: spec('Escalations') }, { op: 'query-text', query: 'open_count', text: 'select count(*) as open from support.tickets' }] }, 'human');
+    expect((await s.call('POST', '/apps/escalations/turns', { base: 2, message: 'x', conversation: 'bad id' }, 'human')).status).toBe(400);
+    const r = await s.call('POST', '/apps/escalations/turns', { base: 2, message: 'build it', conversation: 'chat-9' }, 'human');
+    expect(r.status, JSON.stringify(r.body)).toBe(202);
+    const rows = assoc.list('priya', new Set(['chat-9']));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ app: 'escalations', runs: [{ runId: r.body['runId'] }] });
+    expect(assoc.list('priya', new Set(['chat-1']))).toEqual([]);
   });
 });

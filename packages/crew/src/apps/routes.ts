@@ -40,6 +40,7 @@ import { QUERY_TEXT_MAX_BYTES } from './check.js';
 import { AppWriteError, type AppWritePath } from './actions/write-path.js';
 import type { AppStageService, StageRecord } from './actions/stages.js';
 import { type ConversationLineage, CONVERSATION_ID_RE } from './actions/lineage.js';
+import type { ConversationApps } from './actions/conversation-apps.js';
 import { assignmentsOf } from './assignments.js';
 import { AppExecError, type AppExecutor } from './exec/executor.js';
 import { AppGitError } from './git.js';
@@ -73,6 +74,8 @@ export interface AppRoutesDeps {
   stages?: AppStageService;
   /** (weekly review) Which chat continues which; absent = no lineage routes and every chat is its own root. */
   lineage?: ConversationLineage;
+  /** (weekly review) Which apps a conversation built; absent = no association routes and a turn's `conversation` is ignored. */
+  conversationApps?: ConversationApps;
   publish?: PublishDeps;
 }
 
@@ -163,7 +166,8 @@ function appsCursorKey(cursor: string, filter: AppsListFilter): AppListKey | und
 const version = z.union([z.int().min(1), z.string().regex(/^[0-9a-fA-F]{40}$/)]);
 export const AppRestoreSchema = z.strictObject({ base, version });
 export const AppQuerySchema = z.strictObject({ version, query: z.string().regex(APP_NAMED_ID_RE), params: record(z.string(), z.unknown()).optional() });
-export const AppTurnSchema = z.strictObject({ base, message: z.string().min(1).max(8000), about: z.array(z.string().min(1).max(64)).max(20).optional(), oneSeat: z.boolean().optional() });
+export const AppTurnSchema = z.strictObject({ base, message: z.string().min(1).max(8000), about: z.array(z.string().min(1).max(64)).max(20).optional(), oneSeat: z.boolean().optional(), conversation: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/, 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -').optional() });
+export const ConversationAppSchema = z.strictObject({ app: z.string().regex(APP_SLUG_RE), run: z.string().min(1).max(128).optional() });
 const audienceValues = z.array(z.string().min(1).max(256)).min(1).max(100);
 export const AppPublishSchema = z.strictObject({
   base,
@@ -650,6 +654,14 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
       try {
         const turn = await store.beginTurn(slug, { base: parsed.data.base, message: parsed.data.message, about: parsed.data.about ?? [], actor: actorOf(req), ...(parsed.data.oneSeat === true ? { oneSeat: true } : {}) });
         deps.audit.record('apps.turn.launched', actorOf(req), { runId: turn.runId, detail: { app: slug, base: turn.base } });
+        // A Build App turn started from a conversation remembers it: History can reopen the app from that conversation.
+        if (parsed.data.conversation !== undefined && deps.conversationApps !== undefined) {
+          try {
+            deps.conversationApps.record(actorOf(req).id, parsed.data.conversation, slug, turn.runId);
+          } catch (err) {
+            req.log.warn({ err }, 'apps: the conversation association could not be saved (the turn runs)');
+          }
+        }
         return reply.code(202).send({ runId: turn.runId, turn });
       } catch (err) {
         return fail(reply, err);
@@ -691,6 +703,29 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
     const lineage = deps.lineage;
     const chatOf = (req: FastifyRequest): string => String((req.params as { chat?: string }).chat ?? '');
     const answer = (actor: Actor, chat: string) => ({ conversationId: lineage.rootOf(actor.id, chat), chain: lineage.chain(actor.id, chat) });
+    if (deps.conversationApps !== undefined) {
+      const assoc = deps.conversationApps;
+      const rows = (actor: Actor, chat: string) => ({ conversationId: lineage.rootOf(actor.id, chat), apps: assoc.list(actor.id, lineage.membersOf(actor.id, chat)).filter((a) => store.has(a.app)) });
+      app.get(`${V}/conversations/:chat/apps`, { config: { manifest: { responseType: 'ConversationAppsResponse', statusCodes: [200, 400, 403] } } }, async (req, reply) => {
+        if (!humanOnly(req, reply, 'list the apps a conversation built')) return reply;
+        if (!CONVERSATION_ID_RE.test(chatOf(req))) return refuse(reply, 400, { code: 'bad_request', error: 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -' });
+        return rows(actorOf(req), chatOf(req));
+      });
+      app.post(`${V}/conversations/:chat/apps`, { config: { manifest: { requestType: 'ConversationAppBody', responseType: 'ConversationAppsResponse', statusCodes: [200, 400, 403, 404, 409] } } }, async (req, reply) => {
+        if (!humanOnly(req, reply, 'say a conversation built an app')) return reply;
+        if (!CONVERSATION_ID_RE.test(chatOf(req))) return refuse(reply, 400, { code: 'bad_request', error: 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -' });
+        const parsed = ConversationAppSchema.safeParse(req.body);
+        if (!parsed.success) return badRequest(reply, parsed.error);
+        if (!store.has(parsed.data.app)) return refuse(reply, 404, { code: 'unknown_app', error: `no app ${JSON.stringify(parsed.data.app)}` });
+        if (parsed.data.run !== undefined && !store.hasTurn(parsed.data.app, parsed.data.run)) return refuse(reply, 409, { code: 'bad_request', error: `${parsed.data.app} has no turn ${parsed.data.run}` });
+        try {
+          assoc.record(actorOf(req).id, chatOf(req), parsed.data.app, parsed.data.run);
+          return rows(actorOf(req), chatOf(req));
+        } catch (err) {
+          return fail(reply, err);
+        }
+      });
+    }
     app.get(`${V}/conversations/:chat/lineage`, { config: { manifest: { responseType: 'ConversationLineageResponse', statusCodes: [200, 400, 403] } } }, async (req, reply) => {
       if (!humanOnly(req, reply, 'read a conversation lineage')) return reply;
       if (!CONVERSATION_ID_RE.test(chatOf(req))) return refuse(reply, 400, { code: 'bad_request', error: 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -' });

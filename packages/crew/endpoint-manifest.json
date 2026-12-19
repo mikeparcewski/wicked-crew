@@ -721,6 +721,30 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/conversations/:chat/apps",
+      "requestType": null,
+      "responseType": "ConversationAppsResponse",
+      "statusCodes": [
+        200,
+        400,
+        403
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/conversations/:chat/apps",
+      "requestType": "ConversationAppBody",
+      "responseType": "ConversationAppsResponse",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        404,
+        409
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/conversations/:chat/lineage",
       "requestType": null,
       "responseType": "ConversationLineageResponse",

@@ -20210,6 +20210,8 @@ export interface AppTurnBody {
    * no independent review". Refused (`409 independent_required`) where the organisation or workflow requires an independent review.
    */
   oneSeat?: boolean;
+  /** The conversation (chat id) this turn is started from: the app is remembered against it (`GET /conversations/:chat/apps`). */
+  conversation?: string;
 }
 
 /** `POST /apps/:app/turns` 202. */
@@ -20408,6 +20410,21 @@ export interface ConversationLineageResponse {
   conversationId: string;
   /** root ... the chat asked about. */
   chain: string[];
+}
+
+/** `POST /conversations/:chat/apps` body: this conversation built `app` (optionally in its turn `run`). Human only. */
+export interface ConversationAppBody {
+  app: string;
+  run?: string;
+}
+
+/**
+ * `GET`/`POST /conversations/:chat/apps` 200: the apps the person associated with ANY chat of this chat's lineage, newest first.
+ * A Build App turn started with `conversation` records the association itself. Scoped to the person.
+ */
+export interface ConversationAppsResponse {
+  conversationId: string;
+  apps: Array<{ app: string; firstAt: number; runs: Array<{ runId: string; at: number }> }>;
 }
 
 /**

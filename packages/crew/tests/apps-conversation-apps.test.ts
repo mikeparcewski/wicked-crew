@@ -1,0 +1,90 @@
+// c-weekly-review: which apps a conversation built, so History can reopen an app with no local UI storage.
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { ConversationApps, MAX_APPS, MAX_CHATS, MAX_RUNS } from '../src/apps/actions/conversation-apps.js';
+import type { ConversationAppsResponse } from '../src/core/types.js';
+import { appsHarness } from './support/apps-harness.js';
+
+describe('the association store', () => {
+  const tmp = () => mkdtempSync(join(tmpdir(), 'conv-apps-'));
+  it('records per person and chat, merges a lineage, orders newest first, is durable and idempotent', () => {
+    const dir = tmp();
+    try {
+      let t = 100;
+      const a = new ConversationApps(join(dir, 'a.json'), () => (t += 10));
+      a.record('priya', 'chat-1', 'weekly', 'run-1');
+      a.record('priya', 'chat-1', 'weekly', 'run-1');
+      a.record('priya', 'chat-2', 'weekly', 'run-2');
+      a.record('priya', 'chat-2', 'other');
+      a.record('sam', 'chat-1', 'sams');
+      const rows = new ConversationApps(join(dir, 'a.json')).list('priya', new Set(['chat-1', 'chat-2']));
+      expect(rows.map((r) => r.app)).toEqual(['other', 'weekly']);
+      expect(rows.find((r) => r.app === 'weekly')!.runs.map((r) => r.runId)).toEqual(['run-2', 'run-1']);
+      expect(new ConversationApps(join(dir, 'a.json')).list('priya', new Set(['chat-3']))).toEqual([]);
+      expect(new ConversationApps(join(dir, 'a.json')).list('sam', new Set(['chat-1'])).map((r) => r.app)).toEqual(['sams']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('is bounded: apps per chat, runs per app, chats per person (the oldest drop)', () => {
+    const dir = tmp();
+    try {
+      const a = new ConversationApps(join(dir, 'a.json'));
+      for (let i = 0; i < MAX_RUNS + 5; i++) a.record('p', 'c', 'app', `run-${i}`);
+      expect(a.list('p', new Set(['c']))[0]!.runs).toHaveLength(MAX_RUNS);
+      for (let i = 0; i < MAX_APPS + 5; i++) a.record('p', 'c2', `app-${i}`);
+      expect(a.list('p', new Set(['c2']))).toHaveLength(MAX_APPS);
+      for (let i = 0; i < MAX_CHATS + 5; i++) a.record('q', `chat-${i}`, 'x');
+      expect(a.list('q', new Set(Array.from({ length: MAX_CHATS + 5 }, (_v, i) => `chat-${i}`)))).toHaveLength(1);
+      expect(a.list('q', new Set(['chat-0']))).toEqual([]); // the oldest chat was dropped
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a damaged file throws a cause naming the file, never a silent empty store', () => {
+    const dir = tmp();
+    try {
+      const f = join(dir, 'a.json');
+      writeFileSync(f, '{x');
+      expect(() => new ConversationApps(f)).toThrow(/could not be read as a conversation-apps file/);
+      writeFileSync(f, JSON.stringify({ version: 3, people: {} }));
+      expect(() => new ConversationApps(f)).toThrow(/not a conversation-apps file/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the routes (human only, per person, across a lineage)', () => {
+  it('records by an explicit call and lists across the lineage; unknown app/turn refused; agent 403; another person sees none', async () => {
+    const h = await appsHarness();
+    try {
+      await h.newApp('weekly');
+      await h.newApp('second');
+      const post = (chat: string, body: unknown, as: 'priya' | 'sam' | 'seat' = 'priya') => h.call('POST', `/conversations/${chat}/apps`, body, as);
+      expect((await post('chat-1', { app: 'weekly' })).body).toMatchObject({ conversationId: 'chat-1', apps: [{ app: 'weekly' }] });
+      expect((await post('chat-1', { app: 'second' })).status).toBe(200);
+      // The conversation continues in a new chat (a model switch): the apps are found from either chat.
+      expect((await h.call('POST', '/conversations/chat-2/lineage', { parent: 'chat-1' })).status).toBe(200);
+      const fromChild = (await h.call('GET', '/conversations/chat-2/apps')).body as unknown as ConversationAppsResponse;
+      expect(fromChild.conversationId).toBe('chat-1');
+      expect(fromChild.apps.map((a) => a.app).sort()).toEqual(['second', 'weekly']);
+      expect(((await h.call('GET', '/conversations/chat-1/apps')).body as unknown as ConversationAppsResponse).apps).toHaveLength(2);
+      // Refusals.
+      expect((await post('chat-1', { app: 'nope' })).status).toBe(404);
+      expect((await post('chat-1', { app: 'weekly', run: 'apps-weekly-nonexistent' })).status).toBe(409);
+      expect((await post('chat-1', { app: 'weekly', extra: 1 })).status).toBe(400);
+      expect((await post('bad id', { app: 'weekly' })).status).toBe(400);
+      expect((await post('chat-1', { app: 'weekly' }, 'seat')).status).toBe(403);
+      expect((await h.call('GET', '/conversations/chat-1/apps', undefined, 'seat')).status).toBe(403);
+      // Per person.
+      expect(((await h.call('GET', '/conversations/chat-1/apps', undefined, 'sam')).body as unknown as ConversationAppsResponse).apps).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+});

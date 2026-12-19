@@ -503,6 +503,7 @@ import type { AppActionStore } from '../apps/actions/store.js';
 import { AppWritePath } from '../apps/actions/write-path.js';
 import { AppStageService, type AppStageStore, stageApplyOver, writeReviewRequirementFromEnv } from '../apps/actions/stages.js';
 import type { ConversationLineage } from '../apps/actions/lineage.js';
+import type { ConversationApps } from '../apps/actions/conversation-apps.js';
 import { AppExecutor } from '../apps/exec/executor.js';
 import { localViewerOf, type Viewer } from '../apps/exec/viewer.js';
 import type { Actor, Actor as AppsActor } from '../core/types.js';
@@ -1796,6 +1797,8 @@ interface RuntimeServices {
   appsStages?: AppStageStore;
   /** (weekly review) Which chat continues which. */
   appsLineage?: ConversationLineage;
+  /** (weekly review) Which apps a conversation built. */
+  appsConversationApps?: ConversationApps;
   /** (K2b) Who a viewer is (email, name) for viewer-bound parameters; default: the global git identity for the local actor. */
   appsViewerOf?: (actor: AppsActor) => Promise<Viewer>;
   /** The eval RUN history store behind `/testing/evals[/:id]` — `createServer` builds one over the
@@ -2431,6 +2434,7 @@ export function registerRoutes(
       ...(appsWritePath !== undefined ? { writePath: appsWritePath } : {}),
       ...(appsStages !== undefined ? { stages: appsStages } : {}),
       ...(runtime.appsLineage !== undefined ? { lineage: runtime.appsLineage } : {}),
+      ...(runtime.appsConversationApps !== undefined ? { conversationApps: runtime.appsConversationApps } : {}),
       ...(runtime.appsVerifyUnitToken !== undefined ? { verifyUnitToken: runtime.appsVerifyUnitToken } : {}),
       ...(typeof adapter.projectsSupported === 'function' && adapter.projectsSupported()
         ? { projectExists: async (id: string) => (await adapter.projectGet(id)) !== null }
