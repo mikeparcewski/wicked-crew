@@ -3066,6 +3066,7 @@ export async function createServer(
       runEvidence: (runId) => stallWatchdog.evidence(runId),
       runClockStart: (runId) => stallWatchdog.clockStart(runId),
     runReconnecting: (runId) => stallWatchdog.reconnecting(runId),
+    runEvaluating: (runId) => stallWatchdog.isEvaluating(runId),
       personaVoice: (projectId) => {
         const p = personas.effective(projectId);
         return p === null ? null : voiceBlock(p.persona);

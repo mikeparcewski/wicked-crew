@@ -13315,7 +13315,7 @@ export interface SystemRun {
    *  `reason` quotes the line. ABSENT otherwise, and on a held or waiting run. */
   reconnecting?: true;
   /** (api-types next, wicked-crew#2293) `'gateway'` while the run's seat step is held by a model gateway that reads
-   *  `down` on the container floor: the verdict is `stalled` at once (not after the quiet clock) and `reason` says why.
+   *  `down` on the container floor (never while the worker has returned and its checks floor, validator or judge runs): the verdict is `stalled` at once (not after the quiet clock) and `reason` says why.
    *  The same gateway is the run's `infra:gateway` attention item (`blockedRunIds`). ABSENT otherwise. */
   blockedBy?: 'gateway';
 }
