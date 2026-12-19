@@ -202,12 +202,13 @@ export function extractRuleCitations(text: string): string[] {
 /**
  * A file-ish token with an optional `:line`, `:line-line` or `:symbol` suffix.
  *
- * The filename must carry an extension of 2–10 lowercase alphanumerics starting with a letter:
+ * The filename may contain dotted segments before its final extension.
+ * The extension must be 2–10 lowercase alphanumerics starting with a letter:
  * that is what keeps `e.g`, `0.7.33` and a sentence's `end.Next` out (one char, digits first,
  * uppercase respectively) while admitting `.ts`, `.rs`, `.md`, `.json`, `.tsx`, `.yml`.
  */
 const PATH_RE =
-  /(?<![\w/.:-])((?:[\w.-]+\/)*[\w-]+\.[a-z][a-z0-9]{1,9})(?::(\d+(?:-\d+)?|[A-Za-z_]\w*))?(?![\w-])/g;
+  /(?<![\w/.:-])((?:[\w.-]+\/)*[\w-]+(?:\.[\w-]+)*\.[a-z][a-z0-9]{1,9})(?::(\d+(?:-\d+)?|[A-Za-z_]\w*))?(?![\w-])/g;
 
 /** A 7–40 hex run that is a whole token (never part of a path, a version or a colour). */
 const SHA_RE = /(?<![\w/.:#-])([0-9a-f]{7,40})(?![\w-])/g;
