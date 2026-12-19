@@ -1859,10 +1859,10 @@ describe('apps turns: the one-seat turn (explicit choice, person acceptance, no 
     }
   });
 
-  it('the daemon reads WICKED_APPS_REVIEW_REQUIREMENT closed: unset, empty, garbage and `independent` are independent; only `floor` is the floor', () => {
+  it('the daemon reads WICKED_APPS_REVIEW_REQUIREMENT closed: unset, empty, garbage and `independent` are independent; only the exact `floor` is the floor', () => {
     expect(reviewRequirementFromEnv({})).toBe('independent');
-    for (const v of ['', ' ', 'independent', 'sure', '1', 'true', 'floors']) expect(reviewRequirementFromEnv({ WICKED_APPS_REVIEW_REQUIREMENT: v })).toBe('independent');
-    for (const v of ['floor', ' Floor ']) expect(reviewRequirementFromEnv({ WICKED_APPS_REVIEW_REQUIREMENT: v })).toBe('floor');
+    for (const v of ['', ' ', 'independent', 'sure', '1', 'true', 'floors', 'Floor', 'FLOOR', ' floor', 'floor ']) expect(reviewRequirementFromEnv({ WICKED_APPS_REVIEW_REQUIREMENT: v })).toBe('independent');
+    expect(reviewRequirementFromEnv({ WICKED_APPS_REVIEW_REQUIREMENT: 'floor' })).toBe('floor');
   });
 
   it('the requirement is read again when the person accepts: one that became independent while the turn waited stops the landing, and the turn stays held', async () => {

@@ -12,9 +12,7 @@ mentioned only where a daemon release depends on them.
 
 ### Added
 
-- **Apps: a one-seat turn the person accepts, never reviewed (Refs #2313).** `POST /apps/:app/turns` takes `oneSeat: true` (the person's explicit choice): the turn runs on the engine's `apps-turn-solo` preset (build and crew's check, no review, no stand-in) and waits as `awaiting_acceptance`; the person accepts it (`POST /apps/:app/turns/:runId/accept`, lands as an `accepted` receipt: "accepted by the person, no independent review") or discards it. It fails closed: it is refused (`409 independent_required`) at launch and again at accept unless the daemon is explicitly set `WICKED_APPS_REVIEW_REQUIREMENT=floor`; unset, garbage or a missing reader read as independent. Needs wicked-core with the `apps-turn-solo` preset.
-
-### Added
+- **Apps: a one-seat turn the person accepts, never reviewed (Refs #2313).** `POST /apps/:app/turns` takes `oneSeat: true` (the person's explicit choice): the turn runs on the engine's `apps-turn-solo` preset (build and crew's check, no review, no stand-in) and waits as `awaiting_acceptance`; the person accepts it (`POST /apps/:app/turns/:runId/accept`, lands as an `accepted` receipt: "accepted by the person, no independent review") or discards it. It fails closed: it is refused (`409 independent_required`) at launch and again at accept unless the daemon is explicitly set `WICKED_APPS_REVIEW_REQUIREMENT=floor`; unset, anything else or a missing reader read as independent. Only the exact lower-case word `floor` allows it. Needs wicked-core with the `apps-turn-solo` preset.
 
 - **Apps: a staged API write keeps one Idempotency-Key across prepares (Refs #2313).** `POST /apps/:app/actions/:id/prepare` takes an optional `idempotencyKey` (8-64 of `A-Za-z0-9_-`) that is shown on the card and sent instead of the record id; one key stands for one action with one set of parameters (another set is `409 idempotency_key_reused`), and an action that sets the header itself cannot also be given one (`409 idempotency_key_conflict`). A required `Idempotency-Key` header no longer fails the source check: crew fills it at prepare.
 

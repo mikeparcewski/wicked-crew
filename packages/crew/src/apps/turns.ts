@@ -40,9 +40,9 @@ export { packageJson, type KnowledgePackage };
 /** The words of the refusal when the one-seat turn is not allowed. */
 export const ONE_SEAT_REFUSAL = 'Your organisation requires a reviewer who did not write this change, so the one-seat turn is not available. Sign in a second helper (Agents page), or ask your admin to change the requirement.';
 
-/** The daemon's reading of `WICKED_APPS_REVIEW_REQUIREMENT`: only the exact word `floor` allows the one-seat turn; unset, empty, garbage or `independent` do not. */
+/** The daemon's reading of `WICKED_APPS_REVIEW_REQUIREMENT`: only the exact lower-case word `floor` allows the one-seat turn; unset, empty, any other spelling or `independent` do not. */
 export function reviewRequirementFromEnv(env: NodeJS.ProcessEnv): 'floor' | 'independent' {
-  return (env['WICKED_APPS_REVIEW_REQUIREMENT'] ?? '').trim().toLowerCase() === 'floor' ? 'floor' : 'independent';
+  return env['WICKED_APPS_REVIEW_REQUIREMENT'] === 'floor' ? 'floor' : 'independent';
 }
 
 export const SUMMARY_SOURCES_MAX = 50;
