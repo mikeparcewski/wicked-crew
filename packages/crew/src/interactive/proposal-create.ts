@@ -54,7 +54,9 @@ export interface CreateLauncherDeps {
   /** The code graph a document in this mount gets: the project's, else the chat's own scope graph. */
   graphFor(projectId: string | null, chatId: string): Promise<string | null>;
   /** The launch roster of two seats, as `clisJson`; `null` when either can no longer work. */
-  clisJsonFor(seats: readonly string[]): string | null;
+  clisJsonFor(seats: readonly string[], check?: NonNullable<ArtifactProposal['helpers']>['check']): string | null;
+  /** A ONE-seat card pins its writer to a model: crew records it so the later review can show both ids. */
+  recordAuthorModel?(runId: string, seat: string, model: string): void;
   /** The style of a catalog entry (`launch.style`). */
   styleOf(entry: string | null): string;
   packetDeps: PacketDeps;
@@ -145,8 +147,9 @@ export class CreateLauncher implements ProposalDispatcher {
       { pid: d.pid, runId: d.identity.runId, base },
     );
     const attempt = binding.attempts.find((a) => a.runId === d.identity.runId)!;
-    const clisJson = res.helpers !== null ? this.deps.clisJsonFor(res.helpers.seats) : null;
+    const clisJson = res.helpers !== null ? this.deps.clisJsonFor(res.helpers.seats, res.helpers.check) : null;
     if (clisJson === null) throw new Error('a helper on the card can no longer work; choose two helpers and Go again');
+    if (res.helpers?.check !== undefined && res.helpers.seats[0] !== undefined) this.deps.recordAuthorModel?.(d.identity.runId, res.helpers.seats[0], res.helpers.check.writerModel);
 
     // 2. The document, created only if it is missing.
     if (head === null) {

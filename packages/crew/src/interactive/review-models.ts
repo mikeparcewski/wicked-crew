@@ -76,6 +76,18 @@ export function pickReviewModel(record: SeatRecord, authorModels: readonly strin
   return { ok: true, reviewerModel, authorModels: [...wrote], authorSource: 'explicit_pin', reviewerSource: 'explicit_pin' };
 }
 
+export type SameSeatPlan =
+  | { ok: true; writerModel: string; reviewerModel: string }
+  | { ok: false; blocker: string };
+
+/** The two canonical models a ONE-seat card pins: the writer's and, later, the checker's. Never the same model. */
+export function planSameSeatCheck(record: SeatRecord, catalog: ModelCatalog, name = record.key): SameSeatPlan {
+  if (PIN_FLAG[cliOf(record.key)] === undefined) return { ok: false, blocker: `${name} cannot be told which model to use, so it cannot check its own work on a different one` };
+  const models = modelsOf(record, catalog);
+  if (models.length < 2) return { ok: false, blocker: `${name} offers only one model, so a check by ${name} would not be a different model` };
+  return { ok: true, writerModel: models[0]!, reviewerModel: models[1]! };
+}
+
 /**
  * `record` pinned to `model`: the pin flag goes before the prompt on the wrapped template and the ACP bridge is
  * dropped, so the unit runs on the wrapped carrier (the governed fallback) where the flag applies. Throws on a model
@@ -127,4 +139,17 @@ export class AuthorModelStore {
     }
     return out.length > 0 ? [...new Set(out)] : null;
   }
+}
+
+/**
+ * The launch roster for a card's seats, as `clisJson`; `null` when a seat is not on the roster. A ONE-seat card's
+ * writer is pinned to the card's canonical writer model (the ACP bridge dropped), so the model that wrote the work is
+ * known by construction and the later review can prove its own differs.
+ */
+export function oneSeatClisJson(roster: readonly SeatRecord[], seats: readonly string[], check?: { writerModel: string }): string | null {
+  const picked = seats.map((k) => roster.find((s) => s.key === k));
+  if (picked.some((s) => s === undefined)) return null;
+  const records = picked as SeatRecord[];
+  if (check !== undefined && records.length === 1) return JSON.stringify([pinSeatRecord(records[0]!, check.writerModel)]);
+  return JSON.stringify(records);
 }
