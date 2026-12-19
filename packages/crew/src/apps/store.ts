@@ -583,6 +583,12 @@ export class AppStore {
     }
   }
 
+  /** The seats that built any version of this app (a one-seat turn's builder or a reviewed turn's): parties to it, never its independent reviewer. */
+  authorSeats(slug: string): string[] {
+    const a = this.app(slug);
+    return [...new Set(Object.values(a.receipts).flat().flatMap((r) => [r.review?.builder, r.acceptance?.builder].filter((x): x is string => typeof x === 'string' && x !== '')))];
+  }
+
   /** The first accepted receipt `tree` holds in this app, or `null`. */
   acceptedReceipt(slug: string, tree: string): AppReceipt | null {
     const a = this.app(slug);

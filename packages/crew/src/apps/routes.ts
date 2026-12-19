@@ -458,7 +458,7 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
     });
     const stages = deps.stages;
     if (stages !== undefined) {
-      const view = (s: StageRecord) => ({ id: s.id, app: s.app, action: s.action, version: s.version, tree: s.tree, conversation: s.conversation, state: s.state, key: s.key, attempt: s.attempt, digest: s.digest, params: s.params, ...(s.reason !== undefined ? { reason: s.reason } : {}), ...(s.record !== undefined ? { record: s.record } : {}), ...(s.result !== undefined ? { result: s.result } : {}), createdAt: s.createdAt, updatedAt: s.updatedAt });
+      const view = (s: StageRecord) => ({ id: s.id, app: s.app, action: s.action, version: s.version, tree: s.tree, conversation: s.conversation, state: s.state, key: s.key, attempt: s.attempt, digest: s.digest, params: s.params, ...(s.reason !== undefined ? { reason: s.reason } : {}), ...(s.record !== undefined ? { record: s.record } : {}), ...(s.result !== undefined ? { result: s.result } : {}), ...(s.review !== undefined ? { review: s.review } : {}), createdAt: s.createdAt, updatedAt: s.updatedAt });
       const sid = (req: FastifyRequest): string => String((req.params as { sid?: string }).sid ?? '');
       app.post(`${V}/apps/:app/actions/:id/stage`, { config: { manifest: { requestType: 'AppStageBody', responseType: 'AppStageResponse', statusCodes: [200, 400, 403, 404, 409] } } }, async (req, reply) => {
         if (!humanOnly(req, reply, 'stage a write')) return reply;
@@ -513,6 +513,16 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         if (!parsed.success) return badRequest(reply, parsed.error);
         try {
           return outcomeReply(reply, await stages.reconcile(slug, sid(req), actorOf(req), parsed.data.person));
+        } catch (err) {
+          return fail(reply, err);
+        }
+      });
+      app.post(`${V}/apps/:app/stages/:sid/review`, { config: { manifest: { responseType: 'AppStageView', statusCodes: [200, 403, 404, 409] } } }, async (req, reply) => {
+        if (!humanOnly(req, reply, 'ask for a review of a staged write')) return reply;
+        const slug = slugOf(req, reply);
+        if (slug === null) return reply;
+        try {
+          return view(await stages.requestReview(slug, sid(req), actorOf(req)));
         } catch (err) {
           return fail(reply, err);
         }

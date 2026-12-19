@@ -53,10 +53,14 @@ export interface StageRecord {
   /** The action record of the current approval, when there is one (W-PR4). */
   record?: string;
   result?: unknown;
+  /** The separate-seat review of this digest (pre-write), when one was asked for. */
+  review?: StageReview;
   createdAt: number;
   updatedAt: number;
   epoch: string;
 }
+
+export type StageReview = import('../../core/types.js').AppStageReview;
 
 interface StateFile {
   version: 1;
@@ -185,9 +189,34 @@ export interface AppStageDeps {
   /** The accepted version's tree and the action's hash (the write path's check that the action exists and was checked). */
   basis: (app: string, action: string, version: number | string) => Promise<StageBasis>;
   audit: Pick<AuditLog, 'record'>;
+  /**
+   * (W-PR7) Where policy requires it, a separate-seat review of the staged write must PASS before it is applied. `requirement`
+   * answers `none` (nothing configured: today's behaviour) or anything else, which is independent (an unreadable answer is
+   * independent too). `reviewer` runs the review; absent = no reviewer is wired, so a required review is refused. `authorsOf`
+   * names the seats that built the app (parties: never the reviewer).
+   */
+  review?: { requirement: () => Promise<string>; reviewer?: StageReviewer; authorsOf: (app: string) => string[] };
   /** Approve and reconcile need the write path and the executor; absent = those routes answer 501. */
   apply?: StageApply;
   now?: () => number;
+}
+
+/** What a reviewer reports: the run it ran as, on which seat and model, with which context, and its verdict. */
+export interface StageReviewResult {
+  verdict: 'pass' | 'fail';
+  seat: string;
+  model: string | null;
+  modelSource: 'provider_report' | 'explicit_pin' | 'unknown';
+  contextKind: 'fresh' | 'packet' | 'session';
+  /** A same-CLI stand-in on another model: labelled, and NEVER satisfies an independent requirement. */
+  standIn: boolean;
+  runId: string | null;
+  reason?: string;
+}
+
+/** The port that runs the review. It is handed the stage's facts only and the seats it must not use; it launches a read-only run. */
+export interface StageReviewer {
+  review(input: { app: string; action: string; digest: string; params: Record<string, unknown>; exclude: string[] }): Promise<StageReviewResult | { unavailable: string }>;
 }
 
 /** What approve and reconcile call. All of it is the existing write path; the stage adds the order and the key. */
@@ -211,6 +240,15 @@ const refuse = (status: number, code: string, message: string): AppWriteError =>
 
 export const digestOf = (app: string, action: string, basis: StageBasis, params: Record<string, unknown>): string => sha(canonicalJson({ app, action, actionHash: basis.actionHash, tree: basis.tree, params }));
 export const keyOf = (scope: string, app: string, action: string, paramsSha: string, attempt: number): string => sha(`${scope}|${app}|${action}|${paramsSha}|${attempt}`).slice(0, 32);
+
+/**
+ * The daemon's reading of `WICKED_APPS_WRITE_REVIEW`: unset or exactly `none` = no review is required (today's behaviour);
+ * anything else, including a misspelling, requires an independent review (the stricter reading).
+ */
+export function writeReviewRequirementFromEnv(env: NodeJS.ProcessEnv): 'none' | 'independent' {
+  const v = env['WICKED_APPS_WRITE_REVIEW'];
+  return v === undefined || v === 'none' ? 'none' : 'independent';
+}
 
 export class AppStageService {
   private readonly now: () => number;
@@ -279,6 +317,67 @@ export class AppStageService {
     return s;
   }
 
+  private async requirement(): Promise<'none' | 'independent'> {
+    const r = this.deps.review;
+    if (r === undefined) return 'none';
+    try {
+      return (await r.requirement()) === 'none' ? 'none' : 'independent';
+    } catch {
+      return 'independent';
+    }
+  }
+
+  /**
+   * Ask for the separate-seat review of a staged write. HUMAN only (the route), the stage's own person. The review judges the
+   * stage's exact digest; a pass counts only from a real seat that is not a party to the app and no stand-in (E3). Anything
+   * else is recorded as it is and never satisfies the requirement.
+   */
+  async requestReview(app: string, id: string, actor: Actor): Promise<StageRecord> {
+    const cur = this.view(app, id, actor);
+    if (cur.state !== 'staged') throw refuse(409, 'stage_not_reviewable', `stage ${id} is ${cur.state}: only a staged write is reviewed`);
+    const r = this.deps.review;
+    const at = this.now();
+    const authors = r?.authorsOf(app) ?? [];
+    const record = async (review: StageReview): Promise<StageRecord> =>
+      this.deps.stages.locked((tx) => {
+        const c = tx.get(id);
+        // Only the digest the review judged: a stage that moved on meanwhile takes no verdict.
+        if (c === null || c.state !== 'staged' || c.digest !== review.digest) throw refuse(409, 'stage_stale', 'the stage changed while it was being reviewed: ask again');
+        return structuredClone(tx.update(c, { review }));
+      });
+    const none = { digest: cur.digest, seat: null, model: null, modelSource: 'unknown' as const, contextKind: 'fresh' as const, standIn: false, runId: null, at };
+    if (r?.reviewer === undefined) {
+      return record({ ...none, state: 'unavailable', evidenceClass: 'none', reason: 'no reviewer is wired on this daemon: sign in a second helper that did not build this app, or ask your admin to change the requirement' });
+    }
+    let out: StageReviewResult | { unavailable: string };
+    try {
+      out = await r.reviewer.review({ app, action: cur.action, digest: cur.digest, params: cur.params, exclude: authors });
+    } catch (err) {
+      out = { unavailable: `the review could not run (${err instanceof Error ? err.message : 'error'})` };
+    }
+    if ('unavailable' in out) return record({ ...none, state: 'unavailable', evidenceClass: 'none', reason: `${out.unavailable}: sign in a helper that did not build this app and ask again` });
+    const party = authors.includes(out.seat);
+    const independent = !out.standIn && !party && out.seat !== '';
+    const review: StageReview = {
+      digest: cur.digest, seat: out.seat, model: out.model, modelSource: out.modelSource, contextKind: out.contextKind, standIn: out.standIn, runId: out.runId, at,
+      evidenceClass: independent ? 'E3' : out.standIn ? 'E2' : 'none',
+      state: !independent ? 'not_independent' : out.verdict === 'pass' ? 'passed' : 'failed',
+      ...(!independent ? { reason: out.standIn ? 'a stand-in on the same helper checked it: that never satisfies an independent review' : 'a seat that built this app checked it: it is a party, not an independent reviewer' } : out.reason !== undefined ? { reason: out.reason } : {}),
+    };
+    const s = await record(review);
+    this.audit('apps.stage.reviewed', actor, s, { review: review.state, seat: review.seat, evidenceClass: review.evidenceClass });
+    return s;
+  }
+
+  /** The refusal of an approve when the requirement is independent and this stage holds no passing independent review of its digest. */
+  private async reviewRefusal(s: StageRecord): Promise<string | null> {
+    if ((await this.requirement()) === 'none') return null;
+    const v = s.review;
+    if (v !== undefined && v.state === 'passed' && v.evidenceClass === 'E3' && !v.standIn && v.digest === s.digest) return null;
+    const why = v === undefined ? 'It has not been reviewed yet.' : v.state === 'passed' ? 'Its review does not cover this version.' : v.state === 'failed' ? 'Its reviewer did not pass it.' : v.state === 'not_independent' ? `Its review does not count: ${v.reason ?? 'the reviewer was not independent'}.` : `${v.reason ?? 'No reviewer was available.'}`;
+    return `Your organisation requires a reviewer who did not build this app to pass this write before it is applied. ${why} Ask for the review (sign in a helper that did not build the app first if none is available); nothing was sent.`;
+  }
+
   private requireApply(): StageApply {
     if (this.deps.apply === undefined) throw refuse(501, 'not_implemented', 'staged writes cannot be applied on this daemon; nothing happened');
     return this.deps.apply;
@@ -302,6 +401,9 @@ export class AppStageService {
     if (cur.state === 'declined' || cur.state === 'superseded') throw refuse(409, `stage_${cur.state}`, `stage ${id} is ${cur.state}: stage it again`);
     const ap = this.requireApply();
     if (cur.version === null) throw refuse(409, 'stage_stale', 'the stage has no accepted version: stage it again');
+    // Read again at the point of use, before anything is prepared: a requirement that became independent stops it.
+    const noReview = await this.reviewRefusal(cur);
+    if (noReview !== null) throw refuse(409, 'independent_review_required', noReview);
     const supersede = async (why: string): Promise<never> => {
       await this.deps.stages.locked((tx) => {
         const c = tx.get(id);
