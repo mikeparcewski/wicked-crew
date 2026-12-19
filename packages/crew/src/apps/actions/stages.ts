@@ -55,6 +55,8 @@ export interface StageRecord {
   result?: unknown;
   /** The separate-seat review of this digest (pre-write), when one was asked for. */
   review?: StageReview;
+  /** The preview made the action's grant (none was there): it is withdrawn again if the stage is declined or superseded and no other preview needs it. */
+  previewGrant?: boolean;
   /** The prepared request the person was shown (`POST .../preview`): approve must echo its digest and runs THAT record. */
   preview?: { digest: string; card: unknown; expiresAt: number };
   createdAt: number;
@@ -247,6 +249,10 @@ export interface StageApply {
   grant: (app: string, action: string, input: { version: number | string; actor: Actor }) => Promise<unknown>;
   prepareWrite: (app: string, action: string, input: { version: number | string; params: Record<string, unknown>; idempotencyKey: string; actor: Actor }) => Promise<{ record: string; card: unknown; expiresAt: number }>;
   run: (app: string, action: string, input: { record: string; actor: Actor }) => Promise<{ state: 'succeeded' | 'failed' | 'unknown'; reason?: string; result?: unknown }>;
+  /** End a prepared record's two minutes now (a newer preview replaced it, or its stage ended). */
+  dropRecord: (record: string) => Promise<void>;
+  /** Withdraw the grant of an action (the person's own act, audited by the write path). */
+  revokeGrant: (app: string, action: string, actor: Actor) => Promise<unknown>;
   /** The action record's state (`prepared`, `running`, ...), or null. */
   recordState: (record: string) => string | null;
   /** The action's declared reconcile (query and parameter), or null when it declares none. */
@@ -338,7 +344,10 @@ export class AppStageService {
       first = true;
       return structuredClone(tx.update(cur, { state: 'declined' }));
     });
-    if (first) this.audit('apps.stage.declined', actor, s);
+    if (first) {
+      this.audit('apps.stage.declined', actor, s);
+      await this.releasePreview(s, actor);
+    }
     return s;
   }
 
@@ -421,12 +430,34 @@ export class AppStageService {
     return basis;
   }
 
-  private supersedeOf(id: string) {
+  /**
+   * A stage that ended without being applied (declined, superseded) gives its preview back: the prepared record stops being
+   * runnable, and the grant the preview made is withdrawn unless another staged write of the action holds a preview.
+   */
+  private async releasePreview(s: StageRecord, actor: Actor): Promise<void> {
+    const ap = this.deps.apply;
+    if (ap === undefined) return;
+    try {
+      if (s.record !== undefined && ap.recordState(s.record) === 'prepared') await ap.dropRecord(s.record);
+      if (s.previewGrant === true) {
+        const others = this.deps.stages.list(s.app, s.viewer).some((o) => o.id !== s.id && o.action === s.action && o.state === 'staged' && o.preview !== undefined);
+        if (!others) await ap.revokeGrant(s.app, s.action, actor);
+      }
+    } catch {
+      /* the release is housekeeping: the stage is already ended and nothing was sent */
+    }
+  }
+
+  private supersedeOf(id: string, actor: Actor) {
     return async (why: string): Promise<never> => {
-      await this.deps.stages.locked((tx) => {
+      const ended = await this.deps.stages.locked((tx) => {
         const c = tx.get(id);
-        if (c !== null && c.state === 'staged') tx.update(c, { state: 'superseded', reason: why });
+        if (c === null || c.state !== 'staged') return null;
+        const snap = structuredClone(c);
+        tx.update(c, { state: 'superseded', reason: why });
+        return snap;
       });
+      if (ended !== null) await this.releasePreview(ended, actor);
       throw refuse(409, 'stage_stale', `${why}: stage it again; nothing was sent`);
     };
   }
@@ -441,16 +472,22 @@ export class AppStageService {
     if (cur.state !== 'staged') throw refuse(409, 'stage_not_previewable', `stage ${id} is ${cur.state}: only a staged write has a preview`);
     const ap = this.requireApply();
     if (cur.version === null) throw refuse(409, 'stage_stale', 'the stage has no accepted version: stage it again');
-    const basis = await this.currentBasisOk(app, cur, this.supersedeOf(id));
+    const basis = await this.currentBasisOk(app, cur, this.supersedeOf(id, actor));
     // A grant is per action version: one that is missing or was for another version of the action is made again.
+    // A second preview replaces the first: the earlier record can no longer be run.
+    if (cur.record !== undefined && cur.preview !== undefined && ap.recordState(cur.record) === 'prepared') await ap.dropRecord(cur.record);
     const granted = ap.grantOf(app, cur.action) as { actionHash?: string } | null;
-    if (granted === null || granted.actionHash !== basis.actionHash) await ap.grant(app, cur.action, { version: cur.version, actor });
+    let madeGrant = false;
+    if (granted === null || granted.actionHash !== basis.actionHash) {
+      await ap.grant(app, cur.action, { version: cur.version, actor });
+      madeGrant = true;
+    }
     const p = await ap.prepareWrite(app, cur.action, { version: cur.version, params: cur.params, idempotencyKey: cur.key, actor });
     const digest = sha(canonicalJson(p.card));
     return this.deps.stages.locked((tx) => {
       const c = tx.get(id);
       if (c === null || c.state !== 'staged' || c.digest !== cur.digest) throw refuse(409, 'stage_stale', 'the stage changed while its preview was made: ask again');
-      return structuredClone(tx.update(c, { record: p.record, preview: { digest, card: p.card, expiresAt: p.expiresAt } }));
+      return structuredClone(tx.update(c, { record: p.record, preview: { digest, card: p.card, expiresAt: p.expiresAt }, ...(madeGrant || c.previewGrant === true ? { previewGrant: true } : {}) }));
     });
   }
 
@@ -477,7 +514,7 @@ export class AppStageService {
     if (cur.preview === undefined || previewDigest !== cur.preview.digest) throw refuse(409, 'preview_required', 'approve what you were shown: open the preview of this write first, then approve with its digest; nothing was sent');
     if (this.now() >= cur.preview.expiresAt || cur.record === undefined || ap.recordState(cur.record) !== 'prepared') throw refuse(409, 'preview_expired', 'the preview expired: open it again; nothing was sent');
     const record = cur.record;
-    await this.currentBasisOk(app, cur, this.supersedeOf(id));
+    await this.currentBasisOk(app, cur, this.supersedeOf(id, actor));
     // Read again at the point of use, before anything is run: a requirement that became independent stops it.
     const noReview = await this.reviewRefusal(cur);
     if (noReview !== null) throw refuse(409, 'independent_review_required', noReview);
@@ -559,14 +596,17 @@ export class AppStageService {
       return { stage: cur, outcome: 'unknown', reason: `the reconcile query returned rows that carry no idempotency key (column ${decl.field}), so it cannot show whether the write happened: say what happened yourself` };
     }
     const hit = rows.find((r) => r[decl.field] === cur.key);
-    return hit !== undefined ? settle(true, hit, 'found at the target by the stage key') : settle(false, undefined, 'not found at the target by the stage key');
+    if (hit !== undefined) return settle(true, hit, 'found at the target by the stage key');
+    // Rows that carry OTHER keys mean the query ignored ours (or a page or limit hid the real row): that is no proof of absence.
+    if (rows.length > 0) return { stage: cur, outcome: 'unknown', reason: 'the reconcile query returned rows for other keys and not this one, so it cannot show the write is absent (it may not filter by the key, or a page hid it): say what happened yourself' };
+    return settle(false, undefined, 'not found at the target by the stage key');
   }
 }
 
 /** The write path, the store and the executor as the stage service's approve and reconcile call them. */
 export function stageApplyOver(o: {
-  writePath: Pick<AppWritePath, 'getGrant' | 'grant' | 'prepareAction' | 'runAction'>;
-  actions: Pick<AppActionStore, 'record'>;
+  writePath: Pick<AppWritePath, 'getGrant' | 'grant' | 'prepareAction' | 'runAction' | 'revoke'>;
+  actions: Pick<AppActionStore, 'record' | 'expire'>;
   store: Pick<AppStore, 'acceptedSpec'>;
   executor?: Pick<AppExecutor, 'invalidate' | 'runQuery'>;
 }): StageApply {
@@ -576,6 +616,8 @@ export function stageApplyOver(o: {
     prepareWrite: (app, action, input) => o.writePath.prepareAction(app, action, { version: input.version, params: input.params, idempotencyKey: input.idempotencyKey, actor: input.actor }),
     run: (app, action, input) => o.writePath.runAction(app, action, input),
     recordState: (record) => o.actions.record(record)?.state ?? null,
+    dropRecord: (record) => o.actions.expire(record),
+    revokeGrant: (app, action, actor) => o.writePath.revoke(app, action, actor),
     reconcileOf: async (app, action, version) => {
       const { spec } = await o.store.acceptedSpec(app, version);
       const a = spec.actions.find((x) => x.id === action);
