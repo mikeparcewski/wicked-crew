@@ -18,37 +18,49 @@ const action: AppAction = {
   call: { kind: 'tool', tool: 'createTask' },
   args: { title: { kind: 'param', name: 'title' }, owner: { kind: 'viewer', claim: 'email' } },
   params,
-  reconcile: { query: 'by_key', param: 'key' },
+  reconcile: { query: 'by_key', param: 'key', field: 'key' },
 };
+// A reconcile that never filters by the key (it lists everything open): its rows carry no stage key.
+const unfiltered: AppAction = { ...action, id: 'create_unfiltered', reconcile: { query: 'all_open', param: 'key', field: 'key' } };
 const byKey: AppQuery = {
   id: 'by_key',
   source: 'harbor',
   kind: 'rest',
   params: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'] },
   rowPath: '$.data.items[*]',
-  output: [{ name: 'id', type: 'string' }, { name: 'title', type: 'string' }],
+  output: [{ name: 'id', type: 'string' }, { name: 'title', type: 'string' }, { name: 'key', type: 'string', nullable: true }],
 };
+const allOpen: AppQuery = { ...byKey, id: 'all_open', params: { type: 'object', properties: { key: { type: 'string', default: '' } } } };
 
 describe('approve a staged write', () => {
   let h: Harness;
   let fx: Fx;
-  const version = 2;
+  let version = 2;
   beforeAll(async () => {
     fx = await startWeeklyTracker();
     h = await appsHarness();
     await h.register({ name: 'harbor', kind: 'rest', url: `${fx.origin}/v1`, openapiUrl: `${fx.origin}/openapi.json`, address: LOOP });
     await h.newApp('review');
-    const r = await h.land('review', specWith([byKey], [action]), { by_key: JSON.stringify({ tool: 'listTasks', args: { key: { kind: 'param', name: 'key' } } }) });
+    const r = await h.land('review', specWith([byKey, allOpen], [action, unfiltered]), { by_key: JSON.stringify({ tool: 'listTasks', args: { key: { kind: 'param', name: 'key' } } }), all_open: JSON.stringify({ tool: 'listTasks', args: { status: { kind: 'literal', value: 'open' } } }) });
     expect(r.status, JSON.stringify(r.body)).toBe(200);
   }, 60_000);
-  afterEach(() => fx.setMode({ failAfterCommit: false, failBeforeCommit: false, delayMs: 0 }));
+  afterEach(() => fx.setMode({ failAfterCommit: false, failBeforeCommit: false, delayMs: 0, hideKeys: false }));
   afterAll(async () => {
     await h?.close();
     await fx?.close();
   });
   const posts = () => fx.hits.filter((x: { method: string }) => x.method === 'POST');
-  const stage = async (title: string) => ((await h.call('POST', '/apps/review/actions/create_followup/stage', { version, params: { title }, conversation: 'chat-1' })).body as unknown as AppStageResponse).stage;
-  const approve = (id: string, as: 'priya' | 'sam' | 'seat' = 'priya') => h.call('POST', `/apps/review/stages/${id}/approve`, undefined, as);
+  const stageOf = async (actionId: string, title: string) => ((await h.call('POST', `/apps/review/actions/${actionId}/stage`, { version, params: { title }, conversation: 'chat-1' })).body as unknown as AppStageResponse).stage;
+  const stage = (title: string) => stageOf('create_followup', title);
+  const preview = async (id: string) => ((await h.call('POST', `/apps/review/stages/${id}/preview`)).body as unknown as AppStageView).preview!;
+  /** What a person does: open the preview, read it, approve with its digest. */
+  const approve = async (id: string, as: 'priya' | 'sam' | 'seat' = 'priya') => {
+    if (as !== 'priya') return h.call('POST', `/apps/review/stages/${id}/approve`, undefined, as);
+    const cur = (await h.call('GET', `/apps/review/stages/${id}`)).body as unknown as AppStageView;
+    const pv = cur.state === 'staged' ? (await h.call('POST', `/apps/review/stages/${id}/preview`)).body : null;
+    const digest = (pv as { preview?: { digest: string } } | null)?.preview?.digest;
+    return h.call('POST', `/apps/review/stages/${id}/approve`, digest !== undefined ? { preview: digest } : undefined);
+  };
   const reconcile = (id: string, body?: unknown) => h.call('POST', `/apps/review/stages/${id}/reconcile`, body ?? {});
   const get = async (id: string) => (await h.call('GET', `/apps/review/stages/${id}`)).body as unknown as AppStageView;
 
@@ -65,7 +77,7 @@ describe('approve a staged write', () => {
     const b = await approve(s.id);
     expect(b.body).toMatchObject({ outcome: 'already_applied', result });
     // A restart: a new store and service over the same files.
-    const svc = new AppStageService({ stages: new AppStageStore(h.stageFile), basis: (a1, a2, a3) => h.writePath.stageBasis(a1, a2, a3), audit: h.audit, apply: stageApplyOver({ writePath: h.writePath, actions: h.actions, store: h.store, executor: h.executor }) });
+    const svc = new AppStageService({ stages: new AppStageStore(h.stageFile), basis: (a1, a2, a3) => h.writePath.stageBasis(a1, a2, a3), headVersion: async (x) => (await h.store.detail(x)).head.version, audit: h.audit, apply: stageApplyOver({ writePath: h.writePath, actions: h.actions, store: h.store, executor: h.executor }) });
     const c = await svc.approve('review', s.id, { id: 'priya', kind: 'human', trust: 'operator' });
     expect(c).toMatchObject({ outcome: 'already_applied', result });
     expect(posts().length - before).toBe(1);
@@ -94,15 +106,89 @@ describe('approve a staged write', () => {
     expect(fx.hits.length).toBe(before);
   });
 
-  it('a stage whose basis changed is superseded at approve: 409 stage_stale, nothing sent', async () => {
-    const s = await stage('Stale');
-    await h.stages.locked((tx) => tx.update(tx.get(s.id)!, { digest: '0'.repeat(64) }));
+  it('a re-landed app supersedes a staged write: the stage is compared with the app as it is NOW, nothing is sent, and a new stage is a new key', async () => {
+    const s = await stage('Stale after re-land');
+    const pv = await preview(s.id);
+    // The app is re-landed (a new version with a changed spec) after the person was shown the request.
+    const relanded = await h.land('review', specWith([byKey, allOpen], [{ ...action, description: 'changed after staging' }, unfiltered], { description: 'v-next' }), { by_key: JSON.stringify({ tool: 'listTasks', args: { key: { kind: 'param', name: 'key' } } }), all_open: JSON.stringify({ tool: 'listTasks', args: { status: { kind: 'literal', value: 'open' } } }) });
+    expect(relanded.status, JSON.stringify(relanded.body)).toBe(200);
     const before = fx.hits.length;
-    const r = await approve(s.id);
+    const r = await h.call('POST', `/apps/review/stages/${s.id}/approve`, { preview: pv.digest });
     expect(r.status).toBe(409);
     expect(r.body).toMatchObject({ code: 'stage_stale' });
     expect((await get(s.id)).state).toBe('superseded');
     expect(fx.hits.length).toBe(before);
+    version = (await h.store.detail('review')).head.version;
+    const fresh = await stageOf('create_followup', 'Stale after re-land');
+    expect(fresh.id).not.toBe(s.id);
+    expect(fresh.key).not.toBe(s.key);
+  });
+
+  it('approve needs the preview: none, a wrong digest or an expired one is refused and nothing is sent; approving runs the record that was shown', async () => {
+    const s = await stage('Needs preview');
+    const before = fx.hits.length;
+    expect((await h.call('POST', `/apps/review/stages/${s.id}/approve`)).body).toMatchObject({ code: 'preview_required' });
+    const pv = await preview(s.id);
+    expect(pv.card).toMatchObject({ kind: 'api', operation: expect.stringContaining('POST /v1/tasks') });
+    expect(JSON.stringify(pv.card)).toContain(s.key);
+    expect((await h.call('POST', `/apps/review/stages/${s.id}/approve`, { preview: 'f'.repeat(64) })).body).toMatchObject({ code: 'preview_required' });
+    expect((await h.call('POST', `/apps/review/stages/${s.id}/approve`, { preview: 'nope' })).status).toBe(400);
+    expect(fx.hits.length).toBe(before);
+    // An expired preview: its record ran out.
+    await h.stages.locked((tx) => tx.update(tx.get(s.id)!, { preview: { ...pv, expiresAt: 1 } }));
+    expect((await h.call('POST', `/apps/review/stages/${s.id}/approve`, { preview: pv.digest })).body).toMatchObject({ code: 'preview_expired' });
+    expect(fx.hits.length).toBe(before);
+    const again = await preview(s.id);
+    const ok = await h.call('POST', `/apps/review/stages/${s.id}/approve`, { preview: again.digest });
+    expect(ok.body).toMatchObject({ outcome: 'applied' });
+    expect(posts().filter((x: { key: string | null }) => x.key === s.key)).toHaveLength(1);
+  });
+
+  it('a reconcile row counts only if it carries the stage key: a query that ignores the key never marks a stage applied', async () => {
+    const s = await stageOf('create_unfiltered', 'Unfiltered reconcile');
+    fx.setMode({ failAfterCommit: true });
+    expect((await approve(s.id)).body).toMatchObject({ code: 'outcome_unknown' });
+    fx.setMode({ failAfterCommit: false, hideKeys: true });
+    // The task exists, but the declared query lists every open task and never filters by the key: its rows carry no key.
+    const rec = await reconcile(s.id);
+    expect(rec.status).toBe(409);
+    expect(rec.body).toMatchObject({ code: 'outcome_unknown', outcome: 'unknown', stage: { state: 'needs_reconcile' } });
+    expect(String(rec.body['reason'])).toContain('carry no idempotency key');
+    fx.setMode({ hideKeys: false });
+    // The person can still say what happened.
+    expect((await reconcile(s.id, { person: 'applied' })).body).toMatchObject({ outcome: 'applied' });
+  });
+
+  it('the target answers an error: the stage is back to staged with the reason, nothing happened, and the next approve needs a new preview', async () => {
+    const s = await stage('');
+    const pv = (await h.call('POST', `/apps/review/stages/${s.id}/preview`)).body as unknown as AppStageView;
+    const r = await h.call('POST', `/apps/review/stages/${s.id}/approve`, { preview: pv.preview!.digest });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body).toMatchObject({ outcome: 'failed', stage: { state: 'staged' } });
+    expect(fx.commits).toBeGreaterThan(0);
+    expect(((await get(s.id)) as unknown as { preview?: unknown }).preview).toBeUndefined();
+    expect((await h.call('POST', `/apps/review/stages/${s.id}/approve`, { preview: pv.preview!.digest })).body).toMatchObject({ code: 'preview_required' });
+  });
+
+  it('the person says it did not happen: back to staged, audited as theirs; a person statement needs an unknown stage', async () => {
+    const s = await stage('Person says not applied');
+    expect((await reconcile(s.id, { person: 'not_applied' })).status).toBe(409);
+    fx.setMode({ failBeforeCommit: true });
+    await approve(s.id);
+    fx.setMode({ failBeforeCommit: false });
+    const said = await reconcile(s.id, { person: 'not_applied' });
+    expect(said.body).toMatchObject({ outcome: 'not_applied', stage: { state: 'staged' } });
+    await h.audit.flush();
+    const ev = (await h.audit.read()).filter((e) => e.action === 'apps.stage.reconciled');
+    expect(ev.length).toBeGreaterThan(0);
+    expect(JSON.stringify(ev)).not.toContain('Person says not applied');
+  });
+
+  it('preview, approve and reconcile are human only: an agent seat gets 403 on each', async () => {
+    const s = await stage('Agent probes');
+    for (const [url, body] of [[`/apps/review/stages/${s.id}/preview`, undefined], [`/apps/review/stages/${s.id}/approve`, undefined], [`/apps/review/stages/${s.id}/reconcile`, {}]] as const) {
+      expect((await h.call('POST', url, body, 'seat')).status, url).toBe(403);
+    }
   });
 
   it('commit then no answer: explicit unknown, the same approval stays unknown without a resend, reconcile finds the task by key', async () => {
@@ -133,12 +219,13 @@ describe('approve a staged write', () => {
     expect(reopened.get(s.id)?.state).toBe('needs_reconcile');
     expect((await get(s.id)).state).toBe('applying'); // the running daemon's own view; a new daemon would read the reopened store
     // The restarted daemon's service:
-    const svc = new AppStageService({ stages: reopened, basis: (a1, a2, a3) => h.writePath.stageBasis(a1, a2, a3), audit: h.audit, apply: stageApplyOver({ writePath: h.writePath, actions: h.actions, store: h.store, executor: h.executor }) });
+    const svc = new AppStageService({ stages: reopened, basis: (a1, a2, a3) => h.writePath.stageBasis(a1, a2, a3), headVersion: async (x) => (await h.store.detail(x)).head.version, audit: h.audit, apply: stageApplyOver({ writePath: h.writePath, actions: h.actions, store: h.store, executor: h.executor }) });
     const actor = { id: 'priya', kind: 'human' as const, trust: 'operator' as const };
     expect(await svc.approve('review', s.id, actor)).toMatchObject({ outcome: 'unknown' });
     expect(posts().length - before).toBe(0);
     expect(await svc.reconcile('review', s.id, actor)).toMatchObject({ outcome: 'not_applied', stage: { state: 'staged' } });
-    expect(await svc.approve('review', s.id, actor)).toMatchObject({ outcome: 'applied' });
+    const shown = await svc.preview('review', s.id, actor);
+    expect(await svc.approve('review', s.id, actor, shown.preview!.digest)).toMatchObject({ outcome: 'applied' });
     expect(posts().length - before).toBe(1);
     expect(posts().at(-1)).toMatchObject({ key: s.key });
   });

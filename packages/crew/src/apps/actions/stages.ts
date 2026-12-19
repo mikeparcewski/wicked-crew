@@ -53,6 +53,8 @@ export interface StageRecord {
   /** The action record of the current approval, when there is one (W-PR4). */
   record?: string;
   result?: unknown;
+  /** The prepared request the person was shown (`POST .../preview`): approve must echo its digest and runs THAT record. */
+  preview?: { digest: string; card: unknown; expiresAt: number };
   createdAt: number;
   updatedAt: number;
   epoch: string;
@@ -203,6 +205,8 @@ export interface AppStageDeps {
   /** The accepted version's tree and the action's hash (the write path's check that the action exists and was checked). */
   basis: (app: string, action: string, version: number | string) => Promise<StageBasis>;
   audit: Pick<AuditLog, 'record'>;
+  /** The accepted version the app is at NOW (an approve compares the stage with it, not with the version it was staged on). */
+  headVersion?: (app: string) => Promise<number | string>;
   /** Approve and reconcile need the write path and the executor; absent = those routes answer 501. */
   apply?: StageApply;
   now?: () => number;
@@ -212,12 +216,12 @@ export interface AppStageDeps {
 export interface StageApply {
   grantOf: (app: string, action: string) => unknown;
   grant: (app: string, action: string, input: { version: number | string; actor: Actor }) => Promise<unknown>;
-  prepareWrite: (app: string, action: string, input: { version: number | string; params: Record<string, unknown>; idempotencyKey: string; actor: Actor }) => Promise<{ record: string }>;
+  prepareWrite: (app: string, action: string, input: { version: number | string; params: Record<string, unknown>; idempotencyKey: string; actor: Actor }) => Promise<{ record: string; card: unknown; expiresAt: number }>;
   run: (app: string, action: string, input: { record: string; actor: Actor }) => Promise<{ state: 'succeeded' | 'failed' | 'unknown'; reason?: string; result?: unknown }>;
   /** The action record's state (`prepared`, `running`, ...), or null. */
   recordState: (record: string) => string | null;
   /** The action's declared reconcile (query and parameter), or null when it declares none. */
-  reconcileOf: (app: string, action: string, version: number | string) => Promise<{ query: string; param: string } | null>;
+  reconcileOf: (app: string, action: string, version: number | string) => Promise<{ query: string; param: string; field: string } | null>;
   /** One READ of the reconcile query with the key; rows as objects. Throws when the read fails. */
   lookup: (app: string, version: number | string, query: string, param: string, key: string, actor: Actor) => Promise<Array<Record<string, unknown>>>;
 }
@@ -305,17 +309,65 @@ export class AppStageService {
     return this.deps.apply;
   }
 
+  /** The stage's basis against the app as it is NOW: a changed tree or action supersedes a staged write, whatever version it was staged on. */
+  private async currentBasisOk(app: string, cur: StageRecord, supersede: (why: string) => Promise<never>): Promise<StageBasis> {
+    let basis: StageBasis;
+    try {
+      const head = this.deps.headVersion === undefined ? (cur.version as number | string) : await this.deps.headVersion(app);
+      basis = await this.deps.basis(app, cur.action, head);
+    } catch {
+      return supersede('the version or action this was staged on is no longer available');
+    }
+    if (digestOf(app, cur.action, basis, cur.params) !== cur.digest) return supersede('the app or action changed after it was staged');
+    return basis;
+  }
+
+  private supersedeOf(id: string) {
+    return async (why: string): Promise<never> => {
+      await this.deps.stages.locked((tx) => {
+        const c = tx.get(id);
+        if (c !== null && c.state === 'staged') tx.update(c, { state: 'superseded', reason: why });
+      });
+      throw refuse(409, 'stage_stale', `${why}: stage it again; nothing was sent`);
+    };
+  }
+
   /**
-   * Approve = the grant (once per action version), prepare with the STAGE's key, run. Exactly once:
-   *  1. the stage goes `staged -> applying` under the store's lock and is persisted BEFORE anything is prepared; of two
-   *     approvals only one wins it (the other is `in_flight`);
-   *  2. what the stage was staged on is re-read NOW; a changed tree, action or params supersedes it, nothing is sent;
-   *  3. the action record's own `prepared -> running` (persisted before the call) and the key at the target do the rest;
-   *  4. the outcome is the stage's: succeeded = `applied`; unknown = `needs_reconcile` (never re-sent); failed = back
-   *     to `staged` (the target answered an error: nothing happened).
+   * Show the person the prepared request before they approve: the grant (once per action version, if none), then crew's own
+   * `prepare` with the stage's key. The card (method, path, every argument, who) and its digest are kept on the stage; approve
+   * must echo that digest and runs that record. Nothing is sent. The record lives two minutes: ask again after that.
+   */
+  async preview(app: string, id: string, actor: Actor): Promise<StageRecord> {
+    const cur = this.view(app, id, actor);
+    if (cur.state !== 'staged') throw refuse(409, 'stage_not_previewable', `stage ${id} is ${cur.state}: only a staged write has a preview`);
+    const ap = this.requireApply();
+    if (cur.version === null) throw refuse(409, 'stage_stale', 'the stage has no accepted version: stage it again');
+    const basis = await this.currentBasisOk(app, cur, this.supersedeOf(id));
+    // A grant is per action version: one that is missing or was for another version of the action is made again.
+    const granted = ap.grantOf(app, cur.action) as { actionHash?: string } | null;
+    if (granted === null || granted.actionHash !== basis.actionHash) await ap.grant(app, cur.action, { version: cur.version, actor });
+    const p = await ap.prepareWrite(app, cur.action, { version: cur.version, params: cur.params, idempotencyKey: cur.key, actor });
+    const digest = sha(canonicalJson(p.card));
+    return this.deps.stages.locked((tx) => {
+      const c = tx.get(id);
+      if (c === null || c.state !== 'staged' || c.digest !== cur.digest) throw refuse(409, 'stage_stale', 'the stage changed while its preview was made: ask again');
+      return structuredClone(tx.update(c, { record: p.record, preview: { digest, card: p.card, expiresAt: p.expiresAt } }));
+    });
+  }
+
+  /**
+   * Approve = run the record the person was SHOWN (`preview`), exactly once:
+   *  1. the person echoes the preview digest; no preview, another digest or an expired one is refused, nothing sent;
+   *  2. the stage goes `staged -> applying` under the store's lock and is persisted BEFORE the call, so of two approvals
+   *     one wins and the other is `in_flight`;
+   *  3. the app as it is NOW (head tree, action hash) and the params are compared with the stage's digest; a re-landed app
+   *     supersedes it (`409 stage_stale`, nothing sent);
+   *  4. crew's own action record (`prepared -> running`, persisted before the call) and the key at the target do the rest;
+   *  5. the outcome is the stage's: succeeded = `applied`; unknown = `needs_reconcile` (never re-sent); failed = back to
+   *     `staged` (the target answered an error: nothing happened).
    * The same approval again after any of this answers the prior result or the explicit unknown, never a second call.
    */
-  async approve(app: string, id: string, actor: Actor): Promise<{ stage: StageRecord; outcome: StageOutcome; reason?: string; result?: unknown }> {
+  async approve(app: string, id: string, actor: Actor, previewDigest?: string): Promise<{ stage: StageRecord; outcome: StageOutcome; reason?: string; result?: unknown }> {
     const cur = this.view(app, id, actor);
     if (cur.state === 'applied') return { stage: cur, outcome: 'already_applied', result: cur.result };
     if (cur.state === 'needs_reconcile') return { stage: cur, outcome: 'unknown', reason: cur.reason ?? 'the outcome is not known: reconcile it first' };
@@ -323,20 +375,10 @@ export class AppStageService {
     if (cur.state === 'declined' || cur.state === 'superseded') throw refuse(409, `stage_${cur.state}`, `stage ${id} is ${cur.state}: stage it again`);
     const ap = this.requireApply();
     if (cur.version === null) throw refuse(409, 'stage_stale', 'the stage has no accepted version: stage it again');
-    const supersede = async (why: string): Promise<never> => {
-      await this.deps.stages.locked((tx) => {
-        const c = tx.get(id);
-        if (c !== null && c.state === 'staged') tx.update(c, { state: 'superseded', reason: why });
-      });
-      throw refuse(409, 'stage_stale', `${why}: stage it again; nothing was sent`);
-    };
-    let basis: StageBasis;
-    try {
-      basis = await this.deps.basis(app, cur.action, cur.version);
-    } catch {
-      return supersede('the version or action this was staged on is no longer available');
-    }
-    if (digestOf(app, cur.action, basis, cur.params) !== cur.digest) return supersede('the app or action changed after it was staged');
+    if (cur.preview === undefined || previewDigest !== cur.preview.digest) throw refuse(409, 'preview_required', 'approve what you were shown: open the preview of this write first, then approve with its digest; nothing was sent');
+    if (this.now() >= cur.preview.expiresAt || cur.record === undefined || ap.recordState(cur.record) !== 'prepared') throw refuse(409, 'preview_expired', 'the preview expired: open it again; nothing was sent');
+    const record = cur.record;
+    await this.currentBasisOk(app, cur, this.supersedeOf(id));
     // The linearization point of the stage.
     const mine = await this.deps.stages.locked((tx) => {
       const c = tx.get(id);
@@ -344,15 +386,15 @@ export class AppStageService {
       if (c.state !== 'staged') return null;
       return structuredClone(tx.update(c, { state: 'applying', epoch: this.deps.stages.epoch }));
     });
-    if (mine === null) return this.approve(app, id, actor);
-    const back = async (patch: Partial<StageRecord>): Promise<StageRecord> => this.deps.stages.locked((tx) => structuredClone(tx.update(tx.get(id)!, patch)));
+    if (mine === null) return this.approve(app, id, actor, previewDigest);
+    const back = async (patch: Partial<StageRecord>): Promise<StageRecord> =>
+      this.deps.stages.locked((tx) => {
+        const c = tx.get(id)!;
+        delete c.preview; // a preview is used once: the next approve needs a fresh one
+        return structuredClone(tx.update(c, patch));
+      });
     this.audit('apps.stage.approved', actor, mine);
-    let record: string | null = null;
     try {
-      if (ap.grantOf(app, cur.action) === null) await ap.grant(app, cur.action, { version: cur.version, actor });
-      const p = await ap.prepareWrite(app, cur.action, { version: cur.version, params: cur.params, idempotencyKey: cur.key, actor });
-      record = p.record;
-      await back({ record });
       const out = await ap.run(app, cur.action, { record, actor });
       if (out.state === 'succeeded') {
         const s = await back({ state: 'applied', result: out.result ?? null });
@@ -369,7 +411,7 @@ export class AppStageService {
     } catch (err) {
       // Refused BEFORE the call (a revoked grant, an expired record, a changed source): nothing was sent. If the record
       // has moved past `prepared` the call may have gone out, so it is unknown, never retried.
-      const st = record === null ? null : ap.recordState(record);
+      const st = ap.recordState(record);
       if (st === 'running' || st === 'unknown' || st === 'succeeded') {
         const s = await back({ state: 'needs_reconcile', reason: 'the write may have gone out: whether it happened is not known' });
         this.audit('apps.stage.unknown', actor, s, { record });
@@ -409,7 +451,13 @@ export class AppStageService {
     } catch (err) {
       return { stage: cur, outcome: 'unknown', reason: `the target could not be read (${err instanceof Error ? err.message : 'error'}): still not known` };
     }
-    return rows.length > 0 ? settle(true, rows[0], 'found at the target by the stage key') : settle(false, undefined, 'not found at the target by the stage key');
+    // A row counts only if it CARRIES the stage's key in the declared field: a query that ignored the key finds nothing.
+    // Rows that carry no key at all cannot show whether the write happened (the query never looked by the key): still unknown.
+    if (rows.length > 0 && !rows.some((r) => typeof r[decl.field] === 'string' && r[decl.field] !== '')) {
+      return { stage: cur, outcome: 'unknown', reason: `the reconcile query returned rows that carry no idempotency key (column ${decl.field}), so it cannot show whether the write happened: say what happened yourself` };
+    }
+    const hit = rows.find((r) => r[decl.field] === cur.key);
+    return hit !== undefined ? settle(true, hit, 'found at the target by the stage key') : settle(false, undefined, 'not found at the target by the stage key');
   }
 }
 
