@@ -63,6 +63,8 @@ export interface ReviewVerdictWrite {
   /** The skill the reviewer loaded; `null` when it worked from the built-in rubric. */
   skill: string | null;
   projectId?: string | undefined;
+  /** Set when the seat that wrote the document checked it on a different model: a labelled stand-in, never independent. */
+  standIn?: { authorModel: string; reviewerModel: string; authorSource: string; reviewerSource: string; consentVia: string } | undefined;
 }
 
 /** The partition of the reviews dir a project's documents live under (docs roots are per project too). */
@@ -149,6 +151,7 @@ export function writeReviewVerdicts(reviewRoot: string, rows: ReviewVerdictWrite
       excluded_seats: row.excludedSeats,
       author_known: row.authorKnown,
       skill: row.skill,
+      ...(row.standIn !== undefined ? { review_kind: 'stand_in_model', stand_in: true, author_model: row.standIn.authorModel, reviewer_model: row.standIn.reviewerModel, author_model_source: row.standIn.authorSource, reviewer_model_source: row.standIn.reviewerSource, stand_in_consent_via: row.standIn.consentVia } : {}),
       ...(row.projectId !== undefined ? { crew_project_id: row.projectId } : {}),
     });
     ids.push(verdictId);
