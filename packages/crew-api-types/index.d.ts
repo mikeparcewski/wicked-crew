@@ -20212,6 +20212,44 @@ export interface AppTurnBody {
   oneSeat?: boolean;
 }
 
+/**
+ * `GET /apps/:app/turns/:runId/preview` 200 (HUMAN, read-only): what a one-seat turn waiting for the person's acceptance would land.
+ * The CANDIDATE's checked files, not the head's. `409 not_awaiting_acceptance` for any other state of the turn.
+ */
+export interface AppTurnPreview {
+  runId: string;
+  app: string;
+  state: 'awaiting_acceptance';
+  /** The version the turn started on, and the head now: when they differ the accept would be `409 stale_base`. */
+  base: number;
+  head: number;
+  headMoved: boolean;
+  acceptable: boolean;
+  candidate: {
+    tree: string;
+    commit: string;
+    /** sha256 of the tree, the spec and the query texts: what the person is shown is what lands. */
+    digest: string;
+    spec: AppSpec;
+    queries: Array<{ id: string; kind: AppQueryKind; source: string; description?: string }>;
+    /** Query texts by id; `{}` with `truncated: true` when they are over 512 KB together. */
+    queryText: Record<string, string>;
+    check: AppCheckSummary | null;
+    truncated: boolean;
+  };
+  /** What accepting lands as: no reviewer exists. */
+  lands: { receipt: 'accepted'; reviewer: null; label: string };
+  builder: string;
+  summary: string | null;
+  change: string | null;
+}
+
+/** `POST /apps/:app/turns/:runId/preview/query` body: one of the CANDIDATE's queries, answered as `AppQueryResponse`, read-only. */
+export interface AppTurnPreviewQueryBody {
+  query: string;
+  params?: Record<string, unknown>;
+}
+
 /** `POST /apps/:app/turns` 202. */
 export interface AppTurnResponse {
   runId: string;

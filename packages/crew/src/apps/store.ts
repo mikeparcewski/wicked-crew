@@ -869,6 +869,24 @@ export class AppStore {
     });
   }
 
+  /**
+   * What a one-seat turn waiting for the person's acceptance would land: its CHECKED files and lock (read from crew's verified
+   * objects, never the head), the version it started on and the head now. Read-only: nothing is written. Anything but a one-seat
+   * turn in `awaiting_acceptance` is `409 not_awaiting_acceptance`.
+   */
+  async turnCandidate(slug: string, runId: string): Promise<{ files: AppFiles; tree: string; commit: string; base: number; head: number; builder: string; summary: string | null; change: string | null; check: AppCheckSummary | null }> {
+    const a = this.app(slug);
+    const rec = (a.turnLog ?? []).find((r) => r.runId === runId);
+    if (rec === undefined) throw new AppStoreError(404, 'unknown_turn', `${slug} has no turn ${runId}`);
+    const t = a.turn;
+    if (t === null || t.runId !== runId || t.solo !== true || rec.state !== 'awaiting_acceptance' || t.checked === null || (t.checkedTree ?? null) === null) {
+      throw new AppStoreError(409, 'not_awaiting_acceptance', `turn ${runId} is not a one-seat turn waiting for your acceptance (it is ${rec.state})`);
+    }
+    await this.requireGit();
+    const tree = t.checkedTree!;
+    return { files: await this.files(a, tree), tree, commit: t.checked, base: t.base, head: this.head(a).version, builder: rec.builder ?? '', summary: rec.summary, change: rec.change, check: t.checkedSummary };
+  }
+
   /** The turn's run ended (any outcome): the app is editable again. Idempotent; another run's end is ignored. */
   async endTurn(slug: string, runId: string, outcome: { state: 'refused' | 'failed' | 'cancelled'; code: string; reason: string } = { state: 'cancelled', code: 'ended', reason: 'the turn ended' }): Promise<void> {
     await this.withApp(slug, async () => {

@@ -132,7 +132,7 @@ function fakeEngine() {
   return { engine, views, outputs, launched, cancelled, set, emit, events, ctl };
 }
 
-function setup(opts: { reviewRequirement?: AppTurnServiceDeps['reviewRequirement']; roster?: string; standIns?: AppTurnServiceDeps['standIns']; knowledge?: PackageKnowledge; auth?: boolean; verify?: (t: string) => Promise<{ runId: string; phase: string } | null> } = {}) {
+function setup(opts: { executor?: Parameters<typeof registerAppRoutes>[1]['executor']; reviewRequirement?: AppTurnServiceDeps['reviewRequirement']; roster?: string; standIns?: AppTurnServiceDeps['standIns']; knowledge?: PackageKnowledge; auth?: boolean; verify?: (t: string) => Promise<{ runId: string; phase: string } | null> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'apps-turns-'));
   dirs.push(dir);
   const e = fakeEngine();
@@ -173,7 +173,7 @@ function setup(opts: { reviewRequirement?: AppTurnServiceDeps['reviewRequirement
   apps.push(app);
   const tokens: Record<string, Actor> = { human: HUMAN, agent: AGENT };
   if (opts.auth === true) registerAuthHooks(app, { mode: 'required', verifiers: [{ name: 'test', verify: async (t) => tokens[t] ?? null }], allowedOrigins: null });
-  registerAppRoutes(app, { store, audit: { record: vi.fn() }, ...(opts.verify !== undefined ? { verifyUnitToken: opts.verify } : {}) });
+  registerAppRoutes(app, { store, audit: { record: vi.fn() }, ...(opts.executor !== undefined ? { executor: opts.executor } : {}), ...(opts.verify !== undefined ? { verifyUnitToken: opts.verify } : {}) });
   const call = async (method: 'GET' | 'POST', url: string, payload?: unknown, token?: string) => {
     const res = await app.inject({ method, url: `/api/v1${url}`, ...(payload !== undefined ? { payload: payload as object } : {}), ...(token !== undefined ? { headers: { authorization: `Bearer ${token}` } } : {}) });
     return { status: res.statusCode, body: res.json() as Record<string, unknown> & { app: AppDetail; code?: string } };
@@ -1963,5 +1963,83 @@ describe('apps turns: the one-seat turn (explicit choice, person acceptance, no 
     bad.emit({ type: 'sessionCompleted', session: r2 });
     await bad.settled(r2);
     expect((await bad.call('GET', '/apps/escalations')).body.app.turns![0]).toMatchObject({ state: 'refused', code: 'not_checked' });
+  });
+
+  describe('the preview of a turn waiting for acceptance (read-only, human only, pinned to the candidate)', () => {
+    const queryCalls: Array<Record<string, unknown>> = [];
+    const executor = { runQuery: async (i: Record<string, unknown>) => { queryCalls.push(i); return { columns: [], rows: [], truncated: false, hasMore: false, ms: 0, cachedAt: null }; } } as never;
+    const held = async () => {
+      const s = setup({ roster: '[{"key":"claude"}]', reviewRequirement: floor, auth: true, executor });
+      const created = await s.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' }, 'human');
+      expect(created.status).toBe(201);
+      await s.call('POST', '/apps/escalations/edits', { base: 1, ops: [{ op: 'spec', spec: spec('Escalations') }, { op: 'query-text', query: 'open_count', text: 'select count(*) as open from support.tickets' }] }, 'human');
+      const runId = (await s.call('POST', '/apps/escalations/turns', { base: 2, message: 'add a chart', oneSeat: true }, 'human')).body['runId'] as string;
+      await finish(s, runId);
+      return { s, runId };
+    };
+
+    it('answers the CANDIDATE (its checked spec, queries and texts, the digest, what it lands as), not the head, and writes nothing', async () => {
+      const { s, runId } = await held();
+      const before = JSON.stringify((await s.call('GET', '/apps/escalations', undefined, 'human')).body);
+      const stateBefore = readFileSync(join(s.dir, 'daemon-apps.json'), 'utf8');
+      const r = await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, 'human');
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      const p = r.body as unknown as { state: string; base: number; head: number; acceptable: boolean; candidate: { spec: { name: string; queries: Array<{ id: string }> }; queryText: Record<string, string>; digest: string; tree: string }; lands: unknown; builder: string };
+      expect(p).toMatchObject({ state: 'awaiting_acceptance', base: 2, head: 2, acceptable: true, builder: 'claude', lands: { receipt: 'accepted', reviewer: null, label: 'accepted by the person, no independent review' } });
+      expect(p.candidate.spec.name).toBe('Escalations by priority');
+      expect(p.candidate.spec.queries.map((q) => q.id)).toEqual(['open_count', 'breaches_by_priority']);
+      expect(Object.keys(p.candidate.queryText).sort()).toEqual(['breaches_by_priority', 'open_count']);
+      expect(p.candidate.digest).toMatch(/^[0-9a-f]{64}$/);
+      expect(JSON.stringify((await s.call('GET', '/apps/escalations', undefined, 'human')).body)).toBe(before);
+      expect(readFileSync(join(s.dir, 'daemon-apps.json'), 'utf8')).toBe(stateBefore);
+      expect(((await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, 'human')).body as unknown as { candidate: { digest: string } }).candidate.digest).toBe(p.candidate.digest);
+    });
+
+    it('is human only: an agent seat gets 403 on the preview and on a preview read', async () => {
+      const { s, runId } = await held();
+      queryCalls.length = 0;
+      expect((await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, 'agent')).status).toBe(403);
+      expect((await s.call('POST', `/apps/escalations/turns/${runId}/preview/query`, { query: 'open_count' }, 'agent')).status).toBe(403);
+      expect(queryCalls).toHaveLength(0);
+    });
+
+    it('is pinned to the candidate when the head moved after the turn started: it says so and still shows the candidate', async () => {
+      const { s, runId } = await held();
+      const headNow = (s.store as unknown as { head: (a: unknown) => { version: number } }).head.bind(s.store);
+      (s.store as unknown as { head: (a: unknown) => { version: number } }).head = ((a: unknown) => ({ ...headNow(a), version: headNow(a).version + 1 })) as never;
+      const r = await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, 'human');
+      expect(r.body).toMatchObject({ base: 2, head: 3, headMoved: true, acceptable: false });
+      expect((r.body as unknown as { candidate: { spec: { queries: unknown[] } } }).candidate.spec.queries).toHaveLength(2);
+    });
+
+    it('reads through the candidate only: the preview query hands the executor the CANDIDATE files and tree', async () => {
+      const { s, runId } = await held();
+      queryCalls.length = 0;
+      const r = await s.call('POST', `/apps/escalations/turns/${runId}/preview/query`, { query: 'breaches_by_priority' }, 'human');
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      expect(queryCalls).toHaveLength(1);
+      const call = queryCalls[0] as { candidate: { files: { spec: { queries: Array<{ id: string }> } }; tree: string }; query: string };
+      expect(call.query).toBe('breaches_by_priority');
+      expect(call.candidate.files.spec.queries.map((q) => q.id)).toContain('breaches_by_priority');
+      expect((await s.call('POST', `/apps/escalations/turns/${runId}/preview/query`, { query: 'bad id!' }, 'human')).status).toBe(400);
+    });
+
+    it('refuses every other state: an ordinary turn, a landed one, a discarded one, an unknown one', async () => {
+      const ordinary = setup({ auth: true, executor });
+      await ordinary.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' }, 'human');
+      await ordinary.call('POST', '/apps/escalations/edits', { base: 1, ops: [{ op: 'spec', spec: spec('Escalations') }, { op: 'query-text', query: 'open_count', text: 'select count(*) as open from support.tickets' }] }, 'human');
+      const plain = (await ordinary.call('POST', '/apps/escalations/turns', { base: 2, message: 'x' }, 'human')).body['runId'] as string;
+      expect((await ordinary.call('GET', `/apps/escalations/turns/${plain}/preview`, undefined, 'human')).body).toMatchObject({ code: 'not_awaiting_acceptance' });
+      const { s, runId } = await held();
+      expect((await s.call('GET', '/apps/escalations/turns/no-such-run/preview', undefined, 'human')).status).toBe(404);
+      expect((await s.call('POST', `/apps/escalations/turns/${runId}/accept`, undefined, 'human')).status).toBe(200);
+      queryCalls.length = 0;
+      expect((await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, 'human')).body).toMatchObject({ code: 'not_awaiting_acceptance' });
+      expect((await s.call('POST', `/apps/escalations/turns/${runId}/preview/query`, { query: 'open_count' }, 'human')).body).toMatchObject({ code: 'not_awaiting_acceptance' });
+      expect(queryCalls).toHaveLength(0);
+      const d = await held();
+      expect((await d.s.call('POST', `/apps/escalations/turns/${d.runId}/discard`, undefined, 'human')).status).toBe(200);
+      expect((await d.s.call('GET', `/apps/escalations/turns/${d.runId}/preview`, undefined, 'human')).body).toMatchObject({ code: 'not_awaiting_acceptance' });
+    });
   });
 });
