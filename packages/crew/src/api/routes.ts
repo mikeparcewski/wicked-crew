@@ -13220,7 +13220,7 @@ export function registerRoutes(
       if (restarting) return reply.code(409).send({ started: false, reason: RESTARTING, install: clusterInstaller.current() } satisfies ClusterInstallResponse);
       if (seatImageRebuilder.current()?.running === true) return reply.code(409).send({ started: false, reason: 'a seat image rebuild is running; install when it has finished', install: clusterInstaller.current() } satisfies ClusterInstallResponse);
       // A throwaway recording daemon reaches the container runtime only for this one install, never for its other children (crew#2276).
-      const installDocker = scratchInstallDockerHost(process.env);
+      const installDocker = scratchInstallDockerHost();
       const r = await clusterInstaller.start(coreExe(), db !== null ? stateHomeOfDb(db) : null, context, installDocker !== null ? { DOCKER_HOST: installDocker } : undefined);
       if (r.started) {
         audit.record('system.cluster.install', actor, { detail: { context } });

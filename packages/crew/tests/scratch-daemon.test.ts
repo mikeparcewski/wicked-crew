@@ -89,7 +89,29 @@ describe('scratch daemon: the opt-in container runtime socket for its own cluste
     const env = mk({ WICKED_SCRATCH_DOCKER_HOST: 'unix:///home/someone/.rd/docker.sock', DOCKER_HOST: 'unix:///ambient.sock' });
     expect(env['WICKED_SCRATCH_INSTALL_DOCKER_HOST']).toBe('unix:///home/someone/.rd/docker.sock');
     expect(env['DOCKER_HOST']).toBeUndefined();
-    expect(scratchInstallDockerHost(env)).toBe('unix:///home/someone/.rd/docker.sock');
+  });
+  it('is read once at boot and removed from the process environment, and only a scratch daemon has it', () => {
+    const app = Fastify({ logger: false });
+    // An ordinary daemon: nothing is held, whatever its environment says.
+    registerScratchMode(app, { WICKED_SCRATCH_INSTALL_DOCKER_HOST: 'unix:///a.sock' });
+    expect(scratchInstallDockerHost()).toBeNull();
+    // A scratch daemon booted from the real process environment takes the value out of it.
+    const saved = { ...process.env };
+    try {
+      Object.assign(process.env, envFor({ WICKED_SCRATCH_INSTALL_DOCKER_HOST: 'unix:///home/someone/.rd/docker.sock' }));
+      registerScratchMode(Fastify({ logger: false }), process.env, () => {});
+      expect(scratchInstallDockerHost()).toBe('unix:///home/someone/.rd/docker.sock');
+      expect(process.env['WICKED_SCRATCH_INSTALL_DOCKER_HOST']).toBeUndefined();
+      expect(process.env['DOCKER_HOST']).toBeUndefined();
+      // a value that is not a clean unix socket is dropped
+      Object.assign(process.env, envFor({ WICKED_SCRATCH_INSTALL_DOCKER_HOST: 'tcp://127.0.0.1:2375' }));
+      registerScratchMode(Fastify({ logger: false }), process.env, () => {});
+      expect(scratchInstallDockerHost()).toBeNull();
+    } finally {
+      for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+      Object.assign(process.env, saved);
+      registerScratchMode(Fastify({ logger: false }), {});
+    }
   });
   it('is off by default, needs a cluster, and refuses anything but a clean unix socket path', () => {
     expect(mk({})['WICKED_SCRATCH_INSTALL_DOCKER_HOST']).toBeUndefined();

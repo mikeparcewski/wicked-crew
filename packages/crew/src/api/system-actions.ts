@@ -92,6 +92,9 @@ export class ClusterInstaller {
     const scrub = new OutputScrubber();
     const onLine = (raw: string): void => {
       // Credentials (bearer headers, URL userinfo, kubeconfig fields, PEM blocks across lines) are scrubbed BEFORE the cut; every observer reads this.
+      // The runtime socket path is the operator's own: never kept in the row everyone reads.
+      const sock = extraEnv?.['DOCKER_HOST'];
+      if (sock !== undefined) raw = raw.split(sock).join('<container runtime socket>').split(sock.replace(/^unix:\/\//, '')).join('<container runtime socket>');
       const l = scrub.line(raw);
       if (l === null) return;
       const kept = l.length > LINE_MAX ? `${l.slice(0, LINE_MAX - 1)}…` : l;

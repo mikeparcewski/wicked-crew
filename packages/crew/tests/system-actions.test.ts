@@ -13,6 +13,8 @@ import { clusterInstallFixes } from '../src/api/needs.js';
 import { clusterRows, RANCHER_CONTEXT } from '../src/api/cluster-status.js';
 import { registerRoutes } from '../src/api/routes.js';
 import type { SpawnLines } from '../src/api/seat-images.js';
+import { generateKeyPairSync } from 'node:crypto';
+import { registerScratchMode } from '../src/api/scratch-daemon.js';
 import { ClusterInstaller, detectSupervisor, manualRestartHelp, RESTART_EXIT_CODE } from '../src/api/system-actions.js';
 import type { Actor } from '../src/core/types.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
@@ -22,14 +24,16 @@ import { withRunViews } from './support/run-views.js';
 
 function heldRunner() {
   const calls: string[][] = [];
+  const envs: Array<Record<string, string> | undefined> = [];
   let release: (rc: number) => void = () => {};
   let line: (l: string) => void = () => {};
   const run: SpawnLines = (file, args, opts) => {
     calls.push([file, ...args]);
+    envs.push(opts.env);
     line = opts.onLine;
     return { started: Promise.resolve(), done: new Promise<number>((res) => { release = res; }) };
   };
-  return { run, calls, release: (rc: number) => release(rc), line: (l: string) => line(l) };
+  return { run, calls, envs, release: (rc: number) => release(rc), line: (l: string) => line(l) };
 }
 
 describe('detectSupervisor', () => {
@@ -104,6 +108,13 @@ describe('ClusterInstaller', () => {
     await new ClusterInstaller(run).start('/x', '/h', 'ctx');
     await new ClusterInstaller(run).start('/x', '/h', 'ctx', { DOCKER_HOST: 'unix:///run/d.sock' });
     expect(seen).toEqual([undefined, { DOCKER_HOST: 'unix:///run/d.sock' }]);
+    // the socket path never reaches the row everyone reads
+    const h = heldRunner();
+    const inst = new ClusterInstaller(h.run);
+    await inst.start('/x', '/h', 'ctx', { DOCKER_HOST: 'unix:///run/d.sock' });
+    h.line('cannot connect to unix:///run/d.sock: refused; tried /run/d.sock');
+    expect(JSON.stringify(inst.current())).not.toContain('d.sock');
+    expect(JSON.stringify(inst.current())).toContain('<container runtime socket>');
   });
   it('scrubs a credential an engine or kubectl message carries before it is kept (every observer reads the row)', async () => {
     const h = heldRunner();
@@ -244,6 +255,32 @@ describe('routes', () => {
     expect((await post(app, '/system/cluster/install', HUMAN)).statusCode).toBe(409);
     expect(h.calls).toHaveLength(1);
     h.release(0);
+  });
+
+  it('install on a throwaway (scratch) daemon hands the held runtime socket to the install child only, redacts it from the row, and an ordinary daemon hands nothing (crew#2276)', async () => {
+    const key = generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' });
+    const sock = 'unix:///home/someone/.rd/docker.sock';
+    const scratchEnvOf = (extra: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({ WICKED_SCRATCH_KEY: JSON.stringify(key), WICKED_SCRATCH_ID: 'launch-x', WICKED_SCRATCH_CONTROL: 'c'.repeat(48), ...extra });
+    try {
+      // ordinary daemon: the holder is empty, the child gets no extra environment
+      registerScratchMode(Fastify({ logger: false }), {});
+      const plain = await harness();
+      expect((await post(plain.app, '/system/cluster/install', HUMAN)).statusCode).toBe(202);
+      expect(plain.h.envs).toEqual([undefined]);
+      plain.h.release(0);
+      // throwaway daemon: only the install child gets DOCKER_HOST
+      registerScratchMode(Fastify({ logger: false }), scratchEnvOf({ WICKED_SCRATCH_INSTALL_DOCKER_HOST: sock }), () => {});
+      const scratch = await harness();
+      expect((await post(scratch.app, '/system/cluster/install', HUMAN)).statusCode).toBe(202);
+      expect(scratch.h.envs).toEqual([{ DOCKER_HOST: sock }]);
+      scratch.h.line(`wicked-core: cannot connect to ${sock} (is it running?) /home/someone/.rd/docker.sock`);
+      scratch.h.release(1);
+      await new Promise((r) => setTimeout(r, 0));
+      const row = JSON.stringify((await scratch.app.inject({ method: 'GET', url: '/api/v1/system' })).json());
+      expect(row).not.toContain('.rd/docker.sock');
+    } finally {
+      registerScratchMode(Fastify({ logger: false }), {});
+    }
   });
 
   it('restart is refused while a cluster install runs (its child would outlive the daemon)', async () => {
