@@ -311,7 +311,7 @@ export class AppWritePath {
     await this.recheck(app, action, at.tree);
   }
 
-  async prepareAction(app: string, id: string, input: { version: number | string; params?: Record<string, unknown>; idempotencyKey?: string; actor: Actor }): Promise<AppActionPrepareResponse> {
+  async prepareAction(app: string, id: string, input: { version: number | string; params?: Record<string, unknown>; idempotencyKey?: string; actor: Actor; viaStage?: true }): Promise<AppActionPrepareResponse> {
     this.refuseReadOnly();
     this.rate(app, input.actor, 'prepare');
     const { at, action } = await this.actionAt(app, input.version, id);
@@ -377,6 +377,7 @@ export class AppWritePath {
         ...(grant.fingerprint !== undefined ? { fingerprint: grant.fingerprint } : {}),
         paramHash: sha(operation),
         ...(input.idempotencyKey !== undefined ? { idempotencyKey: input.idempotencyKey, keyBinding } : {}),
+        ...(input.viaStage === true ? { stageOwned: true as const } : {}),
         viewer: input.actor.id,
         state: 'prepared',
         card,
@@ -468,22 +469,17 @@ export class AppWritePath {
   // ── run ──────────────────────────────────────────────────────────────────────────────────────
 
   /**
-   * A record a stage made (`POST .../stages/:sid/preview`) is the STAGE's: it runs only through that stage's approve, which
-   * moves the stage to `applying` first and is where the review gate sits. `bound` says whether a record belongs to a stage;
-   * the stage service sets it. A direct run of such a record is refused.
+   * A record a stage's preview prepared is marked `stageOwned` AT PREPARE (not after), so no window exists in which it runs
+   * without its stage: it runs only through that stage's approve, which moves the stage to `applying` first and is where the
+   * review gate sits. A direct run of such a record is refused.
    */
-  private stageBound: (record: string) => boolean = () => false;
-  bindStageRecords(bound: (record: string) => boolean): void {
-    this.stageBound = bound;
-  }
-
   /** `viaStage` is set ONLY by the stage service's own approve; no route passes it. */
   async runAction(app: string, id: string, input: { record: string; actor: Actor; viaStage?: true }): Promise<AppActionRunResponse> {
-    if (input.viaStage !== true && this.stageBound(input.record)) throw refuse(409, 'staged_record', 'this request belongs to a staged write: approve it from the stage (after its preview); it cannot be run directly');
     this.refuseReadOnly();
     this.rate(app, input.actor, 'action');
     const snap = this.deps.actions.record(input.record);
     if (snap === null || snap.app !== app || snap.action !== id || snap.viewer !== input.actor.id) throw refuse(404, 'unknown_record', `no record ${input.record} of ${app}/${id} for you`);
+    if (snap.stageOwned === true && input.viaStage !== true) throw refuse(409, 'staged_record', 'this request belongs to a staged write: approve it from the stage (after its preview); it cannot be run directly');
     if (snap.state !== 'prepared') throw refuse(409, 'record_used', `record ${snap.id} is ${snap.state}: an action record runs once`);
     if (this.now() >= snap.expiresAt) throw refuse(409, 'record_expired', `record ${snap.id} expired: prepare the action again`);
     const files = await this.deps.store.acceptedFiles(app, snap.commit).catch((err: unknown) => {

@@ -36,15 +36,20 @@ describe('approve a staged write', () => {
   let h: Harness;
   let fx: Fx;
   let version = 2;
+  // A moving clock: the suite makes more action calls than one minute's rate limit (20 runs per app and person) allows.
+  let clock = Date.now();
   beforeAll(async () => {
     fx = await startWeeklyTracker();
-    h = await appsHarness();
+    h = await appsHarness({ now: () => clock });
     await h.register({ name: 'harbor', kind: 'rest', url: `${fx.origin}/v1`, openapiUrl: `${fx.origin}/openapi.json`, address: LOOP });
     await h.newApp('review');
     const r = await h.land('review', specWith([byKey, allOpen], [action, unfiltered]), { by_key: JSON.stringify({ tool: 'listTasks', args: { key: { kind: 'param', name: 'key' } } }), all_open: JSON.stringify({ tool: 'listTasks', args: { status: { kind: 'literal', value: 'open' } } }) });
     expect(r.status, JSON.stringify(r.body)).toBe(200);
   }, 60_000);
-  afterEach(() => fx.setMode({ failAfterCommit: false, failBeforeCommit: false, delayMs: 0, hideKeys: false }));
+  afterEach(() => {
+    clock += 61_000;
+    fx.setMode({ failAfterCommit: false, failBeforeCommit: false, delayMs: 0, hideKeys: false });
+  });
   afterAll(async () => {
     await h?.close();
     await fx?.close();
@@ -261,6 +266,23 @@ describe('approve a staged write', () => {
     const p = await h.call('POST', '/apps/review/actions/create_followup/prepare', { version, params: { title: 'Plain prepare' } });
     expect(p.status, JSON.stringify(p.body)).toBe(200);
     expect((await h.call('POST', '/apps/review/actions/create_followup/run', { record: (p.body as { record: string }).record })).status).toBe(200);
+  });
+
+  it('two racing previews leave NO record runnable on its own: every record a preview prepares is stage-owned from the moment it exists', async () => {
+    const s = await stage('Racing previews');
+    const [x, y] = await Promise.all([h.call('POST', `/apps/review/stages/${s.id}/preview`), h.call('POST', `/apps/review/stages/${s.id}/preview`)]);
+    const records = new Set([(x.body as unknown as AppStageView).record, (y.body as unknown as AppStageView).record, ((await get(s.id)) as unknown as { record: string }).record]);
+    expect(records.size).toBeGreaterThanOrEqual(1);
+    const before = fx.hits.length;
+    for (const rec of records) {
+      const direct = await h.call('POST', '/apps/review/actions/create_followup/run', { record: rec! });
+      expect(direct.status, rec).toBe(409);
+    }
+    expect(fx.hits.length).toBe(before);
+    // The stage's own approve still applies it, once.
+    const latest = (await h.call('GET', `/apps/review/stages/${s.id}`)).body as unknown as AppStageView;
+    expect((await h.call('POST', `/apps/review/stages/${s.id}/approve`, { preview: latest.preview!.digest })).body).toMatchObject({ outcome: 'applied' });
+    expect(posts().filter((q: { key: string | null }) => q.key === s.key)).toHaveLength(1);
   });
 
   it('rows for OTHER keys are no proof of absence: a reconcile whose query ignores the key stays unknown even though the write never happened', async () => {
