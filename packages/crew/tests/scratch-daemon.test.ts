@@ -195,6 +195,10 @@ describe('scratch daemon: the REST fixture source (flow d, integration 2)', () =
 });
 
 describe('scratch daemon: review and export of a demo run the copy holds (flow d, integration 3)', () => {
+  it('keeps temporary files inside the throwaway home (an export stages a copy of the video)', () => {
+    const env = scratchEnv({ PATH: '/usr/bin', TMPDIR: '/host/tmp' }, '/scratch/run1', { id: ID, jwk }, 4242, 1000, CONTROL);
+    expect(env['TMPDIR']).toBe('/scratch/run1/tmp');
+  });
   it('takes demo export (capped) and script edits; a new demo run, a document import and the walkthrough stay denied', async () => {
     const app = Fastify({ logger: false });
     registerScratchMode(app, envFor());
@@ -211,6 +215,10 @@ describe('scratch daemon: review and export of a demo run the copy holds (flow d
     const over = await send('POST', '/api/v1/runs/r1/demo/export');
     expect(over.status).toBe(403);
     expect(((await over.json()) as { code: string }).code).toBe('scratch_cap');
+    // Wrong method and trailing slash are not the taken routes (the daemon answers neither with the route's own 200).
+    for (const [m, p] of [['POST', '/api/v1/runs/r1/demo/script'], ['PUT', '/api/v1/runs/r1/demo/export'], ['DELETE', '/api/v1/runs/r1/demo/export'], ['POST', '/api/v1/runs/r1/demo/export/'], ['PUT', '/api/v1/runs/r1/demo/script/']]) {
+      expect((await send(m!, p!)).status, `${m} ${p}`).not.toBe(200);
+    }
     for (const [m, p] of [['POST', '/api/v1/projects/p1/demo'], ['POST', '/api/v1/runs/r1/demo/document'], ['POST', '/api/v1/runs/r1/demo'], ['POST', '/api/v1/runs/r1/demo/export/x'], ['PUT', '/api/v1/runs/r1/walkthrough/storyline']]) {
       expect((await send(m!, p!)).status, `${m} ${p}`).toBe(403);
     }

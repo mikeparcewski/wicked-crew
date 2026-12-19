@@ -335,6 +335,8 @@ export function scratchEnv(base: NodeJS.ProcessEnv, dir: string, ident: { id: st
     env['WICKED_K8S_CONTEXT'] = base['WICKED_SCRATCH_K8S_CONTEXT'];
   }
   Object.assign(env, {
+    // Temporary files (an export's ffmpeg staging copy, a clone's scratch space) stay inside the throwaway home, never the host's TMPDIR.
+    TMPDIR: join(dir, 'tmp'),
     HOME: join(dir, 'home'), WICKED_HOME: join(dir, 'whome'), WICKED_WORKER_HOME: join(dir, 'worker'),
     WICKED_BUS_DATA_DIR: join(dir, 'bus'), WICKED_BUS_DB: join(dir, 'bus', 'bus.db'),
     WICKED_DEMO_DIR: join(dir, 'demos'), WICKED_RUN_DOCS_DIR: join(dir, 'run-documents'),
@@ -373,7 +375,7 @@ async function freePort(range: [number, number] | null): Promise<number> {
 }
 
 /** Directories a scratch daemon owns; removed (with everything in them) when it stops. `logs` and `scratch.json` stay: the receipt's companions. */
-const SCRATCH_DIRS = ['home', 'whome', 'worker', 'bus', 'state', 'state-demos', 'demos', 'run-documents', 'repos'];
+const SCRATCH_DIRS = ['tmp', 'home', 'whome', 'worker', 'bus', 'state', 'state-demos', 'demos', 'run-documents', 'repos'];
 const KEEP = new Set(['logs', 'scratch.json']);
 /** Remove everything a scratch daemon made, whatever it named it (the daemon adds siblings of its state home), except the receipt's companions. */
 async function wipeScratchDir(dir: string): Promise<void> {
