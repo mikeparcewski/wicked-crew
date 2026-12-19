@@ -225,6 +225,14 @@ describe('resume under pressure: concurrent resumes, the real refusal reason, le
       projectRepos = [];
       const ok = await a.inject({ method: 'POST', url: '/api/v1/chats/harbor-legacy/resume' });
       expect(ok.statusCode, ok.body).toBe(200);
+      // The chat stays LEGACY: it closes again, the project gains a repository, and the NEXT resume re-proves the scope and refuses.
+      expect((await a.inject({ method: 'POST', url: '/api/v1/chats/harbor-legacy/close' })).statusCode).toBe(200);
+      projectRepos = ['r-crew'];
+      const again = await a.inject({ method: 'POST', url: '/api/v1/chats/harbor-legacy/resume' });
+      expect(again.statusCode).toBe(409);
+      expect(again.json()).toMatchObject({ code: 'opening_unrecoverable' });
+      projectRepos = [];
+      expect((await a.inject({ method: 'POST', url: '/api/v1/chats/harbor-legacy/resume' })).statusCode).toBe(200);
       expect(JSON.stringify(ok.json().scope)).toContain('p-harbor');
       expect(JSON.stringify(ok.json().scope)).not.toContain('"everything"');
       projectRepos = ['r-crew'];

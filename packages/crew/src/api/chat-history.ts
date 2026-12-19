@@ -66,6 +66,8 @@ export interface ChatOpening {
   repoRefs?: string[];
   primary?: string;
   clis?: string[];
+  /** This chat was resumed from an entry that recorded no scope: its project scope was proven only while the project held no repositories, so EVERY resume proves it again. */
+  legacy?: true;
 }
 const OPENING_IDS_MAX = 32;
 const OPENING_ID_LEN = 128;
@@ -84,6 +86,7 @@ export function boundedOpening(o: ChatOpening): ChatOpening {
   if (pr !== undefined) out.primary = pr;
   if (refs !== undefined && refs.length > 0) out.repoRefs = refs;
   if (clis !== undefined && clis.length > 0) out.clis = clis;
+  if (o.legacy === true) out.legacy = true;
   return out;
 }
 
@@ -357,6 +360,13 @@ export class ChatHistoryStore {
    *  `stateOf` answers `null` for an unknown id, so that comparison is always true (F36). */
   has(id: string): boolean {
     return this.read(id) !== null;
+  }
+
+  /** A legacy resume wrote an opening of its own: keep the flag so the NEXT resume proves the scope again. */
+  markLegacyOpening(id: string): void {
+    const e = this.read(id);
+    if (e === null) return;
+    this.write({ ...e, opening: boundedOpening({ ...(e.opening ?? {}), legacy: true }) });
   }
 
   /** What the chat was opened with (a chat opened before this was kept has none), and when it closed. */

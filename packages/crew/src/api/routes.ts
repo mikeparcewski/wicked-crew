@@ -6635,7 +6635,10 @@ export function registerRoutes(
     // have been named); a project with repositories, an unreadable project, or no project at all cannot be proven: refused.
     const o = info.opening;
     let scopeFields: Record<string, unknown>;
-    if (o !== null) {
+    // A chat resumed once from a legacy entry stays legacy: its scope is proven again at EVERY resume (a project that has gained
+    // repositories since would otherwise broaden the chat).
+    const legacy = o === null || o.legacy === true;
+    if (!legacy && o !== null) {
       scopeFields = { ...(o.scopeKind !== undefined ? { scopeKind: o.scopeKind } : {}), ...(o.projectId !== undefined ? { projectId: o.projectId } : {}), ...(o.repoRefs !== undefined && o.repoRefs.length > 0 ? { repoRefs: o.repoRefs } : {}) };
     } else {
       const unrecoverable = (why: string) => reply.code(409).send({ code: 'opening_unrecoverable', error: `chat ${id} was opened before crew recorded its scope, and ${why}, so crew will not guess a scope (it would be broader than the chat was): open a new chat; nothing was opened`, chatId: id });
@@ -6678,6 +6681,7 @@ export function registerRoutes(
     } catch (err) {
       req.log.warn({ chatId: id }, `the resume receipt was not written: ${message(err)}`);
     }
+    if (legacy) chatHistory.markLegacyOpening(id);
     audit.record('chat.resumed', actor, { detail: { chat: id, lead } });
     let scope: unknown = null;
     try {
