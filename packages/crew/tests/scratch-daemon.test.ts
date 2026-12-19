@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { childEnvWithBootEstateDb } from '../src/core/governance-store.js';
 import { ADVANCED_ENV_KEYS } from '../src/core/env-settings.js';
-import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, campaignNodes, restPreviewAllowed, restSaveAllowed, SCRATCH_REST_FIXTURE_PATH, REST_FIXTURE_ROWS, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
+import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, campaignNodes, SCRATCH_EXPORT_CAP, restPreviewAllowed, restSaveAllowed, SCRATCH_REST_FIXTURE_PATH, REST_FIXTURE_ROWS, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
 import { SCRATCH_WRITES } from '../src/api/scratch-routes.js';
 import { escapingLinks, prepareScratchRepos, repoAllowed, repoSourceProblem } from '../src/api/scratch-repos.js';
 
@@ -190,6 +190,29 @@ describe('scratch daemon: the REST fixture source (flow d, integration 2)', () =
     expect((await send('POST', '/api/v1/mcp/servers', { previewHash: 'h', enabledWrites: ['t'] })).status).toBe(403);
     for (const [m, p] of [['PATCH', '/api/v1/mcp/servers/x'], ['DELETE', '/api/v1/mcp/servers/x'], ['PUT', '/api/v1/mcp/servers/x/secret'], ['POST', '/api/v1/mcp/servers/x/oauth'], ['POST', '/api/v1/mcp/servers/x/test'], ['POST', '/api/v1/mcp/call']]) {
       expect((await send(m!, p!, {})).status, `${m} ${p}`).toBe(403);
+    }
+  });
+});
+
+describe('scratch daemon: review and export of a demo run the copy holds (flow d, integration 3)', () => {
+  it('takes demo export (capped) and script edits; a new demo run, a document import and the walkthrough stay denied', async () => {
+    const app = Fastify({ logger: false });
+    registerScratchMode(app, envFor());
+    app.post('/api/v1/runs/r1/demo/export', async () => ({ ok: true }));
+    app.put('/api/v1/runs/r1/demo/script', async () => ({ ok: true }));
+    for (const p of ['/api/v1/projects/p1/demo', '/api/v1/runs/r1/demo/document', '/api/v1/runs/r1/demo', '/api/v1/runs/r1/demo/export/x', '/api/v1/runs/r1/walkthrough/storyline']) app.post(p, async () => ({ ok: true }));
+    app.put('/api/v1/runs/r1/walkthrough/storyline', async () => ({ ok: true }));
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    apps.push(app);
+    const origin = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
+    const send = (m: string, p: string): Promise<Response> => fetch(origin + p, { method: m, headers: { 'content-type': 'application/json' }, body: '{}' });
+    expect((await send('PUT', '/api/v1/runs/r1/demo/script')).status).toBe(200);
+    for (let i = 0; i < SCRATCH_EXPORT_CAP; i++) expect((await send('POST', '/api/v1/runs/r1/demo/export')).status, `export ${i}`).toBe(200);
+    const over = await send('POST', '/api/v1/runs/r1/demo/export');
+    expect(over.status).toBe(403);
+    expect(((await over.json()) as { code: string }).code).toBe('scratch_cap');
+    for (const [m, p] of [['POST', '/api/v1/projects/p1/demo'], ['POST', '/api/v1/runs/r1/demo/document'], ['POST', '/api/v1/runs/r1/demo'], ['POST', '/api/v1/runs/r1/demo/export/x'], ['PUT', '/api/v1/runs/r1/walkthrough/storyline']]) {
+      expect((await send(m!, p!)).status, `${m} ${p}`).toBe(403);
     }
   });
 });
@@ -388,8 +411,8 @@ describe('scratch daemon: environment and boot', () => {
 describe('scratch write list: one list in two repositories', () => {
   it('is the list the recorder guard holds (the digest is pinned in both repositories tests)', () => {
     const digest = createHash('sha256').update(SCRATCH_WRITES.map(([m, re]) => `${m} ${re.source.replace(/\\\//g, '/')}`).join('\n')).digest('hex');
-    expect(digest).toBe('cc8ad8ee1e2ca1a488727ef44a8c82228c4189a33efe402597e7acfb99a5611d');
-    expect(readFileSync(new URL('../src/api/scratch-routes.ts', import.meta.url), 'utf8').split('\n')[0]).toBe('// ROUTES-SHA256 cc8ad8ee1e2ca1a488727ef44a8c82228c4189a33efe402597e7acfb99a5611d');
+    expect(digest).toBe('ef016419336f34cdc24cc50d94ad51300b1ef7d011e65443c57479f9d9308f65');
+    expect(readFileSync(new URL('../src/api/scratch-routes.ts', import.meta.url), 'utf8').split('\n')[0]).toBe('// ROUTES-SHA256 ef016419336f34cdc24cc50d94ad51300b1ef7d011e65443c57479f9d9308f65');
   });
 });
 
@@ -487,7 +510,7 @@ describe('scratch write list against the real route manifest', () => {
     ['POST', '/api/v1/mcp/call'], ['POST', '/api/v1/mcp/oauth/signins'], ['POST', '/api/v1/mcp-inspect/sessions'], ['POST', '/api/v1/mcp-inspect/sessions/x/rpc'], ['PUT', '/api/v1/mcp/servers/x/secret'],
     ['POST', '/api/v1/system/restart'], ['POST', '/api/v1/system/cluster/install'], ['POST', '/api/v1/system/seat-images/rebuild'], ['POST', '/api/v1/sources/web/install'], ['POST', '/api/v1/sources/x/describe'], ['PUT', '/api/v1/sources/x/allow-writes'],
     ['POST', '/api/v1/runs/x/deliver'], ['POST', '/api/v1/runs/x/redeliver'], ['POST', '/api/v1/runs/x/tracker-actions'], ['POST', '/api/v1/deliver/text'], ['POST', '/api/v1/projects/x/product/publish'], ['POST', '/api/v1/projects/x/demo'],
-    ['POST', '/api/v1/runs/x/demo/export'], ['PUT', '/api/v1/runs/x/demo/script'], ['PUT', '/api/v1/runs/x/walkthrough/storyline'],
+    ['POST', '/api/v1/runs/x/demo/document'], ['PUT', '/api/v1/runs/x/walkthrough/storyline'],
     ['POST', '/api/v1/voice/model'], ['POST', '/api/v1/voice/tts'], ['POST', '/api/v1/voice/transcribe'], ['POST', '/api/v1/maintenance'], ['POST', '/api/v1/team/outbox/replay'],
     ['POST', '/api/v1/standing-orders'], ['POST', '/api/v1/tracker-links'], ['POST', '/api/v1/linked-issues/preview'],
     ['PUT', '/api/v1/repos/x/seat-base'], ['PUT', '/api/v1/repos/x/watch'], ['PUT', '/api/v1/deliveries/freeze'], ['POST', '/api/v1/apps/x/actions/x/run'], ['POST', '/api/v1/apps/produce'], ['POST', '/api/v1/governance/steering/import'], ['POST', '/api/v1/testing/corpora/import'], ['POST', '/api/v1/skills/analyze'],

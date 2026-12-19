@@ -40,6 +40,8 @@ export const SCRATCH_ENV_REPO_DIR = 'WICKED_SCRATCH_REPO_DIR';
 export const SCRATCH_ENV_CONTROL = 'WICKED_SCRATCH_CONTROL';
 /** JSON `{messages, runs}`: how many chat turns and runs one recording may start (a typed loop must not spend the person's seat quota). */
 export const SCRATCH_ENV_CAPS = 'WICKED_SCRATCH_CAPS';
+/** Demo exports (an ffmpeg encode each) one recording may start. */
+export const SCRATCH_EXPORT_CAP = 4;
 export const SCRATCH_DEFAULT_CAPS = { messages: 30, runs: 5 };
 export const SCRATCH_DEFAULT_TTL_MS = 2 * 60 * 60 * 1000;
 /** Routes only crew may call on a scratch daemon (with the control header): seeding a seat's cluster. */
@@ -58,7 +60,7 @@ export const SCRATCH_DENY: ReadonlyArray<RegExp> = [
   /^\/api\/v1\/editors(\/|$)/,
   /^\/api\/v1\/sources\/web\/install$/,
   /^\/api\/v1\/skills\/(publish|[^/]+\/(files|replace)|support)(\/|$)/,
-  /^\/api\/v1\/(projects\/[^/]+\/demo|runs\/[^/]+\/(demo|walkthrough))(\/|$)/,
+  /^\/api\/v1\/(projects\/[^/]+\/demo|runs\/[^/]+\/(demo(?!\/(export|script)$)|walkthrough))(\/|$)/,
   /^\/oauth(\/|$)/,
   /^\/api\/v1\/runs\/[^/]+\/(deliver|redeliver|tracker-actions)$/,
   /^\/api\/v1\/projects\/[^/]+\/product\/publish$/,
@@ -199,7 +201,7 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
   const repoDir = env[SCRATCH_ENV_REPO_DIR] ?? '';
   let caps = SCRATCH_DEFAULT_CAPS;
   try { const c = JSON.parse(env[SCRATCH_ENV_CAPS] ?? 'null') as { messages?: unknown; runs?: unknown } | null; if (c && Number.isInteger(c.messages) && Number.isInteger(c.runs)) caps = { messages: c.messages as number, runs: c.runs as number }; } catch { /* the default caps */ }
-  const used = { messages: 0, runs: 0 };
+  const used = { messages: 0, runs: 0, exports: 0 };
   const hasControl = (h: unknown): boolean => {
     if (control === undefined || typeof h !== 'string' || h.length !== control.length) return false;
     return timingSafeEqual(Buffer.from(h), Buffer.from(control));
@@ -251,6 +253,9 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
     if (m === 'POST' && p === '/api/v1/mcp/servers' && !restSaveAllowed(req.body, `http://127.0.0.1:${req.socket.localPort}`)) {
       return refuse(reply, 'a recording saves only the previewed REST fixture source, with no write tool granted', 'scratch_source_refused');
     }
+    // Review and export of a demo run the copy already holds (never a new demo run: POST projects/:id/demo stays denied, so
+    // no recorder can be started inside a recording). An export spawns ffmpeg, so it spends its own small cap.
+    if (m === 'POST' && p !== null && /^\/api\/v1\/runs\/[^/]+\/demo\/export$/.test(p) && ++used.exports > SCRATCH_EXPORT_CAP) return refuse(reply, 'this recording has used its demo exports', 'scratch_cap');
     // Schedules, learn schedules, campaigns: on demand only, agent scenarios only, and every run they start spends the run cap.
     if (m === 'PUT' && p !== null && /^\/api\/v1\/(learn\/)?schedules\/[^/]+$/.test(p) && !scheduleAllowed(req.body)) {
       return refuse(reply, 'a recording\'s schedule runs on demand only: save it with "enabled": false', 'scratch_schedule_refused');
