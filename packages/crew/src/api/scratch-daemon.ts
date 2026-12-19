@@ -159,11 +159,15 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
     const raw = reply.raw;
     const writeHead = raw.writeHead.bind(raw) as (...a: unknown[]) => unknown;
     (raw as { writeHead: unknown }).writeHead = (...a: unknown[]): unknown => {
-      const h = a[a.length - 1];
+      // Copy, never edit, what the caller passed (it may be frozen): native writeHead accepts those.
+      const last = a.length - 1;
+      const h = a[last];
       if (h !== null && typeof h === 'object' && !Array.isArray(h)) {
-        for (const k of Object.keys(h as Record<string, unknown>)) if (k.toLowerCase() === PROOF_HEADER) delete (h as Record<string, unknown>)[k];
+        a[last] = Object.fromEntries(Object.entries(h as Record<string, unknown>).filter(([k]) => k.toLowerCase() !== PROOF_HEADER));
       } else if (Array.isArray(h)) {
-        for (let i = h.length - 2; i >= 0; i -= 2) if (typeof h[i] === 'string' && (h[i] as string).toLowerCase() === PROOF_HEADER) h.splice(i, 2);
+        const kept: unknown[] = [];
+        for (let i = 0; i < h.length; i += 2) if (!(typeof h[i] === 'string' && (h[i] as string).toLowerCase() === PROOF_HEADER)) kept.push(h[i], h[i + 1]);
+        a[last] = kept;
       }
       raw.setHeader(PROOF_HEADER, proof);
       return writeHead(...a);

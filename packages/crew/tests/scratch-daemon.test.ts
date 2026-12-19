@@ -93,12 +93,20 @@ describe('scratch daemon: proof on hijacked replies', () => {
       reply.raw.writeHead(200, { 'content-type': 'application/json', 'x-wicked-scratch-proof': 'forged-by-upstream' });
       reply.raw.end('{"ok":true}');
     });
+    // Frozen headers (an object; a raw array, with a status message) are accepted as native writeHead accepts them.
+    app.post('/api/v1/chats/c2/messages', async (_req, reply) => { reply.hijack(); reply.raw.writeHead(200, 'OK', Object.freeze({ 'content-type': 'text/plain', 'X-Wicked-Scratch-Proof': 'x' })); reply.raw.end('ok'); });
+    app.post('/api/v1/chats/c3/messages', async (_req, reply) => { reply.hijack(); reply.raw.writeHead(200, Object.freeze(['content-type', 'text/plain', 'x-wicked-scratch-proof', 'x']) as never); reply.raw.end('ok'); });
     await app.listen({ port: 0, host: '127.0.0.1' });
     apps.push(app);
     const origin = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
     const nonce = 'd'.repeat(32);
     const r = await post(origin, '/api/v1/chats/c1/messages', { 'x-wicked-scratch-nonce': nonce });
     expect(r.status).toBe(200);
+    for (const p of ['c2', 'c3']) {
+      const res = await post(origin, `/api/v1/chats/${p}/messages`, { 'x-wicked-scratch-nonce': nonce });
+      expect(res.status, p).toBe(200);
+      expect(res.headers.get('x-wicked-scratch-proof'), p).not.toBe('x');
+    }
     const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: pub }, format: 'jwk' });
     expect(verify(null, Buffer.from(`wicked-scratch-write|${nonce}|${origin}|${ID}`), key, Buffer.from(r.headers.get('x-wicked-scratch-proof')!, 'base64url'))).toBe(true);
   });
