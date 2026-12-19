@@ -338,10 +338,11 @@
     {
       "method": "POST",
       "path": "/api/v1/apps/:app/turns/:runId/accept",
-      "requestType": null,
+      "requestType": "AppTurnAcceptBody",
       "responseType": null,
       "statusCodes": [
         200,
+        400,
         403,
         404,
         409

@@ -18,7 +18,7 @@
  */
 
 import { ENGINE_LAUNCH_REFUSED } from '../core/engine-roster.js';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -67,6 +67,11 @@ export const APPS_STATE_FILENAME = 'daemon-apps.json';
  */
 export const APP_SLUG_RE = /^(?=.{1,48}$)[a-z][a-z0-9]*(?:-[a-z0-9]+){0,3}$/;
 export const RESERVED_APP_SLUGS: ReadonlySet<string> = new Set(['check', 'produce', 'uploads']);
+
+/** What the person is shown and accepts: sha256 of the checked tree, spec and query texts. The preview returns it; accept must echo it. */
+export function candidateDigest(tree: string, spec: AppSpec, queryText: Record<string, string>): string {
+  return createHash('sha256').update(JSON.stringify({ tree, spec, queryText })).digest('hex');
+}
 
 /** The receipts that make a tree part of an app's accepted history (DES §6.4). */
 const ACCEPTED: ReadonlySet<AppReceiptKind> = new Set(['you', 'reviewed', 'accepted', 'restored']);
@@ -836,7 +841,7 @@ export class AppStore {
    * as accepted by the person with no independent review. Only on the tree crew's check offered, only for a turn launched
    * as one-seat, and never twice (the turn is cleared when it lands).
    */
-  async acceptTurn(slug: string, runId: string, actor: Actor): Promise<AppVersion> {
+  async acceptTurn(slug: string, runId: string, actor: Actor, expectedDigest?: string): Promise<AppVersion> {
     return this.withApp(slug, async () => {
       const a = this.app(slug);
       const t = a.turn;
@@ -847,6 +852,11 @@ export class AppStore {
       // The requirement is read again HERE, at the point of use: one that became independent since the launch stops the landing.
       const refusal = this.turns?.oneSeatRefusal === undefined ? 'the one-seat requirement cannot be read, so it reads as independent' : await this.turns.oneSeatRefusal();
       if (refusal !== null) throw new AppStoreError(409, 'independent_required', refusal);
+      // The person accepts exactly what the preview showed: the digest of the candidate as it is NOW is checked inside the app's
+      // lock, before anything lands. A missing digest, or one that is not this candidate's, lands nothing and the turn stays held.
+      if (expectedDigest === undefined) throw new AppStoreError(409, 'digest_required', 'accept names the preview you were shown (expectedDigest, from GET .../turns/:runId/preview); nothing landed');
+      const shown = t.checkedTree === null || t.checkedTree === undefined ? null : await this.files(a, t.checkedTree);
+      if (shown === null || candidateDigest(t.checkedTree!, shown.spec, shown.queryText) !== expectedDigest) throw new AppStoreError(409, 'preview_stale', 'what you were shown is not what would land (the candidate is not the one you previewed); open the preview again; nothing landed');
       return this.landTurnLocked(a, { runId, commit: t.checked ?? '', builder: rec.builder ?? '', reviewer: '', summary: rec.summary ?? '', ...(rec.change !== null ? { change: rec.change } : {}), acceptedBy: actor.id });
     });
   }
@@ -920,6 +930,9 @@ export class AppStore {
     return this.withApp(slug, async () => {
       const a = this.app(slug);
       if (a.turn?.runId !== runId) throw new AppStoreError(409, 'not_this_turn', `run ${runId} is not ${slug}'s turn in flight`);
+      // The candidate of a turn waiting for the person's acceptance is IMMUTABLE: a later check (a late or replayed call of the
+      // check step) cannot change the tree the person was shown. A new edit is a new turn, a new digest.
+      if ((a.turnLog ?? []).find((r) => r.runId === runId)?.state === 'awaiting_acceptance') throw new AppStoreError(409, 'candidate_locked', `turn ${runId} is waiting for your acceptance: its checked candidate no longer changes; discard it and make a new change instead`);
       const git = this.git(a);
       let candidate: string;
       let tree: string | null;

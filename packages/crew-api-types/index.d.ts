@@ -20244,6 +20244,15 @@ export interface AppTurnPreview {
   change: string | null;
 }
 
+/**
+ * `POST /apps/:app/turns/:runId/accept` body. `expectedDigest` is the `candidate.digest` the preview returned: the person accepts exactly
+ * what was shown. Missing = `409 digest_required`, another candidate = `409 preview_stale`; nothing lands and the turn stays held.
+ * (The type keeps it optional on the wire; the daemon requires it.)
+ */
+export interface AppTurnAcceptBody {
+  expectedDigest?: string;
+}
+
 /** `POST /apps/:app/turns/:runId/preview/query` body: one of the CANDIDATE's queries, answered as `AppQueryResponse`, read-only. */
 export interface AppTurnPreviewQueryBody {
   query: string;
