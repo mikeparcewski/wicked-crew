@@ -10543,6 +10543,8 @@ export type ChatTranscriptRecord =
 export interface ChatResumeResponse {
   chatId: string;
   lead: string;
+  /** The scope the chat is open with again: never broader than it was (a chat whose scope was not recorded and cannot be proven is refused `409 opening_unrecoverable`). */
+  scope: unknown;
   resumed: { at: number; by: string; from: { status: 'closed'; closedAt: number | null }; to: { status: 'open'; lead: string } };
 }
 

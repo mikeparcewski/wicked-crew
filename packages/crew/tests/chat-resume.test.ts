@@ -3,7 +3,8 @@
 // two daemon boots on one state home.
 process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -150,6 +151,126 @@ describe('resuming a closed chat', () => {
     await app.close();
     app = await boot();
     expect((await app.inject({ method: 'POST', url: '/api/v1/chats/harbor-2/resume' })).statusCode).toBe(200);
+  });
+});
+
+describe('resume under pressure: concurrent resumes, the real refusal reason, legacy entries, who may resume', () => {
+  let scratch2: string;
+  let home2: string;
+  beforeAll(() => {
+    scratch2 = mkdtempSync(join(tmpdir(), 'chat-resume-more-'));
+    home2 = join(scratch2, 'state-home');
+    mkdirSync(home2);
+    setCrewStateHome(home2);
+  });
+  afterAll(() => {
+    setCrewStateHome(armedStateHome);
+    removeScratch(scratch2);
+  });
+  let project: 'none' | 'active' | 'archived' = 'active';
+  let projectRepos: string[] = [];
+  const adapter2 = () => ({ dbPath: join(home2, 'core.db'), projectsSupported: () => true, getSettings: async () => ({}), ping: async () => 'ok', onLaunch: () => () => undefined, onEvent: () => () => undefined, listRepos: async () => [{ id: 'r-crew', name: 'wicked-crew', root_path: join(scratch2, 'repo'), default_branch: 'main', registered_at: 1 }], projectGet: async (id: string) => (project === 'none' ? null : { id, status: project }), projectList: async () => [], projectMembers: async () => projectRepos.map((ref) => ({ member_kind: 'crew.repo', member_ref: ref })), projectMemberAttach: async () => ({ member: { id: 'm-1', attached_at: 1 }, created: true }), projectMemberDetach: async () => true, launchRun: async (i: LaunchRunInput) => i.sessionId ?? 'run-1', sessions: async () => [], sessionsDetail: async () => [], runEvents: async () => [], listWorkflows: () => BUILTIN_WORKFLOWS, workflowCatalog: async () => ({ workflows: BUILTIN_WORKFLOWS, unavailable: [] }), getWorkflow: (id: string) => BUILTIN_WORKFLOWS.find((w) => w.id === id), catalog: async () => [], listPresets: async () => [], supportsPowerMode: () => false, chatClose: async () => undefined, chatList: async () => [], onboardedRepoOf: () => undefined }) as unknown as CoreAdapter;
+  const bootWith = async (auth: Record<string, unknown>): Promise<FastifyInstance> => {
+    const a = await createServer(adapter2(), { seats: { signedIn: () => true }, evalStoreRoot: join(scratch2, 'evals'), projectEvents: { disabled: true }, interactiveWsRelay: { disabled: true }, stallWatchdog: { enabled: false }, skills: { disabled: true }, auth, auditPath: join(scratch2, 'audit.log') } as never);
+    await a.ready();
+    return a;
+  };
+  const seedClosed = (id: string, entry: Record<string, unknown>) => {
+    const dir = join(home2, 'chats', 'history');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${id}.json`), JSON.stringify({ id, startedOn: null, cli: 'claude', createdAt: 1000, status: 'closed', closedAt: 2000, actorId: null, instance: `inst-${id}`, ...entry }));
+    writeFileSync(join(dir, `${id}.jsonl`), `${JSON.stringify({ at: 1, turnId: 't1', kind: 'user', text: 'hello', seats: ['claude'] })}\n`);
+  };
+
+  it('two parallel resumes: exactly one opens the chat (on the same entry, no archive, history restored), the other is told it is being resumed', async () => {
+    seedClosed('c-race', { opening: { primary: 'claude', clis: ['claude'] } });
+    const a = await bootWith({ mode: 'off' });
+    try {
+      const [x, y] = await Promise.all([a.inject({ method: 'POST', url: '/api/v1/chats/c-race/resume' }), a.inject({ method: 'POST', url: '/api/v1/chats/c-race/resume' })]);
+      expect([x.statusCode, y.statusCode].sort()).toEqual([200, 409]);
+      const loser = x.statusCode === 409 ? x : y;
+      expect(loser.json()).toMatchObject({ code: 'already_open' });
+      const entries = readdirSync(join(home2, 'chats', 'history')).filter((f) => f.startsWith('c-race') && f.endsWith('.json'));
+      expect(entries).toEqual(['c-race.json']);
+      expect(JSON.parse(readFileSync(join(home2, 'chats', 'history', 'c-race.json'), 'utf8')).instance).toBe('inst-c-race');
+      const recs = ((await a.inject({ method: 'GET', url: '/api/v1/chats/c-race/messages' })).json() as { messages: Array<{ kind: string }> }).messages;
+      expect(recs.map((r) => r.kind)).toEqual(['user', 'transport_resumed']);
+    } finally {
+      await a.close();
+    }
+  });
+
+  it('a refusal that is not about the seats is said as it is (an archived project), never relabelled as an unavailable seat', async () => {
+    seedClosed('c-archived', { opening: { primary: 'claude', projectId: 'p-old', scopeKind: 'project' }, projectId: 'p-old' });
+    const a = await bootWith({ mode: 'off' });
+    project = 'archived';
+    try {
+      const r = await a.inject({ method: 'POST', url: '/api/v1/chats/c-archived/resume' });
+      expect(r.statusCode).toBe(409);
+      expect(r.json()).toMatchObject({ code: 'resume_refused' });
+      expect(r.json().error).toContain('archived');
+      expect(r.json().code).not.toBe('lead_seat_unavailable');
+    } finally {
+      project = 'active';
+      await a.close();
+    }
+  });
+
+  it('LEGACY entries (no opening): a project with no repositories resumes scoped to THAT project only; a project with repositories, an unreadable one, and no project at all are refused (opening_unrecoverable); never unscoped', async () => {
+    seedClosed('harbor-legacy', { projectId: 'p-harbor' });
+    seedClosed('legacy-repos', { projectId: 'p-repos' });
+    seedClosed('legacy-noproject', {});
+    const a = await bootWith({ mode: 'off' });
+    try {
+      projectRepos = [];
+      const ok = await a.inject({ method: 'POST', url: '/api/v1/chats/harbor-legacy/resume' });
+      expect(ok.statusCode, ok.body).toBe(200);
+      expect(JSON.stringify(ok.json().scope)).toContain('p-harbor');
+      expect(JSON.stringify(ok.json().scope)).not.toContain('"everything"');
+      projectRepos = ['r-crew'];
+      const repos = await a.inject({ method: 'POST', url: '/api/v1/chats/legacy-repos/resume' });
+      expect(repos.statusCode).toBe(409);
+      expect(repos.json()).toMatchObject({ code: 'opening_unrecoverable' });
+      expect(repos.json().error).toContain('holds 1 repository');
+      const none = await a.inject({ method: 'POST', url: '/api/v1/chats/legacy-noproject/resume' });
+      expect(none.json()).toMatchObject({ code: 'opening_unrecoverable' });
+      // Nothing was opened for the refused ones: both are still closed.
+      for (const id of ['legacy-repos', 'legacy-noproject']) expect(((await a.inject({ method: 'GET', url: `/api/v1/chats/${id}/messages` })).json() as { chat: { status: string } }).chat.status).toBe('closed');
+    } finally {
+      projectRepos = [];
+      await a.close();
+    }
+  });
+
+  it('the CURRENT lead wins over the one the chat was first opened with (the entry\'s answering CLI is kept up to date)', async () => {
+    seedClosed('c-switched', { cli: 'codex', opening: { primary: 'claude', clis: ['claude'] } });
+    const a = await bootWith({ mode: 'off' });
+    try {
+      const r = await a.inject({ method: 'POST', url: '/api/v1/chats/c-switched/resume' });
+      expect(r.statusCode, r.body).toBe(200);
+      expect(r.json().lead).toBe('codex');
+    } finally {
+      await a.close();
+    }
+  });
+
+  it('only a person resumes, only the chat\'s owner: an agent is 403 human_only and another person gets 404, nothing opened', async () => {
+    const tokens = join(scratch2, 'tokens.json');
+    const hash = (t: string) => createHash('sha256').update(t).digest('hex');
+    writeFileSync(tokens, JSON.stringify({ tokens: [{ sha256: hash('owner'), actor: { id: 'maria', kind: 'human', trust: 'operator' } }, { sha256: hash('other'), actor: { id: 'sam', kind: 'human', trust: 'operator' } }, { sha256: hash('bot'), actor: { id: 'ci', kind: 'agent', trust: 'operator' } }] }));
+    seedClosed('c-owned', { actorId: 'maria', opening: { primary: 'claude', clis: ['claude'] } });
+    const a = await bootWith({ mode: 'required', tokensPath: tokens });
+    try {
+      const as = (t: string) => ({ authorization: `Bearer ${t}` });
+      const bot = await a.inject({ method: 'POST', url: '/api/v1/chats/c-owned/resume', headers: as('bot') });
+      expect(bot.statusCode).toBe(403);
+      expect(bot.json()).toMatchObject({ code: 'human_only' });
+      expect((await a.inject({ method: 'POST', url: '/api/v1/chats/c-owned/resume', headers: as('other') })).statusCode).toBe(404);
+      expect(((await a.inject({ method: 'GET', url: '/api/v1/chats/c-owned/messages', headers: as('owner') })).json() as { chat: { status: string } }).chat.status).toBe('closed');
+      expect((await a.inject({ method: 'POST', url: '/api/v1/chats/c-owned/resume', headers: as('owner') })).statusCode).toBe(200);
+    } finally {
+      await a.close();
+    }
   });
 });
 

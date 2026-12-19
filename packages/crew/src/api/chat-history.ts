@@ -360,9 +360,9 @@ export class ChatHistoryStore {
   }
 
   /** What the chat was opened with (a chat opened before this was kept has none), and when it closed. */
-  resumeInfoOf(id: string): { opening: ChatOpening | null; cli: string | null; closedAt: number | null } | null {
+  resumeInfoOf(id: string): { opening: ChatOpening | null; cli: string | null; closedAt: number | null; projectId: string | null } | null {
     const e = this.read(id);
-    return e === null ? null : { opening: e.opening ?? null, cli: e.cli, closedAt: e.closedAt ?? null };
+    return e === null ? null : { opening: e.opening ?? null, cli: e.cli, closedAt: e.closedAt ?? null, projectId: e.projectId ?? null };
   }
 
   /** The entry's status, instance (its own nonce; `createdAt` for an older entry) and project, or null. */
