@@ -920,6 +920,14 @@ export interface DocReviewLedgerRow {
   /** Whether the document's authoring runs were found (an empty exclusion with `false` = author unknown). */
   authorKnown: boolean;
   skill: string | null;
+  /** `stand_in_model` when the seat that wrote the document checked it on a different model (never independent); else `null`. */
+  reviewKind: string | null;
+  /** The models it was written and checked on, when `reviewKind` is set. */
+  authorModel: string | null;
+  reviewerModel: string | null;
+  /** `explicit_pin` (crew pinned the canonical id) or `provider_report` (the CLI reported it), per model. */
+  authorModelSource: 'explicit_pin' | 'provider_report' | null;
+  reviewerModelSource: 'explicit_pin' | 'provider_report' | null;
   reason: string | null;
   createdAt: string;
 }
@@ -960,6 +968,11 @@ export function readDocReviewVerdicts(
         excludedSeats: Array.isArray(r['excluded_seats']) ? (r['excluded_seats'] as unknown[]).filter((s): s is string => typeof s === 'string') : [],
         authorKnown: r['author_known'] === true,
         skill: typeof r['skill'] === 'string' && r['skill'] !== '' ? r['skill'] : null,
+        reviewKind: r['review_kind'] === 'stand_in_model' ? 'stand_in_model' : null,
+        authorModel: typeof r['author_model'] === 'string' && r['author_model'] !== '' ? r['author_model'] : null,
+        reviewerModel: typeof r['reviewer_model'] === 'string' && r['reviewer_model'] !== '' ? r['reviewer_model'] : null,
+        authorModelSource: r['author_model_source'] === 'explicit_pin' || r['author_model_source'] === 'provider_report' ? r['author_model_source'] : null,
+        reviewerModelSource: r['reviewer_model_source'] === 'explicit_pin' || r['reviewer_model_source'] === 'provider_report' ? r['reviewer_model_source'] : null,
         reason: typeof v.reason === 'string' && v.reason !== '' ? v.reason : null,
         createdAt: v.created_at,
       });

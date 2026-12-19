@@ -644,6 +644,75 @@ describe('startInteractiveReviewSubscriber (real bus, fake engine, stub reader)'
   });
 });
 
+describe('one seat that wrote the document checks it on a different model (labelled stand-in)', () => {
+  let dir: string;
+  let busDb: string;
+  let subs: { stop(): Promise<void> | void }[];
+  let events: Array<{ event_type: string; payload: Record<string, unknown> }>;
+  const ONE = JSON.stringify([{ key: 'claude', display_name: 'Claude Code', headless_invocation: 'claude -p "{PROMPT}"', acp: { binary: 'claude-agent-acp' } }]);
+  const catalog = { models: () => ['claude-sonnet-5-5', 'claude-opus-5-5'], canonical: (_s: string, id: string) => ({ sonnet: 'claude-sonnet-5-5', opus: 'claude-opus-5-5' } as Record<string, string>)[id] ?? (id.startsWith('claude-') ? id : null) };
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'crew-irev-so-'));
+    busDb = join(dir, 'bus.db');
+    subs = [];
+    events = [];
+  });
+  afterEach(async () => {
+    for (const s of subs) await s.stop();
+    removeScratch(dir);
+  });
+
+  async function run(authorModels: string[] | null, clisJson = ONE) {
+    const bus = await import('wicked-bus');
+    const engine = fakeEngine();
+    engine.views.push(view('draft-1', 'completed', [unit('draft-1', 0, 'creator', 'claude')]));
+    const sub = await startInteractiveReviewSubscriber(engine.asAdapter(), {
+      dbPath: busDb,
+      pollIntervalMs: 25,
+      heartbeatMs: 60_000,
+      ledgerPath: join(dir, 'ledger.json'),
+      editDir: join(dir, 'edits'),
+      clisJson,
+      readDocVersion: async () => '<html><body><h1 data-wid="t">Deck</h1></body></html>',
+      authoringRuns: () => ['draft-1'],
+      authorModels: () => authorModels,
+      modelCatalog: catalog,
+      log: () => {},
+    });
+    subs.push(sub!);
+    const db = bus.openDb({ db_path: busDb });
+    subs.push(bus.subscribe({ db, plugin: 'probe', filter: '*@wicked-interactive', cursor_init: 'oldest', pollIntervalMs: 25, maxRetries: 0, handler: (e) => void events.push({ event_type: e.event_type, payload: e.payload as Record<string, unknown> }) }));
+    const config = bus.loadConfig({ db_path: busDb });
+    bus.emit(db, config, { event_type: REVIEW_REQUESTED, domain: 'wicked-interactive', subdomain: 'review', payload: { document_id: 'brochure', version: 3, reviewers: ['qe'], ts: new Date().toISOString() }, producer_id: 'wi-ui' });
+    return { engine, sub: sub! };
+  }
+
+  it('launches ONE pinned record of the same seat (not excluded), and records both model ids and the stand-in kind on the verdict and the announcement', async () => {
+    const { engine, sub } = await run(['claude-sonnet-5-5']);
+    await waitFor(() => engine.launches.length === 1);
+    const launch = engine.launches[0]!;
+    const roster = JSON.parse(launch.clisJson) as Array<Record<string, unknown>>;
+    expect(roster).toHaveLength(1);
+    expect(roster[0]).toMatchObject({ key: 'claude', headless_invocation: 'claude -p --model claude-opus-5-5 "{PROMPT}"' });
+    expect('acp' in roster[0]!).toBe(false);
+    expect(launch.excludeSeats).toBeUndefined();
+    engine.finish(launch.sessionId, 'claude', reportLine({ reviews: [{ reviewer: 'qe', verdict: 'pass' }] }));
+    await waitFor(() => events.some((e) => e.event_type === REVIEW_COMPLETED));
+    const done = events.find((e) => e.event_type === REVIEW_COMPLETED)!.payload;
+    expect(done).toMatchObject({ reviewer: 'qe', verdict: 'pass', reviewKind: 'stand_in_model', standIn: true, authorModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5', authorModelSource: 'explicit_pin', reviewerModelSource: 'explicit_pin' });
+    const rows = readDocReviewVerdicts(reviewRootOf(sub.reviewsDir, undefined, 'brochure')).rows;
+    expect(rows[0]).toMatchObject({ reviewKind: 'stand_in_model', authorModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5', authorModelSource: 'explicit_pin', reviewerModelSource: 'explicit_pin', excludedSeats: ['claude'], seat: 'claude' });
+  });
+
+  it('refuses with an actionable message and launches nothing when the author model is not recorded', async () => {
+    const unknown = await run(null);
+    await waitFor(() => events.some((e) => e.event_type === STATUS_POSTED && e.payload['state'] === 'error'));
+    expect(events.find((e) => e.payload['state'] === 'error')!.payload['message']).toMatch(/Claude Code wrote this, but which model it used was not recorded/u);
+    expect(unknown.engine.launches).toEqual([]);
+  });
+});
+
 describe('GET /projects/:projectId/interactive/docs/:doc/checks', () => {
   let dir: string;
   let app: FastifyInstance;
