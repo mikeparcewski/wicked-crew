@@ -77,6 +77,37 @@ interface StateFile {
 const KEEP_ENDED_MS = 24 * 60 * 60 * 1000;
 const MAX_RECORDS = 2_000;
 
+/**
+ * Write `value` as the file's whole content, durable before it returns (temp file flushed, renamed over the
+ * target, the directory flushed). Shared by the action store and the stage store.
+ */
+export function writeJsonDurable(file: string, value: unknown): void {
+  const dir = dirname(file);
+  mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+  const fd = openSync(tmp, 'w', 0o600);
+  try {
+    writeFileSync(fd, `${JSON.stringify(value)}\n`, 'utf8'); // every byte (writeSync may write fewer)
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmp, file);
+  // The directory too. Only a platform that cannot flush a directory (Windows; EINVAL/ENOTSUP where a file
+  // system has no directory fsync) is let through: a real failure (EIO) is not durable, so the step that
+  // waits on it does not happen (codex r2).
+  let d: number | null = null;
+  try {
+    d = openSync(dir, 'r');
+    fsyncSync(d);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (!(process.platform === 'win32' || code === 'EINVAL' || code === 'ENOTSUP')) throw err;
+  } finally {
+    if (d !== null) closeSync(d);
+  }
+}
+
 const grantKey = (app: string, action: string): string => `${app}\u0000${action}`;
 
 export class AppActionStore {
@@ -118,30 +149,7 @@ export class AppActionStore {
    * directory flushed too, so the `running` step a call waits on survives a host crash.
    */
   private persist(): void {
-    const dir = dirname(this.stateFile);
-    mkdirSync(dir, { recursive: true });
-    const tmp = `${this.stateFile}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
-    const fd = openSync(tmp, 'w', 0o600);
-    try {
-      writeFileSync(fd, `${JSON.stringify(this.state)}\n`, 'utf8'); // every byte (writeSync may write fewer)
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmp, this.stateFile);
-    // The directory too. Only a platform that cannot flush a directory (Windows; EINVAL/ENOTSUP where a file
-    // system has no directory fsync) is let through: a real failure (EIO) is not durable, so the step that
-    // waits on it does not happen (codex r2).
-    let d: number | null = null;
-    try {
-      d = openSync(dir, 'r');
-      fsyncSync(d);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (!(process.platform === 'win32' || code === 'EINVAL' || code === 'ENOTSUP')) throw err;
-    } finally {
-      if (d !== null) closeSync(d);
-    }
+    writeJsonDurable(this.stateFile, this.state);
   }
 
   /** Run `fn` under the store's one lock; a mutation it makes is persisted, or undone when the write fails. */

@@ -15,6 +15,7 @@ import { conformanceRuntimeRoot, exportEngineConformanceEnv, exportManagedChrome
 import { launchRosterNaming, registerRoutes } from './routes.js';
 import { sweepStagedDocuments } from './run-documents.js';
 import { APPS_ACTIONS_STATE_FILENAME, AppActionStore } from '../apps/actions/store.js';
+import { APPS_STAGES_STATE_FILENAME, AppStageStore } from '../apps/actions/stages.js';
 import { AppsRedescriber } from '../apps/exec/redescribe.js';
 import { AppsSourceStage } from '../apps/exec/source-stage.js';
 import { APPS_STATE_FILENAME, AppStore, defaultAppsRoot } from '../apps/store.js';
@@ -2921,6 +2922,7 @@ export async function createServer(
   // DES-APPS-001 (K2a): an unreadable store file leaves Apps off (said once) rather than failing the boot.
   let appStore: AppStore | null = null;
   let appActions: AppActionStore | null = null;
+  let appStages: AppStageStore | null = null;
   try {
     appStore = new AppStore({
       stateFile: join(crewStateHome(), APPS_STATE_FILENAME),
@@ -2980,6 +2982,12 @@ export async function createServer(
     void appStore.reconcile();
     // (K2b) Grants and action records; every `running` record of an earlier process becomes `unknown` here.
     appActions = new AppActionStore(join(crewStateHome(), APPS_ACTIONS_STATE_FILENAME));
+    try {
+      appStages = new AppStageStore(join(crewStateHome(), APPS_STAGES_STATE_FILENAME));
+    } catch (err) {
+      // A damaged stage file turns staged writes off, not Apps: the real cause is logged.
+      app.log.error(`[apps] ${err instanceof Error ? err.message : String(err)}`);
+    }
   } catch (err) {
     app.log.error(`[apps] the app store cannot be read, so Apps is off: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -3128,6 +3136,7 @@ export async function createServer(
       // (DES-APPS-001 K5) `POST /apps/check`: the engine resolves the unit's token; crew reads which step it is.
       ...(appsVerifyUnitToken !== undefined ? { appsVerifyUnitToken } : {}),
       ...(appStore !== null && appActions !== null ? { appsActions: appActions } : {}),
+      ...(appStore !== null && appStages !== null ? { appsStages: appStages } : {}),
       // DES-MCP-TOOLS-001 S3: the broker's call path over that registry.
       mcpBroker,
       // DES-KNOWLEDGE-DATA-001 §7: the data gate, its registry store and its read record.

@@ -20326,6 +20326,49 @@ export interface AppActionPrepareResponse {
   expiresAt: number;
 }
 
+/** `POST /apps/:app/actions/:id/stage` (HUMAN): stage ONE write for later approval. Nothing is prepared or sent. */
+export interface AppStageBody {
+  version: number | string;
+  params?: Record<string, unknown>;
+  /** The conversation (chat id) the stage belongs to; the stage's key is scoped to it. */
+  conversation?: string;
+}
+
+/** A staged write's states: `staged -> applying -> applied | needs_reconcile`; `staged -> declined | superseded`. */
+export type AppStageState = 'staged' | 'applying' | 'applied' | 'declined' | 'needs_reconcile' | 'superseded';
+
+/** A staged write as its person sees it. */
+export interface AppStageView {
+  id: string;
+  app: string;
+  action: string;
+  version: number | null;
+  tree: string;
+  conversation: string | null;
+  state: AppStageState;
+  /** The Idempotency-Key every prepare of this stage sends. */
+  key: string;
+  attempt: number;
+  digest: string;
+  params: Record<string, unknown>;
+  reason?: string;
+  record?: string;
+  result?: unknown;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** `POST /apps/:app/actions/:id/stage` 200. `created: false` = the same params were already staged (that stage). */
+export interface AppStageResponse {
+  stage: AppStageView;
+  created: boolean;
+}
+
+/** `GET /apps/:app/stages` (HUMAN): the person's own stages of this app, newest first. */
+export interface AppStageList {
+  stages: AppStageView[];
+}
+
 /** `POST /apps/:app/actions/:id/run` (HUMAN operator, the person who prepared it). */
 export interface AppActionRunBody {
   record: string;
