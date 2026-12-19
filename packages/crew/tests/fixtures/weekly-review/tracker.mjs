@@ -12,6 +12,7 @@
 //   failAfterCommit   commit the task, then drop the connection (the ambiguous outcome: it happened, no answer)
 //   failBeforeCommit  drop the connection WITHOUT committing
 //   delayMs           wait before answering
+//   hideKeys          the open-task list omits each task's idempotency key (lookup by `key=` still shows it)
 // `hits` records every request (method, path, key, bodySha256; never a header value other than the key);
 // `commits` counts created tasks; `tasks` is the live list.
 
@@ -65,7 +66,7 @@ export const OPENAPI_DOC = (origin) => ({
 });
 
 export async function startWeeklyTracker(opts = {}) {
-  const mode = { failAfterCommit: opts.failAfterCommit === true, failBeforeCommit: opts.failBeforeCommit === true, delayMs: opts.delayMs ?? 0 };
+  const mode = { failAfterCommit: opts.failAfterCommit === true, failBeforeCommit: opts.failBeforeCommit === true, delayMs: opts.delayMs ?? 0, hideKeys: opts.hideKeys === true };
   const hits = [];
   const tasks = HARBOR_TASKS.map((t) => ({ ...t }));
   const byKey = new Map(); // key -> { bodySha, task }
@@ -88,7 +89,9 @@ export async function startWeeklyTracker(opts = {}) {
     if (req.method === 'GET' && url.pathname === '/v1/tasks') {
       const k = url.searchParams.get('key');
       if (k !== null) return json(200, { data: { items: byKey.has(k) ? [byKey.get(k).task] : [] } });
-      return json(200, { data: { items: tasks.filter((t) => t.status === (url.searchParams.get('status') ?? 'open')) } });
+      const open = tasks.filter((t) => t.status === (url.searchParams.get('status') ?? 'open'));
+      // hideKeys: a tracker whose list does not show the idempotency key (a reconcile through it proves nothing).
+      return json(200, { data: { items: mode.hideKeys ? open.map((t) => Object.fromEntries(Object.entries(t).filter(([k]) => k !== 'key'))) : open } });
     }
     if (req.method === 'POST' && url.pathname === '/v1/tasks') {
       if (typeof key !== 'string' || key === '') return json(400, { error: 'Idempotency-Key is required' });
@@ -106,7 +109,7 @@ export async function startWeeklyTracker(opts = {}) {
       }
       if (mode.failBeforeCommit) return drop();
       if (typeof parsed.title !== 'string' || parsed.title === '') return json(400, { error: 'title is required' });
-      const task = { id: `HB-${tasks.length + 1}`, title: parsed.title, owner: parsed.owner ?? 'unassigned', status: 'open', note: parsed.note ?? null, due: null, stale: false };
+      const task = { id: `HB-${tasks.length + 1}`, title: parsed.title, owner: parsed.owner ?? 'unassigned', status: 'open', note: parsed.note ?? null, due: null, stale: false, key };
       tasks.push(task);
       byKey.set(key, { bodySha: sha(body), task });
       commits += 1;

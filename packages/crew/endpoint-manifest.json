@@ -269,6 +269,20 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/apps/:app/stages/:sid/approve",
+      "requestType": "AppStageApproveBody",
+      "responseType": "AppStageOutcomeResponse",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        404,
+        409,
+        501
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/apps/:app/stages/:sid/decline",
       "requestType": null,
       "responseType": "AppStageView",
@@ -277,6 +291,33 @@
         403,
         404,
         409
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/apps/:app/stages/:sid/preview",
+      "requestType": null,
+      "responseType": "AppStageView",
+      "statusCodes": [
+        200,
+        403,
+        404,
+        409,
+        501
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/apps/:app/stages/:sid/reconcile",
+      "requestType": "AppStageReconcileBody",
+      "responseType": "AppStageOutcomeResponse",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        404,
+        409,
+        501
       ]
     },
     {

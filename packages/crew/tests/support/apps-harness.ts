@@ -13,7 +13,7 @@ import { AuditLog } from '../../src/api/audit.js';
 import { LOCAL_ACTOR, registerAuthHooks } from '../../src/api/auth.js';
 import { registerMcpRoutes } from '../../src/api/mcp.js';
 import { AppActionStore } from '../../src/apps/actions/store.js';
-import { AppStageService, AppStageStore } from '../../src/apps/actions/stages.js';
+import { AppStageService, AppStageStore, stageApplyOver } from '../../src/apps/actions/stages.js';
 import type { WriteHooks } from '../../src/apps/actions/pg-write.js';
 import { AppWritePath } from '../../src/apps/actions/write-path.js';
 import { AppExecutor } from '../../src/apps/exec/executor.js';
@@ -118,7 +118,7 @@ export async function appsHarness(opts: { extra?: (app: FastifyInstance, h: Pick
   registerSourceRoutes(app, { registry, audit, actorOf, rowWriteGrants: writePath });
   const stageFile = join(dir, 'daemon-apps-stages.json');
   const stages = new AppStageStore(stageFile, opts.now);
-  const stageService = new AppStageService({ stages, basis: (slug, action, version) => writePath.stageBasis(slug, action, version), audit, ...(opts.now !== undefined ? { now: opts.now } : {}) });
+  const stageService = new AppStageService({ stages, basis: (slug, action, version) => writePath.stageBasis(slug, action, version), headVersion: async (slug) => (await store.detail(slug)).head.version, audit, apply: stageApplyOver({ writePath, actions, store, executor }), ...(opts.now !== undefined ? { now: opts.now } : {}) });
   registerAppRoutes(app, { store, audit, executor, writePath, stages: stageService, ...opts.routes });
   await opts.extra?.(app, { registry, store, audit, executor });
   await app.ready();
