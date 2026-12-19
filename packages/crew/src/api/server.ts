@@ -2982,7 +2982,12 @@ export async function createServer(
     void appStore.reconcile();
     // (K2b) Grants and action records; every `running` record of an earlier process becomes `unknown` here.
     appActions = new AppActionStore(join(crewStateHome(), APPS_ACTIONS_STATE_FILENAME));
-    appStages = new AppStageStore(join(crewStateHome(), APPS_STAGES_STATE_FILENAME));
+    try {
+      appStages = new AppStageStore(join(crewStateHome(), APPS_STAGES_STATE_FILENAME));
+    } catch (err) {
+      // A damaged stage file turns staged writes off, not Apps: the real cause is logged.
+      app.log.error(`[apps] ${err instanceof Error ? err.message : String(err)}`);
+    }
   } catch (err) {
     app.log.error(`[apps] the app store cannot be read, so Apps is off: ${err instanceof Error ? err.message : String(err)}`);
   }
