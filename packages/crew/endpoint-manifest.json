@@ -323,6 +323,30 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/apps/:app/turns/:runId/accept",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": [
+        200,
+        403,
+        404,
+        409
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/apps/:app/turns/:runId/discard",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": [
+        200,
+        403,
+        404,
+        409
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/apps/:app/unarchive",
       "requestType": "AppArchiveBody",
       "responseType": "AppDetailResponse",

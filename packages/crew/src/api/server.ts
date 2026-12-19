@@ -2966,6 +2966,10 @@ export async function createServer(
         const consent = consentFor(false, saved?.standInReview, 'apps turn', Date.now(), saved?.standInConsent);
         return consent === null ? {} : { consent };
       },
+      // The one-seat turn never waives a configured independent requirement. The requirement class of the runtime contract
+      // is not in the engine yet, so until it is the operator declares it for this daemon; anything but `floor` is read as
+      // `independent` (the stricter reading).
+      reviewRequirement: async () => ((process.env['WICKED_APPS_REVIEW_REQUIREMENT'] ?? 'floor').trim() === 'floor' ? 'floor' : 'independent'),
       log: (m) => app.log.info(m),
     });
     if (typeof (adapter as { cancelRun?: unknown }).cancelRun === 'function' && typeof (adapter as { onEvent?: unknown }).onEvent === 'function') {

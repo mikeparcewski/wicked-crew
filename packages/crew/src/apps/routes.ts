@@ -159,7 +159,7 @@ function appsCursorKey(cursor: string, filter: AppsListFilter): AppListKey | und
 const version = z.union([z.int().min(1), z.string().regex(/^[0-9a-fA-F]{40}$/)]);
 export const AppRestoreSchema = z.strictObject({ base, version });
 export const AppQuerySchema = z.strictObject({ version, query: z.string().regex(APP_NAMED_ID_RE), params: record(z.string(), z.unknown()).optional() });
-export const AppTurnSchema = z.strictObject({ base, message: z.string().min(1).max(8000), about: z.array(z.string().min(1).max(64)).max(20).optional() });
+export const AppTurnSchema = z.strictObject({ base, message: z.string().min(1).max(8000), about: z.array(z.string().min(1).max(64)).max(20).optional(), oneSeat: z.boolean().optional() });
 const audienceValues = z.array(z.string().min(1).max(256)).min(1).max(100);
 export const AppPublishSchema = z.strictObject({
   base,
@@ -613,7 +613,7 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
       const parsed = AppTurnSchema.safeParse(req.body);
       if (!parsed.success) return badRequest(reply, parsed.error);
       try {
-        const turn = await store.beginTurn(slug, { base: parsed.data.base, message: parsed.data.message, about: parsed.data.about ?? [], actor: actorOf(req) });
+        const turn = await store.beginTurn(slug, { base: parsed.data.base, message: parsed.data.message, about: parsed.data.about ?? [], actor: actorOf(req), ...(parsed.data.oneSeat === true ? { oneSeat: true } : {}) });
         deps.audit.record('apps.turn.launched', actorOf(req), { runId: turn.runId, detail: { app: slug, base: turn.base } });
         return reply.code(202).send({ runId: turn.runId, turn });
       } catch (err) {
@@ -621,6 +621,35 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
       }
     },
   );
+
+  // A one-seat turn waits for the person: accept it (it lands as `accepted`) or discard it. HUMAN only; an agent seat can do
+  // neither, so no seat can land its own work.
+  app.post(`${V}/apps/:app/turns/:runId/accept`, { config: { manifest: { statusCodes: [200, 403, 404, 409] } } }, async (req, reply) => {
+    if (!humanOnly(req, reply, 'accept a turn')) return reply;
+    const slug = slugOf(req, reply);
+    if (slug === null) return reply;
+    const runId = String((req.params as { runId?: string }).runId ?? '');
+    try {
+      const v = await store.acceptTurn(slug, runId, actorOf(req));
+      deps.audit.record('apps.turn.accepted', actorOf(req), { runId, detail: { app: slug, version: v.version, receipt: 'accepted' } });
+      return await landed(slug, v);
+    } catch (err) {
+      return fail(reply, err);
+    }
+  });
+  app.post(`${V}/apps/:app/turns/:runId/discard`, { config: { manifest: { statusCodes: [200, 403, 404, 409] } } }, async (req, reply) => {
+    if (!humanOnly(req, reply, 'discard a turn')) return reply;
+    const slug = slugOf(req, reply);
+    if (slug === null) return reply;
+    const runId = String((req.params as { runId?: string }).runId ?? '');
+    try {
+      await store.discardTurn(slug, runId);
+      deps.audit.record('apps.turn.discarded', actorOf(req), { runId, detail: { app: slug } });
+      return { discarded: true };
+    } catch (err) {
+      return fail(reply, err);
+    }
+  });
 
   // WORKER-FACING (bearer-exempt, `isUnitTokenRoute`): the capability token in the body is the credential,
   // verified on every call. Nothing here reads `req.actor`.
