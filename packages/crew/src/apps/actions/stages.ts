@@ -146,11 +146,6 @@ export class AppStageStore {
     return s === undefined ? null : structuredClone(s);
   }
 
-  /** Whether a stage holds `record` as its current prepared request: that record runs only through the stage's approve. */
-  ownsRecord(record: string): boolean {
-    return Object.values(this.state.stages).some((s) => s.record === record && s.state !== 'declined' && s.state !== 'superseded');
-  }
-
   list(app: string, viewer: string): StageRecord[] {
     return Object.values(this.state.stages)
       .filter((s) => s.app === app && s.viewer === viewer)
@@ -633,21 +628,15 @@ export class AppStageService {
 
 /** The write path, the store and the executor as the stage service's approve and reconcile call them. */
 export function stageApplyOver(o: {
-  /** The store whose stages own the records a preview makes: those records run only through their stage. */
-  stages?: Pick<AppStageStore, 'ownsRecord'>;
-  writePath: Pick<AppWritePath, 'getGrant' | 'grant' | 'prepareAction' | 'runAction' | 'revoke' | 'bindStageRecords'>;
+  writePath: Pick<AppWritePath, 'getGrant' | 'grant' | 'prepareAction' | 'runAction' | 'revoke'>;
   actions: Pick<AppActionStore, 'record' | 'expire'>;
   store: Pick<AppStore, 'acceptedSpec'>;
   executor?: Pick<AppExecutor, 'invalidate' | 'runQuery'>;
 }): StageApply {
-  if (o.stages !== undefined) {
-    const st = o.stages;
-    o.writePath.bindStageRecords((record) => st.ownsRecord(record));
-  }
   return {
     grantOf: (app, action) => o.writePath.getGrant(app, action),
     grant: (app, action, input) => o.writePath.grant(app, action, input),
-    prepareWrite: (app, action, input) => o.writePath.prepareAction(app, action, { version: input.version, params: input.params, idempotencyKey: input.idempotencyKey, actor: input.actor }),
+    prepareWrite: (app, action, input) => o.writePath.prepareAction(app, action, { version: input.version, params: input.params, idempotencyKey: input.idempotencyKey, actor: input.actor, viaStage: true }),
     run: (app, action, input) => o.writePath.runAction(app, action, { ...input, viaStage: true }),
     recordState: (record) => o.actions.record(record)?.state ?? null,
     dropRecord: (record) => o.actions.expire(record),
