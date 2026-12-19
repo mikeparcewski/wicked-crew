@@ -173,9 +173,9 @@ export const AppPublishSchema = z.strictObject({
   embedOrigins: z.array(z.string().max(2048)).max(100).optional(),
 });
 export const AppsProduceSchema = z.strictObject({ token: z.string().min(1).max(4096) });
-/** `commit`: the builder's candidate COMMIT in the app repo (crew reads its tree and writes the lock on it). */
 /** (weekly review) A caller-owned idempotency key: the same key on every prepare of one staged write, so a re-prepare never sends a new one. */
 export const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
+/** `commit`: the builder's candidate COMMIT in the app repo (crew reads its tree and writes the lock on it). */
 export const AppActionPrepareSchema = z.strictObject({ version, params: record(z.string(), z.unknown()).optional(), idempotencyKey: z.string().regex(IDEMPOTENCY_KEY_RE, 'an idempotency key is 8-64 of A-Z a-z 0-9 _ -').optional() });
 // `z.guid()`: any 8-4-4-4-12 hex id, as zod 3's `.uuid()` accepted (zod 4's `z.uuid()` also checks the RFC variant).
 export const AppActionRunSchema = z.strictObject({ record: z.guid() });

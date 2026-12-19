@@ -97,6 +97,14 @@ export interface ApiCardMetadata {
   validateMutation?: (args: Record<string, unknown>) => void;
 }
 
+/** The app maps the Idempotency-Key header itself AND the prepare supplied a key: two sources for one value is refused, never one silently dropped. */
+export class IdempotencyKeyConflict extends Error {
+  constructor(readonly arg: string) {
+    super(`the action sets ${JSON.stringify(arg)} itself, so a caller-owned idempotency key cannot also be sent: drop one of them`);
+    this.name = 'IdempotencyKeyConflict';
+  }
+}
+
 export function buildApiCard(
   app: string,
   action: AppApiAction,
@@ -125,6 +133,7 @@ export function buildApiCard(
     const tool = metadata.tool!;
     // An operation that maps an Idempotency-Key header gets the record id, on the card like any value (codex/pi r1).
     const idem = idempotencyArg(tool.rest);
+    if (idem !== null && idempotencyKey !== undefined && Object.hasOwn(args, idem)) throw new IdempotencyKeyConflict(idem);
     if (idem !== null && !Object.hasOwn(args, idem)) {
       const sentKey = idempotencyKey ?? recordId;
       args[idem] = sentKey;

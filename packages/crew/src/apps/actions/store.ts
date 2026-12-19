@@ -51,6 +51,9 @@ export interface ActionRecord {
   /** A row write: the granted fingerprint the run's check under the lock must equal. */
   fingerprint?: string;
   paramHash: string;
+  /** A caller-owned Idempotency-Key and what it is bound to (sha256 of app, action and bound params): one key, one write. */
+  idempotencyKey?: string;
+  keyBinding?: string;
   /** The actor id that prepared it; only they may run or read it. */
   viewer: string;
   state: AppActionState;
@@ -218,6 +221,11 @@ export class ActionTx {
     }
     if (gone.length > 0) this.dirty = true;
     return gone;
+  }
+
+  /** Every record that carries `key` (a caller-owned idempotency key). */
+  recordsWithKey(key: string): ActionRecord[] {
+    return Object.values(this.state.records).filter((r) => r.idempotencyKey === key);
   }
 
   record(id: string): ActionRecord | null {
