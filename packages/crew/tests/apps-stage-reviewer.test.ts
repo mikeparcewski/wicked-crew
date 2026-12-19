@@ -8,7 +8,7 @@ import { RunStageReviewer, STAGE_REVIEW_WORKFLOW, receiptFromView, stageReviewPr
 import type { LaunchRunInput, SessionView } from '../src/core/types.js';
 
 // A unit as the engine returns it: with its assurance block (roles filled `real` unless a case says otherwise).
-const view = (runId: string, status: string, unit: Record<string, unknown> = {}): SessionView => ({ session: { id: runId, status }, units: [{ id: `${runId}:review`, session_id: runId, ord: 1, status: 'done', assigned_cli: 'codex', assurance: { roles: [{ role: 'evaluator', filled: 'real' }] }, ...unit }] }) as unknown as SessionView;
+const view = (runId: string, status: string, unit: Record<string, unknown> = {}, session: Record<string, unknown> | null = { mode: 'full', required: [] }): SessionView => ({ session: { id: runId, status, ...(session !== null ? { assurance: session } : {}) }, units: [{ id: `${runId}:review`, session_id: runId, ord: 1, status: 'done', assigned_cli: 'codex', ...unit }] }) as unknown as SessionView;
 
 function rig(opts: { roster?: unknown[]; status?: string; output?: (marker: string) => string | null; unit?: Record<string, unknown>; hang?: boolean } = {}) {
   const launched: LaunchRunInput[] = [];
@@ -55,6 +55,33 @@ describe('the run-based stage reviewer', () => {
     expect(r.launched).toHaveLength(0);
   });
 
+  it('the deadline is not eaten by a cold arm: a slow start inside the allowance still passes; a hung seat stops at the hard cap and says whether it was arm or model time', async () => {
+    const mk = (armMs: number, outputs: string | null, finishAfterMs: number | null) => {
+      let clock = 0;
+      const launched: LaunchRunInput[] = [];
+      const cancelled: string[] = [];
+      const engine = {
+        registerWorkflow: async (d: { id: string }) => d.id,
+        launchRun: async (i: LaunchRunInput) => (launched.push(i), i.sessionId),
+        runView: async (id: string) => view(id, finishAfterMs !== null && clock >= finishAfterMs ? 'completed' : 'executing'),
+        cancelRun: async (id: string) => (cancelled.push(id), 'ok'),
+        workOutput: async () => (clock >= armMs && outputs !== null ? (finishAfterMs !== null && clock >= finishAfterMs ? `${/(REVIEW-REPORT-[0-9a-f]+)/.exec(launched.at(-1)!.problem)![1]} {"verdict":"pass"}` : outputs) : null),
+      };
+      const reviewer = new RunStageReviewer({ engine, roster: async () => [{ key: 'claude' }, { key: 'codex' }], timeoutMs: 110_000, armAllowanceMs: 180_000, pollMs: 10_000, sleep: async (ms) => { clock += ms; }, now: () => clock });
+      return { reviewer, cancelled };
+    };
+    // 100 s of arm then the answer at 130 s: over the old 110 s total, inside the new budget.
+    expect(await mk(100_000, 'thinking', 130_000).reviewer.review(ask)).toMatchObject({ verdict: 'pass' });
+    // Never starts: the hard cap (110 + 180 s) stops it, the run is cancelled, and the words say it was start-up time.
+    const hung = mk(Number.MAX_SAFE_INTEGER, null, null);
+    const out = await hung.reviewer.review(ask);
+    expect(out).toMatchObject({ unavailable: expect.stringContaining('the time went to starting up') });
+    expect((out as { unavailable: string }).unavailable).toMatch(/\(29\d s/);
+    expect(hung.cancelled).toHaveLength(1);
+    // Answering but never giving a verdict: the same cap, and the words say it was model time.
+    expect(await mk(5_000, 'still thinking', null).reviewer.review(ask)).toMatchObject({ unavailable: expect.stringContaining('answering but gave no verdict') });
+  });
+
   it('a fail verdict is a fail; an unreadable answer, a failed or cancelled run and a run that never ends are unavailable (the last is cancelled)', async () => {
     expect(await rig({ output: (m) => `${m} {"verdict":"fail","reason":"wrong owner"}` }).reviewer.review(ask)).toMatchObject({ verdict: 'fail', reason: 'wrong owner' });
     for (const output of [() => 'no report at all', (m: string) => `${m} {"verdict":"maybe"}`, (m: string) => `${m} not json`, () => null]) {
@@ -84,24 +111,34 @@ describe('the run-based stage reviewer', () => {
   });
 });
 
-describe('receiptFromView: who actually ran the review is the engine\'s view', () => {
-  it('reads the seat of the review unit and a stand-in role; never a model it was not told', () => {
+describe('receiptFromView: who actually ran the review is the engine\'s view, read as the engine really reports it', () => {
+  const REAL_UNIT = { assurance: { mode: 'full', required: [], ran: [], skipped: [], creator: null, evaluator: null, judge: null, tree: null, attempt: 1 } };
+  it('a real neutral review run (no roles array anywhere, creator/evaluator/judge are plain strings or null): the assigned seat, independent of any stand-in', () => {
     expect(receiptFromView(view('r', 'completed'))).toEqual({ seat: 'codex', model: null, modelSource: 'unknown', contextKind: 'unknown', standIn: false });
-    expect(receiptFromView(view('r', 'completed', { assigned_cli: 'claude~1', assurance: { roles: [{ role: 'evaluator', filled: 'stand_in' }] } }))).toMatchObject({ seat: 'claude~1', standIn: true });
+    expect(receiptFromView(view('r', 'completed', REAL_UNIT))).toEqual({ seat: 'codex', model: null, modelSource: 'unknown', contextKind: 'unknown', standIn: false });
+  });
+
+  it('a stand-in consent or binding on the SESSION makes it a labelled stand-in; missing session assurance is no receipt; a blank seat is no receipt', () => {
+    expect(receiptFromView(view('r', 'completed', {}, { mode: 'full', required: [], standIns: [{ base: 'claude', role: 'evaluator' }] }))).toMatchObject({ standIn: true });
+    expect(receiptFromView(view('r', 'completed', {}, { mode: 'full', required: [], standIn: { scope: 'always', by: 'a person (human)' } }))).toMatchObject({ standIn: true });
+    expect(receiptFromView(view('r', 'completed', {}, { mode: 'full', required: [], standIns: [] }))).toMatchObject({ standIn: false });
+    expect(receiptFromView(view('r', 'completed', {}, null))).toBeNull();
+    expect(receiptFromView(view('r', 'completed', {}, undefined as never))).not.toBeNull(); // the default session block
     expect(receiptFromView(view('r', 'completed', { assigned_cli: '' }))).toBeNull();
-    // FAIL CLOSED: an engine view with no assurance block (or no roles in it) says nothing about a stand-in: it is no receipt, never an independent one.
-    expect(receiptFromView(view('r', 'completed', { assurance: undefined }))).toBeNull();
-    expect(receiptFromView(view('r', 'completed', { assurance: {} }))).toBeNull();
-    // No receipt unless the REVIEWER role is proven real: empty roles, all unfilled, a real builder only, an unknown reviewer fill.
-    for (const roles of [[], [{ role: 'evaluator', filled: 'none' }], [{ role: 'creator', filled: 'real' }], [{ role: 'creator', filled: 'real' }, { role: 'evaluator', filled: 'none' }], [{ role: 'evaluator', filled: 'mystery' }], [{ filled: 'real' }]]) {
-      expect(receiptFromView(view('r', 'completed', { assurance: { roles } })), JSON.stringify(roles)).toBeNull();
-    }
-    expect(receiptFromView(view('r', 'completed', { assurance: { roles: [{ role: 'creator', filled: 'real' }, { role: 'evaluator', filled: 'real' }] } }))).toMatchObject({ seat: 'codex', standIn: false });
-    expect(receiptFromView(view('r', 'completed', { assurance: { roles: [{ role: 'reviewer', filled: 'real' }] } }))).toMatchObject({ standIn: false });
-    // A role filled any way but a real seat counts as a stand-in; an unfilled optional role does not.
-    expect(receiptFromView(view('r', 'completed', { assurance: { roles: [{ role: 'evaluator', filled: 'real' }, { role: 'judge', filled: 'mystery' }] } }))).toMatchObject({ standIn: true });
-    expect(receiptFromView(view('r', 'completed', { assurance: { roles: [{ role: 'evaluator', filled: 'real' }, { role: 'judge', filled: 'none' }] } }))).toMatchObject({ standIn: false });
+    expect(receiptFromView(view('r', 'completed', { assigned_cli: '   ' }))).toBeNull();
     expect(receiptFromView(undefined)).toBeNull();
+  });
+
+  it('when a roles array IS present it must prove the reviewer role (real or stand_in); any other fill reads as a stand-in', () => {
+    const withRoles = (roles: unknown[]) => view('r', 'completed', { assurance: { roles } });
+    expect(receiptFromView(view('r', 'completed', { assigned_cli: 'claude~1', assurance: { roles: [{ role: 'evaluator', filled: 'stand_in' }] } }))).toMatchObject({ seat: 'claude~1', standIn: true });
+    for (const roles of [[], [{ role: 'evaluator', filled: 'none' }], [{ role: 'creator', filled: 'real' }], [{ role: 'creator', filled: 'real' }, { role: 'evaluator', filled: 'none' }], [{ role: 'evaluator', filled: 'mystery' }], [{ filled: 'real' }]]) {
+      expect(receiptFromView(withRoles(roles)), JSON.stringify(roles)).toBeNull();
+    }
+    expect(receiptFromView(withRoles([{ role: 'creator', filled: 'real' }, { role: 'evaluator', filled: 'real' }]))).toMatchObject({ seat: 'codex', standIn: false });
+    expect(receiptFromView(withRoles([{ role: 'reviewer', filled: 'real' }]))).toMatchObject({ standIn: false });
+    expect(receiptFromView(withRoles([{ role: 'evaluator', filled: 'real' }, { role: 'judge', filled: 'mystery' }]))).toMatchObject({ standIn: true });
+    expect(receiptFromView(withRoles([{ role: 'evaluator', filled: 'real' }, { role: 'judge', filled: 'none' }]))).toMatchObject({ standIn: false });
   });
 });
 
