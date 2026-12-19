@@ -20368,6 +20368,12 @@ export interface AppStageView {
   reason?: string;
   record?: string;
   result?: unknown;
+  /**
+   * The pre-write review requirement in force NOW, from the same server policy approve enforces (read-only, never client-set):
+   * `independent` = approve is refused until a real non-builder seat has passed this digest; `none` = no review is required. Unknown or
+   * unreadable policy reads `independent`. Optional: older daemons omit it.
+   */
+  reviewRequirement?: 'independent' | 'none';
   /** The separate-seat review of this stage's exact digest, when one was asked for (see `AppStageReview`). */
   review?: AppStageReview;
   /** The prepared request the person was shown; approve must echo `preview.digest`. `card` is the same card a prepare answers (method, path, every argument, who). */
@@ -20388,7 +20394,8 @@ export interface AppStageReview {
   seat: string | null;
   model: string | null;
   modelSource: 'provider_report' | 'explicit_pin' | 'unknown';
-  contextKind: 'fresh' | 'packet' | 'session';
+  /** `unknown` when the engine's receipt does not say. */
+  contextKind: 'fresh' | 'packet' | 'session' | 'unknown';
   evidenceClass: 'E3' | 'E2' | 'none';
   standIn: boolean;
   runId: string | null;

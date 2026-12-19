@@ -241,7 +241,7 @@ export interface StageReviewReceipt {
   seat: string;
   model: string | null;
   modelSource: 'provider_report' | 'explicit_pin' | 'unknown';
-  contextKind: 'fresh' | 'packet' | 'session';
+  contextKind: 'fresh' | 'packet' | 'session' | 'unknown';
   standIn: boolean;
 }
 
@@ -358,6 +358,11 @@ export class AppStageService {
     return s;
   }
 
+  /** The pre-write review requirement now in force, from the SAME policy approve enforces: `none` only when it is explicitly none; unknown, unreadable or anything else is `independent`. */
+  async effectiveReviewRequirement(): Promise<'none' | 'independent'> {
+    return this.requirement();
+  }
+
   private async requirement(): Promise<'none' | 'independent'> {
     const r = this.deps.review;
     if (r === undefined) return 'none';
@@ -390,7 +395,7 @@ export class AppStageService {
         if (c.review?.state === 'passed' && c.review.digest === c.digest) return structuredClone(c); // a pass already recorded stands
         return structuredClone(tx.update(c, { review }));
       });
-    const none = { digest: cur.digest, seat: null, model: null, modelSource: 'unknown' as const, contextKind: 'fresh' as const, standIn: false, runId: null, at };
+    const none = { digest: cur.digest, seat: null, model: null, modelSource: 'unknown' as const, contextKind: 'unknown' as const, standIn: false, runId: null, at };
     const unavailable = (reason: string) => record({ ...none, state: 'unavailable', evidenceClass: 'none', reason });
     if (r?.reviewer === undefined) return unavailable('no reviewer is wired on this daemon: sign in a second helper that did not build this app, or ask your admin to change the requirement');
     // Unknown builders fail closed: without them no seat can be shown not to be a party.

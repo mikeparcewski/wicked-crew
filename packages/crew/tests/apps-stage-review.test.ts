@@ -209,4 +209,27 @@ describe('the pre-write independent review', () => {
       await plain.close();
     }
   });
+
+  it('the stage view says the requirement in force, from the SAME policy approve enforces: none, independent, and independent when it cannot be read', async () => {
+    const reqOf = async (id: string) => ((await h.call('GET', `/apps/review/stages/${id}`)).body as unknown as AppStageView).reviewRequirement;
+    const s = await stage('Requirement shown');
+    for (const [setting, shown, enforced] of [['none', 'none', 'applied'], ['independent', 'independent', 'refused'], ['garbage', 'independent', 'refused']] as const) {
+      requirement = setting;
+      const t = await stage(`Requirement ${setting}`);
+      expect(await reqOf(t.id), setting).toBe(shown);
+      const r = await approve(t.id);
+      if (enforced === 'applied') expect(r.body, setting).toMatchObject({ outcome: 'applied' });
+      else expect(r.body, setting).toMatchObject({ code: 'independent_review_required' });
+    }
+    // Every stage response carries it: stage, list, preview, review and the approve outcome.
+    requirement = 'independent';
+    expect(((await h.call('POST', '/apps/review/actions/create_followup/stage', { version: 2, params: { title: 'Requirement shown' } })).body as unknown as AppStageResponse).stage.reviewRequirement).toBe('independent');
+    expect(((await h.call('GET', '/apps/review/stages')).body as unknown as { stages: AppStageView[] }).stages.every((x) => x.reviewRequirement === 'independent')).toBe(true);
+    expect(((await h.call('POST', `/apps/review/stages/${s.id}/preview`)).body as unknown as AppStageView).reviewRequirement).toBe('independent');
+    answer = pass;
+    expect(((await h.call('POST', `/apps/review/stages/${s.id}/review`)).body as unknown as AppStageView).reviewRequirement).toBe('independent');
+    // The daemon's own reading: only an explicit none is none.
+    expect(writeReviewRequirementFromEnv({ WICKED_APPS_WRITE_REVIEW: 'none' })).toBe('none');
+    expect(writeReviewRequirementFromEnv({ WICKED_APPS_WRITE_REVIEW: 'nope' })).toBe('independent');
+  });
 });

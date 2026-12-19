@@ -80,6 +80,15 @@ export class RunStageReviewer implements StageReviewer {
   ) {}
 
   async review(i: { app: string; action: string; digest: string; params: Record<string, unknown>; exclude: string[] }): Promise<StageReviewResult | { unavailable: string }> {
+    try {
+      return await this.run(i);
+    } catch (err) {
+      // An engine that refuses or fails is "unavailable" with its words, never an exception into the gate.
+      return { unavailable: `the review could not run (${err instanceof Error ? err.message : 'error'})` };
+    }
+  }
+
+  private async run(i: { app: string; action: string; digest: string; params: Record<string, unknown>; exclude: string[] }): Promise<StageReviewResult | { unavailable: string }> {
     const eligible = rosterWithout(await this.deps.roster(), i.exclude);
     if (eligible.length === 0) return { unavailable: 'no signed-in helper other than the ones that built this app is available to review it' };
     if (!this.registered) {
@@ -122,7 +131,11 @@ export function receiptFromView(view: SessionView | undefined): StageReviewRecei
   const unit = view.units.find((u) => u.id.endsWith(':review')) ?? view.units[0];
   const seat = unit !== undefined && typeof unit.assigned_cli === 'string' ? unit.assigned_cli.trim() : '';
   if (unit === undefined || seat === '') return null;
+  // No engine assurance block (or no roles in it) means nobody said whether a stand-in took part: that is NOT "independent". The
+  // receipt is then unusable (unavailable), never a pass by default.
   const roles = (unit as { assurance?: { roles?: Array<{ filled?: string }> } }).assurance?.roles;
-  const standIn = Array.isArray(roles) && roles.some((r) => r.filled === 'stand_in');
-  return { seat, model: null, modelSource: 'unknown', contextKind: 'fresh', standIn };
+  if (!Array.isArray(roles)) return null;
+  const standIn = roles.some((r) => r.filled === 'stand_in' || (r.filled !== 'real' && r.filled !== 'none'));
+  // The engine's receipt does not report the context a review ran in, so it is not claimed.
+  return { seat, model: null, modelSource: 'unknown', contextKind: 'unknown', standIn };
 }
