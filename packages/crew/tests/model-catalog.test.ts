@@ -25,4 +25,22 @@ describe('DiscoveredModelCatalog', () => {
     await failing.ensure('codex');
     expect(failing.models('codex')).toBeNull();
   });
+
+  it('does not cache an empty or alias-only answer, and never lists an alias-only row as a model', async () => {
+    let answer: Array<{ id: string; label: string; alias?: string; unresolved?: boolean }> = [];
+    let reads = 0;
+    const cat = new DiscoveredModelCatalog(async () => {
+      reads += 1;
+      return { defaultModel: null, models: answer };
+    });
+    await cat.ensure('claude');
+    answer = [{ id: 'opus', label: 'Opus', unresolved: true }];
+    await cat.ensure('claude');
+    expect(reads).toBe(2); // asked again: neither answer was kept
+    expect(cat.models('claude')).toBeNull();
+    answer = [{ id: 'opus', label: 'Opus', unresolved: true }, { id: 'claude-sonnet-5-5', label: 'Sonnet', alias: 'sonnet' }];
+    await cat.ensure('claude');
+    expect(cat.models('claude')).toEqual(['claude-sonnet-5-5']);
+    expect(cat.canonical('claude', 'opus')).toBeNull(); // an unresolved alias is never assumed
+  });
 });
