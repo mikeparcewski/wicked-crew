@@ -174,11 +174,40 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
   // A write's answer vouches for its origin: the recorder sends a nonce and checks this signature on the answer, so a write
   // that landed on some other daemon (a swapped port) is caught and fails the take. The signature binds the nonce, origin and
   // daemon id, NOT the response status or body: the recorder must read the status itself.
-  app.addHook('onSend', async (req, reply, payload) => {
+  const PROOF_HEADER = 'x-wicked-scratch-proof';
+  const proofFor = (req: import('fastify').FastifyRequest): string | null => {
     const n = req.headers['x-wicked-scratch-nonce'];
-    if (typeof n === 'string' && /^[0-9a-f]{16,64}$/.test(n)) {
-      reply.header('x-wicked-scratch-proof', sign(null, Buffer.from(`wicked-scratch-write|${n}|http://127.0.0.1:${req.socket.localPort}|${ident.id}`), key).toString('base64url'));
-    }
+    if (typeof n !== 'string' || !/^[0-9a-f]{16,64}$/.test(n)) return null;
+    return sign(null, Buffer.from(`wicked-scratch-write|${n}|http://127.0.0.1:${req.socket.localPort}|${ident.id}`), key).toString('base64url');
+  };
+  // A hijacked reply (the interactive proxy's fork/export answers) skips onSend and writes its own headers: sign at the raw
+  // response instead, and drop any proof an upstream sent, so the proof is always this daemon's own.
+  // Every request gets the wrapper (a reply with no nonce still must not pass an upstream's proof through as if it were ours).
+  // Only the final writeHead is covered: a 1xx informational reply (writeContinue / writeEarlyHints / writeProcessing) is
+  // never a write's answer, and the recorder reads the proof off the final response.
+  app.addHook('onRequest', async (req, reply) => {
+    const proof = proofFor(req);
+    const raw = reply.raw;
+    const writeHead = raw.writeHead.bind(raw) as (...a: unknown[]) => unknown;
+    (raw as { writeHead: unknown }).writeHead = (...a: unknown[]): unknown => {
+      // Copy, never edit, what the caller passed (it may be frozen): native writeHead accepts those.
+      const last = a.length - 1;
+      const h = a[last];
+      if (h !== null && typeof h === 'object' && !Array.isArray(h)) {
+        a[last] = Object.fromEntries(Object.entries(h as Record<string, unknown>).filter(([k]) => k.toLowerCase() !== PROOF_HEADER));
+      } else if (Array.isArray(h)) {
+        const kept: unknown[] = [];
+        for (let i = 0; i < h.length; i += 2) if (!(typeof h[i] === 'string' && (h[i] as string).toLowerCase() === PROOF_HEADER)) kept.push(h[i], h[i + 1]);
+        a[last] = kept;
+      }
+      if (proof !== null) raw.setHeader(PROOF_HEADER, proof);
+      else raw.removeHeader(PROOF_HEADER);
+      return writeHead(...a);
+    };
+  });
+  app.addHook('onSend', async (req, reply, payload) => {
+    const proof = proofFor(req);
+    if (proof !== null) reply.header(PROOF_HEADER, proof);
     return payload;
   });
   app.addHook('preHandler', async (req, reply) => {
