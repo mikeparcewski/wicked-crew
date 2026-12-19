@@ -218,7 +218,7 @@ export interface AppStageDeps {
    * names the seats that built the app (parties: never the reviewer); `null` = not known, which fails closed. The reviewing seat and
    * stand-in state come from `receiptOf` (the engine's receipt of the review run), never from the reviewer's own answer.
    */
-  review?: { requirement: () => Promise<string>; reviewer?: StageReviewer; receiptOf?: (runId: string) => Promise<StageReviewReceipt | null>; authorsOf: (app: string) => string[] | null };
+  review?: { requirement: () => Promise<string>; /** What the packet carries beyond the stage: the person's request and the action's facts, from the accepted turn (allow-list). */ originOf?: (app: string, version: number | null, action: string) => Promise<{ request: string | null; actionFacts: StageReviewInput['actionFacts'] }>; reviewer?: StageReviewer; receiptOf?: (runId: string) => Promise<StageReviewReceipt | null>; authorsOf: (app: string) => string[] | null };
   /** The accepted version the app is at NOW (an approve compares the stage with it, not with the version it was staged on). */
   headVersion?: (app: string) => Promise<number | string>;
   /** Approve and reconcile need the write path and the executor; absent = those routes answer 501. */
@@ -247,7 +247,28 @@ export interface StageReviewReceipt {
 
 /** The port that runs the review. It is handed the stage's facts only and the seats it must not use; it launches a read-only run. */
 export interface StageReviewer {
-  review(input: { app: string; action: string; digest: string; params: Record<string, unknown>; exclude: string[] }): Promise<StageReviewResult | { unavailable: string }>;
+  review(input: StageReviewInput): Promise<StageReviewResult | { unavailable: string }>;
+}
+
+/** The reviewer's packet: an ALLOW-LIST of facts. The person's own request and the named action, never the builder's words. */
+export interface StageReviewInput {
+  app: string;
+  action: string;
+  digest: string;
+  params: Record<string, unknown>;
+  exclude: string[];
+  version: number | null;
+  /** The person's ORIGINAL request that made this version (bounded, `truncated` when cut); `null` = not on record. */
+  request: { text: string; truncated: boolean } | null;
+  /** What the named action is, from the accepted version: id, source, the operation it performs, the app's own description. */
+  actionFacts: { id: string; source: string; operation: string; description: string | null } | null;
+}
+
+/** The most of the person's request a review packet carries (characters). */
+export const REVIEW_REQUEST_MAX = 4096;
+/** The packet's text of the request: cut at {@link REVIEW_REQUEST_MAX} with the fact said, never silently. */
+export function boundedRequest(text: string): { text: string; truncated: boolean } {
+  return text.length <= REVIEW_REQUEST_MAX ? { text, truncated: false } : { text: text.slice(0, REVIEW_REQUEST_MAX), truncated: true };
 }
 
 /** What approve and reconcile call. All of it is the existing write path; the stage adds the order and the key. */
@@ -402,7 +423,13 @@ export class AppStageService {
     if (authors === null) return unavailable("this app's builders are not recorded, so no reviewer can be shown to be independent of them: ask your admin");
     let out: StageReviewResult | { unavailable: string };
     try {
-      out = await r.reviewer.review({ app, action: cur.action, digest: cur.digest, params: cur.params, exclude: authors });
+      let origin: { request: string | null; actionFacts: StageReviewInput['actionFacts'] } = { request: null, actionFacts: null };
+      try {
+        origin = (await r.originOf?.(app, cur.version, cur.action)) ?? origin;
+      } catch {
+        /* unreadable = not on record: the reviewer then cannot pass on "fits the request" */
+      }
+      out = await r.reviewer.review({ app, action: cur.action, digest: cur.digest, params: cur.params, exclude: authors, version: cur.version, request: origin.request === null ? null : boundedRequest(origin.request), actionFacts: origin.actionFacts });
     } catch (err) {
       out = { unavailable: `the review could not run (${err instanceof Error ? err.message : 'error'})` };
     }
