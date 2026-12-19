@@ -162,6 +162,16 @@ describe('the run-based stage reviewer', () => {
     expect(resolvedWriteOf(null)).toBeNull();
   });
 
+  it('sensitive names are redacted by substring (pwd, access_key, auth...) in the resolved args AND the raw params; the idempotency key is still reported; the viewer claim is named, never its value', () => {
+    const p = stageReviewProblem({ ...ask, params: { pwd: 'PWDVALUE', nested: { access_key: 'KEYVALUE', title: 'ok' }, Authorization: 'AUTHVALUE' }, resolved: resolvedWriteOf({ kind: 'api', source: 's', operation: 'op', args: [{ name: 'db_pwd', value: 'ARGSECRET', from: 'param', label: '' }, { name: 'Idempotency-Key', value: 'kkkk', from: 'crew', label: "filled by studio: the staged write's key" }, { name: 'owner', value: 'who@example.test', from: 'viewer', label: '' }] }, { owner: 'email' })! }, 'REVIEW-REPORT-aa');
+    for (const leaked of ['PWDVALUE', 'KEYVALUE', 'AUTHVALUE', 'ARGSECRET', 'who@example.test', 'kkkk']) expect(p).not.toContain(leaked);
+    expect(p).toContain('"title": "ok"');
+    expect(p).toContain('"idempotencyKey": "crew-generated"');
+    expect(p).toContain("(the approving viewer's email)");
+    // A claim outside the allow-list says only "the approving viewer".
+    expect(JSON.stringify(resolvedWriteOf({ kind: 'api', source: 's', operation: 'op', args: [{ name: 'owner', value: 'x', from: 'viewer', label: '' }] }, { owner: 'groups' }))).toContain('(the approving viewer)"');
+  });
+
   it('no preview to read the resolved write from: unavailable and nothing launched', async () => {
     const r = rig();
     expect(await r.reviewer.review({ ...ask, resolved: null })).toMatchObject({ unavailable: expect.stringContaining('preview') });

@@ -22,7 +22,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 
-import type { Actor, AppStageState } from '../../core/types.js';
+import type { Actor, AppAction, AppStageState } from '../../core/types.js';
 import type { AuditLog } from '../../api/audit.js';
 import { canonicalJson } from '../../mcp/classify.js';
 import type { AppExecutor } from '../exec/executor.js';
@@ -261,7 +261,7 @@ export interface StageReviewInput {
   /** The person's ORIGINAL request that made this version (bounded, `truncated` when cut); `null` = not on record. */
   request: { text: string; truncated: boolean } | null;
   /** What the named action is, from the accepted version: id, source, the operation it performs, the app's own description. */
-  actionFacts: { id: string; source: string; operation: string } | null;
+  actionFacts: { id: string; source: string; operation: string; viewerClaims?: Record<string, string> } | null;
   /** What the preview resolved the write to (target, every argument and its source); `null` = no preview to read it from. */
   resolved: ResolvedWrite | null;
   /** The preview digest the review attests (what approve can run). */
@@ -274,14 +274,37 @@ export interface ResolvedArg { name: string; from: 'param' | 'viewer' | 'crew' |
 export interface ResolvedWrite { source: string; operation: string; idempotencyKey: 'crew-generated' | 'none'; args: ResolvedArg[]; argsCut: boolean }
 const RESOLVED_ARG_MAX = 30;
 const RESOLVED_VALUE_MAX = 200;
-const SENSITIVE = /token|secret|passw|credential|authoriz|api[-_]?key|bearer|cookie/i;
+const SENSITIVE = /pass|pwd|secret|token|key|auth|credential|cookie|bearer/i;
+const CLAIMS: ReadonlySet<string> = new Set(['email', 'name', 'id']);
+
+/** A copy of `v` with the value of every sensitive-named property replaced (any depth, bounded): what the packet may show of raw params. */
+export function redactSensitive(v: unknown, depth = 0): unknown {
+  if (depth > 8) return '[cut]';
+  if (Array.isArray(v)) return v.slice(0, 100).map((x) => redactSensitive(x, depth + 1));
+  if (v !== null && typeof v === 'object') return Object.fromEntries(Object.entries(v as Record<string, unknown>).slice(0, 100).map(([k, x]) => [k, SENSITIVE.test(k) ? '[redacted]' : redactSensitive(x, depth + 1)]));
+  return v;
+}
+
+/**
+ * The preview's digest: over the STABLE executable inputs only (target, every argument by name, source and value; the stage's own
+ * idempotency key). A per-preview nonce (a generated uuid, the clock) and the rendered request text that embeds them are left out,
+ * so previewing the same stage again gives the same digest, while a changed viewer, target or argument gives another.
+ */
+export function previewDigestOf(card: unknown): string {
+  const c = card as Record<string, unknown> | null;
+  if (c === null || typeof c !== 'object') return sha(canonicalJson(card));
+  const norm = (list: unknown): unknown =>
+    Array.isArray(list) ? list.map((a: { name?: unknown; value?: unknown; from?: unknown; label?: unknown }) => (a.from === 'crew' && !/key/i.test(String(a.label ?? '')) ? { name: a.name, from: a.from, value: '(per-preview)' } : { name: a.name, from: a.from, value: a.value })) : list;
+  if (c['kind'] === 'row-write') return sha(canonicalJson({ kind: 'row-write', app: c['app'], action: c['action'], source: c['source'], login: c['login'], verb: c['verb'], table: c['table'], columns: norm(c['columns']), key: norm(c['key']) }));
+  return sha(canonicalJson({ kind: c['kind'], app: c['app'], action: c['action'], source: c['source'], sourceKind: c['sourceKind'], operation: c['operation'], args: norm(c['args']) }));
+}
 
 /**
  * The packet's view of the preview's card (the same resolution the person is shown and approve runs; never re-derived here).
  * Viewer-derived and crew-generated values are said by their source, not shown; others are cut at {@link RESOLVED_VALUE_MAX};
  * sensitive-looking names are redacted. The app's own description (builder-written) is never read from the card.
  */
-export function resolvedWriteOf(card: unknown): ResolvedWrite | null {
+export function resolvedWriteOf(card: unknown, viewerClaims?: Record<string, string>): ResolvedWrite | null {
   const c = card as { kind?: string; source?: string; operation?: string; verb?: string; table?: string; args?: unknown[]; columns?: unknown[]; key?: unknown[] } | null;
   if (c === null || typeof c !== 'object') return null;
   const raw = c.kind === 'row-write' ? [...(c.columns ?? []), ...(c.key ?? [])] : (c.args ?? []);
@@ -292,19 +315,27 @@ export function resolvedWriteOf(card: unknown): ResolvedWrite | null {
     const name = String(a.name ?? '').slice(0, 80);
     const from = a.from === 'viewer' || a.from === 'crew' || a.from === 'app' ? a.from : 'param';
     let value: string;
-    if (SENSITIVE.test(name)) value = '[redacted]';
-    else if (from === 'viewer') value = '(the approving viewer)';
-    else if (from === 'crew') {
+    if (from === 'crew') {
       const isKey = /key/i.test(String(a.label ?? ''));
       if (isKey) keyed = true;
       value = isKey ? '(crew-generated idempotency key, present)' : '(generated by crew)';
-    } else {
+    } else if (from === 'viewer') {
+      // The claim comes from the version's action spec (allow-list), never the viewer's value.
+      const claim = viewerClaims?.[name];
+      value = claim !== undefined && CLAIMS.has(claim) ? `(the approving viewer's ${claim})` : '(the approving viewer)';
+    } else if (SENSITIVE.test(name)) value = '[redacted]';
+    else {
       const t = typeof a.value === 'string' ? a.value : JSON.stringify(a.value ?? null);
       value = t.length > RESOLVED_VALUE_MAX ? `${t.slice(0, RESOLVED_VALUE_MAX)} [... cut]` : t;
     }
     args.push({ name, from, value });
   }
   return { source: String(c.source ?? '').slice(0, 120), operation: operation.slice(0, 200), idempotencyKey: keyed ? 'crew-generated' : 'none', args, argsCut: raw.length > RESOLVED_ARG_MAX };
+}
+
+/** The packet's facts of an action from the accepted spec: id, source, the operation, and which argument takes which viewer claim (names only). */
+export function actionFactsOf(a: AppAction): NonNullable<StageReviewInput['actionFacts']> {
+  return { id: a.id, source: a.source, operation: a.kind === 'api' ? (a.call.kind === 'tool' ? `tool ${a.call.tool}` : 'a mutation') : `${a.op} ${a.table}`, ...(a.kind === 'api' ? { viewerClaims: Object.fromEntries(Object.entries(a.args).flatMap(([k, v]) => (v.kind === 'viewer' ? [[k, v.claim]] : []))) } : {}) };
 }
 
 /** The most of the person's request a review packet carries (characters). */
@@ -478,7 +509,7 @@ export class AppStageService {
       }
     }
     const basisDigest = basis.preview?.digest ?? cur.preview?.digest ?? '';
-    const resolved = basis.preview === undefined ? null : resolvedWriteOf(basis.preview.card);
+        let resolved: ResolvedWrite | null = null;
     const none = { digest: cur.digest, basisDigest, seat: null, model: null, modelSource: 'unknown' as const, contextKind: 'unknown' as const, standIn: false, runId: null, at };
     const unavailable = (reason: string) => record({ ...none, state: 'unavailable', evidenceClass: 'none', reason });
     if (r?.reviewer === undefined) return unavailable('no reviewer is wired on this daemon: sign in a second helper that did not build this app, or ask your admin to change the requirement');
@@ -492,6 +523,7 @@ export class AppStageService {
       } catch {
         /* unreadable = not on record: the reviewer then cannot pass on "fits the request" */
       }
+      resolved = basis.preview === undefined ? null : resolvedWriteOf(basis.preview.card, origin.actionFacts?.viewerClaims);
       out = await r.reviewer.review({ app, action: cur.action, digest: cur.digest, params: cur.params, exclude: authors, version: cur.version, request: origin.request === null ? null : boundedRequest(origin.request), actionFacts: origin.actionFacts, resolved, basisDigest });
     } catch (err) {
       out = { unavailable: `the review could not run (${err instanceof Error ? err.message : 'error'})` };
@@ -598,7 +630,7 @@ export class AppStageService {
       madeGrant = true;
     }
     const p = await ap.prepareWrite(app, cur.action, { version: cur.version, params: cur.params, idempotencyKey: cur.key, actor });
-    const digest = sha(canonicalJson(p.card));
+    const digest = previewDigestOf(p.card);
     return this.deps.stages.locked((tx) => {
       const c = tx.get(id);
       if (c === null || c.state !== 'staged' || c.digest !== cur.digest) throw refuse(409, 'stage_stale', 'the stage changed while its preview was made: ask again');
@@ -637,6 +669,8 @@ export class AppStageService {
       const c = tx.get(id);
       if (c === null || c.viewer !== actor.id) throw refuse(404, 'unknown_stage', `no stage ${id} of ${app} for you`);
       if (c.state !== 'staged') return null;
+      // What was read before the lock is compared again HERE: a preview made meanwhile (another record, another digest) is not what the person echoed.
+      if (c.preview === undefined || c.preview.digest !== previewDigest || c.record !== record) throw refuse(409, 'preview_required', 'the preview changed while you approved: open it again and approve what you are shown; nothing was sent');
       if (need === 'independent') {
         const words = this.reviewWords(c);
         if (words !== null) {

@@ -501,7 +501,7 @@ import { unitTokenProbe, type UnitTokenProbe } from './seat-token.js';
 import { broadcast } from '../events/bus.js';
 import type { AppActionStore } from '../apps/actions/store.js';
 import { AppWritePath } from '../apps/actions/write-path.js';
-import { AppStageService, type AppStageStore, stageApplyOver, writeReviewRequirementFromEnv } from '../apps/actions/stages.js';
+import { actionFactsOf, AppStageService, type AppStageStore, type StageReviewInput, stageApplyOver, writeReviewRequirementFromEnv } from '../apps/actions/stages.js';
 import { RunStageReviewer, receiptFromView, type ReviewEngine } from '../apps/actions/stage-reviewer.js';
 import { AppExecutor } from '../apps/exec/executor.js';
 import { localViewerOf, type Viewer } from '../apps/exec/viewer.js';
@@ -2401,11 +2401,11 @@ export function registerRoutes(
             // The review packet's allow-list: the person's own request behind this version, and what the named action is.
             originOf: async (slug, version, action) => {
               const origin = runtime.apps?.turnOriginOf(slug, version) ?? null;
-              let actionFacts: { id: string; source: string; operation: string } | null = null;
+              let actionFacts: StageReviewInput['actionFacts'] = null;
               try {
                 const files = await runtime.apps?.acceptedFiles(slug, version ?? 0);
                 const a = files?.files.spec.actions.find((x) => x.id === action);
-                if (a !== undefined) actionFacts = { id: a.id, source: a.source, operation: a.kind === 'api' ? (a.call.kind === 'tool' ? `tool ${a.call.tool}` : 'a mutation') : `${a.op} ${a.table}` };
+                if (a !== undefined) actionFacts = actionFactsOf(a);
               } catch {
                 actionFacts = null;
               }
