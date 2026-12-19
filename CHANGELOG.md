@@ -13,6 +13,9 @@ mentioned only where a daemon release depends on them.
 ### Changed
 
 - A demo recording's throwaway daemon now takes on-demand schedules (saved with `enabled: false`), one run of a schedule or learn schedule at a time, a campaign of at most four agent scenarios on named repository copies (a `tool.cmd` scenario, a seat list or a project fan-out is refused), and the default evals run. Each run they start spends the recording's run cap; every other schedule, campaign and eval route stays refused.
+### Fixed
+
+- **A run whose helper is mid-step when the model gateway goes down reads stalled at once on `GET /system` (Closes #2293).** `runs[]` said `working: last event N s ago` until the engine failed the step, beside the run's own `infra:gateway` attention item. A seat step held by a gateway that reads down on the container floor now reads `stalled`, with the cause in `reason` and a new optional `runs[].blockedBy: "gateway"` (wicked-crew-api-types, additive). Tool steps, gated runs, Power pauses and a returned worker's checks are not held. Known limits: the checks mark is in memory (a daemon restart in that phase reads the run as stalled until the next dispatch), and a one-read gateway blip shows the label for that read. Studio half: wicked-studio#1599.
 
 ## [0.28.4] — 2026-12-18
 
