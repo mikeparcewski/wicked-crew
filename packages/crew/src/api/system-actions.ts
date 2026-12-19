@@ -82,7 +82,7 @@ export class ClusterInstaller {
     return this.state === null ? null : { ...this.state, tail: [...this.state.tail] };
   }
 
-  async start(exe: string | null, home: string | null, context: string): Promise<{ started: true; state: InstallState } | { started: false; reason: string; busy: boolean; state: InstallState | null }> {
+  async start(exe: string | null, home: string | null, context: string, extraEnv?: Record<string, string>): Promise<{ started: true; state: InstallState } | { started: false; reason: string; busy: boolean; state: InstallState | null }> {
     if (this.state?.running === true) return { started: false, reason: 'an install is already running', busy: true, state: this.current() };
     if (exe === null) return { started: false, reason: 'WICKED_CORE_EXE is not set: crew cannot reach the engine binary', busy: false, state: this.current() };
     if (home === null) return { started: false, reason: "this daemon has no state home to install for", busy: false, state: this.current() };
@@ -106,7 +106,7 @@ export class ClusterInstaller {
     };
     try {
       // Fixed argv, no shell: the only caller-chosen word is the validated context.
-      const h = this.run(exe, ['cluster', 'install', '--admin-context', context, '--home', home], { timeout: INSTALL_TIMEOUT_MS, onLine });
+      const h = this.run(exe, ['cluster', 'install', '--admin-context', context, '--home', home], { timeout: INSTALL_TIMEOUT_MS, onLine, ...(extraEnv !== undefined ? { env: extraEnv } : {}) });
       await h.started;
       void h.done.then(finish, () => finish(1));
     } catch (e) {

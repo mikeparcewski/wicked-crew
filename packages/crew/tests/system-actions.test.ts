@@ -98,6 +98,13 @@ describe('ClusterInstaller', () => {
     expect(i.current()!.error).toMatch(/could not be read in ~\/k/);
     expect((await i.start('/opt/wicked-core', '/data/home', 'rancher-desktop')).started).toBe(true);
   });
+  it('hands an extra environment to the install child only when one is given (crew#2276)', async () => {
+    const seen: Array<Record<string, string> | undefined> = [];
+    const run = ((file: string, args: string[], opts: { env?: Record<string, string>; onLine: (l: string) => void }) => { seen.push(opts.env); return { started: Promise.resolve(), done: new Promise<number>(() => {}) }; }) as never;
+    await new ClusterInstaller(run).start('/x', '/h', 'ctx');
+    await new ClusterInstaller(run).start('/x', '/h', 'ctx', { DOCKER_HOST: 'unix:///run/d.sock' });
+    expect(seen).toEqual([undefined, { DOCKER_HOST: 'unix:///run/d.sock' }]);
+  });
   it('scrubs a credential an engine or kubectl message carries before it is kept (every observer reads the row)', async () => {
     const h = heldRunner();
     const i = new ClusterInstaller(h.run);
