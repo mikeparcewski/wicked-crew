@@ -13,7 +13,7 @@ import { LOCK_PATH, SPEC_PATH } from '../check.js';
 import { AppStoreError, type AppPublisher, type AppStore, type StoredPublish } from '../store.js';
 import { appsRuntime, appsServerArtifact } from './artifacts.js';
 import { buildImage, ImageBuildError } from './image.js';
-import { SCRATCH_BUILD_DEADLINE_MS, SCRATCH_IMAGE_LABEL, scratchBuildEnv } from './scratch-build.js';
+import { SCRATCH_BUILD_DEADLINE_MS, SCRATCH_IMAGE_LABEL, SCRATCH_OWNER_LABEL, scratchBuildEnv } from './scratch-build.js';
 import { SITE_PORT } from './layout.js';
 import { buildManifest, type ManifestInput, type ManifestOutcome } from './manifest.js';
 import { PackError, writeImageContext } from './pack.js';
@@ -245,7 +245,7 @@ export async function produce(deps: { store: AppStore; engineLog?: EngineLog }, 
       const sb = scratchBuildEnv();
       const image = sb === null
         ? await buildImage(ctx, tag, { 'org.wicked.apps.manifest': p.digest, 'org.wicked.apps.run': p.runId })
-        : await buildImage(ctx, tag, { 'org.wicked.apps.manifest': p.digest, 'org.wicked.apps.run': p.runId, [SCRATCH_IMAGE_LABEL]: sb.scratchId }, { env: { ...process.env, DOCKER_HOST: sb.DOCKER_HOST, DOCKER_CONFIG: sb.DOCKER_CONFIG }, network: 'none', deadlineMs: SCRATCH_BUILD_DEADLINE_MS });
+        : await buildImage(ctx, tag, { 'org.wicked.apps.manifest': p.digest, 'org.wicked.apps.run': p.runId, [SCRATCH_IMAGE_LABEL]: sb.scratchId, ...(sb.owner !== '' ? { [SCRATCH_OWNER_LABEL]: sb.owner } : {}) }, { env: { ...process.env, DOCKER_HOST: sb.DOCKER_HOST, DOCKER_CONFIG: sb.DOCKER_CONFIG }, network: 'none', deadlineMs: SCRATCH_BUILD_DEADLINE_MS });
       const shareUrl = `${p.manifest.site.origin.replace(/\/$/, '')}/`;
       return {
         version: p.base, tree: p.tree, runId: p.runId, at: Date.now(), actor: p.launchedBy,

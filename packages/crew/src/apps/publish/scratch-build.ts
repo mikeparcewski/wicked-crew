@@ -6,10 +6,10 @@
  * config directory holding only `cli-plugins`, no credentials). `registerScratchMode` reads both ONCE at boot, deletes them
  * from the process environment and holds them here; only the publish build reads them. An ordinary daemon holds nothing.
  */
-import { lstatSync, readdirSync } from 'node:fs';
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 
-export interface ScratchBuildEnv { DOCKER_HOST: string; DOCKER_CONFIG: string; scratchId: string }
+export interface ScratchBuildEnv { DOCKER_HOST: string; DOCKER_CONFIG: string; scratchId: string; owner: string }
 let held: ScratchBuildEnv | null = null;
 export function holdScratchBuildEnv(v: ScratchBuildEnv | null): void { held = v; }
 export function scratchBuildEnv(): ScratchBuildEnv | null { return held === null ? null : { ...held }; }
@@ -18,6 +18,8 @@ export function scratchBuildEnv(): ScratchBuildEnv | null { return held === null
 export const SCRATCH_BUILD_DEADLINE_MS = 5 * 60 * 1000;
 /** The label every image a recording builds carries, so the launching daemon can remove them afterwards. */
 export const SCRATCH_IMAGE_LABEL = 'org.wicked.scratch';
+/** The label naming the launching daemon (a hash of its demo directory), so a sweep never removes another daemon's images on a shared engine. */
+export const SCRATCH_OWNER_LABEL = 'org.wicked.scratch.owner';
 
 /**
  * A docker config directory that is safe to hand a recording's build, as an ALLOW-list: a real, non-link directory holding
@@ -43,4 +45,29 @@ export function validDockerConfigDir(dir: unknown): dir is string {
     }
     return true;
   } catch { return false; }
+}
+
+/** Why the opt-in (`WICKED_SCRATCH_DOCKER_HOST` + `WICKED_SCRATCH_DOCKER_CONFIG`) is not usable, or null when it is not asked for or is fine. */
+export function dockerOptInProblem(host: unknown, config: unknown, socketOk: (v: unknown) => boolean): string | null {
+  if (host === undefined && config === undefined) return null;
+  if (!socketOk(host)) return 'WICKED_SCRATCH_DOCKER_HOST is not a clean local unix socket (unix:///absolute/path)';
+  if (config === undefined) return 'WICKED_SCRATCH_DOCKER_CONFIG is not set (a docker config directory holding only cli-plugins)';
+  if (!validDockerConfigDir(config)) return 'WICKED_SCRATCH_DOCKER_CONFIG must be a real directory holding exactly cli-plugins/docker-<name> plain files (no config.json, no link, nothing else)';
+  return null;
+}
+
+/**
+ * A fresh PRIVATE copy of a validated docker config directory: only its `cli-plugins` files. buildx writes its own state into
+ * the config directory it is given, so each launch (and each cleanup) works in its own copy and the operator's directory stays
+ * exactly `cli-plugins` (a source that gained a `buildx/` entry would otherwise fail the allow-list and silently disable builds).
+ */
+export function copyDockerConfig(source: string, into: string): string {
+  if (!validDockerConfigDir(source)) throw new Error('the docker config directory is not a clean cli-plugins-only directory');
+  mkdirSync(join(into, 'cli-plugins'), { recursive: true, mode: 0o700 });
+  for (const n of readdirSync(join(source, 'cli-plugins'))) {
+    const to = join(into, 'cli-plugins', n);
+    copyFileSync(join(source, 'cli-plugins', n), to);
+    chmodSync(to, 0o755);
+  }
+  return into;
 }

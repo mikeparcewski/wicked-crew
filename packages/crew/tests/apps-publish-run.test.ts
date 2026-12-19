@@ -150,13 +150,13 @@ describe('publish runs', () => {
     expect((await plain.produce(p1.runId)).statusCode).toBe(200);
     expect(vi.mocked(buildImage).mock.calls.at(-1)).toHaveLength(3); // no options: the ordinary build
     try {
-      holdScratchBuildEnv({ DOCKER_HOST: 'unix:///home/someone/.rd/docker.sock', DOCKER_CONFIG: '/home/someone/dockercfg', scratchId: 'launch-0001-abcd' });
+      holdScratchBuildEnv({ DOCKER_HOST: 'unix:///home/someone/.rd/docker.sock', DOCKER_CONFIG: '/home/someone/dockercfg', scratchId: 'launch-0001-abcd', owner: 'abcdef012345' });
       const r = await rig();
       await reviewed(r.h, 'alpha');
       const p = await r.publish();
       expect((await r.produce(p.runId)).statusCode).toBe(200);
       const [, , labels, opts] = vi.mocked(buildImage).mock.calls.at(-1)!;
-      expect(labels).toMatchObject({ 'org.wicked.scratch': 'launch-0001-abcd' });
+      expect(labels).toMatchObject({ 'org.wicked.scratch': 'launch-0001-abcd', 'org.wicked.scratch.owner': 'abcdef012345' });
       expect(opts).toMatchObject({ network: 'none', deadlineMs: SCRATCH_BUILD_DEADLINE_MS });
       expect(opts!.env).toMatchObject({ DOCKER_HOST: 'unix:///home/someone/.rd/docker.sock', DOCKER_CONFIG: '/home/someone/dockercfg' });
     } finally {
