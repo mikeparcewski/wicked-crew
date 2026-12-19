@@ -373,6 +373,44 @@ describe('liveness (each verdict)', () => {
     const fresh = view('r-new', 'executing', [], { created_at: Math.floor((NOW - MIN) / 1000) });
     expect(runLiveness({ view: fresh, now: NOW, evidence: null, gate: null, quietAfterMs, stallAfterMs }).liveness).toBe('quiet');
   });
+  // wicked-crew#2293 (J-CONTROL.03 / J-TROUBLE.02): the engine fails a step behind a dead gateway in ~140 s, long before the
+  // 5/15-min clock; the run's row said "working: last event 5 s ago" beside its own `infra:gateway` attention item.
+  describe('a seat step held by a down model gateway (wicked-crew#2293)', () => {
+    const GW = 'stopped: scaled to no replicas (a quarantine), so seats have no route to their models';
+    const live: { at: number; source: 'relay' | 'event_log' } = { at: NOW - 5_000, source: 'relay' };
+    const down = (v: SessionView = exec, evidence: typeof live | null = live) => runLiveness({ view: v, now: NOW, evidence, gate: null, quietAfterMs, stallAfterMs, gatewayDown: GW });
+    it('reads stalled at once, says why, and carries blockedBy', () => {
+      const r = down();
+      expect(r).toMatchObject({ liveness: 'stalled', blockedBy: 'gateway', phase: 'build', unitOrd: 2, seat: 'claude' });
+      expect(r.reason).toMatch(/^stalled: the model gateway is down, so its helper cannot reach its model/);
+      expect(r.reason).toContain(GW);
+      expect(down(exec, { at: NOW - 7 * MIN, source: 'event_log' }).liveness).toBe('stalled'); // quiet becomes stalled too
+    });
+    it('is the same run without the gateway reading: working, no blockedBy', () => {
+      const r = runLiveness({ view: exec, now: NOW, evidence: live, gate: null, quietAfterMs, stallAfterMs });
+      expect(r.liveness).toBe('working');
+      expect(r).not.toHaveProperty('blockedBy');
+      expect(runLiveness({ view: exec, now: NOW, evidence: live, gate: null, quietAfterMs, stallAfterMs, gatewayDown: null }).liveness).toBe('working');
+    });
+    it('leaves a Tool step (the engine\'s own command), a run between steps, a gate and a power pause alone', () => {
+      const tool = view('r-tool', 'executing', [{ ord: 2, status: 'distributed', phase_ref: 'deliver', assigned_cli: '/usr/bin/node', tool_cmd: ['node', 'deliver.mjs'] }]);
+      expect(down(tool).liveness).toBe('working');
+      const between = view('r-between', 'executing', [{ ord: 3, status: 'pending', phase_ref: 'review', assigned_cli: 'codex' }]);
+      expect(down(between).liveness).toBe('working');
+      const gated = view('r-gate', 'awaiting_human', [{ ord: 2, status: 'distributed', phase_ref: 'build', assigned_cli: 'claude' }]);
+      const g = runLiveness({ view: gated, now: NOW, evidence: live, gate: { interactionId: 'ir', ord: 2, kind: 'plan_approval', prompt: null }, quietAfterMs, stallAfterMs, gatewayDown: GW });
+      expect(g).toMatchObject({ liveness: 'waiting_on_you' });
+      expect(g).not.toHaveProperty('blockedBy');
+      const power = view('r-pow', 'executing', [{ ord: 2, status: 'distributed', phase_ref: 'build', assigned_cli: 'claude' }], { power: { pause: { checkpoint: 2, reasons: ['scope grew'] } } });
+      expect(down(power).liveness).toBe('waiting_on_you');
+    });
+    it('keeps the clock reason when the run was already stalled by it, and still names the gateway', () => {
+      const r = down(exec, { at: NOW - 42 * MIN, source: 'event_log' });
+      expect(r).toMatchObject({ liveness: 'stalled', blockedBy: 'gateway' });
+      expect(r.lastEventAt).toBe(new Date(NOW - 42 * MIN).toISOString());
+      expect(r.reason).toMatch(/^no event for 42 min .*; the model gateway is down \(stopped/);
+    });
+  });
   it('a busy child process counts as evidence', () => {
     expect(runLiveness({ view: exec, now: NOW, evidence: { at: NOW - 1000, source: 'process' }, gate: null, quietAfterMs, stallAfterMs }).reason).toMatch(/processes are busy/);
   });

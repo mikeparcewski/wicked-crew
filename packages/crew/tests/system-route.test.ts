@@ -253,10 +253,23 @@ describe('GET /api/v1/system', () => {
     writeFileSync(modeFile, 'stopped', 'utf8');
     const quarantined = await gatewayUntil('down');
     expect(quarantined.infra.find((r) => r.key === 'gateway')!.reason).toMatch(/quarantine/);
+    // wicked-crew#2293: the executing run whose helper is mid-step reads stalled at once and says why, beside the gateway's
+    // own attention item that holds it (it read `working: last event 5 s ago` before).
+    const held = quarantined.runs.find((r) => r.runId === 'run-live')!;
+    expect(held).toMatchObject({ liveness: 'stalled', blockedBy: 'gateway' });
+    expect(held.reason).toMatch(/model gateway is down/);
+    expect(quarantined.attention.find((a) => a.id === 'infra:gateway')).toMatchObject({ blockedRunIds: expect.arrayContaining(['run-live']) });
+    // ...and it is the gateway's one item, never a second "stalled run" item of its own.
+    expect(quarantined.attention.some((a) => a.id === 'run:run-live')).toBe(false);
+    // The run parked at its gate is a person's, not the gateway's.
+    expect(quarantined.runs.find((r) => r.runId === 'run-gate')).toMatchObject({ liveness: 'waiting_on_you' });
 
     writeFileSync(modeFile, 'running', 'utf8');
     const again = await gatewayUntil('ok');
     expect(again.infra.find((r) => r.key === 'gateway')!.state).toBe('ok');
+    const healed = again.runs.find((r) => r.runId === 'run-live')!;
+    expect(healed.liveness).toBe('working');
+    expect(healed).not.toHaveProperty('blockedBy');
   }, 120_000);
 
   it.runIf(posix)('gateway that hangs → unknown after its timeout, and the endpoint still answers within its bound', async () => {

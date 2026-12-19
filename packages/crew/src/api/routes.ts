@@ -13392,6 +13392,9 @@ export function registerRoutes(
       }
       const now = Date.now();
       const live = unfinished(allViews);
+      // The model gateway reads down on the container floor: every seat step in flight is held by it (needs.ts says the same).
+      const gatewayRow = infraProbed.find((r) => r.key === 'gateway');
+      const gatewayDown = containerFloor && gatewayRow?.state === 'down' ? gatewayRow.reason : null;
       const evidenceOf = async (id: string): Promise<RunEvidence | null> => {
         let best: RunEvidence | null = null;
         const relay = runtime.runEvidence?.(id);
@@ -13414,7 +13417,7 @@ export function registerRoutes(
             (view.session.status === 'awaiting_human' && cached !== undefined
               ? { interactionId: null, ord: cached.ord, kind: (cached as { gateKind?: string }).gateKind ?? null, prompt: cached.prompt.slice(0, 280), receivedAt: cached.receivedAt }
               : null);
-          const run = runLiveness({ view, now, evidence: await evidenceOf(view.session.id), gate: view.session.status === 'awaiting_human' ? gate : null, quietAfterMs, stallAfterMs, reconnecting: runtime.runReconnecting?.(view.session.id) ?? null });
+          const run = runLiveness({ view, now, evidence: await evidenceOf(view.session.id), gate: view.session.status === 'awaiting_human' ? gate : null, quietAfterMs, stallAfterMs, reconnecting: runtime.runReconnecting?.(view.session.id) ?? null, gatewayDown });
           return { view, run };
         }),
       );
