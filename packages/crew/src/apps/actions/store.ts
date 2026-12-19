@@ -173,6 +173,14 @@ export class AppActionStore {
     return run;
   }
 
+  /** End a PREPARED record's two minutes now (a newer preview replaced it): it can no longer be run. Any other state is left alone. */
+  async expire(id: string): Promise<void> {
+    await this.locked((tx) => {
+      const r = tx.record(id);
+      if (r !== null && r.state === 'prepared') tx.update(r, { expiresAt: this.now() });
+    });
+  }
+
   /** A read outside the lock (a snapshot). */
   grant(app: string, action: string): AppActionGrant | null {
     const g = this.state.grants[grantKey(app, action)];
