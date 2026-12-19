@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawn as nodeSpawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname as dirnameOf, isAbsolute, join, relative, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -176,18 +176,30 @@ describe('tts under a long state home (crew#2296: espeak-ng keeps its data path 
     } finally { dir = saved; }
   });
 
-  it('the launcher reaches the data through a short temp-dir symlink and writes the wav (real python, stand-in piper)', () => {
+  it('counts bytes, not characters: a multibyte home that is short in characters still takes the launcher', async () => {
+    const saved = dir;
+    dir = join(dir, 'é'.repeat(TTS_LONG_ENGINE_PATH / 2 + 5)); // fewer than 80 characters more, more than 80 bytes
+    try {
+      const seen: Call[] = [];
+      const s = service({ spawn: fakeSpawn((call) => { seen.push(call); writeFileSync(call.args[call.args.length - 1]!, wav()); }).spawn });
+      installed(s);
+      await s.speak('hello', VOICE_A.id);
+      expect(seen[0]!.args[1]).toBe('-c');
+    } finally { dir = saved; }
+  });
+
+  it.skipIf(process.platform === 'win32')('the launcher reads the data through a short private symlink under /tmp, ignores a long TMPDIR, and removes it (real python, stand-in piper)', () => {
     const py = spawnSync('python3', ['--version']);
     if (py.status !== 0) return;
     const root = mkdtempSync(join(tmpdir(), 'tts-launch-'));
     try {
       const deepData = join(root, 'x'.repeat(200), 'piper', 'espeak-ng-data');
       mkdirSync(deepData, { recursive: true });
+      writeFileSync(join(deepData, 'sentinel'), 'phontab-here');
       const pkg = join(root, 'site', 'piper');
       mkdirSync(pkg, { recursive: true });
       writeFileSync(join(pkg, 'phonemize_espeak.py'), `from pathlib import Path\nESPEAK_DATA_DIR = Path(${JSON.stringify(deepData)})\n`);
       writeFileSync(join(pkg, '__init__.py'), [
-        'import wave',
         'class PiperVoice:',
         '    @staticmethod',
         '    def load(model, config_path=None, espeak_data_dir=None):',
@@ -195,24 +207,21 @@ describe('tts under a long state home (crew#2296: espeak-ng keeps its data path 
         '    def synthesize_wav(self, text, w):',
         '        w.setnchannels(1); w.setsampwidth(2); w.setframerate(22050)',
         '        w.writeframes(b"\\0\\0" * 100)',
-        '        open(w._file.name + ".seen", "w").write(self.data + "|" + text)',
+        '        sentinel = open(self.data + "/sentinel").read()',
+        '        open(w._file.name + ".seen", "w").write(self.data + "|" + text + "|" + sentinel)',
       ].join('\n'));
       const out = join(root, 'out.wav');
-      const r = spawnSync('python3', ['-c', TTS_SHORT_DATA_LAUNCHER, 'm.onnx', 'm.json', out], { input: 'hi there\n', env: { PATH: process.env['PATH'] ?? '', PYTHONPATH: join(root, 'site'), TMPDIR: root }, encoding: 'utf8' });
+      const longTmp = join(root, 't'.repeat(150));
+      mkdirSync(longTmp);
+      const r = spawnSync('python3', ['-c', TTS_SHORT_DATA_LAUNCHER, 'm.onnx', 'm.json', out], { input: 'hi there\n', env: { PATH: process.env['PATH'] ?? '', PYTHONPATH: join(root, 'site'), TMPDIR: longTmp }, encoding: 'utf8' });
       expect(r.status, r.stderr).toBe(0);
-      const [data, text] = readFileSync(out + '.seen', 'utf8').split('|');
+      const [data, text, sentinel] = readFileSync(out + '.seen', 'utf8').split('|');
       expect(text).toBe('hi there');
-      expect(data!.length).toBeLessThan(130);
-      expect(lstatSync(data!).isSymbolicLink()).toBe(true);
+      expect(sentinel).toBe('phontab-here'); // the link resolved to the real data
+      expect(Buffer.byteLength(data!)).toBeLessThan(100);
+      expect(data!.startsWith('/tmp/we-')).toBe(true);
+      expect(existsSync(dirnameOf(data!))).toBe(false); // the private directory is gone
       expect(ttsWavProblem(readFileSync(out))).toBeNull();
-      // A link directory that is itself a symlink (a planted name in a shared temp dir) is not trusted: the real data dir is used.
-      const planted = join(root, readdirSync(root).find((n) => n.startsWith('wicked-espeak-'))!);
-      rmSync(planted, { recursive: true, force: true });
-      mkdirSync(join(root, 'elsewhere'));
-      symlinkSync(join(root, 'elsewhere'), planted);
-      const r2 = spawnSync('python3', ['-c', TTS_SHORT_DATA_LAUNCHER, 'm.onnx', 'm.json', out], { input: 'hi\n', env: { PATH: process.env['PATH'] ?? '', PYTHONPATH: join(root, 'site'), TMPDIR: root }, encoding: 'utf8' });
-      expect(r2.status, r2.stderr).toBe(0);
-      expect(readFileSync(out + '.seen', 'utf8').split('|')[0]).toBe(deepData);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
