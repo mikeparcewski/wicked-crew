@@ -169,7 +169,7 @@ describe('the stale-image sweep at the start of a launch', () => {
 });
 
 // The same commands against a REAL docker engine (skipped when none is reachable): the argument forms must be ones docker accepts.
-const dockerEnv = (): NodeJS.ProcessEnv => ({ PATH: process.env['PATH'], ...(process.env['WICKED_TEST_DOCKER_HOST'] !== undefined ? { DOCKER_HOST: process.env['WICKED_TEST_DOCKER_HOST'] } : {}), ...(process.env['WICKED_TEST_DOCKER_CONFIG'] !== undefined ? { DOCKER_CONFIG: process.env['WICKED_TEST_DOCKER_CONFIG'] } : {}) });
+const dockerEnv = (): NodeJS.ProcessEnv => ({ PATH: process.env['PATH'], WICKED_APPS_EMIT_DEADLETTER: process.env['WICKED_APPS_EMIT_DEADLETTER'], WICKED_WORKER_HOME: process.env['WICKED_WORKER_HOME'], ...(process.env['WICKED_TEST_DOCKER_HOST'] !== undefined ? { DOCKER_HOST: process.env['WICKED_TEST_DOCKER_HOST'] } : {}), ...(process.env['WICKED_TEST_DOCKER_CONFIG'] !== undefined ? { DOCKER_CONFIG: process.env['WICKED_TEST_DOCKER_CONFIG'] } : {}) });
 const docker = (args: string[], input?: string): { ok: boolean; out: string } => { const r = spawnSync('docker', args, { env: dockerEnv(), encoding: 'utf8', timeout: 60_000, ...(input !== undefined ? { input } : {}) }); return { ok: r.status === 0, out: r.stdout ?? '' }; };
 const realDockerUp = docker(['version', '--format', '{{.Server.Version}}']).ok;
 describe.skipIf(!realDockerUp)('against a real container engine', () => {
