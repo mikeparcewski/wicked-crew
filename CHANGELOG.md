@@ -13,6 +13,7 @@ mentioned only where a daemon release depends on them.
 ### Fixed
 
 - A demo recording can film an interactive document's restore and export: the scratch daemon now signs the write proof at the raw response, so the interactive proxy's hijacked fork and export answers carry it (and a proof an upstream sends is dropped). Before, the recorder rejected those answers and failed the take (crew#2294, Refs #2298).
+- **A run whose helper is mid-step when the model gateway goes down reads stalled at once on `GET /system` (Closes #2293).** `runs[]` said `working: last event N s ago` until the engine failed the step, beside the run's own `infra:gateway` attention item. A seat step held by a gateway that reads down on the container floor now reads `stalled`, with the cause in `reason` and a new optional `runs[].blockedBy: "gateway"` (wicked-crew-api-types, additive). Tool steps, gated runs, Power pauses and a returned worker's checks are not held. Known limits: the checks mark is in memory (a daemon restart in that phase reads the run as stalled until the next dispatch), and a one-read gateway blip shows the label for that read. Studio half: wicked-studio#1599.
 
 ## [0.28.4] — 2026-12-18
 
