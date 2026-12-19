@@ -70,6 +70,8 @@ export const TTS_SHORT_DATA_LAUNCHER = [
   'link = os.path.join(tempfile.gettempdir(), "wicked-espeak-" + hashlib.sha256(real.encode()).hexdigest()[:12])',
   'try:',
   '    os.makedirs(link, mode=0o700, exist_ok=True)',
+  '    st = os.lstat(link)',
+  '    if os.path.islink(link) or (hasattr(os, "getuid") and st.st_uid != os.getuid()): raise OSError("not ours")',
   '    target = os.path.join(link, "espeak-ng-data")',
   '    if os.path.islink(target) and os.readlink(target) != real: os.unlink(target)',
   '    if not os.path.lexists(target): os.symlink(real, target)',

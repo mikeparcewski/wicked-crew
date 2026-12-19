@@ -205,6 +205,14 @@ describe('tts under a long state home (crew#2296: espeak-ng keeps its data path 
       expect(data!.length).toBeLessThan(130);
       expect(lstatSync(data!).isSymbolicLink()).toBe(true);
       expect(ttsWavProblem(readFileSync(out))).toBeNull();
+      // A link directory that is itself a symlink (a planted name in a shared temp dir) is not trusted: the real data dir is used.
+      const planted = join(root, readdirSync(root).find((n) => n.startsWith('wicked-espeak-'))!);
+      rmSync(planted, { recursive: true, force: true });
+      mkdirSync(join(root, 'elsewhere'));
+      symlinkSync(join(root, 'elsewhere'), planted);
+      const r2 = spawnSync('python3', ['-c', TTS_SHORT_DATA_LAUNCHER, 'm.onnx', 'm.json', out], { input: 'hi\n', env: { PATH: process.env['PATH'] ?? '', PYTHONPATH: join(root, 'site'), TMPDIR: root }, encoding: 'utf8' });
+      expect(r2.status, r2.stderr).toBe(0);
+      expect(readFileSync(out + '.seen', 'utf8').split('|')[0]).toBe(deepData);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
