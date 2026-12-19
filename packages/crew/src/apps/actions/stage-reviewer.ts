@@ -133,8 +133,12 @@ export function receiptFromView(view: SessionView | undefined): StageReviewRecei
   if (unit === undefined || seat === '') return null;
   // No engine assurance block (or no roles in it) means nobody said whether a stand-in took part: that is NOT "independent". The
   // receipt is then unusable (unavailable), never a pass by default.
-  const roles = (unit as { assurance?: { roles?: Array<{ filled?: string }> } }).assurance?.roles;
+  const roles = (unit as { assurance?: { roles?: Array<{ role?: string; filled?: string }> } }).assurance?.roles;
   if (!Array.isArray(roles)) return null;
+  // The REVIEWER role itself must be proven filled by a real seat: no roles, all unfilled, or a real seat in some other role
+  // (the builder's) proves no second seat reviewed anything, so there is no receipt.
+  const reviewerRoles = roles.filter((r) => r.role === 'evaluator' || r.role === 'reviewer');
+  if (!reviewerRoles.some((r) => r.filled === 'real' || r.filled === 'stand_in')) return null; // a stand-in IS a receipt (labelled, never independent)
   const standIn = roles.some((r) => r.filled === 'stand_in' || (r.filled !== 'real' && r.filled !== 'none'));
   // The engine's receipt does not report the context a review ran in, so it is not claimed.
   return { seat, model: null, modelSource: 'unknown', contextKind: 'unknown', standIn };

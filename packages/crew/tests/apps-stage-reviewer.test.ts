@@ -92,9 +92,15 @@ describe('receiptFromView: who actually ran the review is the engine\'s view', (
     // FAIL CLOSED: an engine view with no assurance block (or no roles in it) says nothing about a stand-in: it is no receipt, never an independent one.
     expect(receiptFromView(view('r', 'completed', { assurance: undefined }))).toBeNull();
     expect(receiptFromView(view('r', 'completed', { assurance: {} }))).toBeNull();
+    // No receipt unless the REVIEWER role is proven real: empty roles, all unfilled, a real builder only, an unknown reviewer fill.
+    for (const roles of [[], [{ role: 'evaluator', filled: 'none' }], [{ role: 'creator', filled: 'real' }], [{ role: 'creator', filled: 'real' }, { role: 'evaluator', filled: 'none' }], [{ role: 'evaluator', filled: 'mystery' }], [{ filled: 'real' }]]) {
+      expect(receiptFromView(view('r', 'completed', { assurance: { roles } })), JSON.stringify(roles)).toBeNull();
+    }
+    expect(receiptFromView(view('r', 'completed', { assurance: { roles: [{ role: 'creator', filled: 'real' }, { role: 'evaluator', filled: 'real' }] } }))).toMatchObject({ seat: 'codex', standIn: false });
+    expect(receiptFromView(view('r', 'completed', { assurance: { roles: [{ role: 'reviewer', filled: 'real' }] } }))).toMatchObject({ standIn: false });
     // A role filled any way but a real seat counts as a stand-in; an unfilled optional role does not.
-    expect(receiptFromView(view('r', 'completed', { assurance: { roles: [{ filled: 'mystery' }] } }))).toMatchObject({ standIn: true });
-    expect(receiptFromView(view('r', 'completed', { assurance: { roles: [{ filled: 'real' }, { filled: 'none' }] } }))).toMatchObject({ standIn: false });
+    expect(receiptFromView(view('r', 'completed', { assurance: { roles: [{ role: 'evaluator', filled: 'real' }, { role: 'judge', filled: 'mystery' }] } }))).toMatchObject({ standIn: true });
+    expect(receiptFromView(view('r', 'completed', { assurance: { roles: [{ role: 'evaluator', filled: 'real' }, { role: 'judge', filled: 'none' }] } }))).toMatchObject({ standIn: false });
     expect(receiptFromView(undefined)).toBeNull();
   });
 });
@@ -139,7 +145,7 @@ describe('behind the gate (#2316): the real reviewer, the engine view as the rec
 
   it('never satisfies it: the engine ran the review as a stand-in, or on the builder\'s own helper, or there is no other seat: refused, nothing sent', async () => {
     for (const [unit, roster, words] of [
-      [{ assigned_cli: 'claude~1', assurance: { roles: [{ filled: 'stand_in' }] } }, [{ key: 'claude' }, { key: 'codex' }], 'stand-in'],
+      [{ assigned_cli: 'claude~1', assurance: { roles: [{ role: 'evaluator', filled: 'stand_in' }] } }, [{ key: 'claude' }, { key: 'codex' }], 'stand-in'],
       [{ assigned_cli: 'claude#2' }, [{ key: 'claude' }, { key: 'codex' }], 'same helper'],
       [{ assigned_cli: 'codex' }, [{ key: 'claude' }], 'other than the ones that built'],
     ] as const) {
