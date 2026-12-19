@@ -2394,9 +2394,9 @@ export function registerRoutes(
           basis: (slug, action, version) => appsWritePath.stageBasis(slug, action, version),
           headVersion: async (slug) => (await runtime.apps!.detail(slug)).head.version,
           audit,
-          review: { requirement: async () => writeReviewRequirementFromEnv(process.env), authorsOf: (slug) => runtime.apps?.authorSeats(slug) ?? [] },
+          review: { requirement: async () => writeReviewRequirementFromEnv(process.env), authorsOf: (slug) => runtime.apps?.authorSeats(slug) ?? null },
           ...(runtime.apps !== undefined && runtime.appsActions !== undefined
-            ? { apply: stageApplyOver({ writePath: appsWritePath, actions: runtime.appsActions, store: runtime.apps, ...(appsExecutor !== undefined ? { executor: appsExecutor } : {}) }) }
+            ? { apply: stageApplyOver({ stages: runtime.appsStages, writePath: appsWritePath, actions: runtime.appsActions, store: runtime.apps, ...(appsExecutor !== undefined ? { executor: appsExecutor } : {}) }) }
             : {}),
         })
       : undefined;

@@ -583,10 +583,27 @@ export class AppStore {
     }
   }
 
-  /** The seats that built any version of this app (a one-seat turn's builder or a reviewed turn's): parties to it, never its independent reviewer. */
-  authorSeats(slug: string): string[] {
-    const a = this.app(slug);
-    return [...new Set(Object.values(a.receipts).flat().flatMap((r) => [r.review?.builder, r.acceptance?.builder].filter((x): x is string => typeof x === 'string' && x !== '')))];
+  /**
+   * The seats that built any version of this app (a one-seat turn's builder or a reviewed turn's): parties to it, never its
+   * independent reviewer. `null` = the receipts do not establish who built it (none at all, or an agent-built version whose
+   * builder is not recorded): unknown, so a reviewer cannot be shown to be independent. An app only people edited is `[]`.
+   */
+  authorSeats(slug: string): string[] | null {
+    const receipts = Object.values(this.app(slug).receipts).flat();
+    if (receipts.length === 0) return null;
+    const seats = new Set<string>();
+    for (const r of receipts) {
+      if (r.kind === 'reviewed') {
+        const b = r.review?.builder;
+        if (typeof b !== 'string' || b.trim() === '') return null;
+        seats.add(b);
+      } else if (r.kind === 'accepted') {
+        const b = r.acceptance?.builder;
+        if (typeof b !== 'string' || b.trim() === '') return null;
+        seats.add(b);
+      }
+    }
+    return [...seats];
   }
 
   /** The first accepted receipt `tree` holds in this app, or `null`. */

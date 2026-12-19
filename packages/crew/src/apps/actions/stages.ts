@@ -146,6 +146,11 @@ export class AppStageStore {
     return s === undefined ? null : structuredClone(s);
   }
 
+  /** Whether a stage holds `record` as its current prepared request: that record runs only through the stage's approve. */
+  ownsRecord(record: string): boolean {
+    return Object.values(this.state.stages).some((s) => s.record === record && s.state !== 'declined' && s.state !== 'superseded');
+  }
+
   list(app: string, viewer: string): StageRecord[] {
     return Object.values(this.state.stages)
       .filter((s) => s.app === app && s.viewer === viewer)
@@ -215,9 +220,10 @@ export interface AppStageDeps {
    * (W-PR7) Where policy requires it, a separate-seat review of the staged write must PASS before it is applied. `requirement`
    * answers `none` (nothing configured: today's behaviour) or anything else, which is independent (an unreadable answer is
    * independent too). `reviewer` runs the review; absent = no reviewer is wired, so a required review is refused. `authorsOf`
-   * names the seats that built the app (parties: never the reviewer).
+   * names the seats that built the app (parties: never the reviewer); `null` = not known, which fails closed. The reviewing seat and
+   * stand-in state come from `receiptOf` (the engine's receipt of the review run), never from the reviewer's own answer.
    */
-  review?: { requirement: () => Promise<string>; reviewer?: StageReviewer; authorsOf: (app: string) => string[] };
+  review?: { requirement: () => Promise<string>; reviewer?: StageReviewer; receiptOf?: (runId: string) => Promise<StageReviewReceipt | null>; authorsOf: (app: string) => string[] | null };
   /** The accepted version the app is at NOW (an approve compares the stage with it, not with the version it was staged on). */
   headVersion?: (app: string) => Promise<number | string>;
   /** Approve and reconcile need the write path and the executor; absent = those routes answer 501. */
@@ -225,17 +231,23 @@ export interface AppStageDeps {
   now?: () => number;
 }
 
-/** What a reviewer reports: the run it ran as, on which seat and model, with which context, and its verdict. */
+/**
+ * What a reviewer reports: ONLY the run it ran as and its verdict. Which seat and model ran, in which context and whether it was a
+ * stand-in are read from the engine's own receipt of that run (`StageReviewDeps.receiptOf`), never from this payload.
+ */
 export interface StageReviewResult {
   verdict: 'pass' | 'fail';
+  runId: string;
+  reason?: string;
+}
+
+/** The engine's record of a review run: who actually ran it. */
+export interface StageReviewReceipt {
   seat: string;
   model: string | null;
   modelSource: 'provider_report' | 'explicit_pin' | 'unknown';
   contextKind: 'fresh' | 'packet' | 'session';
-  /** A same-CLI stand-in on another model: labelled, and NEVER satisfies an independent requirement. */
   standIn: boolean;
-  runId: string | null;
-  reason?: string;
 }
 
 /** The port that runs the review. It is handed the stage's facts only and the seats it must not use; it launches a read-only run. */
@@ -369,43 +381,56 @@ export class AppStageService {
   async requestReview(app: string, id: string, actor: Actor): Promise<StageRecord> {
     const cur = this.view(app, id, actor);
     if (cur.state !== 'staged') throw refuse(409, 'stage_not_reviewable', `stage ${id} is ${cur.state}: only a staged write is reviewed`);
+    // A recorded pass is final for its digest: another review neither repeats it nor overwrites it (a changed write is a new
+    // stage, a new digest). Failed, unavailable and not-independent records may be replaced by a later review.
+    if (cur.review?.state === 'passed' && cur.review.digest === cur.digest) return cur;
     const r = this.deps.review;
     const at = this.now();
-    const authors = r?.authorsOf(app) ?? [];
+    const authors = r?.authorsOf(app) ?? null;
     const record = async (review: StageReview): Promise<StageRecord> =>
       this.deps.stages.locked((tx) => {
         const c = tx.get(id);
         // Only the digest the review judged: a stage that moved on meanwhile takes no verdict.
         if (c === null || c.state !== 'staged' || c.digest !== review.digest) throw refuse(409, 'stage_stale', 'the stage changed while it was being reviewed: ask again');
+        if (c.review?.state === 'passed' && c.review.digest === c.digest) return structuredClone(c); // a pass already recorded stands
         return structuredClone(tx.update(c, { review }));
       });
     const none = { digest: cur.digest, seat: null, model: null, modelSource: 'unknown' as const, contextKind: 'fresh' as const, standIn: false, runId: null, at };
-    if (r?.reviewer === undefined) {
-      return record({ ...none, state: 'unavailable', evidenceClass: 'none', reason: 'no reviewer is wired on this daemon: sign in a second helper that did not build this app, or ask your admin to change the requirement' });
-    }
+    const unavailable = (reason: string) => record({ ...none, state: 'unavailable', evidenceClass: 'none', reason });
+    if (r?.reviewer === undefined) return unavailable('no reviewer is wired on this daemon: sign in a second helper that did not build this app, or ask your admin to change the requirement');
+    // Unknown builders fail closed: without them no seat can be shown not to be a party.
+    if (authors === null) return unavailable("this app's builders are not recorded, so no reviewer can be shown to be independent of them: ask your admin");
     let out: StageReviewResult | { unavailable: string };
     try {
       out = await r.reviewer.review({ app, action: cur.action, digest: cur.digest, params: cur.params, exclude: authors });
     } catch (err) {
       out = { unavailable: `the review could not run (${err instanceof Error ? err.message : 'error'})` };
     }
-    if ('unavailable' in out) return record({ ...none, state: 'unavailable', evidenceClass: 'none', reason: `${out.unavailable}: sign in a helper that did not build this app and ask again` });
-    const party = authors.includes(out.seat);
-    const independent = !out.standIn && !party && out.seat !== '';
+    if ('unavailable' in out) return unavailable(`${out.unavailable}: sign in a helper that did not build this app and ask again`);
+    // Who actually reviewed is the ENGINE's receipt of that run, not the reviewer's word.
+    let receipt: StageReviewReceipt | null = null;
+    try {
+      receipt = r.receiptOf === undefined ? null : await r.receiptOf(out.runId);
+    } catch {
+      receipt = null;
+    }
+    if (receipt === null || receipt.seat.trim() === '') return unavailable(`the engine has no receipt for review run ${out.runId}, so who reviewed it is not known: ask again`);
+    const base = (x: string): string => x.trim().toLowerCase().split(/[~#]/)[0]!;
+    const party = authors.some((x) => base(x) === base(receipt.seat));
+    const independent = !receipt.standIn && !party;
     const review: StageReview = {
-      digest: cur.digest, seat: out.seat, model: out.model, modelSource: out.modelSource, contextKind: out.contextKind, standIn: out.standIn, runId: out.runId, at,
-      evidenceClass: independent ? 'E3' : out.standIn ? 'E2' : 'none',
+      digest: cur.digest, seat: receipt.seat.trim(), model: receipt.model, modelSource: receipt.modelSource, contextKind: receipt.contextKind, standIn: receipt.standIn, runId: out.runId, at,
+      evidenceClass: independent ? 'E3' : receipt.standIn ? 'E2' : 'none',
       state: !independent ? 'not_independent' : out.verdict === 'pass' ? 'passed' : 'failed',
-      ...(!independent ? { reason: out.standIn ? 'a stand-in on the same helper checked it: that never satisfies an independent review' : 'a seat that built this app checked it: it is a party, not an independent reviewer' } : out.reason !== undefined ? { reason: out.reason } : {}),
+      ...(!independent ? { reason: receipt.standIn ? 'a stand-in on the same helper checked it: that never satisfies an independent review' : 'a seat that built this app (or another instance of the same helper) checked it: it is a party, not an independent reviewer' } : out.reason !== undefined ? { reason: out.reason } : {}),
     };
     const s = await record(review);
-    this.audit('apps.stage.reviewed', actor, s, { review: review.state, seat: review.seat, evidenceClass: review.evidenceClass });
+    this.audit('apps.stage.reviewed', actor, s, { review: s.review?.state ?? review.state, seat: review.seat, evidenceClass: review.evidenceClass });
     return s;
   }
 
-  /** The refusal of an approve when the requirement is independent and this stage holds no passing independent review of its digest. */
-  private async reviewRefusal(s: StageRecord): Promise<string | null> {
-    if ((await this.requirement()) === 'none') return null;
+  /** The refusal of an approve when this stage holds no passing independent review of its digest (the caller knows the requirement is independent). */
+  private reviewWords(s: StageRecord): string | null {
     const v = s.review;
     if (v !== undefined && v.state === 'passed' && v.evidenceClass === 'E3' && !v.standIn && v.digest === s.digest) return null;
     const why = v === undefined ? 'It has not been reviewed yet.' : v.state === 'passed' ? 'Its review does not cover this version.' : v.state === 'failed' ? 'Its reviewer did not pass it.' : v.state === 'not_independent' ? `Its review does not count: ${v.reason ?? 'the reviewer was not independent'}.` : `${v.reason ?? 'No reviewer was available.'}`;
@@ -515,14 +540,17 @@ export class AppStageService {
     if (this.now() >= cur.preview.expiresAt || cur.record === undefined || ap.recordState(cur.record) !== 'prepared') throw refuse(409, 'preview_expired', 'the preview expired: open it again; nothing was sent');
     const record = cur.record;
     await this.currentBasisOk(app, cur, this.supersedeOf(id, actor));
-    // Read again at the point of use, before anything is run: a requirement that became independent stops it.
-    const noReview = await this.reviewRefusal(cur);
-    if (noReview !== null) throw refuse(409, 'independent_review_required', noReview);
+    // The requirement is read now (the point of use); the review itself is checked INSIDE the lock below, atomic with the move to `applying`.
+    const need = await this.requirement();
     // The linearization point of the stage.
     const mine = await this.deps.stages.locked((tx) => {
       const c = tx.get(id);
       if (c === null || c.viewer !== actor.id) throw refuse(404, 'unknown_stage', `no stage ${id} of ${app} for you`);
       if (c.state !== 'staged') return null;
+      if (need === 'independent') {
+        const words = this.reviewWords(c);
+        if (words !== null) throw refuse(409, 'independent_review_required', words);
+      }
       return structuredClone(tx.update(c, { state: 'applying', epoch: this.deps.stages.epoch }));
     });
     if (mine === null) return this.approve(app, id, actor, previewDigest);
@@ -605,16 +633,22 @@ export class AppStageService {
 
 /** The write path, the store and the executor as the stage service's approve and reconcile call them. */
 export function stageApplyOver(o: {
-  writePath: Pick<AppWritePath, 'getGrant' | 'grant' | 'prepareAction' | 'runAction' | 'revoke'>;
+  /** The store whose stages own the records a preview makes: those records run only through their stage. */
+  stages?: Pick<AppStageStore, 'ownsRecord'>;
+  writePath: Pick<AppWritePath, 'getGrant' | 'grant' | 'prepareAction' | 'runAction' | 'revoke' | 'bindStageRecords'>;
   actions: Pick<AppActionStore, 'record' | 'expire'>;
   store: Pick<AppStore, 'acceptedSpec'>;
   executor?: Pick<AppExecutor, 'invalidate' | 'runQuery'>;
 }): StageApply {
+  if (o.stages !== undefined) {
+    const st = o.stages;
+    o.writePath.bindStageRecords((record) => st.ownsRecord(record));
+  }
   return {
     grantOf: (app, action) => o.writePath.getGrant(app, action),
     grant: (app, action, input) => o.writePath.grant(app, action, input),
     prepareWrite: (app, action, input) => o.writePath.prepareAction(app, action, { version: input.version, params: input.params, idempotencyKey: input.idempotencyKey, actor: input.actor }),
-    run: (app, action, input) => o.writePath.runAction(app, action, input),
+    run: (app, action, input) => o.writePath.runAction(app, action, { ...input, viaStage: true }),
     recordState: (record) => o.actions.record(record)?.state ?? null,
     dropRecord: (record) => o.actions.expire(record),
     revokeGrant: (app, action, actor) => o.writePath.revoke(app, action, actor),

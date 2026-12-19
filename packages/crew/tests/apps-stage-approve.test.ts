@@ -243,6 +243,26 @@ describe('approve a staged write', () => {
     expect(fx.hits.filter((x: { key: string | null }) => x.key === s.key)).toHaveLength(2);
   });
 
+  it('a previewed record cannot be run directly: the human-only run route refuses it, so the stage state machine (and any gate in approve) cannot be bypassed', async () => {
+    const s = await stage('Direct run bypass');
+    const pv = (await h.call('POST', `/apps/review/stages/${s.id}/preview`)).body as unknown as AppStageView;
+    const before = fx.hits.length;
+    const direct = await h.call('POST', '/apps/review/actions/create_followup/run', { record: pv.record! });
+    expect(direct.status).toBe(409);
+    expect(direct.body).toMatchObject({ code: 'staged_record' });
+    expect(fx.hits.length).toBe(before);
+    expect((await get(s.id)).state).toBe('staged');
+    // The stage's own approve still runs that very record, once.
+    expect((await h.call('POST', `/apps/review/stages/${s.id}/approve`, { preview: pv.preview!.digest })).body).toMatchObject({ outcome: 'applied' });
+    expect(posts().filter((x: { key: string | null }) => x.key === s.key)).toHaveLength(1);
+    // An ordinary prepare + run (no stage) is unaffected.
+    const grant = h.writePath.getGrant('review', 'create_followup');
+    expect(grant).not.toBeNull();
+    const p = await h.call('POST', '/apps/review/actions/create_followup/prepare', { version, params: { title: 'Plain prepare' } });
+    expect(p.status, JSON.stringify(p.body)).toBe(200);
+    expect((await h.call('POST', '/apps/review/actions/create_followup/run', { record: (p.body as { record: string }).record })).status).toBe(200);
+  });
+
   it('rows for OTHER keys are no proof of absence: a reconcile whose query ignores the key stays unknown even though the write never happened', async () => {
     const s = await stageOf('create_unfiltered', 'Other keys only');
     fx.setMode({ failBeforeCommit: true });
