@@ -83,32 +83,33 @@ describe('scratch daemon: marker', () => {
 });
 
 describe('scratch daemon: proof on hijacked replies', () => {
-  it('signs an answer a route writes straight to the socket (the interactive fork/export proxy), and replaces a forged proof from upstream', async () => {
-    const env = envFor();
+  it('signs every shape of writeHead a hijacked route uses, replaces a forged upstream proof, and passes none through without a nonce', async () => {
     const app = Fastify({ logger: false });
-    registerScratchMode(app, env);
+    registerScratchMode(app, envFor());
+    const FORGED = 'forged-by-upstream';
     // The shape of the interactive proxy's answer: reply.hijack(), then raw.writeHead(status, headers) with the upstream's headers.
-    app.post('/api/v1/chats/c1/messages', async (_req, reply) => {
-      reply.hijack();
-      reply.raw.writeHead(200, { 'content-type': 'application/json', 'x-wicked-scratch-proof': 'forged-by-upstream' });
-      reply.raw.end('{"ok":true}');
-    });
-    // Frozen headers (an object; a raw array, with a status message) are accepted as native writeHead accepts them.
-    app.post('/api/v1/chats/c2/messages', async (_req, reply) => { reply.hijack(); reply.raw.writeHead(200, 'OK', Object.freeze({ 'content-type': 'text/plain', 'X-Wicked-Scratch-Proof': 'x' })); reply.raw.end('ok'); });
-    app.post('/api/v1/chats/c3/messages', async (_req, reply) => { reply.hijack(); reply.raw.writeHead(200, Object.freeze(['content-type', 'text/plain', 'x-wicked-scratch-proof', 'x']) as never); reply.raw.end('ok'); });
+    const shapes: Record<string, (raw: import('node:http').ServerResponse) => void> = {
+      obj: (raw) => { raw.writeHead(200, { 'content-type': 'text/plain', 'x-wicked-scratch-proof': FORGED }); },
+      msgObj: (raw) => { raw.writeHead(200, 'OK', Object.freeze({ 'content-type': 'text/plain', 'X-Wicked-Scratch-Proof': FORGED })); },
+      arr: (raw) => { raw.writeHead(200, Object.freeze(['content-type', 'text/plain', 'x-wicked-scratch-proof', FORGED]) as never); },
+      none: (raw) => { raw.writeHead(200); },
+    };
+    for (const [name, write] of Object.entries(shapes)) {
+      app.post(`/api/v1/chats/${name}/messages`, async (_req, reply) => { reply.hijack(); write(reply.raw); reply.raw.end('ok'); });
+    }
     await app.listen({ port: 0, host: '127.0.0.1' });
     apps.push(app);
     const origin = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
-    const nonce = 'd'.repeat(32);
-    const r = await post(origin, '/api/v1/chats/c1/messages', { 'x-wicked-scratch-nonce': nonce });
-    expect(r.status).toBe(200);
-    for (const p of ['c2', 'c3']) {
-      const res = await post(origin, `/api/v1/chats/${p}/messages`, { 'x-wicked-scratch-nonce': nonce });
-      expect(res.status, p).toBe(200);
-      expect(res.headers.get('x-wicked-scratch-proof'), p).not.toBe('x');
-    }
     const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: pub }, format: 'jwk' });
-    expect(verify(null, Buffer.from(`wicked-scratch-write|${nonce}|${origin}|${ID}`), key, Buffer.from(r.headers.get('x-wicked-scratch-proof')!, 'base64url'))).toBe(true);
+    for (const name of Object.keys(shapes)) {
+      const nonce = 'd'.repeat(32);
+      const r = await post(origin, `/api/v1/chats/${name}/messages`, { 'x-wicked-scratch-nonce': nonce });
+      expect(r.status, name).toBe(200);
+      expect(verify(null, Buffer.from(`wicked-scratch-write|${nonce}|${origin}|${ID}`), key, Buffer.from(r.headers.get('x-wicked-scratch-proof')!, 'base64url')), name).toBe(true);
+      // No nonce: no proof of ours, and the upstream's own value is never passed through as if it were.
+      const bare = await post(origin, `/api/v1/chats/${name}/messages`);
+      expect(bare.headers.get('x-wicked-scratch-proof'), name).toBeNull();
+    }
   });
 });
 

@@ -153,9 +153,11 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
   };
   // A hijacked reply (the interactive proxy's fork/export answers) skips onSend and writes its own headers: sign at the raw
   // response instead, and drop any proof an upstream sent, so the proof is always this daemon's own.
+  // Every request gets the wrapper (a reply with no nonce still must not pass an upstream's proof through as if it were ours).
+  // Only the final writeHead is covered: a 1xx informational reply (writeContinue / writeEarlyHints / writeProcessing) is
+  // never a write's answer, and the recorder reads the proof off the final response.
   app.addHook('onRequest', async (req, reply) => {
     const proof = proofFor(req);
-    if (proof === null) return;
     const raw = reply.raw;
     const writeHead = raw.writeHead.bind(raw) as (...a: unknown[]) => unknown;
     (raw as { writeHead: unknown }).writeHead = (...a: unknown[]): unknown => {
@@ -169,7 +171,8 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
         for (let i = 0; i < h.length; i += 2) if (!(typeof h[i] === 'string' && (h[i] as string).toLowerCase() === PROOF_HEADER)) kept.push(h[i], h[i + 1]);
         a[last] = kept;
       }
-      raw.setHeader(PROOF_HEADER, proof);
+      if (proof !== null) raw.setHeader(PROOF_HEADER, proof);
+      else raw.removeHeader(PROOF_HEADER);
       return writeHead(...a);
     };
   });
