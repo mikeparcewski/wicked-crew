@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { childEnvWithBootEstateDb } from '../src/core/governance-store.js';
 import { ADVANCED_ENV_KEYS } from '../src/core/env-settings.js';
-import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
+import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, registerScratchMode, scratchEnv, scratchInstallDockerHost, validDockerSocket, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
 import { SCRATCH_WRITES } from '../src/api/scratch-routes.js';
 import { escapingLinks, prepareScratchRepos, repoAllowed, repoSourceProblem } from '../src/api/scratch-repos.js';
 
@@ -79,6 +79,47 @@ describe('scratch daemon: marker', () => {
     const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: pub }, format: 'jwk' });
     expect(verify(null, Buffer.from(`wicked-scratch-write|${nonce}|${origin}|${ID}`), key, Buffer.from(r.headers.get('x-wicked-scratch-proof')!, 'base64url'))).toBe(true);
     expect((await post(origin, '/api/v1/chats')).headers.get('x-wicked-scratch-proof')).toBeNull();
+  });
+});
+
+describe('scratch daemon: the opt-in container runtime socket for its own cluster install (crew#2276)', () => {
+  const base = { PATH: '/usr/bin', WICKED_SCRATCH_KUBECONFIG: '/k', WICKED_SCRATCH_K8S_CONTEXT: 'scratch' };
+  const mk = (extra: NodeJS.ProcessEnv): NodeJS.ProcessEnv => scratchEnv({ ...base, ...extra }, '/scratch/x', { id: ID, jwk }, 1, 1000, CONTROL);
+  it('passes a local unix socket as the install-only variable, never as DOCKER_HOST', () => {
+    const env = mk({ WICKED_SCRATCH_DOCKER_HOST: 'unix:///home/someone/.rd/docker.sock', DOCKER_HOST: 'unix:///ambient.sock' });
+    expect(env['WICKED_SCRATCH_INSTALL_DOCKER_HOST']).toBe('unix:///home/someone/.rd/docker.sock');
+    expect(env['DOCKER_HOST']).toBeUndefined();
+  });
+  it('is read once at boot and removed from the process environment, and only a scratch daemon has it', () => {
+    const app = Fastify({ logger: false });
+    // An ordinary daemon: nothing is held, whatever its environment says.
+    registerScratchMode(app, { WICKED_SCRATCH_INSTALL_DOCKER_HOST: 'unix:///a.sock' });
+    expect(scratchInstallDockerHost()).toBeNull();
+    // A scratch daemon booted from the real process environment takes the value out of it.
+    const saved = { ...process.env };
+    try {
+      Object.assign(process.env, envFor({ WICKED_SCRATCH_INSTALL_DOCKER_HOST: 'unix:///home/someone/.rd/docker.sock' }));
+      registerScratchMode(Fastify({ logger: false }), process.env, () => {});
+      expect(scratchInstallDockerHost()).toBe('unix:///home/someone/.rd/docker.sock');
+      expect(process.env['WICKED_SCRATCH_INSTALL_DOCKER_HOST']).toBeUndefined();
+      expect(process.env['DOCKER_HOST']).toBeUndefined();
+      // a value that is not a clean unix socket is dropped
+      Object.assign(process.env, envFor({ WICKED_SCRATCH_INSTALL_DOCKER_HOST: 'tcp://127.0.0.1:2375' }));
+      registerScratchMode(Fastify({ logger: false }), process.env, () => {});
+      expect(scratchInstallDockerHost()).toBeNull();
+    } finally {
+      for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+      Object.assign(process.env, saved);
+      registerScratchMode(Fastify({ logger: false }), {});
+    }
+  });
+  it('is off by default, needs a cluster, and refuses anything but a clean unix socket path', () => {
+    expect(mk({})['WICKED_SCRATCH_INSTALL_DOCKER_HOST']).toBeUndefined();
+    expect(scratchEnv({ PATH: '/usr/bin', WICKED_SCRATCH_DOCKER_HOST: 'unix:///a.sock' }, '/scratch/x', { id: ID, jwk }, 1, 1000, CONTROL)['WICKED_SCRATCH_INSTALL_DOCKER_HOST']).toBeUndefined();
+    for (const bad of ['tcp://127.0.0.1:2375', 'ssh://root@host', 'unix://relative.sock', 'unix:///a/../b.sock', 'unix:///a;rm', '', 'unix:///' + 'a'.repeat(600)]) {
+      expect(mk({ WICKED_SCRATCH_DOCKER_HOST: bad })['WICKED_SCRATCH_INSTALL_DOCKER_HOST'], bad).toBeUndefined();
+    }
+    expect(validDockerSocket('unix:///x.sock')).toBe(true);
   });
 });
 

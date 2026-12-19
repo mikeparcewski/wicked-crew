@@ -115,9 +115,13 @@ export function assertScratchBoot(host: string, env: NodeJS.ProcessEnv = process
  */
 export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv = process.env, exit: () => void = () => process.kill(process.pid, 'SIGTERM')): void {
   const ident = scratchIdentityFromEnv(env);
+  installDockerHost = null;
   if (ident === null) return;
   armScratchSources();
   const key = createPrivateKey({ key: ident.privateJwk, format: 'jwk' });
+  const dockerHost = env[SCRATCH_INSTALL_DOCKER_HOST_ENV];
+  if (env === process.env) delete process.env[SCRATCH_INSTALL_DOCKER_HOST_ENV];
+  installDockerHost = validDockerSocket(dockerHost) ? dockerHost : null;
   const control = takeSecrets(env);
   const repoDir = env[SCRATCH_ENV_REPO_DIR] ?? '';
   let caps = SCRATCH_DEFAULT_CAPS;
@@ -215,6 +219,21 @@ export function dropBootEstateStore(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return env;
 }
 
+/**
+ * (crew#2276) The container runtime socket a throwaway daemon's own cluster install may use. The operator names it in the
+ * PARENT daemon's `WICKED_SCRATCH_DOCKER_HOST` (off by default, next to `WICKED_SCRATCH_KUBECONFIG`); only a local unix socket
+ * path is taken (no tcp or ssh endpoint, no `..`). The scratch daemon receives it as `WICKED_SCRATCH_INSTALL_DOCKER_HOST`, which
+ * only the install child reads: it is never `DOCKER_HOST` in the daemon's own environment, so no other child inherits it.
+ */
+export const SCRATCH_INSTALL_DOCKER_HOST_ENV = 'WICKED_SCRATCH_INSTALL_DOCKER_HOST';
+const DOCKER_SOCKET_RE = /^unix:\/\/\/[A-Za-z0-9._\/@ +-]+$/;
+export function validDockerSocket(v: unknown): v is string {
+  return typeof v === 'string' && v.length <= 512 && DOCKER_SOCKET_RE.test(v) && !v.split('/').includes('..');
+}
+// Read once at boot by registerScratchMode and removed from the process environment (as takeSecrets does for the key and the
+// control secret), so no child this daemon starts inherits it. Null on an ordinary daemon: it never reaches that install route.
+let installDockerHost: string | null = null;
+export function scratchInstallDockerHost(): string | null { return installDockerHost; }
 /** Cluster cleanup runs only for a daemon given its own cluster AND an explicit context: without a context kubectl would use the real daemon's current one. */
 export function clusterCleanupWanted(base: NodeJS.ProcessEnv): boolean {
   return base['WICKED_SCRATCH_KUBECONFIG'] !== undefined && base['WICKED_SCRATCH_K8S_CONTEXT'] !== undefined && base['WICKED_SCRATCH_K8S_CONTEXT'] !== '';
@@ -227,6 +246,7 @@ export function scratchEnv(base: NodeJS.ProcessEnv, dir: string, ident: { id: st
   if (clusterCleanupWanted(base)) {
     env['KUBECONFIG'] = base['WICKED_SCRATCH_KUBECONFIG'];
     env['WICKED_K8S_CONTEXT'] = base['WICKED_SCRATCH_K8S_CONTEXT'];
+    if (validDockerSocket(base['WICKED_SCRATCH_DOCKER_HOST'])) env[SCRATCH_INSTALL_DOCKER_HOST_ENV] = base['WICKED_SCRATCH_DOCKER_HOST'];
   }
   Object.assign(env, {
     HOME: join(dir, 'home'), WICKED_HOME: join(dir, 'whome'), WICKED_WORKER_HOME: join(dir, 'worker'),
