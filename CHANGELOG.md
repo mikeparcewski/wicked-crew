@@ -13,8 +13,7 @@ mentioned only where a daemon release depends on them.
 ### Added
 
 - **Apps: a one-seat turn the person accepts, never reviewed (Refs #2313).** `POST /apps/:app/turns` takes `oneSeat: true` (the person's explicit choice): the turn runs on the engine's `apps-turn-solo` preset (build and crew's check, no review, no stand-in) and waits as `awaiting_acceptance`; the person accepts it (`POST /apps/:app/turns/:runId/accept`, lands as an `accepted` receipt: "accepted by the person, no independent review") or discards it. It fails closed: it is refused (`409 independent_required`) at launch and again at accept unless the daemon is explicitly set `WICKED_APPS_REVIEW_REQUIREMENT=floor`; unset, anything else or a missing reader read as independent. Only the exact lower-case word `floor` allows it. Needs wicked-core with the `apps-turn-solo` preset.
-
-- **Apps: approve a staged write exactly once; reconcile an unknown outcome (Refs #2313).** `POST /apps/:app/stages/:sid/preview` makes crew's own prepared request (method, path, every argument) with the stage's key and shows it; `POST .../approve` must echo its digest and runs THAT record once: the stage is saved `applying` before the call, the app as it is now is compared with the stage (a re-landed app supersedes it, `409 stage_stale`), an unknown outcome is `needs_reconcile` and is never re-sent. `POST .../reconcile` reads the target through the action's declared `reconcile: {query, param, field}` (a row counts only if its `field` carries the stage key; rows that carry no key prove nothing) or takes the person's own statement. The same approval again answers the prior result or the explicit unknown.
+- **Apps: approve a staged write exactly once; reconcile an unknown outcome (Refs #2313).** `POST /apps/:app/stages/:sid/preview` makes crew's own prepared request (method, path, every argument) with the stage's key and shows it; `POST .../approve` must echo its digest and runs THAT record once: the stage is saved `applying` before the call, the app as it is now is compared with the stage (a re-landed app supersedes it, `409 stage_stale`), an unknown outcome is `needs_reconcile` and is never re-sent. `POST .../reconcile` reads the target through the action's declared `reconcile: {query, param, field}` (a row counts only if its `field` carries the stage key; rows that carry no key prove nothing) or takes the person's own statement. The same approval again answers the prior result or the explicit unknown. A previewed record belongs to its stage: the direct run route refuses it (`409 staged_record`).
 - **Apps: staged writes (Refs #2313).** `POST /apps/:app/actions/:id/stage` records ONE write for later approval without preparing or sending anything (`GET /apps/:app/stages`, `GET .../stages/:sid`, `POST .../stages/:sid/decline`; human only, the stage's own person). One stage per person, conversation, app, action and params, with a stable idempotency key that never repeats for another write (attempts are counted past pruning) and a digest of the accepted tree and action; decline is terminal. A stage left `applying` by a stopped daemon becomes `needs_reconcile` at boot. A damaged `daemon-apps-stages.json` turns staged writes off and logs why; Apps stays on.
 - **Apps: a staged API write keeps one Idempotency-Key across prepares (Refs #2313).** `POST /apps/:app/actions/:id/prepare` takes an optional `idempotencyKey` (8-64 of `A-Za-z0-9_-`) that is shown on the card and sent instead of the record id; one key stands for one action with one set of parameters (another set is `409 idempotency_key_reused`), and an action that sets the header itself cannot also be given one (`409 idempotency_key_conflict`). A required `Idempotency-Key` header no longer fails the source check: crew fills it at prepare.
 
@@ -66,12 +65,10 @@ Patch release on 0.28.1. Requires wicked-core-ts 0.19.1 exactly and bundles wick
 
 Patch release on 0.28.0; npm `latest`. Requires wicked-core-ts 0.19.1 exactly and bundles wicked-studio 0.24.0 exactly; wicked-crew-api-types stays 0.243.0 (no contract change). First published as release candidates 0.28.1-rc.1 to rc.3 (npm `next`). What changed: an unverified login is not an independent checker for the stand-in preflight (crew#2231) and an unverified seat is not planned on when verified seats can take every role (crew#2245, crew#2253); the Apps turn and publish changes of crew#2244 (a turn the engine refuses to launch answers 409 `launch_refused`, the publish check's screenshots show the whole page, the turn check names the tree it checked) and crew#2252 (the publish check prepares the page renderer on first use, or names the remedy); crew's own pages record as a studio demo target and an auth-required daemon refuses a demo launch (crew#2243); the chained capture-learnings step leaves out an unverified seat (crew#2246); "Test connection" asks a REST base URL whether it answers (crew#2247). The certification status and the known limits are those of 0.28.0 (not certified as unattended; see the 0.28.0 section below).
 
-
 ### Changed
 
 - Demo video of crew's own pages: a launch URL on crew's own origin that is not an app (`/jobs`, `/projects/…`) is recorded as a studio target (`launch.json` `target {"kind":"loopback_app","studio":true}`). The recorder then admits crew's `/ws` read-only, so Studio renders its live views instead of "Lost the connection to the wicked-crew daemon" (needs the wicked-garden recorder that reads the flag; an older one behaves as before). Studio pages show rows of any source, so a studio target sends no screenshot and no table, list or grid text to a model (the human-review preset, a structure-only probe; headings, button and link text still reach the plan seat, as for any app with restricted rows). Every non-GET request, gate answer and other origin is still refused by the recorder (some GETs on run pages and the interactive proxy do idempotent server-side bookkeeping as the local actor; the recorder allows GETs on the origin). (Refs #2224)
 - On an auth-required daemon, `POST /projects/:id/demo` for crew's own pages or an app inside crew now answers 409 `demo_needs_auth` at launch. Before, it accepted the launch, probed the sign-in wall and failed late with `app_not_ready` after the seats were spent. The recorder still has no credential for a team daemon (Refs #2224).
-
 
 ### Fixed
 
@@ -88,7 +85,6 @@ Patch release on 0.28.0; npm `latest`. Requires wicked-core-ts 0.19.1 exactly an
 Team mode on a shared Postgres store, governed editors and MCP-server builds, local-model seats, token-based sign-in for a daemon that requires it, and the studio that goes with them. Requires wicked-core-ts 0.19.0 exactly (wicked-estate 0.40.0) and bundles wicked-studio 0.24.0 exactly; api-types is stamped 0.243.0. First published as release candidates 0.28.0-rc.1 to rc.7 (npm `next`).
 
 **Certification status.** This release is **not certified as unattended**. The one gate run that ran unattended (0 human answers) was the E6 change run; its independent reviewer was a local pi model on one run. The J6 (editor and MCP build) journeys are PARTIAL: the builds still need the stand-in judge choice, a workflow gate approval and the install consent, and the MCP run needed several labelled test-human answers. Judge seats were limited during the final round (Copilot quota exhausted and benched, agy and pi signed out), so the judge and the reviewer were often the same model family (a stand-in codex). Both Copilot creator results are preserved: the RC.2 run on 12-12 rejected the Copilot creator unit (edits denied), which was the defect fixed by core#2216; the published RC.2 re-run on 12-13 had the Copilot creator edit and commit. Exact-candidate Copilot retests on RC.4 and RC.5 could not run (quota exhausted); that is an evidence-strength limit, not a release gate.
-
 
 - **After a restart, documents, pages and decks can still be created when a finished run's learnings were never filed (Refs #2225).** The start-up learnings recovery read the run's context document through the interactive bridge before the daemon had bound its port, so the bridge was started with no `WICKED_CREW_API` and every project-bound create, edit and export answered 502 "no crew API configured" until the bridge was killed by hand (and a `kill -9` of the daemon turned an orphaned good bridge into a bad one). Nothing now starts, adopts or recycles a bridge before the bind (a request made earlier waits, up to 60 s, for the bound origin), and the learnings recovery and the working-document context catch-up run once the daemon is listening.
 - **Team mode: a demo run's "Edit the cut" works on an auth-required daemon (Refs #2210).** `POST /runs/:id/demo/document` creates its document through the bridge, which calls back into the daemon to read the project and attach the document; the daemon honours that only while a create for the project is open, and this route opened none (502 "no document create is in progress"). Every create crew makes itself through the bridge now opens the same one-project, one-attach, two-minute grant for the signed-in user (audited as that user via the bridge), and scrubs the bridge key from the document's breadcrumb and from any error it relays. The grant model is unchanged; auth off needs no setup. Known limit: a second create in the same project at that moment is refused with a 502 that says to retry.
@@ -112,7 +108,6 @@ Team mode on a shared Postgres store, governed editors and MCP-server builds, lo
 
 - First run: a sign-in that fails because this daemon's own Kubernetes namespace is not installed yet (a fresh state home) now says what is missing and names the `wicked-core cluster install` command with a placeholder for the state-home folder (the sign-in reply has every path taken out; Nerve Center shows it filled in), instead of kubectl's `namespaces ... not found`; and the Nerve Center cluster row reads down with the command filled in for this daemon, either because the engine reports the namespace missing (`cluster status` field `daemonNamespace`) or, on an engine without that field, because a sign-in just proved it (that note lapses after 60 s). The gateway row no longer reads as a fault before the first seat run: not started yet is `ok` (idle) while no run namespace exists (with one live it stays degraded), and a starting pod with no run yet says it waits for the first run (the stuck-start alert of crew#1845 is unchanged).
 - Docs and a test: Antigravity (agy) is an official work seat from the wicked-core release containing wicked-core#2220; council and judge duty follows once agy has a read-only lever (Refs wicked-core#1103). `docs/seats.md` now gives its sign-in (a Gemini API key in the container login), its two floors and its pin, and a test holds that an agy sign-in refusal names Antigravity.
-
 
 - **Local models without a hand-placed file (Refs core#2204).** `GET/PUT /api/v1/local-models`, `PUT /local-models/:name/secret`, `DELETE /local-models/:name` and `POST /local-models/test` declare the operator's local OpenAI-compatible servers (Ollama, LM Studio, vLLM, litellm) for opencode and pi seats: name, `http://<host>:<port>/v1` (the daemon host's loopback or a host alias, or an in-cluster service), models, an optional key by reference (`env:NAME`, or the OS keychain through the secret route), the CLIs it serves and a default model per CLI. The declaration lives in `<state home>/mcp/local-models/declaration.json`; crew renders the TOML wicked-core reads each time it provisions its gateway (mode 0600, written to a temp name and renamed) and exports `WICKED_LOCAL_MODELS_FILE` at boot and on every change, like the other advanced settings. A `WICKED_LOCAL_MODELS_FILE` the host environment already sets wins and pins the setting (writes answer 409). Declaring a local address is an address grant: every write, and Test connection, is a human operator's (403 `local_models_human_only` for an agent). A key written inline is refused whole (400 `inline_key`, naming the field and never the value); a key's value is resolved into a daemon env variable for the engine and is in no file, answer, audit entry or log. Test connection lists the server's models and the wires it answers from the daemon host (no redirects, 5 s, 256 KB cap, fixed sentences only; an in-cluster service reads `untestable`, since the gateway reaches it). The engine's per-backend status and the Settings panel follow.
 - **Security:** `GET /api/v1/diagnostics` and `GET /api/v1/memory` no longer return a Postgres memory-store URL with its password (crew#2153). `memoryStoreInfo()` returned the `WICKED_MEMORY_DB` value as the store `path`; for a `postgres://` or `postgresql://` store it now returns `Postgres (WICKED_MEMORY_DB)`, the same label the system snapshot uses, and its notice is passed through the Postgres-URL redaction. The estate spawn still receives the real spec. Other store-URL variables were checked: the governance store already shows only a credential-free path, and estate errors already redact Postgres URLs.
@@ -2319,7 +2314,6 @@ step), the zod 4 move, and security fixes for linked-issue text, agent-safe view
   and reviewer, or the refusal's code and reason): the chat on the app's page is that list, no other thread store.
   An app is called what its spec calls it: a landed turn or edit that renames the spec renames the app.
 
-
 - **The knowledge package: chats, runs and the apps builder see a project's live sources one way (DES-KNOWLEDGE-DATA-001
   §8.1, §9.3, build B3b).** `knowledgePackageFor({projectId})` keeps a source only when the data gate's predicate lets
   the project see it, with its structure (never a row, a row estimate, a database name or a host), whether agents
@@ -2579,7 +2573,6 @@ step), the zod 4 move, and security fixes for linked-issue text, agent-safe view
   body's rule line counts "N deferred to delivery". The deliver script hands the engine the text it publishes
   (title, blank line, body) in the file `WICKED_DELIVER_TEXT_OUT` names, before the push, so the deferred rules are
   judged on exactly that text. Needs the engine after wicked-core's deferral fix.
-
 
 - **PM-1 against the real Atlassian v2 and GitHub MCP servers (built and tested only against fake stdio servers
   before).** A saved Jira source answered `GET /sources/:name/trackers` with 503 "answered its sites in a shape crew
@@ -2904,7 +2897,6 @@ A feature release on wicked-core-ts ^0.15.20 and wicked-crew-api-types 0.170.0, 
   run card named like a studio card is `run:<name>` so ids stay unique, and the document review and theme-learning
   seams (`interactive-review`, `interactive-theme`) are now system workflows, so they are no longer offered by hand.
 
-
 - **A requirements generation keeps going until its target** (api-types 0.163.0, domain-graph-3). Settings →
   `requirementsGraph` takes `maxPages` (1..200), `maxMinutes` (1..1440) and `pageSize` (50..2000) beside
   `minCoveragePct`; the daemon exports them as `WICKED_DOMAIN_MAX_PAGES` / `WICKED_DOMAIN_MAX_MINUTES` /
@@ -3053,7 +3045,6 @@ A feature release on wicked-core-ts ^0.15.20 and wicked-crew-api-types 0.170.0, 
   brief, in a marked block (at most 8) the PR text takes back out. `WICKED_CREW_RUN_LEARNINGS=off|extract|distill`
   (default `distill`; `WICKED_CREW_LEARNINGS_DIR`, default `~/.wicked/learnings`, holds each distil handoff).
 
-
 - **The orchestrator fills the run's working document (power mode, operator ask 2026-10-30).** The engine's
   `powerWorkingNotes` frame (wicked-core#1195) is written into the run's working document as one version by
   `agent:<seat>` (author kind `agent`). It replaces Approach and appends each decision, with its reason and turn,
@@ -3079,7 +3070,6 @@ A feature release on wicked-core-ts ^0.15.20 and wicked-crew-api-types 0.170.0, 
   tagged `cross-repo` (N in the repository, in …; only those this run selected were affected): no sibling
   wicked-core checkout; CI runs them (crew#1173)". The count and files were always the repository's, so a targeted
   run no longer claims it left out tests it never selected. The filter and when it applies are unchanged.
-
 
 - **Requirements are read from estate, not from a JSON file in the repo** (operator ruling 2026-10-31,
   wicked-core#1223). `GET /repos/:id/requirements` (list, detail, PATCH), `GET /repos/:id/domain-graph`, the project
@@ -3184,7 +3174,6 @@ A feature release on wicked-core-ts ^0.15.20 and wicked-crew-api-types 0.170.0, 
   parked when the daemon starts is left for the operator.
 - Working document: an agent decision whose text already ends in `.`, `!` or `?` no longer gets a second period before "Why:"; Goal drops the hidden linked-issues block and, when too long, is cut at a word boundary with an ellipsis (#1240).
 
-
 - **A repository with no requirements graph says so, typed, instead of a refusal.** `GET /repos/:id/requirements`
   answered a bare 404 sentence ("requirements_graph.json not generated for this repo yet") that studio could only show
   as "the daemon refused this — …" on the repository page. It now answers 404
@@ -3243,7 +3232,6 @@ A feature release on wicked-core-ts ^0.15.20 and wicked-crew-api-types 0.170.0, 
   docker on PATH that does not answer (the floor's scratch HOME has no docker context) made them fail, so they now
   read host processes only. With wicked-core#1202 (`ps` inside the macOS jail) a clean crew change's base is green.
 - **A missing `wicked-estate-mcp` now reads as not installed, not "memory store not created yet".** The estate infra row checks the binary before the store (not installed or not on PATH, estate is optional, `npx wicked-installer` or `WICKED_ESTATE_MCP_EXE`), and `/memory/*` and `/proposals` answer 502 with that reason instead of the raw `spawn … ENOENT` (crew#1213).
-
 
 - **A chat's MCP call no longer times out at a fixed 30 s on a loaded host (crew#1212, J6).** The first call
   after approval failed with `upstream_error: timed out after 30 s` at host load 40-47 on 14 CPUs. Crew starts a
@@ -4233,7 +4221,6 @@ QE acceptance no longer strands governed app-change runs at deliver, editor pack
     - 0.9.1 carries #878 and #880 (wicked-estate 0.27.0).
   - `wicked-studio` `^0.7.4`: #677, the builder saves presets; #678, an archived run opens its record.
   - `wicked-ledger` `^0.6.0`.
-
 
 ## [0.9.4] — 2026-10-10
 
