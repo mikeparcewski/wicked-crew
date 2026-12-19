@@ -186,6 +186,8 @@ export interface AppTurnLauncher {
     solo?: boolean;
   }): Promise<void>;
   isActive(runId: string): Promise<boolean>;
+  /** Why a one-seat turn may not land now (the requirement became independent), or `null`. Absent = refuse (fails closed). */
+  oneSeatRefusal?(): Promise<string | null>;
   /**
    * (K5) How a turn whose run is no longer running ends, read from the engine's record (never from the
    * worker): `land` only when its review by a seat distinct from its builder passed on exactly `checkedTree`.
@@ -842,16 +844,29 @@ export class AppStore {
       if (t.solo !== true) throw new AppStoreError(409, 'not_accepted_by_a_person', 'only a one-seat turn is accepted by a person; this one needs its distinct review');
       const rec = (a.turnLog ?? []).find((r) => r.runId === runId);
       if (rec?.state !== 'awaiting_acceptance') throw new AppStoreError(409, 'not_ready', 'this turn is not waiting for your acceptance: its run has not ended with a passing check');
+      // The requirement is read again HERE, at the point of use: one that became independent since the launch stops the landing.
+      const refusal = this.turns?.oneSeatRefusal === undefined ? 'the one-seat requirement cannot be read, so it reads as independent' : await this.turns.oneSeatRefusal();
+      if (refusal !== null) throw new AppStoreError(409, 'independent_required', refusal);
       return this.landTurnLocked(a, { runId, commit: t.checked ?? '', builder: rec.builder ?? '', reviewer: '', summary: rec.summary ?? '', ...(rec.change !== null ? { change: rec.change } : {}), acceptedBy: actor.id });
     });
   }
 
-  /** The person discards a one-seat turn that is waiting: nothing lands, the app is editable again. */
+  /**
+   * The person discards a one-seat turn that is waiting: nothing lands, the app is editable again. The state is read and the
+   * turn ended under the app's lock, so a discard that races an accept either ends the turn (and the accept is `not_this_turn`)
+   * or finds it landed (and is refused): it never reports a discard of a version that landed.
+   */
   async discardTurn(slug: string, runId: string): Promise<void> {
-    const a = this.app(slug);
-    const rec = (a.turnLog ?? []).find((r) => r.runId === runId);
-    if (a.turn?.runId !== runId || a.turn.solo !== true || rec?.state !== 'awaiting_acceptance') throw new AppStoreError(409, 'not_this_turn', `run ${runId} is not a one-seat turn of ${slug} waiting for you`);
-    await this.endTurn(slug, runId, { state: 'cancelled', code: 'discarded', reason: 'you discarded this one-seat turn; nothing landed' });
+    await this.withApp(slug, async () => {
+      const a = this.app(slug);
+      const rec = (a.turnLog ?? []).find((r) => r.runId === runId);
+      if (a.turn?.runId !== runId || a.turn.solo !== true || rec?.state !== 'awaiting_acceptance') throw new AppStoreError(409, 'not_this_turn', `run ${runId} is not a one-seat turn of ${slug} waiting for you`);
+      this.transact(slug, () => {
+        a.turn = null;
+        this.patchTurnRecord(a, runId, { state: 'cancelled', endedAt: this.now(), code: 'discarded', reason: 'you discarded this one-seat turn; nothing landed' });
+      });
+      await this.git(a).dropRef(['wicked', 'apps-checked', runId]);
+    });
   }
 
   /** The turn's run ended (any outcome): the app is editable again. Idempotent; another run's end is ignored. */

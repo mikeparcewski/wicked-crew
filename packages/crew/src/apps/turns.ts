@@ -37,6 +37,14 @@ import { ENGINE_LAUNCH_REFUSED, benchedSeatReasons } from '../core/engine-roster
 export { packageJson, type KnowledgePackage };
 
 /** How many sources the turn's knowledge summary names (each about 80 bytes: the block stays a few KB). */
+/** The words of the refusal when the one-seat turn is not allowed. */
+export const ONE_SEAT_REFUSAL = 'Your organisation requires a reviewer who did not write this change, so the one-seat turn is not available. Sign in a second helper (Agents page), or ask your admin to change the requirement.';
+
+/** The daemon's reading of `WICKED_APPS_REVIEW_REQUIREMENT`: only the exact word `floor` allows the one-seat turn; unset, empty, garbage or `independent` do not. */
+export function reviewRequirementFromEnv(env: NodeJS.ProcessEnv): 'floor' | 'independent' {
+  return (env['WICKED_APPS_REVIEW_REQUIREMENT'] ?? '').trim().toLowerCase() === 'floor' ? 'floor' : 'independent';
+}
+
 export const SUMMARY_SOURCES_MAX = 50;
 
 /** How many of the app's last turns the builder is told about. */
@@ -146,10 +154,11 @@ export interface AppTurnServiceDeps {
   /**
    * Whether the organisation or workflow REQUIRES an independent review of an app turn. `independent` refuses the one-seat
    * turn (`409 independent_required`, naming the helper to sign in), whatever the person chose: the one-seat path is a
-   * policy-permitted internal path with its own floor and never waives a configured requirement. Absent = nothing is
-   * configured. (The requirement class of the runtime contract, S4, replaces this seam; until then a daemon wires it.)
+   * policy-permitted internal path with its own floor and never waives a configured requirement. FAILS CLOSED: only an
+   * explicit `floor` answer allows the one-seat turn; an absent dependency, a throw, `independent` or anything else reads as
+   * independent. (The requirement class of the runtime contract, S4, replaces this seam; until then a daemon wires it.)
    */
-  reviewRequirement?: () => Promise<'independent' | 'floor'>;
+  reviewRequirement?: () => Promise<string>;
   log?: (msg: string) => void;
 }
 
@@ -842,6 +851,20 @@ export class AppTurnService implements AppTurnLauncher {
     this.log = deps.log ?? (() => undefined);
   }
 
+  /**
+   * Why the one-seat turn is not allowed now, or `null` when it is. Read at launch AND again when the person accepts a held
+   * turn, so a requirement that became independent meanwhile also stops the landing. Fails closed (see `reviewRequirement`).
+   */
+  async oneSeatRefusal(): Promise<string | null> {
+    let required: string;
+    try {
+      required = this.deps.reviewRequirement === undefined ? 'independent' : await this.deps.reviewRequirement();
+    } catch {
+      required = 'independent';
+    }
+    return required === 'floor' ? null : ONE_SEAT_REFUSAL;
+  }
+
   async launch(input: { solo?: boolean; runId: string; app: string; repoId: string; base: number; message: string; about: string[]; actor: { id: string } ; projectId?: string; name?: string; spec?: AppSpec; recent?: AppTurnRecord[] }): Promise<void> {
     const spec = input.spec;
     if (spec === undefined || input.projectId === undefined) throw new Error('a turn needs the app at head (an older store called the launcher)');
@@ -858,10 +881,8 @@ export class AppTurnService implements AppTurnLauncher {
     // The one-seat turn: the person's explicit choice, refused where an independent review is required, otherwise the
     // `apps-turn-solo` preset with the engine's reduced-assurance word (it names no reviewer and takes no stand-in).
     if (input.solo === true) {
-      const required = (await this.deps.reviewRequirement?.().catch(() => 'independent' as const)) ?? 'floor';
-      if (required === 'independent') {
-        throw new AppStoreError(409, 'independent_required', 'Your organisation requires a reviewer who did not write this change, so the one-seat turn is not available. Sign in a second helper (Agents page), or ask your admin to change the requirement.');
-      }
+      const why = await this.oneSeatRefusal();
+      if (why !== null) throw new AppStoreError(409, 'independent_required', why);
     }
     const standIns = input.solo === true ? null : ((await this.deps.standIns?.().catch(() => null)) ?? null);
     const clisJson = await this.deps.roster();
