@@ -182,6 +182,7 @@ export const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
 export const AppActionPrepareSchema = z.strictObject({ version, params: record(z.string(), z.unknown()).optional(), idempotencyKey: z.string().regex(IDEMPOTENCY_KEY_RE, 'an idempotency key is 8-64 of A-Z a-z 0-9 _ -').optional() });
 // `z.guid()`: any 8-4-4-4-12 hex id, as zod 3's `.uuid()` accepted (zod 4's `z.uuid()` also checks the RFC variant).
 export const AppStageSchema = z.strictObject({ version, params: record(z.string(), z.unknown()).optional(), conversation: z.string().min(1).max(128).optional() });
+export const AppStageReconcileSchema = z.strictObject({ person: z.enum(['applied', 'not_applied']).optional() });
 export const AppActionRunSchema = z.strictObject({ record: z.guid() });
 export const AppActionGrantSchema = z.strictObject({ version });
 export const AppsCheckSchema = z.union([
@@ -486,6 +487,32 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         if (slug === null) return reply;
         try {
           return view(stages.view(slug, sid(req), actorOf(req)));
+        } catch (err) {
+          return fail(reply, err);
+        }
+      });
+      const outcomeReply = (reply: FastifyReply, out: { stage: StageRecord; outcome: string; reason?: string; result?: unknown }) => {
+        const body = { stage: view(out.stage), outcome: out.outcome, ...(out.reason !== undefined ? { reason: out.reason } : {}), ...(out.result !== undefined ? { result: out.result } : {}) };
+        return out.outcome === 'unknown' ? reply.code(409).send({ code: 'outcome_unknown', error: 'whether it happened is not known; nothing was sent again: reconcile it', ...body }) : body;
+      };
+      app.post(`${V}/apps/:app/stages/:sid/approve`, { config: { manifest: { responseType: 'AppStageOutcomeResponse', statusCodes: [200, 403, 404, 409, 501] } } }, async (req, reply) => {
+        if (!humanOnly(req, reply, 'approve a staged write')) return reply;
+        const slug = slugOf(req, reply);
+        if (slug === null) return reply;
+        try {
+          return outcomeReply(reply, await stages.approve(slug, sid(req), actorOf(req)));
+        } catch (err) {
+          return fail(reply, err);
+        }
+      });
+      app.post(`${V}/apps/:app/stages/:sid/reconcile`, { config: { manifest: { requestType: 'AppStageReconcileBody', responseType: 'AppStageOutcomeResponse', statusCodes: [200, 400, 403, 404, 409, 501] } } }, async (req, reply) => {
+        if (!humanOnly(req, reply, 'reconcile a staged write')) return reply;
+        const slug = slugOf(req, reply);
+        if (slug === null) return reply;
+        const parsed = AppStageReconcileSchema.safeParse(req.body ?? {});
+        if (!parsed.success) return badRequest(reply, parsed.error);
+        try {
+          return outcomeReply(reply, await stages.reconcile(slug, sid(req), actorOf(req), parsed.data.person));
         } catch (err) {
           return fail(reply, err);
         }

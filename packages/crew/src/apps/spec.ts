@@ -270,6 +270,8 @@ const ApiActionSchema = z.strictObject({
   args: record(z.string().min(1).max(128), ValueSchema).refine((r) => Object.keys(r).length <= 50, 'at most 50 arguments'),
   params: ParamsSchema.optional(),
   description: z.string().max(500).optional(),
+  /** A read that finds what this write made by its idempotency key (a staged write's reconcile). */
+  reconcile: z.strictObject({ query: namedId, param: z.string().regex(PARAM_RE) }).optional(),
 });
 
 const RowWriteActionSchema = z.strictObject({
@@ -659,6 +661,11 @@ export function checkSpec(spec: AppSpec): AppCheckFinding[] {
     const values: [(string | number)[], AppValue][] = [];
     if (a.kind === 'api') {
       for (const [k, v] of Object.entries(a.args)) values.push([[...path, 'args', k], v]);
+      if (a.reconcile !== undefined) {
+        const rq = queries.get(a.reconcile.query);
+        if (rq === undefined) push('unknown_query', [...path, 'reconcile', 'query'], `reconcile names query ${JSON.stringify(a.reconcile.query)}, which this app does not have`);
+        else if (!own(rq.params?.properties ?? {}, a.reconcile.param)) push('unknown_param', [...path, 'reconcile', 'param'], `reconcile names parameter ${JSON.stringify(a.reconcile.param)}, which query ${rq.id} does not declare`);
+      }
     } else {
       for (const [k, v] of Object.entries(a.set ?? {})) values.push([[...path, 'set', k], v]);
       for (const [k, v] of Object.entries(a.key)) values.push([[...path, 'key', k], v]);
