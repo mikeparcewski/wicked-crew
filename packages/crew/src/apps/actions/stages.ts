@@ -261,7 +261,7 @@ export interface StageReviewInput {
   /** The person's ORIGINAL request that made this version (bounded, `truncated` when cut); `null` = not on record. */
   request: { text: string; truncated: boolean } | null;
   /** What the named action is, from the accepted version: id, source, the operation it performs, the app's own description. */
-  actionFacts: { id: string; source: string; operation: string; description: string | null } | null;
+  actionFacts: { id: string; source: string; operation: string } | null;
 }
 
 /** The most of the person's request a review packet carries (characters). */

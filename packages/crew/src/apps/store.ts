@@ -593,7 +593,8 @@ export class AppStore {
     const a = this.app(slug);
     const v = a.versions[version - 1];
     if (v === undefined) return null;
-    const receipt = (a.receipts[v.tree] ?? []).find((r) => r.kind === 'reviewed' || r.kind === 'accepted');
+    // The NEWEST such receipt for the tree: after a revert an earlier turn's tree comes back, and the latest turn that produced it is the origin.
+    const receipt = [...(a.receipts[v.tree] ?? [])].reverse().find((r) => r.kind === 'reviewed' || r.kind === 'accepted');
     const runId = receipt?.review?.runId ?? receipt?.acceptance?.runId;
     if (runId === undefined) return null;
     const rec = (a.turnLog ?? []).find((r) => r.runId === runId);

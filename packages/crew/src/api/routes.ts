@@ -2401,11 +2401,11 @@ export function registerRoutes(
             // The review packet's allow-list: the person's own request behind this version, and what the named action is.
             originOf: async (slug, version, action) => {
               const origin = runtime.apps?.turnOriginOf(slug, version) ?? null;
-              let actionFacts: { id: string; source: string; operation: string; description: string | null } | null = null;
+              let actionFacts: { id: string; source: string; operation: string } | null = null;
               try {
                 const files = await runtime.apps?.acceptedFiles(slug, version ?? 0);
                 const a = files?.files.spec.actions.find((x) => x.id === action);
-                if (a !== undefined) actionFacts = { id: a.id, source: a.source, operation: a.kind === 'api' ? (a.call.kind === 'tool' ? `tool ${a.call.tool}` : 'a mutation') : `${a.op} ${a.table}`, description: a.description ?? null };
+                if (a !== undefined) actionFacts = { id: a.id, source: a.source, operation: a.kind === 'api' ? (a.call.kind === 'tool' ? `tool ${a.call.tool}` : 'a mutation') : `${a.op} ${a.table}` };
               } catch {
                 actionFacts = null;
               }
