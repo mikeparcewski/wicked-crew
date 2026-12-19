@@ -20,6 +20,7 @@ import type { FastifyInstance } from 'fastify';
 import { resolveAuthMode } from './auth.js';
 import { SCRATCH_WRITES } from './scratch-routes.js';
 import { repoAllowed } from './scratch-repos.js';
+import { holdScratchBuildEnv, SCRATCH_IMAGE_LABEL, validDockerConfigDir } from '../apps/publish/scratch-build.js';
 import { armScratchSources } from '../sources/scratch-guard.js';
 import { ADVANCED_ENV_KEYS } from '../core/env-settings.js';
 import { ESTATE_DB_ENGINE_ENV, childEnvWithBootEstateDb } from '../core/governance-store.js';
@@ -116,12 +117,18 @@ export function assertScratchBoot(host: string, env: NodeJS.ProcessEnv = process
 export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv = process.env, exit: () => void = () => process.kill(process.pid, 'SIGTERM')): void {
   const ident = scratchIdentityFromEnv(env);
   installDockerHost = null;
+  holdScratchBuildEnv(null);
   if (ident === null) return;
   armScratchSources();
   const key = createPrivateKey({ key: ident.privateJwk, format: 'jwk' });
   const dockerHost = env[SCRATCH_INSTALL_DOCKER_HOST_ENV];
   if (env === process.env) delete process.env[SCRATCH_INSTALL_DOCKER_HOST_ENV];
   installDockerHost = validDockerSocket(dockerHost) ? dockerHost : null;
+  // The publish image build's own opt-in: the socket AND a credential-free docker config, read once, then gone from the environment.
+  const buildConfig = env[SCRATCH_BUILD_DOCKER_CONFIG_ENV];
+  const buildHost = env[SCRATCH_BUILD_DOCKER_HOST_ENV];
+  if (env === process.env) { delete process.env[SCRATCH_BUILD_DOCKER_CONFIG_ENV]; delete process.env[SCRATCH_BUILD_DOCKER_HOST_ENV]; }
+  holdScratchBuildEnv(validDockerSocket(buildHost) && validDockerConfigDir(buildConfig) ? { DOCKER_HOST: buildHost, DOCKER_CONFIG: buildConfig, scratchId: ident.id } : null);
   const control = takeSecrets(env);
   const repoDir = env[SCRATCH_ENV_REPO_DIR] ?? '';
   let caps = SCRATCH_DEFAULT_CAPS;
@@ -229,6 +236,9 @@ export function dropBootEstateStore(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  * find the socket today (it is also just the operator's own runtime socket). A seat with a shell is host-trusted at that level.
  */
 export const SCRATCH_INSTALL_DOCKER_HOST_ENV = 'WICKED_SCRATCH_INSTALL_DOCKER_HOST';
+/** The publish build's docker config directory, as the throwaway daemon receives it (parent: `WICKED_SCRATCH_DOCKER_CONFIG`). */
+export const SCRATCH_BUILD_DOCKER_CONFIG_ENV = 'WICKED_SCRATCH_BUILD_DOCKER_CONFIG';
+export const SCRATCH_BUILD_DOCKER_HOST_ENV = 'WICKED_SCRATCH_BUILD_DOCKER_HOST';
 const DOCKER_SOCKET_RE = /^unix:\/\/\/[A-Za-z0-9._\/@ +-]+$/;
 export function validDockerSocket(v: unknown): v is string {
   return typeof v === 'string' && v.length <= 512 && DOCKER_SOCKET_RE.test(v) && !v.split('/').includes('..');
@@ -250,6 +260,11 @@ export function scratchEnv(base: NodeJS.ProcessEnv, dir: string, ident: { id: st
     env['KUBECONFIG'] = base['WICKED_SCRATCH_KUBECONFIG'];
     env['WICKED_K8S_CONTEXT'] = base['WICKED_SCRATCH_K8S_CONTEXT'];
     if (validDockerSocket(base['WICKED_SCRATCH_DOCKER_HOST'])) env[SCRATCH_INSTALL_DOCKER_HOST_ENV] = base['WICKED_SCRATCH_DOCKER_HOST'];
+  }
+  // The publish image build's own opt-in (independent of a cluster): a local socket AND a credential-free docker config, both named by the operator.
+  if (validDockerSocket(base['WICKED_SCRATCH_DOCKER_HOST']) && validDockerConfigDir(base['WICKED_SCRATCH_DOCKER_CONFIG'])) {
+    env[SCRATCH_BUILD_DOCKER_HOST_ENV] = base['WICKED_SCRATCH_DOCKER_HOST'];
+    env[SCRATCH_BUILD_DOCKER_CONFIG_ENV] = base['WICKED_SCRATCH_DOCKER_CONFIG'];
   }
   Object.assign(env, {
     HOME: join(dir, 'home'), WICKED_HOME: join(dir, 'whome'), WICKED_WORKER_HOME: join(dir, 'worker'),
@@ -340,6 +355,19 @@ export function clusterNamesOf(listing: { namespaces: string[]; cluster: string[
   };
 }
 
+/**
+ * Remove the images a recording's Apps publish built (they live in the host's container engine, outside the scratch home): the
+ * launching daemon lists the ones labelled with THIS launch's id and removes only those. Best effort; the same opt-in socket
+ * and config the build used, never anything else. `run` is injectable for tests.
+ */
+export function scratchImageCleanup(id: string, base: NodeJS.ProcessEnv, run: (args: string[], env: NodeJS.ProcessEnv) => string | null = (args, env) => { const r = spawnSync('docker', args, { env, encoding: 'utf8', timeout: 60_000 }); return r.status === 0 ? r.stdout : null; }): number {
+  if (!validDockerSocket(base['WICKED_SCRATCH_DOCKER_HOST']) || !validDockerConfigDir(base['WICKED_SCRATCH_DOCKER_CONFIG']) || !/^[0-9a-f-]{8,64}$/i.test(id)) return 0;
+  const env: NodeJS.ProcessEnv = { PATH: base['PATH'] ?? '', DOCKER_HOST: base['WICKED_SCRATCH_DOCKER_HOST'], DOCKER_CONFIG: base['WICKED_SCRATCH_DOCKER_CONFIG'] };
+  const ids = (run(['image', 'ls', '-q', '--no-trunc', '--filter', `label=${SCRATCH_IMAGE_LABEL}=${id}`], env) ?? '').split('\n').map((x) => x.trim()).filter((x) => /^sha256:[0-9a-f]{64}$/.test(x));
+  for (const img of new Set(ids)) run(['image', 'rm', '-f', img], env);
+  return new Set(ids).size;
+}
+
 /** Best-effort removal of those objects (only when the daemon was given a cluster at all); returns how many were deleted. */
 export function clusterCleanup(stateHome: string, kubectl: string, context: string | undefined, kubeconfig: string | undefined, run: (args: string[]) => string | null = (args) => { const r = spawnSync(kubectl, args, { encoding: 'utf8', timeout: 60_000, env: childEnvWithBootEstateDb(process.env) }); return r.status === 0 ? r.stdout : null; }): number {
   const hash = gatewayNamespace(stateHome).slice('wicked-sys-w'.length);
@@ -385,6 +413,7 @@ async function startOnce(opts: StartOpts): Promise<ScratchHandle> {
     if (clusterCleanupWanted(base)) {
       try { clusterCleanup(stateHome, base['WICKED_KUBECTL'] ?? 'kubectl', base['WICKED_SCRATCH_K8S_CONTEXT'], base['WICKED_SCRATCH_KUBECONFIG']); } catch { /* best effort: the boot sweep tries again */ }
     }
+    scratchImageCleanup(id, base);
     await wipeScratchDir(opts.dir);
     live.delete(opts.dir);
   };
