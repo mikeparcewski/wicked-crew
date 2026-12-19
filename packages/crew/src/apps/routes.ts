@@ -459,9 +459,11 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
     });
     const stages = deps.stages;
     if (stages !== undefined) {
-      const view = (s: StageRecord) => ({ id: s.id, app: s.app, action: s.action, version: s.version, tree: s.tree, conversation: s.conversation, state: s.state, key: s.key, attempt: s.attempt, digest: s.digest, params: s.params, ...(s.reason !== undefined ? { reason: s.reason } : {}), ...(s.record !== undefined ? { record: s.record } : {}), ...(s.result !== undefined ? { result: s.result } : {}), ...(s.preview !== undefined ? { preview: s.preview } : {}), ...(s.review !== undefined ? { review: s.review } : {}), ...(s.review?.state === 'passed' && (s.review.basisDigest === undefined || (s.preview !== undefined && s.review.basisDigest !== s.preview.digest)) ? { staleReview: true } : {}), createdAt: s.createdAt, updatedAt: s.updatedAt });
+      const view = (s: StageRecord) => ({ id: s.id, app: s.app, action: s.action, version: s.version, tree: s.tree, conversation: s.conversation, state: s.state, key: s.key, attempt: s.attempt, digest: s.digest, params: s.params, ...(s.reason !== undefined ? { reason: s.reason } : {}), ...(s.record !== undefined ? { record: s.record } : {}), ...(s.result !== undefined ? { result: s.result } : {}), ...(s.preview !== undefined ? { preview: s.preview } : {}), ...(s.review !== undefined ? { review: s.review } : {}), createdAt: s.createdAt, updatedAt: s.updatedAt });
       // The effective pre-write review requirement the SAME server policy enforces on approve (read-only; unknown or unreadable = independent).
-      const viewR = async (s: StageRecord) => ({ ...view(s), reviewRequirement: await stages.effectiveReviewRequirement() });
+      // staleReview (always present): a passed review that attested another preview than the one held (or no recorded basis). Added here, not in `view`, so it never competes with the other view fields.
+      const staleReview = (s: StageRecord): boolean => s.review?.state === 'passed' && (s.review.basisDigest === undefined || (s.preview !== undefined && s.review.basisDigest !== s.preview.digest));
+      const viewR = async (s: StageRecord) => ({ ...view(s), staleReview: staleReview(s), reviewRequirement: await stages.effectiveReviewRequirement() });
       const sid = (req: FastifyRequest): string => String((req.params as { sid?: string }).sid ?? '');
       app.post(`${V}/apps/:app/actions/:id/stage`, { config: { manifest: { requestType: 'AppStageBody', responseType: 'AppStageResponse', statusCodes: [200, 400, 403, 404, 409] } } }, async (req, reply) => {
         if (!humanOnly(req, reply, 'stage a write')) return reply;

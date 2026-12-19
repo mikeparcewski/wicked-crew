@@ -170,7 +170,7 @@ describe('the pre-write independent review', () => {
       expect(packets.at(-1)).toMatchObject({ idempotencyKey: 'crew-generated', args: expect.arrayContaining([{ name: 'title', from: 'param', value: 'Resolved basis' }, { name: 'owner', from: 'viewer', value: '(the approving viewer)' }]) });
       const view = (await h.call('GET', `/apps/review/stages/${s.id}`)).body as unknown as AppStageView & { review: { basisDigest?: string } };
       expect(view.review.basisDigest).toBe(view.preview!.digest);
-      expect(view.staleReview).toBeUndefined();
+      expect(view.staleReview).toBe(false);
       // The viewer's email changes after the review: the next preview resolves differently.
       h.viewers['priya'] = { id: 'priya', email: 'someone.else@example.com', name: 'priya', groups: null };
       const before = fx.hits.length;

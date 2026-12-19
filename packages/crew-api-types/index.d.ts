@@ -1758,7 +1758,7 @@ export interface WorkUnitRepoChecks {
   rerun?: FloorRerunMode;
   /** Checks the operator waived for this unit. Absent when empty. */
   waived?: string[];
-  /** The re-run armed at the gate and not yet consumed. Absent otherwise. */
+  /** The re-run armed at the gate and not yet consumed. False otherwise. */
   requested_rerun?: FloorRerun;
   /** (api-types 0.205.0, wicked-core#1392) On a floor that did not finish: the source of the test
    *  command a `targeted` re-run would run (`.wicked/checks.json` `test_targeted`, or the derived
@@ -20377,7 +20377,7 @@ export interface AppStageView {
   /** The separate-seat review of this stage's exact digest, when one was asked for (see `AppStageReview`). */
   review?: AppStageReview;
   /** True when a passed `review` attested a different preview than the one now held (or none was recorded): ask for the review again before approving. Absent otherwise. */
-  staleReview?: boolean;
+  staleReview: boolean;
   /** The prepared request the person was shown; approve must echo `preview.digest`. `card` is the same card a prepare answers (method, path, every argument, who). */
   preview?: { digest: string; card: AppActionCard; expiresAt: number };
   createdAt: number;
