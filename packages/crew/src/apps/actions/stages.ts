@@ -316,13 +316,15 @@ export class AppStageService {
     const params = JSON.parse(canonicalJson(input.params ?? {})) as Record<string, unknown>;
     const paramsSha = sha(canonicalJson(params));
     const named = input.conversation ?? null;
-    const conversation = named === null ? null : (this.deps.lineage?.rootOf(input.actor.id, named) ?? named);
-    // The key is scoped by the AUTHENTICATED person and the conversation they name: a client-supplied conversation alone never
-    // decides whose write a key is.
-    const scope = `${input.actor.id}|${conversation ?? ''}`;
-    const markScope = sha(`${scope}|${app}|${action}|${paramsSha}`);
     const digest = digestOf(app, action, basis, params);
     const out = await this.deps.stages.locked((tx) => {
+      // The lineage root is resolved HERE, inside the store's lock and in the same synchronous step as the lookup and the write: a
+      // link that lands while this call waits for the lock is seen, so one write never gets a stage under the old root.
+      const conversation = named === null ? null : (this.deps.lineage?.rootOf(input.actor.id, named) ?? named);
+      // The key is scoped by the AUTHENTICATED person and the conversation they name: a client-supplied conversation alone never
+      // decides whose write a key is.
+      const scope = `${input.actor.id}|${conversation ?? ''}`;
+      const markScope = sha(`${scope}|${app}|${action}|${paramsSha}`);
       const mine = tx.of({ app, action, viewer: input.actor.id, conversation, paramsSha });
       const last = mine[0];
       if (last !== undefined && !(last.state === 'declined' || last.state === 'superseded')) {
