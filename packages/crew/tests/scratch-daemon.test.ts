@@ -86,10 +86,10 @@ describe('scratch daemon: the opt-in container runtime socket for its own cluste
   const base = { PATH: '/usr/bin', WICKED_SCRATCH_KUBECONFIG: '/k', WICKED_SCRATCH_K8S_CONTEXT: 'scratch' };
   const mk = (extra: NodeJS.ProcessEnv): NodeJS.ProcessEnv => scratchEnv({ ...base, ...extra }, '/scratch/x', { id: ID, jwk }, 1, 1000, CONTROL);
   it('passes a local unix socket as the install-only variable, never as DOCKER_HOST', () => {
-    const env = mk({ WICKED_SCRATCH_DOCKER_HOST: 'unix:///Users/someone/.rd/docker.sock', DOCKER_HOST: 'unix:///ambient.sock' });
-    expect(env['WICKED_SCRATCH_INSTALL_DOCKER_HOST']).toBe('unix:///Users/someone/.rd/docker.sock');
+    const env = mk({ WICKED_SCRATCH_DOCKER_HOST: 'unix:///home/someone/.rd/docker.sock', DOCKER_HOST: 'unix:///ambient.sock' });
+    expect(env['WICKED_SCRATCH_INSTALL_DOCKER_HOST']).toBe('unix:///home/someone/.rd/docker.sock');
     expect(env['DOCKER_HOST']).toBeUndefined();
-    expect(scratchInstallDockerHost(env)).toBe('unix:///Users/someone/.rd/docker.sock');
+    expect(scratchInstallDockerHost(env)).toBe('unix:///home/someone/.rd/docker.sock');
   });
   it('is off by default, needs a cluster, and refuses anything but a clean unix socket path', () => {
     expect(mk({})['WICKED_SCRATCH_INSTALL_DOCKER_HOST']).toBeUndefined();
