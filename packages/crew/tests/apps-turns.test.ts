@@ -20,7 +20,7 @@ import { McpBroker, type McpBrokerDeps } from '../src/mcp/broker.js';
 import type { McpCallResponse } from '../src/core/types.js';
 import { registerAppRoutes } from '../src/apps/routes.js';
 import { AppStore, type AppRepoRegistry } from '../src/apps/store.js';
-import { APPS_SELF_CHECK_COMMAND, AppTurnService, PackageKnowledge, SPEC_SHAPE_GUIDE, appsUnitResolver, brokenRulesOf, builderLines, changeLine, engineGateWords, parkedRefusal, lastParagraph, packageJson, reasonNamingRules, refusalWords, turnProblem, type AppTurnServiceDeps, type KnowledgePackage, type TurnEngine } from '../src/apps/turns.js';
+import { APPS_SELF_CHECK_COMMAND, AppTurnService, PackageKnowledge, SPEC_SHAPE_GUIDE, appsUnitResolver, brokenRulesOf, builderLines, changeLine, engineGateWords, parkedRefusal, lastParagraph, packageJson, reasonNamingRules, refusalWords, reviewRequirementFromEnv, turnProblem, type AppTurnServiceDeps, type KnowledgePackage, type TurnEngine } from '../src/apps/turns.js';
 import { benchForAppsTurn, toEngineSeat } from '../src/core/engine-roster.js';
 import { APPS_GIT_IDENTITY } from '../src/apps/git-identity.js';
 import { readRules } from '../src/sources/policy/rules.js';
@@ -132,7 +132,7 @@ function fakeEngine() {
   return { engine, views, outputs, launched, cancelled, set, emit, events, ctl };
 }
 
-function setup(opts: { roster?: string; standIns?: AppTurnServiceDeps['standIns']; knowledge?: PackageKnowledge; auth?: boolean; verify?: (t: string) => Promise<{ runId: string; phase: string } | null> } = {}) {
+function setup(opts: { reviewRequirement?: AppTurnServiceDeps['reviewRequirement']; roster?: string; standIns?: AppTurnServiceDeps['standIns']; knowledge?: PackageKnowledge; auth?: boolean; verify?: (t: string) => Promise<{ runId: string; phase: string } | null> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'apps-turns-'));
   dirs.push(dir);
   const e = fakeEngine();
@@ -141,6 +141,7 @@ function setup(opts: { roster?: string; standIns?: AppTurnServiceDeps['standIns'
     engine: e.engine,
     roster: async () => opts.roster ?? '[{"key":"claude"},{"key":"codex"}]',
     ...(opts.standIns !== undefined ? { standIns: opts.standIns } : {}),
+    ...(opts.reviewRequirement !== undefined ? { reviewRequirement: opts.reviewRequirement } : {}),
     knowledge: opts.knowledge ?? new PackageKnowledge({ sources: async () => [] }),
     store: () => store,
   });
@@ -194,12 +195,12 @@ function snapshotTree(root: string, files: Record<string, string>): string {
   return execFileSync('git', ['mktree'], { input: `${input}\n`, env }).toString().trim();
 }
 
-async function startTurn(s: ReturnType<typeof setup>, message = 'add a breaches-by-priority chart', about: string[] = []) {
+async function startTurn(s: ReturnType<typeof setup>, message = 'add a breaches-by-priority chart', about: string[] = [], extra: Record<string, unknown> = {}) {
   const created = await s.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' });
   expect(created.status).toBe(201);
   const e1 = await s.call('POST', '/apps/escalations/edits', { base: 1, ops: [{ op: 'spec', spec: spec('Escalations') }, { op: 'query-text', query: 'open_count', text: 'select count(*) as open from support.tickets' }] });
   expect(e1.status, JSON.stringify(e1.body)).toBe(200);
-  const turn = await s.call('POST', '/apps/escalations/turns', { base: 2, message, about });
+  const turn = await s.call('POST', '/apps/escalations/turns', { base: 2, message, about, ...extra });
   expect(turn.status, JSON.stringify(turn.body)).toBe(202);
   return turn.body['runId'] as string;
 }
@@ -1808,5 +1809,159 @@ describe('apps turns: a git identity for the seats\' commits (crew#2138)', () =>
     expect(engineGateWords(null)).toBe('');
     expect(engineGateWords('  ')).toBe('');
     expect(engineGateWords('review failed.\nmore detail')).toBe('The engine said: review failed.');
+  });
+});
+
+// c-weekly-review W-PR6b: the one-seat turn (the `apps-turn-solo` preset). A policy-permitted internal path with its own
+// floor; it lands only on the person's explicit acceptance, as `accepted`, never as `reviewed`.
+describe('apps turns: the one-seat turn (explicit choice, person acceptance, no independent review)', () => {
+  const solo = { oneSeat: true };
+  const floor = async () => 'floor';
+  const soloDone = (s: ReturnType<typeof setup>, runId: string, seat = 'claude') => {
+    const v = s.views.get(runId)!;
+    v.units = (v.units as unknown as Array<{ id: string }>).filter((u) => !u.id.endsWith(':review')) as never;
+    s.set(runId, 'completed', { build: { status: 'done', assigned_cli: seat }, check: { status: 'done' } });
+  };
+  const finish = async (s: ReturnType<typeof setup>, runId: string) => {
+    const root = join(s.dir, 'apps', 'escalations');
+    await s.store.checkTurn('escalations', runId, { tree: snapshotTree(root, builtFiles()) });
+    s.outputs.set(`${runId}:build`, '- Added chart `chart-priority`');
+    soloDone(s, runId);
+    s.emit({ type: 'sessionCompleted', session: runId });
+    await s.settled();
+  };
+
+  it('launches apps-turn-solo with the reduced-assurance word and no stand-in; without the choice it is the ordinary turn', async () => {
+    const one = setup({ reviewRequirement: floor, roster: '[{"key":"claude"}]', standIns: async () => ({ consent: { scope: 'always', by: 'a person (human)', at: 1, via: 'setting' } as never }) });
+    await startTurn(one, 'add a chart', [], solo);
+    expect(one.launched[0]).toMatchObject({ workflow: 'apps-turn-solo', reducedAssurance: true });
+    expect(one.launched[0]!.standInAware).toBeUndefined();
+    expect(one.launched[0]!.standIn).toBeUndefined();
+    const plain = setup();
+    await startTurn(plain, 'add a chart', []);
+    expect(plain.launched[0]).toMatchObject({ workflow: 'apps-turn' });
+    expect(plain.launched[0]!.reducedAssurance).toBeUndefined();
+  });
+
+  it('FAILS CLOSED: only an explicit `floor` allows it; a configured independent requirement, garbage, an empty answer, a throw and a missing dependency all refuse, naming the way out, and launch nothing', async () => {
+    const cases: Array<AppTurnServiceDeps['reviewRequirement']> = [async () => 'independent', async () => 'sure', async () => '', async () => 'FLOOR ', async () => { throw new Error('policy busy'); }, undefined];
+    for (const req of cases) {
+      const s = setup({ roster: '[{"key":"claude"}]', ...(req !== undefined ? { reviewRequirement: req } : {}) });
+      const created = await s.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' });
+      expect(created.status).toBe(201);
+      await s.call('POST', '/apps/escalations/edits', { base: 1, ops: [{ op: 'spec', spec: spec('Escalations') }, { op: 'query-text', query: 'open_count', text: 'select count(*) as open from support.tickets' }] });
+      const r = await s.call('POST', '/apps/escalations/turns', { base: 2, message: 'add a chart', oneSeat: true });
+      expect(r.status, String(req)).toBe(409);
+      expect(r.body).toMatchObject({ code: 'independent_required' });
+      expect(String(r.body['error'])).toContain('second helper');
+      expect(s.launched).toHaveLength(0);
+      expect((await s.call('GET', '/apps/escalations')).body.app.turn).toBeNull();
+    }
+  });
+
+  it('the daemon reads WICKED_APPS_REVIEW_REQUIREMENT closed: unset, empty, garbage and `independent` are independent; only the exact `floor` is the floor', () => {
+    expect(reviewRequirementFromEnv({})).toBe('independent');
+    for (const v of ['', ' ', 'independent', 'sure', '1', 'true', 'floors', 'Floor', 'FLOOR', ' floor', 'floor ']) expect(reviewRequirementFromEnv({ WICKED_APPS_REVIEW_REQUIREMENT: v })).toBe('independent');
+    expect(reviewRequirementFromEnv({ WICKED_APPS_REVIEW_REQUIREMENT: 'floor' })).toBe('floor');
+  });
+
+  it('the requirement is read again when the person accepts: one that became independent while the turn waited stops the landing, and the turn stays held', async () => {
+    let required = 'floor';
+    const s = setup({ roster: '[{"key":"claude"}]', reviewRequirement: async () => required });
+    const runId = await startTurn(s, 'add a chart', [], solo);
+    await finish(s, runId);
+    required = 'independent';
+    const r = await s.call('POST', `/apps/escalations/turns/${runId}/accept`);
+    expect(r.status).toBe(409);
+    expect(r.body).toMatchObject({ code: 'independent_required' });
+    const d = (await s.call('GET', '/apps/escalations')).body.app;
+    expect(d.head.version).toBe(2);
+    expect(d.turns![0]).toMatchObject({ state: 'awaiting_acceptance' });
+    // The person can still discard it; a launcher that cannot say reads as a refusal too.
+    expect((await s.call('POST', `/apps/escalations/turns/${runId}/discard`)).status).toBe(200);
+  });
+
+  it('accept and discard racing: exactly one wins, and a discard never reports success for a version that landed', async () => {
+    for (let i = 0; i < 5; i++) {
+      const s = setup({ roster: '[{"key":"claude"}]', reviewRequirement: floor });
+      const runId = await startTurn(s, 'add a chart', [], solo);
+      await finish(s, runId);
+      const [acc, dis] = await Promise.all([s.call('POST', `/apps/escalations/turns/${runId}/accept`), s.call('POST', `/apps/escalations/turns/${runId}/discard`)]);
+      const d = (await s.call('GET', '/apps/escalations')).body.app;
+      expect([acc.status, dis.status].sort()).toEqual([200, 409]);
+      if (acc.status === 200) {
+        expect(d.head.version).toBe(3);
+        expect(d.turns![0]).toMatchObject({ state: 'landed' });
+      } else {
+        expect(d.head.version).toBe(2);
+        expect(d.turns![0]).toMatchObject({ state: 'cancelled', code: 'discarded' });
+      }
+      expect(d.turn).toBeNull();
+    }
+  });
+
+  it('a finished one-seat turn lands NOTHING by itself: it waits for the person, and the app stays read-only', async () => {
+    const s = setup({ reviewRequirement: floor, roster: '[{"key":"claude"}]' });
+    const runId = await startTurn(s, 'add a chart', [], solo);
+    await finish(s, runId);
+    const d = (await s.call('GET', '/apps/escalations')).body.app;
+    expect(d.head.version).toBe(2);
+    expect(d.turn).not.toBeNull();
+    expect(d.turns![0]).toMatchObject({ runId, state: 'awaiting_acceptance', builder: 'claude' });
+    expect((await s.call('POST', '/apps/escalations/turns', { base: 2, message: 'another change' })).body).toMatchObject({ code: 'turn_in_flight' });
+  });
+
+  it('the person accepts: it lands as `accepted` (no reviewer anywhere), once; the builder is excluded from the next publish\'s QE', async () => {
+    const s = setup({ reviewRequirement: floor, roster: '[{"key":"claude"}]', auth: true });
+    const created = await s.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' }, 'human');
+    expect(created.status).toBe(201);
+    await s.call('POST', '/apps/escalations/edits', { base: 1, ops: [{ op: 'spec', spec: spec('Escalations') }, { op: 'query-text', query: 'open_count', text: 'select count(*) as open from support.tickets' }] }, 'human');
+    const runId = (await s.call('POST', '/apps/escalations/turns', { base: 2, message: 'add a chart', oneSeat: true }, 'human')).body['runId'] as string;
+    await finish(s, runId);
+    // An agent seat can neither accept nor discard its own work.
+    expect((await s.call('POST', `/apps/escalations/turns/${runId}/accept`, undefined, 'agent')).status).toBe(403);
+    expect((await s.call('POST', `/apps/escalations/turns/${runId}/discard`, undefined, 'agent')).status).toBe(403);
+    const ok = await s.call('POST', `/apps/escalations/turns/${runId}/accept`, undefined, 'human');
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+    const d = (await s.call('GET', '/apps/escalations', undefined, 'human')).body.app;
+    expect(d.head.version).toBe(3);
+    expect(d.head.receipt).toBe('accepted');
+    const held = s.store.acceptedReceipt('escalations', (await s.store.acceptedFiles('escalations', 3)).tree);
+    expect(held).toMatchObject({ kind: 'accepted', acceptance: { runId, builder: 'claude', acceptedBy: 'priya' } });
+    expect(held!.review).toBeUndefined();
+    expect(d.turns![0]).toMatchObject({ state: 'landed', builder: 'claude', reviewer: null });
+    expect(d.turn).toBeNull();
+    // Never twice.
+    expect((await s.call('POST', `/apps/escalations/turns/${runId}/accept`, undefined, 'human')).status).toBe(409);
+  });
+
+  it('accept refuses a turn that is not a one-seat turn waiting for it, and never lands an ordinary turn without its review', async () => {
+    const s = setup();
+    const runId = await startTurn(s, 'add a chart', []);
+    expect((await s.call('POST', `/apps/escalations/turns/${runId}/accept`)).status).toBe(409);
+    // Still running: not ready either.
+    const one = setup({ reviewRequirement: floor, roster: '[{"key":"claude"}]' });
+    const solo1 = await startTurn(one, 'add a chart', [], solo);
+    expect((await one.call('POST', `/apps/escalations/turns/${solo1}/accept`)).body).toMatchObject({ code: 'not_ready' });
+  });
+
+  it('discard ends the waiting turn with nothing landed; a one-seat run with a failed check or a review unit lands nothing', async () => {
+    const s = setup({ reviewRequirement: floor, roster: '[{"key":"claude"}]' });
+    const runId = await startTurn(s, 'add a chart', [], solo);
+    await finish(s, runId);
+    expect((await s.call('POST', `/apps/escalations/turns/${runId}/discard`)).status).toBe(200);
+    const d = (await s.call('GET', '/apps/escalations')).body.app;
+    expect(d.head.version).toBe(2);
+    expect(d.turn).toBeNull();
+    expect(d.turns![0]).toMatchObject({ state: 'cancelled', code: 'discarded' });
+    // A one-seat run whose check did not pass is refused, not held.
+    const bad = setup({ reviewRequirement: floor, roster: '[{"key":"claude"}]' });
+    const r2 = await startTurn(bad, 'add a chart', [], solo);
+    const v = bad.views.get(r2)!;
+    v.units = (v.units as unknown as Array<{ id: string }>).filter((u) => !u.id.endsWith(':review')) as never;
+    bad.set(r2, 'completed', { build: { status: 'done', assigned_cli: 'claude' }, check: { status: 'rejected' } });
+    bad.emit({ type: 'sessionCompleted', session: r2 });
+    await bad.settled(r2);
+    expect((await bad.call('GET', '/apps/escalations')).body.app.turns![0]).toMatchObject({ state: 'refused', code: 'not_checked' });
   });
 });

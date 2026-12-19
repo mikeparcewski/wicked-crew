@@ -21,7 +21,7 @@ import { AppsSourceStage } from '../apps/exec/source-stage.js';
 import { APPS_STATE_FILENAME, AppStore, defaultAppsRoot } from '../apps/store.js';
 import { agentMay } from '../knowledge/gate/access.js';
 import { AppsSelfCheck } from '../apps/self-check.js';
-import { AppTurnService, PackageKnowledge, appsUnitResolver } from '../apps/turns.js';
+import { AppTurnService, PackageKnowledge, appsUnitResolver, reviewRequirementFromEnv } from '../apps/turns.js';
 import { freshenCheckout } from './chat-freshness.js';
 import { ErrorRing, teeStreamWithErrorRing } from './diagnostics.js';
 import { GateCache } from './gate-cache.js';
@@ -2966,6 +2966,10 @@ export async function createServer(
         const consent = consentFor(false, saved?.standInReview, 'apps turn', Date.now(), saved?.standInConsent);
         return consent === null ? {} : { consent };
       },
+      // The one-seat turn never waives a configured independent requirement. The requirement class of the runtime contract
+      // is not in the engine yet, so until it is the operator declares it for this daemon; anything but `floor` is read as
+      // `independent` (the stricter reading); unset reads as independent, so the one-seat turn is off until `floor` is set.
+      reviewRequirement: async () => reviewRequirementFromEnv(process.env),
       log: (m) => app.log.info(m),
     });
     if (typeof (adapter as { cancelRun?: unknown }).cancelRun === 'function' && typeof (adapter as { onEvent?: unknown }).onEvent === 'function') {

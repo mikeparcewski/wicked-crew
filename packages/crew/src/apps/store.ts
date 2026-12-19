@@ -69,7 +69,7 @@ export const APP_SLUG_RE = /^(?=.{1,48}$)[a-z][a-z0-9]*(?:-[a-z0-9]+){0,3}$/;
 export const RESERVED_APP_SLUGS: ReadonlySet<string> = new Set(['check', 'produce', 'uploads']);
 
 /** The receipts that make a tree part of an app's accepted history (DES §6.4). */
-const ACCEPTED: ReadonlySet<AppReceiptKind> = new Set(['you', 'reviewed', 'restored']);
+const ACCEPTED: ReadonlySet<AppReceiptKind> = new Set(['you', 'reviewed', 'accepted', 'restored']);
 
 export class AppStoreError extends Error {
   constructor(
@@ -91,6 +91,8 @@ interface StoredTurn extends AppTurnState {
   checkedTree?: string | null;
   /** What that check ran. */
   checkedSummary: AppCheckSummary | null;
+  /** The person's explicit one-seat choice: the run is `apps-turn-solo` and lands only on `acceptTurn`. */
+  solo?: boolean;
 }
 
 interface StoredApp {
@@ -161,6 +163,8 @@ export const TURN_LOG_SHOWN = 20;
 /** How a turn whose run is no longer running ends: it lands, or it ends with a reason (DES §9.2). */
 export type AppTurnSettlement =
   | { kind: 'land'; builder: string; reviewer: string; summary: string; change: string }
+  /** A one-seat turn whose check passed: held for the person's acceptance (nothing lands, the app stays read-only). */
+  | { kind: 'hold'; builder: string; summary: string; change: string }
   /** `rules`: (crew#1379) the steering rules the refused step broke, when any did. */
   | { kind: 'end'; state: 'refused' | 'failed' | 'cancelled'; code: string; reason: string; rules?: AppTurnRule[] }
   /** Not known yet (the engine did not answer, or would not stop a refused run): the turn stays in flight. */
@@ -178,14 +182,18 @@ export interface AppTurnLauncher {
     runId: string; app: string; repoId: string; base: number; message: string; about: string[]; actor: Actor;
     /** (K5) The app as the builder starts from it: its project, name, spec at head and last turns. */
     projectId?: string; name?: string; spec?: AppSpec; recent?: AppTurnRecord[];
+    /** The person's explicit one-seat choice (the `apps-turn-solo` preset). */
+    solo?: boolean;
   }): Promise<void>;
   isActive(runId: string): Promise<boolean>;
+  /** Why a one-seat turn may not land now (the requirement became independent), or `null`. Absent = refuse (fails closed). */
+  oneSeatRefusal?(): Promise<string | null>;
   /**
    * (K5) How a turn whose run is no longer running ends, read from the engine's record (never from the
    * worker): `land` only when its review by a seat distinct from its builder passed on exactly `checkedTree`.
    * Absent on a launcher that cannot tell: the turn then ends with no version.
    */
-  settlement?(input: { slug: string; runId: string; checkedTree: string | null; base: () => Promise<AppFiles>; landedSpec: (tree: string) => Promise<AppFiles> }): Promise<AppTurnSettlement>;
+  settlement?(input: { slug: string; runId: string; solo?: boolean; checkedTree: string | null; base: () => Promise<AppFiles>; landedSpec: (tree: string) => Promise<AppFiles> }): Promise<AppTurnSettlement>;
 }
 
 /** crew's repo registry, as the store needs it. */
@@ -517,7 +525,7 @@ export class AppStore {
       const p: StoredPublish = { runId, base: h.version, tree: h.tree, commit: h.commit, body: structuredClone(input.body), manifest: outcome.manifest, digest: outcome.digest, sources: outcome.sources, launchedBy: input.actor, at: this.now(), state: 'running' };
       const receipts = Object.values(a.receipts).flat();
       const last = Math.max(0, ...receipts.filter((r) => r.kind === 'published').map((r) => r.version));
-      const excludeSeats = [...new Set(receipts.filter((r) => r.kind === 'reviewed' && r.version > last).flatMap((r) => r.review === undefined ? [] : [r.review.builder]))];
+      const excludeSeats = [...new Set(receipts.filter((r) => (r.kind === 'reviewed' || r.kind === 'accepted') && r.version > last).flatMap((r) => (r.review ?? r.acceptance) === undefined ? [] : [(r.review ?? r.acceptance)!.builder]))];
       this.launching.add(runId);
       try {
         this.transact(slug, () => { (a.publishes ??= {})[runId] = p; });
@@ -677,7 +685,7 @@ export class AppStore {
       try {
         // The head's files are read only when a landed turn's change line needs them (xreview r4: a cold read failing
         // must never end a turn whose run is still parked).
-        outcome = await this.turns.settlement({ slug: a.slug, runId, checkedTree: t.checkedTree ?? null, base: () => this.files(a, this.head(a).tree), landedSpec: (tree) => this.files(a, tree) });
+        outcome = await this.turns.settlement({ slug: a.slug, runId, ...(t.solo === true ? { solo: true } : {}), checkedTree: t.checkedTree ?? null, base: () => this.files(a, this.head(a).tree), landedSpec: (tree) => this.files(a, tree) });
       } catch (err) {
         // The launcher throws only for a run the engine says has ENDED (a parked or running one answers `pending`):
         // a defect then ends the turn (failed), so the app is never wedged read-only (xreview r3, r4).
@@ -688,6 +696,15 @@ export class AppStore {
       // Not known yet: the turn stays in flight and settles on a later read; nothing is recorded that the engine's
       // record does not say, and no other turn starts meanwhile (xreview r2, r3).
       this.log(`[apps] turn ${runId} of ${a.slug} is not settled yet (it stays read-only): ${outcome.why}`);
+      return;
+    }
+    if (outcome.kind === 'hold') {
+      // Held for the person: recorded once (the turn stays in flight, the app read-only), never landed by crew itself.
+      const held = outcome;
+      const rec = (a.turnLog ?? []).find((r) => r.runId === runId);
+      if (rec !== undefined && rec.state !== 'awaiting_acceptance') {
+        this.transact(a.slug, () => this.patchTurnRecord(a, runId, { state: 'awaiting_acceptance', builder: held.builder, summary: held.summary.slice(0, 600) || null, change: held.change.slice(0, 300) || null }));
+      }
       return;
     }
     if (outcome.kind === 'land') {
@@ -762,7 +779,7 @@ export class AppStore {
     }
   }
 
-  async beginTurn(slug: string, input: { base: number; message: string; about: string[]; actor: Actor }): Promise<AppTurnState> {
+  async beginTurn(slug: string, input: { base: number; message: string; about: string[]; actor: Actor; oneSeat?: boolean }): Promise<AppTurnState> {
     const turns = this.turns;
     if (turns === null) throw new AppStoreError(501, 'not_implemented', 'this daemon cannot launch apps-turn runs yet');
     return this.withApp(slug, async () => {
@@ -772,7 +789,7 @@ export class AppStore {
       // The turn is recorded under the run id crew chose BEFORE the run starts, so a crash between the two
       // leaves a turn crew can ask about, never a run with no lock (codex r1 on the store).
       const runId = `apps-${slug}-${randomBytes(6).toString('hex')}`;
-      const turn: StoredTurn = { runId, startedAt: this.now(), base: input.base, actor: input.actor.id, launchedBy: input.actor, checked: null, checkedTree: null, checkedSummary: null };
+      const turn: StoredTurn = { runId, startedAt: this.now(), base: input.base, actor: input.actor.id, launchedBy: input.actor, checked: null, checkedTree: null, checkedSummary: null, ...(input.oneSeat === true ? { solo: true } : {}) };
       this.launching.add(runId);
       const record: AppTurnRecord = {
         runId, at: turn.startedAt, actor: input.actor.id, message: input.message, about: [...input.about], base: input.base,
@@ -793,7 +810,7 @@ export class AppStore {
         }
         const head = await this.files(a, this.head(a).tree);
         const recent = structuredClone((a.turnLog ?? []).filter((r) => r.runId !== runId).slice(-5));
-        await turns.launch({ runId, app: slug, repoId: a.repoId, base: input.base, message: input.message, about: input.about, actor: input.actor, projectId: a.projectId, name: a.name, spec: head.spec, recent });
+        await turns.launch({ ...(input.oneSeat === true ? { solo: true } : {}), runId, app: slug, repoId: a.repoId, base: input.base, message: input.message, about: input.about, actor: input.actor, projectId: a.projectId, name: a.name, spec: head.spec, recent });
       } catch (err) {
         if (a.turn?.runId === runId) {
           // A launch the engine refused is a turn that never ran: its record says why, and nothing landed.
@@ -811,6 +828,44 @@ export class AppStore {
         this.launching.delete(runId);
       }
       return { runId, startedAt: turn.startedAt, base: turn.base, actor: turn.actor };
+    });
+  }
+
+  /**
+   * The person accepts a one-seat turn that is waiting (`awaiting_acceptance`): it lands as an `accepted` version, labelled
+   * as accepted by the person with no independent review. Only on the tree crew's check offered, only for a turn launched
+   * as one-seat, and never twice (the turn is cleared when it lands).
+   */
+  async acceptTurn(slug: string, runId: string, actor: Actor): Promise<AppVersion> {
+    return this.withApp(slug, async () => {
+      const a = this.app(slug);
+      const t = a.turn;
+      if (t === null || t.runId !== runId) throw new AppStoreError(409, 'not_this_turn', `run ${runId} is not ${slug}'s turn waiting for you`);
+      if (t.solo !== true) throw new AppStoreError(409, 'not_accepted_by_a_person', 'only a one-seat turn is accepted by a person; this one needs its distinct review');
+      const rec = (a.turnLog ?? []).find((r) => r.runId === runId);
+      if (rec?.state !== 'awaiting_acceptance') throw new AppStoreError(409, 'not_ready', 'this turn is not waiting for your acceptance: its run has not ended with a passing check');
+      // The requirement is read again HERE, at the point of use: one that became independent since the launch stops the landing.
+      const refusal = this.turns?.oneSeatRefusal === undefined ? 'the one-seat requirement cannot be read, so it reads as independent' : await this.turns.oneSeatRefusal();
+      if (refusal !== null) throw new AppStoreError(409, 'independent_required', refusal);
+      return this.landTurnLocked(a, { runId, commit: t.checked ?? '', builder: rec.builder ?? '', reviewer: '', summary: rec.summary ?? '', ...(rec.change !== null ? { change: rec.change } : {}), acceptedBy: actor.id });
+    });
+  }
+
+  /**
+   * The person discards a one-seat turn that is waiting: nothing lands, the app is editable again. The state is read and the
+   * turn ended under the app's lock, so a discard that races an accept either ends the turn (and the accept is `not_this_turn`)
+   * or finds it landed (and is refused): it never reports a discard of a version that landed.
+   */
+  async discardTurn(slug: string, runId: string): Promise<void> {
+    await this.withApp(slug, async () => {
+      const a = this.app(slug);
+      const rec = (a.turnLog ?? []).find((r) => r.runId === runId);
+      if (a.turn?.runId !== runId || a.turn.solo !== true || rec?.state !== 'awaiting_acceptance') throw new AppStoreError(409, 'not_this_turn', `run ${runId} is not a one-seat turn of ${slug} waiting for you`);
+      this.transact(slug, () => {
+        a.turn = null;
+        this.patchTurnRecord(a, runId, { state: 'cancelled', endedAt: this.now(), code: 'discarded', reason: 'you discarded this one-seat turn; nothing landed' });
+      });
+      await this.git(a).dropRef(['wicked', 'apps-checked', runId]);
     });
   }
 
@@ -906,7 +961,7 @@ export class AppStore {
     return this.withApp(slug, async () => this.landTurnLocked(this.app(slug), input));
   }
 
-  private async landTurnLocked(a: StoredApp, input: { runId: string; commit: string; builder: string; reviewer: string; summary: string; change?: string }): Promise<AppVersion> {
+  private async landTurnLocked(a: StoredApp, input: { runId: string; commit: string; builder: string; reviewer: string; summary: string; change?: string; acceptedBy?: string }): Promise<AppVersion> {
     const slug = a.slug;
     {
       const t = a.turn;
@@ -914,16 +969,24 @@ export class AppStore {
       if (t.checked === null || t.checked !== input.commit.toLowerCase()) {
         throw new AppStoreError(409, 'not_checked', `commit ${input.commit} is not the tree this turn's check offered`);
       }
-      if (input.builder.trim() === '' || input.reviewer.trim() === '' || input.builder === input.reviewer) {
+      // A one-seat turn lands ONLY through the person's acceptance, and an acceptance lands ONLY a one-seat turn: neither path
+      // can stand in for the other (a reviewed turn needs its distinct reviewer; a solo turn has none to name).
+      if ((t.solo === true) !== (input.acceptedBy !== undefined)) {
+        throw new AppStoreError(409, 'not_accepted_by_a_person', t.solo === true ? 'a one-seat turn lands only when the person accepts it' : 'only a one-seat turn is accepted by a person; this one needs its distinct review');
+      }
+      if (input.acceptedBy === undefined && (input.builder.trim() === '' || input.reviewer.trim() === '' || input.builder === input.reviewer)) {
         throw new AppStoreError(409, 'reviewer_not_distinct', 'a turn lands only after a review by a seat distinct from its builder');
       }
+      if (input.acceptedBy !== undefined && input.builder.trim() === '') throw new AppStoreError(409, 'builder_unknown', 'the seat that built this turn is not known, so it cannot be recorded');
       await this.guard(a, t.base, 'the turn', { turnRun: t.runId });
       const git = this.git(a);
       const tree = t.checkedTree ?? null;
       if (tree === null) throw new AppStoreError(409, 'not_checked', 'this turn has no checked tree');
       const at = this.now();
       const version = a.versions.length + 1;
-      const receipt: AppReceipt = { kind: 'reviewed', tree, version, at, actor: t.launchedBy, review: { runId: t.runId, builder: input.builder, reviewer: input.reviewer } };
+      const receipt: AppReceipt = input.acceptedBy !== undefined
+        ? { kind: 'accepted', tree, version, at, actor: t.launchedBy, acceptance: { runId: t.runId, builder: input.builder, acceptedBy: input.acceptedBy } }
+        : { kind: 'reviewed', tree, version, at, actor: t.launchedBy, review: { runId: t.runId, builder: input.builder, reviewer: input.reviewer } };
       // The version is a commit on the head whose tree is the checked one (the builder's intermediate
       // commits stay on the run's branch).
       const commit = await git.commitTree(tree, this.head(a).commit, `v${version}: ${(input.change ?? input.summary).replace(/\s+/g, ' ').trim()}`, at);
@@ -939,7 +1002,7 @@ export class AppStore {
         if (typeof name === 'string' && name.trim() !== '') a.name = name;
         this.patchTurnRecord(a, t.runId, {
           state: 'landed', endedAt: at, version: landed.version, change: (input.change ?? '').slice(0, 300) || null,
-          summary: input.summary.slice(0, 600) || null, builder: input.builder, reviewer: input.reviewer, code: null, reason: null,
+          summary: input.summary.slice(0, 600) || null, builder: input.builder, reviewer: input.acceptedBy !== undefined ? null : input.reviewer, code: null, reason: null,
         });
       });
       await this.mirror(a, commit);
@@ -1193,7 +1256,7 @@ export class AppStore {
   private restoredReceipt(from: number, held: AppReceipt, actor: Actor): (version: number, tree: string, at: number) => AppReceipt {
     const origin = held.kind === 'restored' && held.restoredFrom !== undefined
       ? { originKind: held.restoredFrom.originKind, originVersion: held.restoredFrom.originVersion }
-      : { originKind: held.kind as 'you' | 'reviewed', originVersion: held.version };
+      : { originKind: held.kind as 'you' | 'reviewed' | 'accepted', originVersion: held.version };
     return (version, tree, at) => ({ kind: 'restored', tree, version, at, actor, restoredFrom: { version: from, ...origin } });
   }
 
