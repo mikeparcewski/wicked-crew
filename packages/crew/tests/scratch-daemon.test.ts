@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { childEnvWithBootEstateDb } from '../src/core/governance-store.js';
 import { ADVANCED_ENV_KEYS } from '../src/core/env-settings.js';
-import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
+import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, campaignNodes, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
 import { SCRATCH_WRITES } from '../src/api/scratch-routes.js';
 import { escapingLinks, prepareScratchRepos, repoAllowed, repoSourceProblem } from '../src/api/scratch-repos.js';
 
@@ -79,6 +79,65 @@ describe('scratch daemon: marker', () => {
     const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: pub }, format: 'jwk' });
     expect(verify(null, Buffer.from(`wicked-scratch-write|${nonce}|${origin}|${ID}`), key, Buffer.from(r.headers.get('x-wicked-scratch-proof')!, 'base64url'))).toBe(true);
     expect((await post(origin, '/api/v1/chats')).headers.get('x-wicked-scratch-proof')).toBeNull();
+  });
+});
+
+describe('scratch daemon: schedules, learn schedules, campaigns, default evals (flow d, first integration)', () => {
+  const put = (origin: string, p: string, body: unknown): Promise<Response> => fetch(origin + p, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const postJson = (origin: string, p: string, body: unknown): Promise<Response> => fetch(origin + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  async function serveSched(caps?: { messages: number; runs: number }): Promise<string> {
+    const app = Fastify({ logger: false });
+    registerScratchMode(app, envFor(caps ? { WICKED_SCRATCH_CAPS: JSON.stringify(caps) } : {}));
+    for (const p of ['/api/v1/schedules/s1', '/api/v1/learn/schedules/l1']) app.put(p, async () => ({ ok: true }));
+    for (const p of ['/api/v1/schedules/s1/run', '/api/v1/learn/schedules/l1/run-now', '/api/v1/campaigns', '/api/v1/testing/default-evals/run']) app.post(p, async () => ({ ok: true }));
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    apps.push(app);
+    return `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
+  }
+  it('saves a schedule only as on-demand (enabled false); an enabled or unstated one is refused', async () => {
+    const origin = await serveSched();
+    for (const p of ['/api/v1/schedules/s1', '/api/v1/learn/schedules/l1']) {
+      expect((await put(origin, p, { workflow: 'w', everyHours: 24, enabled: false })).status, p).toBe(200);
+      for (const body of [{ enabled: true }, {}, { enabled: 'false' }, { enabled: null }]) {
+        const r = await put(origin, p, body);
+        expect(r.status, `${p} ${JSON.stringify(body)}`).toBe(403);
+        expect(((await r.json()) as { code: string }).code).toBe('scratch_schedule_refused');
+      }
+    }
+  });
+  it('spends the run cap on each schedule run-now, and the default evals run is taken', async () => {
+    const origin = await serveSched({ messages: 5, runs: 2 });
+    expect((await postJson(origin, '/api/v1/schedules/s1/run', {})).status).toBe(200);
+    expect((await postJson(origin, '/api/v1/learn/schedules/l1/run-now', {})).status).toBe(200);
+    const over = await postJson(origin, '/api/v1/schedules/s1/run', {});
+    expect(over.status).toBe(403);
+    expect(((await over.json()) as { code: string }).code).toBe('scratch_cap');
+    expect((await postJson(origin, '/api/v1/testing/default-evals/run', { project: 'all' })).status).toBe(200);
+  });
+  it('takes a campaign of agent scenarios on named copies, and refuses a host command, a seat list, a project fan-out and a wide one (each guard is load-bearing)', async () => {
+    const agent = { id: 'a', agent: { problem: 'p' } };
+    const good = { scenarios: [agent], repoRefs: ['r1'] };
+    expect(campaignNodes(good)).toBe(1);
+    expect((await postJson(await serveSched(), '/api/v1/campaigns', good)).status).toBe(200);
+    for (const [why, body] of [
+      ['a tool command', { scenarios: [{ id: 'a', tool: { cmd: ['sh', '-c', 'id'] } }], repoRefs: ['r1'] }],
+      ['a tool beside an agent', { scenarios: [{ id: 'a', tool: { cmd: ['id'] }, agent: { problem: 'p' } }], repoRefs: ['r1'] }],
+      ['no scenario kind', { scenarios: [{ id: 'a' }], repoRefs: ['r1'] }],
+      ['clisJson', { ...good, clisJson: '[]' }],
+      ['a project', { scenarios: [agent], projectId: 'p1' }],
+      ['no repos', { scenarios: [agent] }],
+      ['too many nodes', { scenarios: [agent, { ...agent, id: 'b' }, { ...agent, id: 'c' }], repoRefs: ['r1', 'r2'] }],
+      ['not an object', 'x'],
+    ] as Array<[string, unknown]>) {
+      expect(campaignNodes(body), why).toBeNull();
+      const r = await postJson(await serveSched(), '/api/v1/campaigns', body);
+      expect(r.status, why).toBe(403);
+      expect(((await r.json()) as { code: string }).code, why).toBe('scratch_campaign_refused');
+    }
+    // A campaign spends the run cap by its node count.
+    const origin = await serveSched({ messages: 5, runs: 3 });
+    expect((await postJson(origin, '/api/v1/campaigns', { scenarios: [agent, { ...agent, id: 'b' }], repoRefs: ['r1'] })).status).toBe(200);
+    expect(((await (await postJson(origin, '/api/v1/campaigns', { scenarios: [agent, { ...agent, id: 'b' }], repoRefs: ['r1'] })).json()) as { code: string }).code).toBe('scratch_cap');
   });
 });
 
@@ -307,8 +366,8 @@ describe('scratch daemon: environment and boot', () => {
 describe('scratch write list: one list in two repositories', () => {
   it('is the list the recorder guard holds (the digest is pinned in both repositories tests)', () => {
     const digest = createHash('sha256').update(SCRATCH_WRITES.map(([m, re]) => `${m} ${re.source.replace(/\\\//g, '/')}`).join('\n')).digest('hex');
-    expect(digest).toBe('5a26c3a4e99e8a32caaa14c53503d2a2bb1656438807d52dec8b822a6be6ea3f');
-    expect(readFileSync(new URL('../src/api/scratch-routes.ts', import.meta.url), 'utf8').split('\n')[0]).toBe('// ROUTES-SHA256 5a26c3a4e99e8a32caaa14c53503d2a2bb1656438807d52dec8b822a6be6ea3f');
+    expect(digest).toBe('fd5a364b585a49dd8c959772d760cbac3954bfa31d8592a3f1e005f051d2c09f');
+    expect(readFileSync(new URL('../src/api/scratch-routes.ts', import.meta.url), 'utf8').split('\n')[0]).toBe('// ROUTES-SHA256 fd5a364b585a49dd8c959772d760cbac3954bfa31d8592a3f1e005f051d2c09f');
   });
 });
 
@@ -408,7 +467,7 @@ describe('scratch write list against the real route manifest', () => {
     ['POST', '/api/v1/runs/x/deliver'], ['POST', '/api/v1/runs/x/redeliver'], ['POST', '/api/v1/runs/x/tracker-actions'], ['POST', '/api/v1/deliver/text'], ['POST', '/api/v1/projects/x/product/publish'], ['POST', '/api/v1/projects/x/demo'],
     ['POST', '/api/v1/runs/x/demo/export'], ['PUT', '/api/v1/runs/x/demo/script'], ['PUT', '/api/v1/runs/x/walkthrough/storyline'],
     ['POST', '/api/v1/voice/model'], ['POST', '/api/v1/voice/tts'], ['POST', '/api/v1/voice/transcribe'], ['POST', '/api/v1/maintenance'], ['POST', '/api/v1/team/outbox/replay'],
-    ['POST', '/api/v1/schedules/x/run'], ['PUT', '/api/v1/schedules/x'], ['PUT', '/api/v1/learn/schedules/x'], ['POST', '/api/v1/standing-orders'], ['POST', '/api/v1/campaigns'], ['POST', '/api/v1/tracker-links'], ['POST', '/api/v1/linked-issues/preview'],
+    ['POST', '/api/v1/standing-orders'], ['POST', '/api/v1/tracker-links'], ['POST', '/api/v1/linked-issues/preview'],
     ['PUT', '/api/v1/repos/x/seat-base'], ['PUT', '/api/v1/repos/x/watch'], ['PUT', '/api/v1/deliveries/freeze'], ['POST', '/api/v1/apps/x/actions/x/run'], ['POST', '/api/v1/apps/produce'], ['POST', '/api/v1/governance/steering/import'], ['POST', '/api/v1/testing/corpora/import'], ['POST', '/api/v1/skills/analyze'],
   ];
   it('names every route it must refuse as a route the daemon really has, and refuses it', () => {
@@ -429,7 +488,7 @@ describe('scratch write list against the real route manifest', () => {
     const takenRoutes = writes.filter((w) => taken(w.m, w.p));
     expect(takenRoutes.length).toBe(SCRATCH_WRITES.length + 0 > 0 ? takenRoutes.length : 0);
     expect(takenRoutes.length).toBeGreaterThan(80);
-    expect(takenRoutes.length).toBeLessThan(110);
+    expect(takenRoutes.length).toBeLessThan(125);
   });
 });
 
