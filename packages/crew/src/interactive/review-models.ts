@@ -188,12 +188,14 @@ export class AuthorModelStore {
 /**
  * The launch roster for a card's seats, as `clisJson`; `null` when a seat is not on the roster. A ONE-seat card's
  * writer is pinned to the card's canonical writer model (the ACP bridge dropped), so the model that wrote the work is
- * known by construction and the later review can prove its own differs.
+ * known by construction and the later review can prove its own differs. The record also declares `review_models` (the
+ * writer's model, then the checker's) so the engine's stand-in for the writing run's own check runs the other model.
  */
-export function oneSeatClisJson(roster: readonly SeatRecord[], seats: readonly string[], check?: { writerModel: string }): string | null {
+export function oneSeatClisJson(roster: readonly SeatRecord[], seats: readonly string[], check?: { writerModel: string; reviewerModel: string }): string | null {
   const picked = seats.map((k) => roster.find((s) => s.key === k));
   if (picked.some((s) => s === undefined)) return null;
   const records = picked as SeatRecord[];
-  if (check !== undefined && records.length === 1) return JSON.stringify([pinSeatRecord(records[0]!, check.writerModel)]);
+  // `review_models` is what the engine's stand-in reads: it picks the first model that differs from the pinned writer's.
+  if (check !== undefined && records.length === 1) return JSON.stringify([{ ...pinSeatRecord(records[0]!, check.writerModel), review_models: [check.writerModel, check.reviewerModel] }]);
   return JSON.stringify(records);
 }
