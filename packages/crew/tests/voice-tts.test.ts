@@ -213,7 +213,7 @@ describe('tts under a long state home (crew#2296: espeak-ng keeps its data path 
       const out = join(root, 'out.wav');
       const longTmp = join(root, 't'.repeat(150));
       mkdirSync(longTmp);
-      const r = spawnSync('python3', ['-c', TTS_SHORT_DATA_LAUNCHER, 'm.onnx', 'm.json', out], { input: 'hi there\n', env: { PATH: process.env['PATH'] ?? '', PYTHONPATH: join(root, 'site'), TMPDIR: longTmp }, encoding: 'utf8' });
+      const r = spawnSync('python3', ['-c', TTS_SHORT_DATA_LAUNCHER, 'm.onnx', 'm.json', out], { input: 'hi there\n', env: { ...process.env, PYTHONPATH: join(root, 'site'), TMPDIR: longTmp }, encoding: 'utf8' });
       expect(r.status, r.stderr).toBe(0);
       const [data, text, sentinel] = readFileSync(out + '.seen', 'utf8').split('|');
       expect(text).toBe('hi there');
