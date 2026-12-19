@@ -5,7 +5,7 @@
  *
  *  - ONE stage per (scope, app, action, params): staging the same params again returns the same stage. The scope is
  *    the conversation (the chat id until the conversation id of W-PR8 exists) or, with none, the person.
- *  - The KEY is `sha256(scope | app | action | params | attempt)` cut to 32 hex: stable for the stage's whole life, so
+ *  - The KEY is `sha256(person | conversation | app | action | params | attempt)` cut to 32 hex: stable for the stage's whole life, so
  *    every prepare of it sends the same `Idempotency-Key` (apps/actions/card.ts). A declined or superseded stage's
  *    next stage is attempt + 1, a new key: a decline never lets an old key be sent.
  *  - The DIGEST binds the stage to the version, tree and action hash it was staged on. W-PR4's approve re-reads them
@@ -59,6 +59,12 @@ export interface StageRecord {
 interface StateFile {
   version: 1;
   stages: Record<string, StageRecord>;
+  /**
+   * The highest attempt ever made per (person, conversation, app, action, params). It outlives pruning, so the same write staged
+   * again after its old stage was pruned still gets a NEW attempt and so a new key; a key is never reused for another write.
+   * One short entry per distinct staged write; never evicted.
+   */
+  marks?: Record<string, number>;
 }
 
 const KEEP_ENDED_MS = 30 * 24 * 60 * 60 * 1000;
@@ -92,9 +98,15 @@ export class AppStageStore {
   }
 
   private read(): StateFile {
-    if (!existsSync(this.stateFile)) return { version: 1, stages: {} };
-    const parsed = JSON.parse(readFileSync(this.stateFile, 'utf8')) as StateFile;
+    if (!existsSync(this.stateFile)) return { version: 1, stages: {}, marks: {} };
+    let parsed: StateFile;
+    try {
+      parsed = JSON.parse(readFileSync(this.stateFile, 'utf8')) as StateFile;
+    } catch (err) {
+      throw new Error(`${this.stateFile} could not be read as a stage store (${err instanceof Error ? err.message : 'unreadable'}); staged writes are off until it is fixed or removed`);
+    }
     if (parsed.version !== 1 || typeof parsed.stages !== 'object' || parsed.stages === null) throw new Error(`${this.stateFile} is not a stage store this daemon can read`);
+    parsed.marks ??= {};
     return parsed;
   }
 
@@ -157,9 +169,15 @@ export class StageTx {
       .sort((a, b) => b.attempt - a.attempt);
   }
 
-  add(s: Omit<StageRecord, 'id'>): StageRecord {
+  /** The highest attempt ever made for this write, pruned stages included. */
+  mark(scope: string): number {
+    return this.state.marks?.[scope] ?? 0;
+  }
+
+  add(s: Omit<StageRecord, 'id'>, markScope: string): StageRecord {
     const rec: StageRecord = { ...s, id: randomUUID() };
     this.state.stages[rec.id] = rec;
+    (this.state.marks ??= {})[markScope] = Math.max(this.mark(markScope), rec.attempt);
     this.dirty = true;
     return rec;
   }
@@ -212,7 +230,10 @@ export class AppStageService {
     const params = JSON.parse(canonicalJson(input.params ?? {})) as Record<string, unknown>;
     const paramsSha = sha(canonicalJson(params));
     const conversation = input.conversation ?? null;
-    const scope = conversation ?? `viewer:${input.actor.id}`;
+    // The key is scoped by the AUTHENTICATED person and the conversation they name: a client-supplied conversation alone never
+    // decides whose write a key is.
+    const scope = `${input.actor.id}|${conversation ?? ''}`;
+    const markScope = sha(`${scope}|${app}|${action}|${paramsSha}`);
     const digest = digestOf(app, action, basis, params);
     const out = await this.deps.stages.locked((tx) => {
       const mine = tx.of({ app, action, viewer: input.actor.id, conversation, paramsSha });
@@ -222,8 +243,8 @@ export class AppStageService {
         if (last.state !== 'staged' || last.digest === digest) return { stage: structuredClone(last), created: false, superseded: null as StageRecord | null };
         tx.update(last, { state: 'superseded', reason: 'the app or action changed after it was staged' });
       }
-      const attempt = (last?.attempt ?? 0) + 1;
-      const rec = tx.add({ app, action, version: basis.version, tree: basis.tree, actionHash: basis.actionHash, conversation, viewer: input.actor.id, params, paramsSha, digest, key: keyOf(scope, app, action, paramsSha, attempt), attempt, state: 'staged', createdAt: this.now(), updatedAt: this.now(), epoch: this.deps.stages.epoch });
+      const attempt = Math.max(last?.attempt ?? 0, tx.mark(markScope)) + 1;
+      const rec = tx.add({ app, action, version: basis.version, tree: basis.tree, actionHash: basis.actionHash, conversation, viewer: input.actor.id, params, paramsSha, digest, key: keyOf(scope, app, action, paramsSha, attempt), attempt, state: 'staged', createdAt: this.now(), updatedAt: this.now(), epoch: this.deps.stages.epoch }, markScope);
       return { stage: structuredClone(rec), created: true, superseded: last !== undefined && last.state === 'superseded' ? structuredClone(last) : null };
     });
     if (out.superseded !== null) this.audit('apps.stage.superseded', input.actor, out.superseded);

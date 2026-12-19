@@ -12,6 +12,7 @@ mentioned only where a daemon release depends on them.
 
 ### Added
 
+- **Apps: staged writes (Refs #2313).** `POST /apps/:app/actions/:id/stage` records ONE write for later approval without preparing or sending anything (`GET /apps/:app/stages`, `GET .../stages/:sid`, `POST .../stages/:sid/decline`; human only, the stage's own person). One stage per person, conversation, app, action and params, with a stable idempotency key that never repeats for another write (attempts are counted past pruning) and a digest of the accepted tree and action; decline is terminal. A stage left `applying` by a stopped daemon becomes `needs_reconcile` at boot. A damaged `daemon-apps-stages.json` turns staged writes off and logs why; Apps stays on.
 - **Apps: a staged API write keeps one Idempotency-Key across prepares (Refs #2313).** `POST /apps/:app/actions/:id/prepare` takes an optional `idempotencyKey` (8-64 of `A-Za-z0-9_-`) that is shown on the card and sent instead of the record id; one key stands for one action with one set of parameters (another set is `409 idempotency_key_reused`), and an action that sets the header itself cannot also be given one (`409 idempotency_key_conflict`). A required `Idempotency-Key` header no longer fails the source check: crew fills it at prepare.
 
 ## [0.28.4] — 2026-12-18
