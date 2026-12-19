@@ -224,6 +224,9 @@ export function dropBootEstateStore(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  * PARENT daemon's `WICKED_SCRATCH_DOCKER_HOST` (off by default, next to `WICKED_SCRATCH_KUBECONFIG`); only a local unix socket
  * path is taken (no tcp or ssh endpoint, no `..`). The scratch daemon receives it as `WICKED_SCRATCH_INSTALL_DOCKER_HOST`, which
  * only the install child reads: it is never `DOCKER_HOST` in the daemon's own environment, so no other child inherits it.
+ * LIMIT, plainly: this stops INHERITANCE by children, not same-uid inspection. `ps eww` (macOS) and `/proc/<pid>/environ` (Linux) still
+ * show the environment block the daemon started with, and seats run as the operator's own user on the host, so a seat with a shell can
+ * find the socket today (it is also just the operator's own runtime socket). A seat with a shell is host-trusted at that level.
  */
 export const SCRATCH_INSTALL_DOCKER_HOST_ENV = 'WICKED_SCRATCH_INSTALL_DOCKER_HOST';
 const DOCKER_SOCKET_RE = /^unix:\/\/\/[A-Za-z0-9._\/@ +-]+$/;

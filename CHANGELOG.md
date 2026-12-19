@@ -12,7 +12,7 @@ mentioned only where a daemon release depends on them.
 
 ### Added
 
-- A demo recording on a machine whose container runtime is not at the default socket (Rancher Desktop, colima) can set up its throwaway Studio's cluster: name the runtime's unix socket in `WICKED_SCRATCH_DOCKER_HOST` on the daemon that launches recordings (off by default; only a local unix socket path is taken). The throwaway Studio hands it to its own cluster install only, never to its other child processes (crew#2276).
+- A demo recording on a machine whose container runtime is not at the default socket (Rancher Desktop, colima) can set up its throwaway Studio's cluster: name the runtime's unix socket in `WICKED_SCRATCH_DOCKER_HOST` on the daemon that launches recordings (off by default; only a local unix socket path is taken). The throwaway Studio hands it to its own cluster install only, never to its other child processes (crew#2276). This stops inheritance by children, not inspection by the same user: a seat with a shell on the host can still find the operator's own runtime socket, as it can today.
 
 ## [0.28.4] — 2026-12-18
 
