@@ -130,7 +130,7 @@ async function requireBases(bin: string, ctx: string, deadlineMs: number, env: N
  * answers the image id (`sha256:…`). Every base image must already be on the engine ({@link requireBases}):
  * a missing one is refused, never pulled. The build itself asks for no pull (`--pull=false`) and never pushes.
  */
-export async function buildImage(ctx: string, tag: string, labels: Record<string, string>, opts: { bin?: string; env?: NodeJS.ProcessEnv; deadlineMs?: number } = {}): Promise<{ id: string; log: string }> {
+export async function buildImage(ctx: string, tag: string, labels: Record<string, string>, opts: { bin?: string; env?: NodeJS.ProcessEnv; deadlineMs?: number; network?: 'none' } = {}): Promise<{ id: string; log: string }> {
   const bin = opts.bin ?? 'docker';
   const env = opts.env ?? process.env;
   // THIS build's id, written by the engine itself (never read back through the tag, which another build may move).
@@ -138,7 +138,7 @@ export async function buildImage(ctx: string, tag: string, labels: Record<string
   const iidFile = join(iidDir, 'iid');
   try {
     await requireBases(bin, ctx, opts.deadlineMs ?? BUILD_DEADLINE_MS, env);
-    const args = ['build', '--pull=false', '--tag', tag, '--iidfile', iidFile, '--file', `${ctx}/Dockerfile`];
+    const args = ['build', '--pull=false', ...(opts.network === 'none' ? ['--network=none'] : []), '--tag', tag, '--iidfile', iidFile, '--file', `${ctx}/Dockerfile`];
     for (const [k, v] of Object.entries(labels)) args.push('--label', `${k}=${v}`);
     args.push(ctx);
     const b = await run(bin, args, opts.deadlineMs ?? BUILD_DEADLINE_MS, env);

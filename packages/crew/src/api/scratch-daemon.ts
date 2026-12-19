@@ -10,16 +10,18 @@
 // The recorder (wicked-garden `scripts/demo/readonly.mjs`) verifies the signature before it lets a write through.
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, timingSafeEqual, verify, type JsonWebKey } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, timingSafeEqual, verify, type JsonWebKey } from 'node:crypto';
 import { createServer as netServer } from 'node:net';
-import { mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance } from 'fastify';
 import { resolveAuthMode } from './auth.js';
 import { SCRATCH_WRITES } from './scratch-routes.js';
 import { repoAllowed } from './scratch-repos.js';
+import { copyDockerConfig, dockerOptInProblem, holdScratchBuildEnv, SCRATCH_IMAGE_LABEL, SCRATCH_OWNER_LABEL, validDockerConfigDir } from '../apps/publish/scratch-build.js';
 import { armScratchSources } from '../sources/scratch-guard.js';
 import { ADVANCED_ENV_KEYS } from '../core/env-settings.js';
 import { ESTATE_DB_ENGINE_ENV, childEnvWithBootEstateDb } from '../core/governance-store.js';
@@ -116,12 +118,19 @@ export function assertScratchBoot(host: string, env: NodeJS.ProcessEnv = process
 export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv = process.env, exit: () => void = () => process.kill(process.pid, 'SIGTERM')): void {
   const ident = scratchIdentityFromEnv(env);
   installDockerHost = null;
+  holdScratchBuildEnv(null);
   if (ident === null) return;
   armScratchSources();
   const key = createPrivateKey({ key: ident.privateJwk, format: 'jwk' });
   const dockerHost = env[SCRATCH_INSTALL_DOCKER_HOST_ENV];
   if (env === process.env) delete process.env[SCRATCH_INSTALL_DOCKER_HOST_ENV];
   installDockerHost = validDockerSocket(dockerHost) ? dockerHost : null;
+  // The publish image build's own opt-in: the socket AND a credential-free docker config, read once, then gone from the environment.
+  const buildConfig = env[SCRATCH_BUILD_DOCKER_CONFIG_ENV];
+  const buildHost = env[SCRATCH_BUILD_DOCKER_HOST_ENV];
+  const buildOwner = env[SCRATCH_BUILD_OWNER_ENV];
+  if (env === process.env) { delete process.env[SCRATCH_BUILD_DOCKER_CONFIG_ENV]; delete process.env[SCRATCH_BUILD_DOCKER_HOST_ENV]; delete process.env[SCRATCH_BUILD_OWNER_ENV]; }
+  holdScratchBuildEnv(validDockerSocket(buildHost) && validDockerConfigDir(buildConfig) ? { DOCKER_HOST: buildHost, DOCKER_CONFIG: buildConfig, scratchId: ident.id, owner: typeof buildOwner === 'string' && /^[0-9a-f]{12}$/.test(buildOwner) ? buildOwner : '' } : null);
   const control = takeSecrets(env);
   const repoDir = env[SCRATCH_ENV_REPO_DIR] ?? '';
   let caps = SCRATCH_DEFAULT_CAPS;
@@ -229,6 +238,10 @@ export function dropBootEstateStore(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  * find the socket today (it is also just the operator's own runtime socket). A seat with a shell is host-trusted at that level.
  */
 export const SCRATCH_INSTALL_DOCKER_HOST_ENV = 'WICKED_SCRATCH_INSTALL_DOCKER_HOST';
+/** The publish build's docker config directory, as the throwaway daemon receives it (parent: `WICKED_SCRATCH_DOCKER_CONFIG`). */
+export const SCRATCH_BUILD_DOCKER_CONFIG_ENV = 'WICKED_SCRATCH_BUILD_DOCKER_CONFIG';
+export const SCRATCH_BUILD_DOCKER_HOST_ENV = 'WICKED_SCRATCH_BUILD_DOCKER_HOST';
+export const SCRATCH_BUILD_OWNER_ENV = 'WICKED_SCRATCH_BUILD_OWNER';
 const DOCKER_SOCKET_RE = /^unix:\/\/\/[A-Za-z0-9._\/@ +-]+$/;
 export function validDockerSocket(v: unknown): v is string {
   return typeof v === 'string' && v.length <= 512 && DOCKER_SOCKET_RE.test(v) && !v.split('/').includes('..');
@@ -242,7 +255,7 @@ export function clusterCleanupWanted(base: NodeJS.ProcessEnv): boolean {
   return base['WICKED_SCRATCH_KUBECONFIG'] !== undefined && base['WICKED_SCRATCH_K8S_CONTEXT'] !== undefined && base['WICKED_SCRATCH_K8S_CONTEXT'] !== '';
 }
 
-export function scratchEnv(base: NodeJS.ProcessEnv, dir: string, ident: { id: string; jwk: JsonWebKey }, parentPid: number, ttlMs: number, control: string, caps = SCRATCH_DEFAULT_CAPS): NodeJS.ProcessEnv {
+export function scratchEnv(base: NodeJS.ProcessEnv, dir: string, ident: { id: string; jwk: JsonWebKey }, parentPid: number, ttlMs: number, control: string, caps = SCRATCH_DEFAULT_CAPS, buildConfigCopy?: string, owner?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const k of INHERIT) if (base[k] !== undefined) env[k] = base[k];
   // A cluster reaches the daemon only when the operator named BOTH a scratch kubeconfig and its context.
@@ -250,6 +263,13 @@ export function scratchEnv(base: NodeJS.ProcessEnv, dir: string, ident: { id: st
     env['KUBECONFIG'] = base['WICKED_SCRATCH_KUBECONFIG'];
     env['WICKED_K8S_CONTEXT'] = base['WICKED_SCRATCH_K8S_CONTEXT'];
     if (validDockerSocket(base['WICKED_SCRATCH_DOCKER_HOST'])) env[SCRATCH_INSTALL_DOCKER_HOST_ENV] = base['WICKED_SCRATCH_DOCKER_HOST'];
+  }
+  // The publish image build's own opt-in (independent of a cluster): the socket plus the PRIVATE COPY of the operator's validated docker
+  // config that startOnce made for this launch (never the operator's directory itself), and the launching daemon's owner label.
+  if (validDockerSocket(base['WICKED_SCRATCH_DOCKER_HOST']) && buildConfigCopy !== undefined) {
+    env[SCRATCH_BUILD_DOCKER_HOST_ENV] = base['WICKED_SCRATCH_DOCKER_HOST'];
+    env[SCRATCH_BUILD_DOCKER_CONFIG_ENV] = buildConfigCopy;
+    if (owner !== undefined) env[SCRATCH_BUILD_OWNER_ENV] = owner;
   }
   Object.assign(env, {
     HOME: join(dir, 'home'), WICKED_HOME: join(dir, 'whome'), WICKED_WORKER_HOME: join(dir, 'worker'),
@@ -300,6 +320,8 @@ async function wipeScratchDir(dir: string): Promise<void> {
 }
 const MAX_LIVE_SCRATCH = 2;
 const live = new Set<string>();
+/** The launch ids of the recordings running in this process (the stale-image sweep never touches these). */
+const liveIds = new Set<string>();
 
 export class ScratchCapError extends Error {
   readonly code = 'scratch_cap';
@@ -313,6 +335,7 @@ export class ScratchCapError extends Error {
 export async function startScratchDaemon(opts: StartOpts): Promise<ScratchHandle> {
   if (live.size >= MAX_LIVE_SCRATCH) throw new ScratchCapError(`at most ${MAX_LIVE_SCRATCH} throwaway Studios run at once: wait for one to finish`);
   live.add(opts.dir);
+  try { scratchStaleImageSweep(opts.env ?? process.env, liveIds, scratchOwnerOf(opts.dir)); } catch { /* best effort */ }
   try {
     let last: unknown = null;
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -340,6 +363,62 @@ export function clusterNamesOf(listing: { namespaces: string[]; cluster: string[
   };
 }
 
+type DockerRun = (args: string[], env: NodeJS.ProcessEnv) => string | null;
+const realDocker: DockerRun = (args, env) => { const r = spawnSync('docker', args, { env: childEnvWithBootEstateDb(env), encoding: 'utf8', timeout: 60_000 }); return r.status === 0 ? r.stdout : null; };
+
+/** The launching daemon's identity on a shared container engine: a hash of its demo directory (stable across restarts, different per daemon). */
+export function scratchOwnerOf(launchDir: string): string {
+  let d = dirname(dirname(launchDir));
+  try { d = realpathSync(d); } catch { /* keep the spelled path */ }
+  return createHash('sha256').update(d).digest('hex').slice(0, 12);
+}
+
+/** Run `fn` with the opt-in engine and a FRESH private copy of the validated docker config (deleted after); null when the opt-in is absent or unusable. */
+function withEngine<T>(base: NodeJS.ProcessEnv, fn: (env: NodeJS.ProcessEnv) => T): T | null {
+  if (!validDockerSocket(base['WICKED_SCRATCH_DOCKER_HOST']) || !validDockerConfigDir(base['WICKED_SCRATCH_DOCKER_CONFIG'])) return null;
+  const tmp = mkdtempSync(join(tmpdir(), 'wicked-scratch-dockercfg-'));
+  try {
+    copyDockerConfig(base['WICKED_SCRATCH_DOCKER_CONFIG'], tmp);
+    return fn({ PATH: base['PATH'] ?? '', DOCKER_HOST: base['WICKED_SCRATCH_DOCKER_HOST'], DOCKER_CONFIG: tmp });
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+}
+
+/**
+ * Remove the images a recording's Apps publish built (they live in the host's container engine, outside the scratch home): the
+ * launching daemon lists the ones labelled with THIS launch's id (and its own owner label) and removes only those. Best effort.
+ */
+export function scratchImageCleanup(id: string, base: NodeJS.ProcessEnv, run: DockerRun = realDocker, owner?: string): number {
+  if (!/^[0-9a-f-]{8,64}$/i.test(id)) return 0;
+  return withEngine(base, (env) => {
+    const filters = ['--filter', `label=${SCRATCH_IMAGE_LABEL}=${id}`, ...(owner !== undefined ? ['--filter', `label=${SCRATCH_OWNER_LABEL}=${owner}`] : [])];
+    const ids = (run(['image', 'ls', '-q', '--no-trunc', ...filters], env) ?? '').split('\n').map((x) => x.trim()).filter((x) => /^sha256:[0-9a-f]{64}$/.test(x));
+    for (const img of new Set(ids)) run(['image', 'rm', '-f', img], env);
+    return new Set(ids).size;
+  }) ?? 0;
+}
+
+/**
+ * At the start of a launch: remove images a CRASHED earlier recording of THIS daemon left behind: labelled with this daemon's
+ * owner label and a launch id that is not live here. Never another daemon's images (a different owner label on a shared engine),
+ * never a live launch's, never an unlabelled image. Uses `image ls -q --filter` for the ids and `image inspect` for the labels
+ * (`image ls --format` has no label field).
+ */
+export function scratchStaleImageSweep(base: NodeJS.ProcessEnv, liveIds: ReadonlySet<string>, owner: string, run: DockerRun = realDocker): number {
+  if (!/^[0-9a-f]{12}$/.test(owner)) return 0;
+  return withEngine(base, (env) => {
+    const ids = [...new Set((run(['image', 'ls', '-q', '--no-trunc', '--filter', `label=${SCRATCH_OWNER_LABEL}=${owner}`], env) ?? '').split('\n').map((x) => x.trim()).filter((x) => /^sha256:[0-9a-f]{64}$/.test(x)))];
+    if (ids.length === 0) return 0;
+    const out = run(['image', 'inspect', '--format', `{{.Id}} {{index .Config.Labels "${SCRATCH_IMAGE_LABEL}"}}`, ...ids], env) ?? '';
+    const stale = new Set<string>();
+    for (const row of out.split('\n')) {
+      const m = /^(sha256:[0-9a-f]{64}) ([0-9a-f-]{8,64})$/i.exec(row.trim());
+      if (m !== null && !liveIds.has(m[2]!)) stale.add(m[1]!);
+    }
+    for (const img of stale) run(['image', 'rm', '-f', img], env);
+    return stale.size;
+  }) ?? 0;
+}
+
 /** Best-effort removal of those objects (only when the daemon was given a cluster at all); returns how many were deleted. */
 export function clusterCleanup(stateHome: string, kubectl: string, context: string | undefined, kubeconfig: string | undefined, run: (args: string[]) => string | null = (args) => { const r = spawnSync(kubectl, args, { encoding: 'utf8', timeout: 60_000, env: childEnvWithBootEstateDb(process.env) }); return r.status === 0 ? r.stdout : null; }): number {
   const hash = gatewayNamespace(stateHome).slice('wicked-sys-w'.length);
@@ -359,6 +438,7 @@ async function startOnce(opts: StartOpts): Promise<ScratchHandle> {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const pub = publicKey.export({ format: 'jwk' }).x as string;
   const id = randomBytes(12).toString('hex');
+  liveIds.add(id);
   const control = randomBytes(24).toString('hex');
   for (const d of [...SCRATCH_DIRS, 'logs']) mkdirSync(join(opts.dir, d), { recursive: true });
   // git inside the daemon finds this file only: no credential helper, no includes.
@@ -366,7 +446,17 @@ async function startOnce(opts: StartOpts): Promise<ScratchHandle> {
   const base = opts.env ?? process.env;
   const port = await freePort(scratchPortRange(base));
   const out = openSync(join(opts.dir, 'logs', 'scratch.log'), 'a', 0o600);
-  const env = scratchEnv(base, opts.dir, { id, jwk: privateKey.export({ format: 'jwk' }) }, process.pid, opts.ttlMs ?? SCRATCH_DEFAULT_TTL_MS, control, opts.caps);
+  // The publish build's opt-in: a refused or unusable one is SAID (scratch.json notes and stderr), not silently dropped; a usable one gets a
+  // private copy of the config for this launch, which wipeScratchDir removes with the rest of the throwaway home.
+  const owner = scratchOwnerOf(opts.dir);
+  const notes: string[] = [];
+  const problem = dockerOptInProblem(base['WICKED_SCRATCH_DOCKER_HOST'], base['WICKED_SCRATCH_DOCKER_CONFIG'], validDockerSocket);
+  let buildConfigCopy: string | undefined;
+  if (problem !== null) { notes.push(`Apps publish build in this recording is off: ${problem}`); process.stderr.write(`[scratch] ${notes[0]}\n`); }
+  else if (base['WICKED_SCRATCH_DOCKER_HOST'] !== undefined) {
+    try { buildConfigCopy = copyDockerConfig(base['WICKED_SCRATCH_DOCKER_CONFIG']!, join(opts.dir, 'docker-config')); } catch (e) { notes.push(`Apps publish build in this recording is off: ${e instanceof Error ? e.message : String(e)}`); process.stderr.write(`[scratch] ${notes[0]}\n`); }
+  }
+  const env = scratchEnv(base, opts.dir, { id, jwk: privateKey.export({ format: 'jwk' }) }, process.pid, opts.ttlMs ?? SCRATCH_DEFAULT_TTL_MS, control, opts.caps, buildConfigCopy, owner);
   const cli = opts.cli ?? fileURLToPath(new URL('../cli/index.js', import.meta.url));
   const stateHome = join(opts.dir, 'state');
   // The scrubbed environment above goes through crew's child-env helper like every child crew starts (it only removes: the governance
@@ -377,7 +467,7 @@ async function startOnce(opts: StartOpts): Promise<ScratchHandle> {
   const pid = child.pid ?? 0;
   const origin = `http://127.0.0.1:${port}`;
   // What a boot sweep needs to find this daemon again if its parent dies; no secret in it (the public key only).
-  writeFileSync(join(opts.dir, 'scratch.json'), JSON.stringify({ pid, port, id, pub, origin, started: Date.now(), cluster: base['WICKED_SCRATCH_KUBECONFIG'] !== undefined }), { mode: 0o600 });
+  writeFileSync(join(opts.dir, 'scratch.json'), JSON.stringify({ pid, port, id, pub, origin, started: Date.now(), cluster: base['WICKED_SCRATCH_KUBECONFIG'] !== undefined, owner, notes }), { mode: 0o600 });
   // The handle is bound to THIS child: once it has exited its pid is never signalled again (the number may be reused).
   let exited = false;
   child.once('exit', () => { exited = true; live.delete(opts.dir); });
@@ -385,6 +475,8 @@ async function startOnce(opts: StartOpts): Promise<ScratchHandle> {
     if (clusterCleanupWanted(base)) {
       try { clusterCleanup(stateHome, base['WICKED_KUBECTL'] ?? 'kubectl', base['WICKED_SCRATCH_K8S_CONTEXT'], base['WICKED_SCRATCH_KUBECONFIG']); } catch { /* best effort: the boot sweep tries again */ }
     }
+    scratchImageCleanup(id, base, realDocker, owner);
+    liveIds.delete(id);
     await wipeScratchDir(opts.dir);
     live.delete(opts.dir);
   };

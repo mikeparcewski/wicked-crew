@@ -9,6 +9,7 @@ import { AppStore } from '../src/apps/store.js';
 import { publishCheck } from '../src/apps/publish/check.js';
 import { appsRuntime, appsServerArtifact } from '../src/apps/publish/artifacts.js';
 import { buildImage } from '../src/apps/publish/image.js';
+import { holdScratchBuildEnv, SCRATCH_BUILD_DEADLINE_MS } from '../src/apps/publish/scratch-build.js';
 import { writeImageContext } from '../src/apps/publish/pack.js';
 import { publishDiscovery, publishEndpoints } from '../src/apps/publish/run.js';
 import { runAppsProduce } from '../src/cli/apps-produce.js';
@@ -140,6 +141,27 @@ describe('publish runs', () => {
     await reviewed(r.h, 'gamma');
     await r.publish();
     expect(r.launched[1]!.excludeSeats).toEqual(['gamma']);
+  });
+
+  it('an ordinary daemon builds as before; a throwaway recording daemon builds with its opt-in engine only, no network, a scratch label (crew#2292 follow-up)', async () => {
+    const plain = await rig();
+    await reviewed(plain.h, 'alpha');
+    const p1 = await plain.publish();
+    expect((await plain.produce(p1.runId)).statusCode).toBe(200);
+    expect(vi.mocked(buildImage).mock.calls.at(-1)).toHaveLength(3); // no options: the ordinary build
+    try {
+      holdScratchBuildEnv({ DOCKER_HOST: 'unix:///home/someone/.rd/docker.sock', DOCKER_CONFIG: '/home/someone/dockercfg', scratchId: 'launch-0001-abcd', owner: 'abcdef012345' });
+      const r = await rig();
+      await reviewed(r.h, 'alpha');
+      const p = await r.publish();
+      expect((await r.produce(p.runId)).statusCode).toBe(200);
+      const [, , labels, opts] = vi.mocked(buildImage).mock.calls.at(-1)!;
+      expect(labels).toMatchObject({ 'org.wicked.scratch': 'launch-0001-abcd', 'org.wicked.scratch.owner': 'abcdef012345' });
+      expect(opts).toMatchObject({ network: 'none', deadlineMs: SCRATCH_BUILD_DEADLINE_MS });
+      expect(opts!.env).toMatchObject({ DOCKER_HOST: 'unix:///home/someone/.rd/docker.sock', DOCKER_CONFIG: '/home/someone/dockercfg' });
+    } finally {
+      holdScratchBuildEnv(null);
+    }
   });
 
   it('refuses a stale base and an unaccepted head before launching', async () => {

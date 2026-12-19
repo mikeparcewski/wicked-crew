@@ -12,6 +12,8 @@ mentioned only where a daemon release depends on them.
 
 ### Added
 
+- A demo recording can run Apps publish's image build in its throwaway Studio (before, the copy stopped at "Publish - failed" on a host whose container engine is not at the default socket). Opt in on the daemon that launches recordings with `WICKED_SCRATCH_DOCKER_HOST` (a local unix socket) and `WICKED_SCRATCH_DOCKER_CONFIG` (a docker config directory holding only `cli-plugins`, no credentials). The build gets only those, with no network, a five-minute limit and a scratch label, builds from crew's own product Dockerfile over files crew packed, never pushes, and the launching daemon removes the images it labelled when the recording ends (and sweeps its own crashed predecessors' images at the next launch, never another daemon's). Each launch builds with a private copy of that config directory, so the operator's stays exactly cli-plugins; an unusable opt-in is reported in the throwaway home's notes and on stderr instead of silently disabling builds. As with the install socket, this stops inheritance by other children, not inspection by the same user.
+
 - A demo recording on a machine whose container runtime is not at the default socket (Rancher Desktop, colima) can set up its throwaway Studio's cluster: name the runtime's unix socket in `WICKED_SCRATCH_DOCKER_HOST` on the daemon that launches recordings (off by default; only a local unix socket path is taken). The throwaway Studio hands it to its own cluster install only, never to its other child processes (crew#2276). This stops inheritance by children, not inspection by the same user: a seat with a shell on the host can still find the operator's own runtime socket, as it can today.
 ### Fixed
 
