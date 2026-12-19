@@ -12,6 +12,10 @@ mentioned only where a daemon release depends on them.
 
 ### Changed
 
+- A demo recording's throwaway daemon takes `PUT /runs/:id/demo/script` and `POST /runs/:id/demo/export` (capped at 4 exports) for a demo run the copy already holds; `POST /projects/:id/demo`, the document import and the walkthrough routes stay denied (crew#2292).
+
+### Changed
+
 - A demo recording's throwaway daemon can add one kind of connector: a REST source on the daemon's own read-only fixture (`/api/v1/scratch/fixtures/rest`), previewed and saved with the loopback confirmation. MCP servers, other hosts, credentials and write grants stay refused, and every other registry route is still denied.
 
 ### Changed
