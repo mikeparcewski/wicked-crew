@@ -62,7 +62,9 @@ export const SCRATCH_DENY: ReadonlyArray<RegExp> = [
   /^\/api\/v1\/editors\/[^/]+\/(grants|[^/]+\/entry-grant)$/,
   /^\/api\/v1\/sources\/web\/install$/,
   /^\/api\/v1\/skills\/(publish|[^/]+\/(files|replace)|support)(\/|$)/,
-  /^\/api\/v1\/(projects\/[^/]+\/demo|runs\/[^/]+\/(demo(?!\/(export|script)$)|walkthrough))(\/|$)/,
+  // `POST projects/:id/demo` itself is taken (a bounded, read-only demo of this daemon's OWN origin, see demoLaunch's scratch check);
+  // its subpaths, a run's demo files/document and the walkthrough routes stay denied.
+  /^\/api\/v1\/(projects\/[^/]+\/demo\/|runs\/[^/]+\/(demo(?!\/(export|script)$)|walkthrough))/,
   /^\/oauth(\/|$)/,
   /^\/api\/v1\/runs\/[^/]+\/(deliver|redeliver|tracker-actions)$/,
   /^\/api\/v1\/projects\/[^/]+\/product\/publish$/,
@@ -246,6 +248,29 @@ export function chmodRw(dir: string): void {
   try { chmodSync(dir, 0o700); for (const n of readdirSync(dir)) { const p = join(dir, n); const st = lstatSync(p); if (st.isDirectory()) chmodRw(p); else chmodSync(p, 0o600); } } catch { /* gone */ }
 }
 
+let scratchActive = false;
+let ownPort: number | null = null;
+/** Whether this process is a throwaway recording daemon, and the port it listens on (read when it starts listening). */
+export function scratchModeActive(): boolean { return scratchActive; }
+export function scratchOwnPort(): number | null { return ownPort; }
+/**
+ * Why a demo launch is refused inside a throwaway recording daemon, or null when it is the one thing allowed: a plain (not
+ * scratch) demo whose URL is THIS daemon's own origin, 127.0.0.1 and its own port. A scratch body would start a throwaway
+ * Studio inside a throwaway Studio; another port could aim the nested (read-only) recorder at someone else's daemon.
+ * An ordinary daemon is never refused here.
+ */
+export function scratchNestedDemoRefusal(body: unknown, port: number | null = ownPort): string | null {
+  if (!scratchActive) return null;
+  const b = (body ?? {}) as Record<string, unknown>;
+  if (b['scratch'] !== undefined) return 'a throwaway Studio does not start another throwaway Studio';
+  let u: URL;
+  try { u = new URL(String(b['url'] ?? '')); } catch { return 'the demo url is not a URL'; }
+  if (u.protocol !== 'http:' || u.hostname !== '127.0.0.1' || port === null || u.port !== String(port) || u.username !== '' || u.password !== '') {
+    return 'a demo inside a throwaway Studio records only that Studio itself (http://127.0.0.1:<its own port>/…)';
+  }
+  return null;
+}
+
 export interface ScratchIdentity { id: string; privateJwk: JsonWebKey; pub: string }
 
 /** Secrets are read once and removed from this process's environment, so nothing B spawns (a seat, a tool executor, git) inherits them. */
@@ -281,7 +306,11 @@ export function assertScratchBoot(host: string, env: NodeJS.ProcessEnv = process
  */
 export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv = process.env, exit: () => void = () => process.kill(process.pid, 'SIGTERM')): void {
   const ident = scratchIdentityFromEnv(env);
+  scratchActive = false;
+  ownPort = null;
   if (ident === null) return;
+  scratchActive = true;
+  app.addHook('onListen', async () => { const a = app.server.address(); ownPort = a !== null && typeof a === 'object' ? a.port : null; });
   armScratchSources();
   const key = createPrivateKey({ key: ident.privateJwk, format: 'jwk' });
   const control = takeSecrets(env);
@@ -352,6 +381,12 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
       // The handler installs the validated, hashed copy, never the directory that was checked.
       (req.body as { packRoot: string }).packRoot = staged.root;
       req.log.info({ staged: staged.sha256 }, 'editor pack staged');
+    }
+    // A demo inside a recording: the daemon's own origin only, read-only, one run of the cap (the same check guards a chat job, in demoLaunch).
+    if (m === 'POST' && p !== null && /^\/api\/v1\/projects\/[^/]+\/demo$/.test(p)) {
+      const why = scratchNestedDemoRefusal(req.body, req.socket.localPort ?? null);
+      if (why !== null) return refuse(reply, why, 'scratch_demo_refused');
+      if (++used.runs > caps.runs) return refuse(reply, 'this recording has used its runs', 'scratch_cap');
     }
     // Schedules, learn schedules, campaigns: on demand only, agent scenarios only, and every run they start spends the run cap.
     if (m === 'PUT' && p !== null && /^\/api\/v1\/(learn\/)?schedules\/[^/]+$/.test(p) && !scheduleAllowed(req.body)) {

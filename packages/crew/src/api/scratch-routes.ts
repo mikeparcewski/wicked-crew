@@ -1,4 +1,4 @@
-// ROUTES-SHA256 a187156288bdbfff086f5a4d23c0293a77cd1575f3a6ab0f61395f86a5c4b3e5
+// ROUTES-SHA256 70b8da1a1ed7b70440ef9e9acb554667f8a69f2b2742f6bf095ddc9ab845bab6
 // The writes a scratch daemon takes: [method, path pattern]. Kept in step with wicked-garden scripts/demo/scratch-routes.mjs (the
 // recorder guard's copy); a route not here is refused, so a new daemon route defaults to refused.
 export const SCRATCH_WRITES: ReadonlyArray<readonly [string, RegExp]> = [
@@ -120,4 +120,5 @@ export const SCRATCH_WRITES: ReadonlyArray<readonly [string, RegExp]> = [
   ["POST", /^\/api\/v1\/editors$/],
   ["POST", /^\/api\/v1\/editors\/[^\/]+\/enabled$/],
   ["DELETE", /^\/api\/v1\/editors\/[^\/]+$/],
+  ["POST", /^\/api\/v1\/projects\/[^\/]+\/demo$/],
 ];

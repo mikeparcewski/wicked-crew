@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { childEnvWithBootEstateDb } from '../src/core/governance-store.js';
 import { ADVANCED_ENV_KEYS } from '../src/core/env-settings.js';
-import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, campaignNodes, chmodRw, editorInstallAllowed, stageEditorPack, SCRATCH_EXPORT_CAP, restPreviewAllowed, restSaveAllowed, SCRATCH_REST_FIXTURE_PATH, REST_FIXTURE_ROWS, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
+import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, campaignNodes, scratchNestedDemoRefusal, chmodRw, editorInstallAllowed, stageEditorPack, SCRATCH_EXPORT_CAP, restPreviewAllowed, restSaveAllowed, SCRATCH_REST_FIXTURE_PATH, REST_FIXTURE_ROWS, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
 import { SCRATCH_WRITES } from '../src/api/scratch-routes.js';
 import { escapingLinks, prepareScratchRepos, repoAllowed, repoSourceProblem } from '../src/api/scratch-repos.js';
 
@@ -313,6 +313,55 @@ describe('scratch daemon: editor pack install (flow d, integration 4)', () => {
   });
 });
 
+describe('scratch daemon: a bounded, read-only demo of its own origin (flow d, C10 / crew#2292)', () => {
+  const own = 'http://127.0.0.1:9501';
+  const ok = { url: own + '/apps', audience: 'a', show: 'b' };
+  it('refuses, in a throwaway daemon, a scratch body, any other port or host, userinfo, a non-http scheme; takes only its own origin', () => {
+    registerScratchMode(Fastify({ logger: false }), envFor(), () => {});
+    try {
+      expect(scratchNestedDemoRefusal(ok, 9501)).toBeNull();
+      const bad: Array<[string, unknown]> = [
+        ['a scratch body (a recorder in a recorder)', { ...ok, scratch: { consent: true } }],
+        ['another port (e.g. the launching daemon)', { ...ok, url: 'http://127.0.0.1:7701/apps' }],
+        ['localhost', { ...ok, url: 'http://localhost:9501/apps' }],
+        ['another host', { ...ok, url: 'http://example.com:9501/apps' }],
+        ['https', { ...ok, url: 'https://127.0.0.1:9501/apps' }],
+        ['userinfo', { ...ok, url: 'http://u:p@127.0.0.1:9501/apps' }],
+        ['no url', { audience: 'a', show: 'b' }],
+        ['not a url', { ...ok, url: 'not a url' }],
+      ];
+      for (const [why, body] of bad) expect(scratchNestedDemoRefusal(body, 9501), why).not.toBeNull();
+      expect(scratchNestedDemoRefusal(ok, null)).not.toBeNull(); // port unknown: refuse
+    } finally {
+      registerScratchMode(Fastify({ logger: false }), {});
+    }
+    expect(scratchNestedDemoRefusal({ ...ok, url: 'http://127.0.0.1:7701/' }, 9501)).toBeNull(); // an ordinary daemon is never refused here
+  });
+  it('through the daemon: the route is taken for its own origin and spends the run cap; sub-paths and a foreign origin are 403', async () => {
+    const app = Fastify({ logger: false });
+    registerScratchMode(app, envFor({ WICKED_SCRATCH_CAPS: JSON.stringify({ messages: 5, runs: 2 }) }), () => {});
+    app.post('/api/v1/projects/p1/demo', async () => ({ ok: true }));
+    app.post('/api/v1/projects/p1/demo/file', async () => ({ ok: true }));
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    apps.push(app);
+    const port = (app.server.address() as { port: number }).port;
+    const origin = `http://127.0.0.1:${port}`;
+    const send = (p: string, body: unknown): Promise<Response> => fetch(origin + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const mine = { url: origin + '/apps', audience: 'a', show: 'b' };
+    expect((await send('/api/v1/projects/p1/demo', mine)).status).toBe(200);
+    const foreign = await send('/api/v1/projects/p1/demo', { ...mine, url: 'http://127.0.0.1:7701/apps' });
+    expect(foreign.status).toBe(403);
+    expect(((await foreign.json()) as { code: string }).code).toBe('scratch_demo_refused');
+    expect((await send('/api/v1/projects/p1/demo', { ...mine, scratch: { consent: true } })).status).toBe(403);
+    expect((await send('/api/v1/projects/p1/demo/file', mine)).status).toBe(403);
+    expect((await send('/api/v1/projects/p1/demo', mine)).status).toBe(200); // second run of the cap
+    const over = await send('/api/v1/projects/p1/demo', mine);
+    expect(over.status).toBe(403);
+    expect(((await over.json()) as { code: string }).code).toBe('scratch_cap');
+    registerScratchMode(Fastify({ logger: false }), {});
+  });
+});
+
 describe('scratch daemon: what a page may write', () => {
   it('refuses everything off the write list (host effects, outside writes, sign-in, new routes) and takes the writes Studio\'s own flows make', async () => {
     const { origin } = await serve(envFor());
@@ -507,8 +556,8 @@ describe('scratch daemon: environment and boot', () => {
 describe('scratch write list: one list in two repositories', () => {
   it('is the list the recorder guard holds (the digest is pinned in both repositories tests)', () => {
     const digest = createHash('sha256').update(SCRATCH_WRITES.map(([m, re]) => `${m} ${re.source.replace(/\\\//g, '/')}`).join('\n')).digest('hex');
-    expect(digest).toBe('a187156288bdbfff086f5a4d23c0293a77cd1575f3a6ab0f61395f86a5c4b3e5');
-    expect(readFileSync(new URL('../src/api/scratch-routes.ts', import.meta.url), 'utf8').split('\n')[0]).toBe('// ROUTES-SHA256 a187156288bdbfff086f5a4d23c0293a77cd1575f3a6ab0f61395f86a5c4b3e5');
+    expect(digest).toBe('70b8da1a1ed7b70440ef9e9acb554667f8a69f2b2742f6bf095ddc9ab845bab6');
+    expect(readFileSync(new URL('../src/api/scratch-routes.ts', import.meta.url), 'utf8').split('\n')[0]).toBe('// ROUTES-SHA256 70b8da1a1ed7b70440ef9e9acb554667f8a69f2b2742f6bf095ddc9ab845bab6');
   });
 });
 
@@ -605,8 +654,7 @@ describe('scratch write list against the real route manifest', () => {
     ['POST', '/api/v1/seats/x/container-login'], ['POST', '/api/v1/seats/x/login-callback'], ['POST', '/api/v1/seats/x/logout'], ['PUT', '/api/v1/local-models/x/secret'], ['PUT', '/api/v1/local-models'], ['POST', '/api/v1/local-models/test'],
     ['POST', '/api/v1/mcp/call'], ['POST', '/api/v1/mcp/oauth/signins'], ['POST', '/api/v1/mcp-inspect/sessions'], ['POST', '/api/v1/mcp-inspect/sessions/x/rpc'], ['PUT', '/api/v1/mcp/servers/x/secret'],
     ['POST', '/api/v1/system/restart'], ['POST', '/api/v1/system/cluster/install'], ['POST', '/api/v1/system/seat-images/rebuild'], ['POST', '/api/v1/sources/web/install'], ['POST', '/api/v1/sources/x/describe'], ['PUT', '/api/v1/sources/x/allow-writes'],
-    ['POST', '/api/v1/runs/x/deliver'], ['POST', '/api/v1/runs/x/redeliver'], ['POST', '/api/v1/runs/x/tracker-actions'], ['POST', '/api/v1/deliver/text'], ['POST', '/api/v1/projects/x/product/publish'], ['POST', '/api/v1/projects/x/demo'],
-    ['POST', '/api/v1/runs/x/demo/document'], ['PUT', '/api/v1/runs/x/walkthrough/storyline'],
+    ['POST', '/api/v1/runs/x/deliver'], ['POST', '/api/v1/runs/x/redeliver'], ['POST', '/api/v1/runs/x/tracker-actions'], ['POST', '/api/v1/deliver/text'], ['POST', '/api/v1/projects/x/product/publish'], ['POST', '/api/v1/runs/x/demo/document'], ['PUT', '/api/v1/runs/x/walkthrough/storyline'],
     ['POST', '/api/v1/voice/model'], ['POST', '/api/v1/voice/tts'], ['POST', '/api/v1/voice/transcribe'], ['POST', '/api/v1/maintenance'], ['POST', '/api/v1/team/outbox/replay'],
     ['POST', '/api/v1/standing-orders'], ['POST', '/api/v1/tracker-links'], ['POST', '/api/v1/linked-issues/preview'],
     ['PUT', '/api/v1/repos/x/seat-base'], ['PUT', '/api/v1/repos/x/watch'], ['PUT', '/api/v1/deliveries/freeze'], ['POST', '/api/v1/apps/x/actions/x/run'], ['POST', '/api/v1/apps/produce'], ['POST', '/api/v1/governance/steering/import'], ['POST', '/api/v1/testing/corpora/import'], ['POST', '/api/v1/skills/analyze'],
