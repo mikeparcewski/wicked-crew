@@ -159,6 +159,8 @@ export interface ReviewRequest {
   /** Deduped, in {@link REVIEWER_IDS} order. */
   reviewers: ReviewerId[];
   projectId?: string;
+  /** The person asked, in this request, for a check by the same helper on a different model (their consent for this job). */
+  standIn?: true;
 }
 
 /**
@@ -186,7 +188,7 @@ export function parseReviewRequested(eventType: string, payload: unknown): Revie
     return null;
   }
   const projectId = typeof p['project_id'] === 'string' && p['project_id'] !== '' ? p['project_id'] : undefined;
-  return { documentId, version, reviewers, ...(projectId !== undefined ? { projectId } : {}) };
+  return { documentId, version, reviewers, ...(projectId !== undefined ? { projectId } : {}), ...(p['stand_in'] === true ? { standIn: true as const } : {}) };
 }
 
 /**
@@ -498,6 +500,12 @@ export interface InteractiveReviewOptions {
    * the review is refused as before.
    */
   authorModels?: (runIds: string[], seat: string) => string[] | null;
+  /**
+   * The consent a check by the same helper needs: `explicit` is the request's own `stand_in: true`; otherwise the saved
+   * `standInReview: always` setting. `null` (or no function) = no consent, and the review is refused: a configured
+   * independent-review requirement (the default `ask`) is never met by a stand-in nobody agreed to.
+   */
+  standInConsent?: (explicit: boolean) => Promise<{ via: string } | null>;
   /** The discovered per-seat model catalog (aliases -> canonical ids). Absent = only a record's own `review_models`. */
   modelCatalog?: ModelCatalog;
   /** Does the published skills snapshot hold (and enable) this skill? Absent = none are held. */
@@ -527,7 +535,7 @@ interface InFlight {
   excluded: string[];
   authorKnown: boolean;
   /** Set when the seat that wrote the document checked it on a different model (a stand-in, not independent). */
-  standIn?: { authorModel: string; reviewerModel: string; authorSource: string; reviewerSource: string } | undefined;
+  standIn?: { authorModel: string; reviewerModel: string; authorSource: string; reviewerSource: string; consentVia: string } | undefined;
   skills: Partial<Record<ReviewerId, string>>;
   narration: string;
   runId: string;
@@ -670,7 +678,7 @@ export async function startInteractiveReviewSubscriber(
         passed: row.reviewVerdict === 'pass',
         findings: row.findings,
         run_id: row.runId,
-        ...(row.reviewKind !== null ? { reviewKind: row.reviewKind, standIn: true, authorModel: row.authorModel, reviewerModel: row.reviewerModel, authorModelSource: row.authorModelSource, reviewerModelSource: row.reviewerModelSource } : {}),
+        ...(row.reviewKind !== null ? { reviewKind: row.reviewKind, standIn: true, independent: false, standInConsentVia: row.standInConsentVia, authorModel: row.authorModel, reviewerModel: row.reviewerModel, authorModelSource: row.authorModelSource, reviewerModelSource: row.reviewerModelSource } : {}),
       });
       if (ok) sent += 1;
     }
@@ -859,12 +867,22 @@ export async function startInteractiveReviewSubscriber(
     const fullRoster = opts.clisJson !== undefined ? (JSON.parse(opts.clisJson) as unknown[]) : rosterOf(adapter, opts.roster);
     let roster = rosterWithout(fullRoster, excluded);
     let standIn: InFlight['standIn'];
+    let standInVia = '';
     let reviewExcluded = excluded;
     if (roster.length === 0 && opts.authorModels !== undefined && new Set(excluded.map(seatKey)).size === 1) {
       // One seat wrote it and it is the only seat: it checks on a different model, labelled, or the review is refused.
       const author = seatKey(excluded[0]!);
       const record = fullRoster.find((s): s is SeatRecord => typeof s === 'object' && s !== null && seatKey((s as SeatRecord).key) === author);
       if (record !== undefined) {
+        const name = typeof record['display_name'] === 'string' ? record['display_name'] : author;
+        const consent = opts.standInConsent === undefined ? null : await opts.standInConsent(request.standIn === true).catch(() => null);
+        if (consent === null) {
+          const message = `${name} wrote this, and a check by the same helper on a different model is a stand-in, not an independent review. Ask for the stand-in check, or sign in a second helper for an independent one.`;
+          await emitStatus({ ...scope, state: 'error', message });
+          log(`[interactive-review] ${key}: same-seat different-model review refused: no stand-in consent`);
+          return;
+        }
+        standInVia = consent.via;
         let pick: ReturnType<typeof pickReviewModel>;
         try {
           await opts.modelCatalog?.ensure?.(author);
@@ -880,7 +898,7 @@ export async function startInteractiveReviewSubscriber(
           return;
         }
         reviewExcluded = [];
-        standIn = { authorModel: pick.authorModels.join(', '), reviewerModel: pick.reviewerModel, authorSource: pick.authorSource, reviewerSource: pick.reviewerSource };
+        standIn = { authorModel: pick.authorModels.join(', '), reviewerModel: pick.reviewerModel, authorSource: pick.authorSource, reviewerSource: pick.reviewerSource, consentVia: standInVia };
       }
     }
     if (roster.length === 0) {

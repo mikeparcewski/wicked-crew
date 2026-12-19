@@ -1992,7 +1992,7 @@ export async function createServer(
     const o = options.interactiveReviewEvents;
     const resolveDocsRoot = o.resolveDocsRoot ?? interactiveDocsRoot;
     const discoveredModels = new DiscoveredModelCatalog();
-    const authorModelStore = new AuthorModelStore(join(crewStateHome(), 'interactive-author-models.json'));
+    const authorModelStore = new AuthorModelStore(join(crewStateHome(), 'interactive-edits', '_author-models', 'models.json'));
     reviewSub = await startInteractiveReviewSubscriber(adapter, {
       isWorkingDoc: (projectId, documentId) => isWorkingDocAt(resolveDocsRoot(projectId), documentId),
       ...busOf(o.dbPath),
@@ -2007,6 +2007,10 @@ export async function createServer(
       authoringRuns: (documentId, version) => authoringRunsFromLedgers(docLedgerSources(), documentId, version),
       authorModels: (runIds, seat) => authorModelStore.modelsOf(runIds, seat),
       modelCatalog: discoveredModels,
+      standInConsent: async (explicit) => {
+        const saved = await Promise.resolve().then(() => adapter.getSettings()).catch(() => undefined);
+        return consentFor(explicit, saved?.standInReview, 'the document review', Date.now(), saved?.standInConsent);
+      },
       skillHeld,
       ...armAfter,
       onRunFiled: fileRun,

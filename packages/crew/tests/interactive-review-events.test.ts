@@ -61,6 +61,11 @@ describe('parseReviewRequested + the dedupe key', () => {
     });
   });
 
+  it('reads the request\'s own stand-in consent (`stand_in: true`) and nothing else as consent', () => {
+    expect(parseReviewRequested(REVIEW_REQUESTED, { document_id: 'brochure', version: 1, reviewers: ['qe'], stand_in: true })).toMatchObject({ standIn: true });
+    expect(parseReviewRequested(REVIEW_REQUESTED, { document_id: 'brochure', version: 1, reviewers: ['qe'], stand_in: 'yes' })).not.toHaveProperty('standIn');
+  });
+
   it('is not actionable without a slug document id, a whole-number version, or at least one known reviewer', () => {
     const bad = (p: unknown) => parseReviewRequested(REVIEW_REQUESTED, p);
     expect(bad({ document_id: 'Bad Name', version: 1 })).toBeNull();
@@ -663,7 +668,7 @@ describe('one seat that wrote the document checks it on a different model (label
     removeScratch(dir);
   });
 
-  async function run(authorModels: string[] | null, clisJson = ONE) {
+  async function run(authorModels: string[] | null, clisJson = ONE, consent: { via: string } | null = { via: 'setting' }, requested: Record<string, unknown> = {}) {
     const bus = await import('wicked-bus');
     const engine = fakeEngine();
     engine.views.push(view('draft-1', 'completed', [unit('draft-1', 0, 'creator', 'claude')]));
@@ -678,13 +683,14 @@ describe('one seat that wrote the document checks it on a different model (label
       authoringRuns: () => ['draft-1'],
       authorModels: () => authorModels,
       modelCatalog: catalog,
+      standInConsent: async (explicit) => (explicit ? { via: 'launch' } : consent),
       log: () => {},
     });
     subs.push(sub!);
     const db = bus.openDb({ db_path: busDb });
     subs.push(bus.subscribe({ db, plugin: 'probe', filter: '*@wicked-interactive', cursor_init: 'oldest', pollIntervalMs: 25, maxRetries: 0, handler: (e) => void events.push({ event_type: e.event_type, payload: e.payload as Record<string, unknown> }) }));
     const config = bus.loadConfig({ db_path: busDb });
-    bus.emit(db, config, { event_type: REVIEW_REQUESTED, domain: 'wicked-interactive', subdomain: 'review', payload: { document_id: 'brochure', version: 3, reviewers: ['qe'], ts: new Date().toISOString() }, producer_id: 'wi-ui' });
+    bus.emit(db, config, { event_type: REVIEW_REQUESTED, domain: 'wicked-interactive', subdomain: 'review', payload: { document_id: 'brochure', version: 3, reviewers: ['qe'], ts: new Date().toISOString(), ...requested }, producer_id: 'wi-ui' });
     return { engine, sub: sub! };
   }
 
@@ -700,9 +706,19 @@ describe('one seat that wrote the document checks it on a different model (label
     engine.finish(launch.sessionId, 'claude', reportLine({ reviews: [{ reviewer: 'qe', verdict: 'pass' }] }));
     await waitFor(() => events.some((e) => e.event_type === REVIEW_COMPLETED));
     const done = events.find((e) => e.event_type === REVIEW_COMPLETED)!.payload;
-    expect(done).toMatchObject({ reviewer: 'qe', verdict: 'pass', reviewKind: 'stand_in_model', standIn: true, authorModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5', authorModelSource: 'explicit_pin', reviewerModelSource: 'explicit_pin' });
+    expect(done).toMatchObject({ reviewer: 'qe', verdict: 'pass', reviewKind: 'stand_in_model', standIn: true, independent: false, standInConsentVia: 'setting', authorModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5', authorModelSource: 'explicit_pin', reviewerModelSource: 'explicit_pin' });
     const rows = readDocReviewVerdicts(reviewRootOf(sub.reviewsDir, undefined, 'brochure')).rows;
     expect(rows[0]).toMatchObject({ reviewKind: 'stand_in_model', authorModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5', authorModelSource: 'explicit_pin', reviewerModelSource: 'explicit_pin', excludedSeats: ['claude'], seat: 'claude' });
+  });
+
+  it('without consent (the default `ask`: an independent review is wanted) the seam refuses and launches nothing; this request\'s own `stand_in: true` is the consent', async () => {
+    const refused = await run(['claude-sonnet-5-5'], ONE, null);
+    await waitFor(() => events.some((e) => e.event_type === STATUS_POSTED && e.payload['state'] === 'error'));
+    expect(events.find((e) => e.payload['state'] === 'error')!.payload['message']).toMatch(/is a stand-in, not an independent review\. Ask for the stand-in check, or sign in a second helper/u);
+    expect(refused.engine.launches).toEqual([]);
+    events.length = 0;
+    const asked = await run(['claude-sonnet-5-5'], ONE, null, { stand_in: true, version: 4 });
+    await waitFor(() => asked.engine.launches.length === 1);
   });
 
   it('refuses with an actionable message and launches nothing when the author model is not recorded', async () => {
@@ -718,6 +734,16 @@ describe('one seat that wrote the document checks it on a different model (label
     await waitFor(() => events.some((e) => e.event_type === STATUS_POSTED && e.payload['state'] === 'error'));
     expect(events.find((e) => e.payload['state'] === 'error')!.payload['message']).toMatch(/Claude Code cannot check this on a different model: claude's invocation already pins a model/u);
     expect(r.engine.launches).toEqual([]);
+  });
+});
+
+describe('docCheckOf: a same-seat different-model check is never an evaluator', () => {
+  it('reads evaluator false even though the seat is outside the exclusion list', async () => {
+    const { docCheckOf } = await import('../src/interactive/doc-checks-routes.js');
+    const row = { id: 'v', runId: 'r', doc: 'd', version: 1, reviewer: 'qe' as const, reviewVerdict: 'pass', findings: [], seat: 'claude', excludedSeats: ['codex'], authorKnown: true, skill: null, reason: null, createdAt: 't', reviewKind: null, authorModel: null, reviewerModel: null, authorModelSource: null, reviewerModelSource: null, standInConsentVia: null };
+    expect(docCheckOf(row).by.evaluator).toBe(true);
+    const standIn = docCheckOf({ ...row, reviewKind: 'stand_in_model', authorModel: 'a', reviewerModel: 'b', authorModelSource: 'explicit_pin', reviewerModelSource: 'explicit_pin', standInConsentVia: 'launch' });
+    expect(standIn.by).toMatchObject({ evaluator: false, review_kind: 'stand_in_model', author_model: 'a', reviewer_model: 'b' });
   });
 });
 

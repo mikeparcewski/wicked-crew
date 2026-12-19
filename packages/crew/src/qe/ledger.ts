@@ -928,6 +928,8 @@ export interface DocReviewLedgerRow {
   /** `explicit_pin` (crew pinned the canonical id) or `provider_report` (the CLI reported it), per model. */
   authorModelSource: 'explicit_pin' | 'provider_report' | null;
   reviewerModelSource: 'explicit_pin' | 'provider_report' | null;
+  /** How the stand-in was agreed to (`launch` = this request, `setting` = standInReview: always); `null` when not a stand-in. */
+  standInConsentVia: string | null;
   reason: string | null;
   createdAt: string;
 }
@@ -973,6 +975,7 @@ export function readDocReviewVerdicts(
         reviewerModel: typeof r['reviewer_model'] === 'string' && r['reviewer_model'] !== '' ? r['reviewer_model'] : null,
         authorModelSource: r['author_model_source'] === 'explicit_pin' || r['author_model_source'] === 'provider_report' ? r['author_model_source'] : null,
         reviewerModelSource: r['reviewer_model_source'] === 'explicit_pin' || r['reviewer_model_source'] === 'provider_report' ? r['reviewer_model_source'] : null,
+        standInConsentVia: typeof r['stand_in_consent_via'] === 'string' && r['stand_in_consent_via'] !== '' ? r['stand_in_consent_via'] : null,
         reason: typeof v.reason === 'string' && v.reason !== '' ? v.reason : null,
         createdAt: v.created_at,
       });
