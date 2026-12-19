@@ -14,6 +14,10 @@ mentioned only where a daemon release depends on them.
 
 Patch release on 0.28.4. Requires wicked-core-ts 0.19.1 exactly and bundles wicked-studio 0.24.3 exactly; wicked-crew-api-types moves to 0.245.0 (an optional `blockedBy` field on `/system` runs, no breaking change). What changed: a run held by a down model gateway reads stalled at once, and a recording can film an interactive document's restore and export.
 
+### Changed
+
+- A demo recording's throwaway daemon now takes on-demand schedules (saved with `enabled: false`), one run of a schedule or learn schedule at a time, a campaign of at most four agent scenarios on named repository copies (a `tool.cmd` scenario, a seat list or a project fan-out is refused), and the default evals run. Each run they start spends the recording's run cap; every other schedule, campaign and eval route stays refused.
+
 ### Fixed
 
 - A demo recording can film an interactive document's restore and export: the scratch daemon now signs the write proof at the raw response, so the interactive proxy's hijacked fork and export answers carry it (and a proof an upstream sends is dropped). Before, the recorder rejected those answers and failed the take (crew#2294, Refs #2298).

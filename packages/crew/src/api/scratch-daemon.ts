@@ -80,6 +80,34 @@ export function settingsAllowed(body: unknown): boolean {
   return Object.keys(body as Record<string, unknown>).every((k) => SETTINGS_PLAIN.has(k) || (/^studio\.[A-Za-z]+(\.[A-Za-z]+)*$/.test(k) && !ADVANCED_ENV_KEYS.includes(k as never)));
 }
 
+/**
+ * A recording's schedule runs only on demand (a saved, enabled schedule would fire after the take, outside the TTL's
+ * reach of the person's attention): `enabled` must be the literal `false`.
+ */
+export function scheduleAllowed(body: unknown): boolean {
+  return body !== null && typeof body === 'object' && !Array.isArray(body) && (body as { enabled?: unknown }).enabled === false;
+}
+/** The most nodes one recorded campaign may start (scenarios x repos), counted against the run cap. */
+export const SCRATCH_CAMPAIGN_NODES = 4;
+/**
+ * A recorded campaign: agent scenarios only (a `tool.cmd` scenario is a host command), the default roster (no `clisJson`),
+ * and explicit repository copies (no project fan-out whose width is not known here). Returns how many runs it would start,
+ * or null when it is not a campaign a recording may make.
+ */
+export function campaignNodes(body: unknown): number | null {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return null;
+  const b = body as { scenarios?: unknown; clisJson?: unknown; projectId?: unknown; repoRefs?: unknown };
+  if (b.clisJson !== undefined || b.projectId !== undefined) return null;
+  if (!Array.isArray(b.scenarios) || b.scenarios.length === 0 || !Array.isArray(b.repoRefs) || b.repoRefs.length === 0) return null;
+  for (const sc of b.scenarios) {
+    if (sc === null || typeof sc !== 'object' || Array.isArray(sc)) return null;
+    const o = sc as { tool?: unknown; agent?: unknown };
+    if (o.tool !== undefined || o.agent === undefined) return null;
+  }
+  const n = b.scenarios.length * b.repoRefs.length;
+  return n <= SCRATCH_CAMPAIGN_NODES ? n : null;
+}
+
 export interface ScratchIdentity { id: string; privateJwk: JsonWebKey; pub: string }
 
 /** Secrets are read once and removed from this process's environment, so nothing B spawns (a seat, a tool executor, git) inherits them. */
@@ -144,7 +172,8 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
     }
   });
   // A write's answer vouches for its origin: the recorder sends a nonce and checks this signature on the answer, so a write
-  // that landed on some other daemon (a swapped port) is caught and fails the take.
+  // that landed on some other daemon (a swapped port) is caught and fails the take. The signature binds the nonce, origin and
+  // daemon id, NOT the response status or body: the recorder must read the status itself.
   const PROOF_HEADER = 'x-wicked-scratch-proof';
   const proofFor = (req: import('fastify').FastifyRequest): string | null => {
     const n = req.headers['x-wicked-scratch-nonce'];
@@ -195,6 +224,19 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
     // A typed loop must not spend the person's seat quota: a recording starts a bounded number of turns and runs.
     if (m === 'POST' && p !== null && (/^\/api\/v1\/chats\/[^/]+\/messages$/.test(p) || /^\/api\/v1\/sources\/[^/]+\/ask$/.test(p)) && ++used.messages > caps.messages) return refuse(reply, 'this recording has used its chat turns', 'scratch_cap');
     if (m === 'POST' && p === '/api/v1/runs' && ++used.runs > caps.runs) return refuse(reply, 'this recording has used its runs', 'scratch_cap');
+    // Schedules, learn schedules, campaigns: on demand only, agent scenarios only, and every run they start spends the run cap.
+    if (m === 'PUT' && p !== null && /^\/api\/v1\/(learn\/)?schedules\/[^/]+$/.test(p) && !scheduleAllowed(req.body)) {
+      return refuse(reply, 'a recording\'s schedule runs on demand only: save it with "enabled": false', 'scratch_schedule_refused');
+    }
+    if (m === 'POST' && p !== null && (/^\/api\/v1\/schedules\/[^/]+\/run$/.test(p) || /^\/api\/v1\/learn\/schedules\/[^/]+\/run-now$/.test(p)) && ++used.runs > caps.runs) return refuse(reply, 'this recording has used its runs', 'scratch_cap');
+    if (m === 'POST' && p === '/api/v1/campaigns') {
+      const n = campaignNodes(req.body);
+      if (n === null) return refuse(reply, 'a recording\'s campaign is agent scenarios on named repository copies, at most ' + SCRATCH_CAMPAIGN_NODES + ' runs, with the default helpers', 'scratch_campaign_refused');
+      // Resuming a campaign starts nothing new: the engine re-derives the ready set from persisted statuses and never re-runs a
+      // completed node (wicked-core lib.rs resume_campaign), so the node count spent here at launch is the whole bill.
+      used.runs += n;
+      if (used.runs > caps.runs) return refuse(reply, 'this recording has used its runs', 'scratch_cap');
+    }
   });
   app.get('/api/v1/scratch/attest', { config: { manifest: { responseType: 'ScratchAttest', statusCodes: [200, 400] } } }, async (req, reply) => {
     const c = (req.query as { c?: unknown }).c;
