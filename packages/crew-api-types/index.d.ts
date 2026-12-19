@@ -20368,8 +20368,30 @@ export interface AppStageView {
   reason?: string;
   record?: string;
   result?: unknown;
+  /** The separate-seat review of this stage's exact digest, when one was asked for (see `AppStageReview`). */
+  review?: AppStageReview;
   createdAt: number;
   updatedAt: number;
+}
+
+/**
+ * The pre-write review of a staged write (where org or workflow policy requires an independent one). It is bound to the
+ * stage's digest; `evidenceClass` is `E3` only for a real seat that is not a party to the app and is no stand-in. What ran is
+ * recorded, never what was planned: `model` is null when nothing reported it.
+ */
+export interface AppStageReview {
+  state: 'passed' | 'failed' | 'not_independent' | 'unavailable';
+  /** The stage digest the review judged. */
+  digest: string;
+  seat: string | null;
+  model: string | null;
+  modelSource: 'provider_report' | 'explicit_pin' | 'unknown';
+  contextKind: 'fresh' | 'packet' | 'session';
+  evidenceClass: 'E3' | 'E2' | 'none';
+  standIn: boolean;
+  runId: string | null;
+  reason?: string;
+  at: number;
 }
 
 /** `POST /apps/:app/actions/:id/stage` 200. `created: false` = the same params were already staged (that stage). */

@@ -308,6 +308,18 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/apps/:app/stages/:sid/review",
+      "requestType": null,
+      "responseType": "AppStageView",
+      "statusCodes": [
+        200,
+        403,
+        404,
+        409
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/apps/:app/turns",
       "requestType": "AppTurnBody",
       "responseType": "AppTurnResponse",
