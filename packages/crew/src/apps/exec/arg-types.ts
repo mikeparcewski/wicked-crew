@@ -92,13 +92,15 @@ function closedValues(p: Provider): unknown[] | null {
  * required property is supplied, each provider sends a type the property takes, and every known value is in
  * the property's `enum`. A property without `type` takes any JSON type.
  */
-export function checkToolArgs(args: Record<string, Provider>, inputSchema: Record<string, unknown> | null): void {
+export function checkToolArgs(args: Record<string, Provider>, inputSchema: Record<string, unknown> | null, crewSupplies: string | null = null): void {
   const props = inputSchema !== null && typeof inputSchema['properties'] === 'object' && inputSchema['properties'] !== null ? (inputSchema['properties'] as Record<string, unknown>) : null;
   if (props !== null) {
     for (const n of Object.keys(args)) if (!Object.hasOwn(props, n)) throw new ArgTypeError('unknown_argument', `the tool takes no argument ${JSON.stringify(n)}`);
   }
   const required = Array.isArray(inputSchema?.['required']) ? (inputSchema['required'] as unknown[]).filter((r): r is string => typeof r === 'string') : [];
   for (const r of required) {
+    // The one argument crew fills itself at prepare (the operation's Idempotency-Key header) need not be declared by the app.
+    if (r === crewSupplies && !Object.hasOwn(args, r)) continue;
     if (!Object.hasOwn(args, r)) throw new ArgTypeError('missing_argument', `the tool needs the argument ${JSON.stringify(r)}`);
     // An absent optional parameter is left out of the call, so a required property needs one that is always there (pi r2).
     const p = args[r]!;

@@ -302,7 +302,7 @@ export class AppWritePath {
     await this.recheck(app, action, at.tree);
   }
 
-  async prepareAction(app: string, id: string, input: { version: number | string; params?: Record<string, unknown>; actor: Actor }): Promise<AppActionPrepareResponse> {
+  async prepareAction(app: string, id: string, input: { version: number | string; params?: Record<string, unknown>; idempotencyKey?: string; actor: Actor }): Promise<AppActionPrepareResponse> {
     this.refuseReadOnly();
     this.rate(app, input.actor, 'prepare');
     const { at, action } = await this.actionAt(app, input.version, id);
@@ -335,7 +335,7 @@ export class AppWritePath {
     let card: AppActionCard;
     let operation: ResolvedOperation;
     if (action.kind === 'row-write') ({ card, operation } = await this.prepareRow(app, action, resolved, value, nowAt));
-    else ({ card, operation } = this.prepareApi(app, action, resolved, value, nowAt, bound.absent, recordId));
+    else ({ card, operation } = this.prepareApi(app, action, resolved, value, nowAt, bound.absent, recordId, input.idempotencyKey));
     const t = this.now();
     const rec = await this.deps.actions.locked((tx) => {
       // The grant is read again under the lock: a revoke meanwhile wins.
@@ -419,6 +419,7 @@ export class AppWritePath {
     nowAt: Date,
     absent: ReadonlySet<string>,
     recordId: string,
+    idempotencyKey?: string,
   ): { card: AppActionCard; operation: ResolvedOperation } {
     return buildApiCard(app, action, {
       config: (resolved.source as Extract<AppSource, { kind: 'rest' | 'mcp-http' | 'mcp-stdio' | 'graphql' }>).config,
@@ -429,7 +430,7 @@ export class AppWritePath {
         const problem = introspection === undefined ? 'the source is not described' : graphqlVariablesProblem(action.call.kind === 'mutation' ? action.call.mutation : '', introspection, args);
         if (problem !== null) throw refuse(400, 'bad_params', problem);
       },
-    }, value, nowAt, absent, recordId);
+    }, value, nowAt, absent, recordId, idempotencyKey);
   }
 
   private rate(app: string, actor: Actor, bucket: 'action' | 'prepare'): void {

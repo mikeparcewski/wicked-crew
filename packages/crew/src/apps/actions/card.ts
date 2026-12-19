@@ -105,6 +105,8 @@ export function buildApiCard(
   nowAt: Date,
   absent: ReadonlySet<string>,
   recordId: string,
+  /** A caller-owned key that stands for the record id as the Idempotency-Key: one staged write keeps one key across prepares. */
+  idempotencyKey?: string,
 ): { card: AppActionCard; operation: ResolvedOperation } {
   const cards: AppActionCardValue[] = [];
   const args: Record<string, unknown> = {};
@@ -124,8 +126,9 @@ export function buildApiCard(
     // An operation that maps an Idempotency-Key header gets the record id, on the card like any value (codex/pi r1).
     const idem = idempotencyArg(tool.rest);
     if (idem !== null && !Object.hasOwn(args, idem)) {
-      args[idem] = recordId;
-      cards.push({ name: idem, value: recordId, from: 'crew', label: `${CARD_LABEL.crew}: the record id` });
+      const sentKey = idempotencyKey ?? recordId;
+      args[idem] = sentKey;
+      cards.push({ name: idem, value: sentKey, from: 'crew', label: `${CARD_LABEL.crew}: ${idempotencyKey !== undefined ? 'the staged write\'s key' : 'the record id'}` });
     }
     shown = describeToolRequest(metadata.config, tool.name, tool.rest, args);
     operation = { kind: 'tool', tool: tool.name, args };
