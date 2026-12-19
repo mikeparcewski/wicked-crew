@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ConversationLineage, MAX_DEPTH } from '../src/apps/actions/lineage.js';
 import { assignmentsOf } from '../src/apps/assignments.js';
+import { AppStageService, AppStageStore } from '../src/apps/actions/stages.js';
 import type { AppAction, AppAssignmentsResponse, AppStageResponse, ConversationLineageResponse } from '../src/core/types.js';
 import { startWeeklyTracker } from './fixtures/weekly-review/tracker.mjs';
 import { appsHarness, type Harness, specWith } from './support/apps-harness.js';
@@ -180,5 +181,33 @@ describe('assignmentsOf over receipts shaped as the store writes them (store.ts 
     ]);
     expect(rows.every((r) => r.model === null && r.modelSource === 'unknown')).toBe(true);
     expect(rows[3]).toMatchObject({ acceptedBy: 'priya', runId: 'apps-review-bb' });
+  });
+});
+
+describe('a link landing while a stage waits for the lock', () => {
+  it('is seen: the root is resolved inside the lock, so the write is the SAME stage under the root, never a second one under the old chat', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lineage-race-'));
+    try {
+      const lineage = new ConversationLineage(join(dir, 'l.json'));
+      const store = new AppStageStore(join(dir, 's.json'));
+      const actor = { id: 'priya', kind: 'human' as const, trust: 'operator' as const };
+      const basis = async () => ({ version: 2, tree: 'a'.repeat(40), actionHash: 'b'.repeat(64) });
+      const svc = new AppStageService({ stages: store, lineage, basis, audit: { record: () => undefined } as never });
+      const first = (await svc.stage('review', 'create_followup', { version: 2, params: { title: 'Raced' }, conversation: 'chat-a', actor })).stage;
+      // Hold the store's lock; start staging the same write from chat-c; link chat-c under chat-a; release the lock.
+      let release!: () => void;
+      const held = store.locked(() => new Promise<void>((r) => { release = r; }));
+      const racing = svc.stage('review', 'create_followup', { version: 2, params: { title: 'Raced' }, conversation: 'chat-c', actor });
+      await new Promise((r) => setTimeout(r, 20));
+      lineage.link('priya', 'chat-c', 'chat-a');
+      release();
+      await held;
+      const out = await racing;
+      expect(out.created).toBe(false);
+      expect(out.stage.id).toBe(first.id);
+      expect(out.stage.key).toBe(first.key);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
