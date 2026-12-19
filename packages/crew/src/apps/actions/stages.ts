@@ -194,7 +194,7 @@ export interface AppStageDeps {
 export interface StageApply {
   grantOf: (app: string, action: string) => unknown;
   grant: (app: string, action: string, input: { version: number | string; actor: Actor }) => Promise<unknown>;
-  prepare: (app: string, action: string, input: { version: number | string; params: Record<string, unknown>; idempotencyKey: string; actor: Actor }) => Promise<{ record: string }>;
+  prepareWrite: (app: string, action: string, input: { version: number | string; params: Record<string, unknown>; idempotencyKey: string; actor: Actor }) => Promise<{ record: string }>;
   run: (app: string, action: string, input: { record: string; actor: Actor }) => Promise<{ state: 'succeeded' | 'failed' | 'unknown'; reason?: string; result?: unknown }>;
   /** The action record's state (`prepared`, `running`, ...), or null. */
   recordState: (record: string) => string | null;
@@ -329,7 +329,7 @@ export class AppStageService {
     let record: string | null = null;
     try {
       if (ap.grantOf(app, cur.action) === null) await ap.grant(app, cur.action, { version: cur.version, actor });
-      const p = await ap.prepare(app, cur.action, { version: cur.version, params: cur.params, idempotencyKey: cur.key, actor });
+      const p = await ap.prepareWrite(app, cur.action, { version: cur.version, params: cur.params, idempotencyKey: cur.key, actor });
       record = p.record;
       await back({ record });
       const out = await ap.run(app, cur.action, { record, actor });
@@ -402,7 +402,7 @@ export function stageApplyOver(o: {
   return {
     grantOf: (app, action) => o.writePath.getGrant(app, action),
     grant: (app, action, input) => o.writePath.grant(app, action, input),
-    prepare: (app, action, input) => o.writePath.prepareAction(app, action, { version: input.version, params: input.params, idempotencyKey: input.idempotencyKey, actor: input.actor }),
+    prepareWrite: (app, action, input) => o.writePath.prepareAction(app, action, { version: input.version, params: input.params, idempotencyKey: input.idempotencyKey, actor: input.actor }),
     run: (app, action, input) => o.writePath.runAction(app, action, input),
     recordState: (record) => o.actions.record(record)?.state ?? null,
     reconcileOf: async (app, action, version) => {
