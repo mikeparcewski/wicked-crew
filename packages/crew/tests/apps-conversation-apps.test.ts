@@ -45,6 +45,18 @@ describe('the association store', () => {
     }
   });
 
+  it('a failed write is undone in memory too: the record is not served from a file that never got it', () => {
+    const dir = tmp();
+    try {
+      writeFileSync(join(dir, 'blocker'), 'a file where a directory is needed');
+      const a = new ConversationApps(join(dir, 'blocker', 'a.json'));
+      expect(() => a.record('priya', 'chat-1', 'weekly', 'run-1')).toThrow();
+      expect(a.list('priya', new Set(['chat-1']))).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('a damaged file throws a cause naming the file, never a silent empty store', () => {
     const dir = tmp();
     try {
@@ -75,8 +87,11 @@ describe('the routes (human only, per person, across a lineage)', () => {
       expect(fromChild.apps.map((a) => a.app).sort()).toEqual(['second', 'weekly']);
       expect(((await h.call('GET', '/conversations/chat-1/apps')).body as unknown as ConversationAppsResponse).apps).toHaveLength(2);
       // Refusals.
-      expect((await post('chat-1', { app: 'nope' })).status).toBe(404);
-      expect((await post('chat-1', { app: 'weekly', run: 'apps-weekly-nonexistent' })).status).toBe(409);
+      // One answer for an unknown app and an unknown turn: the reply never says which exists.
+      const noApp = await post('chat-1', { app: 'nope' });
+      const noRun = await post('chat-1', { app: 'weekly', run: 'apps-weekly-nonexistent' });
+      expect([noApp.status, noRun.status]).toEqual([404, 404]);
+      expect(noApp.body).toEqual(noRun.body);
       expect((await post('chat-1', { app: 'weekly', extra: 1 })).status).toBe(400);
       expect((await post('bad id', { app: 'weekly' })).status).toBe(400);
       expect((await post('chat-1', { app: 'weekly' }, 'seat')).status).toBe(403);

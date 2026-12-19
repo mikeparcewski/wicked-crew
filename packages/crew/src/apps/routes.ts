@@ -703,29 +703,6 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
     const lineage = deps.lineage;
     const chatOf = (req: FastifyRequest): string => String((req.params as { chat?: string }).chat ?? '');
     const answer = (actor: Actor, chat: string) => ({ conversationId: lineage.rootOf(actor.id, chat), chain: lineage.chain(actor.id, chat) });
-    if (deps.conversationApps !== undefined) {
-      const assoc = deps.conversationApps;
-      const rows = (actor: Actor, chat: string) => ({ conversationId: lineage.rootOf(actor.id, chat), apps: assoc.list(actor.id, lineage.membersOf(actor.id, chat)).filter((a) => store.has(a.app)) });
-      app.get(`${V}/conversations/:chat/apps`, { config: { manifest: { responseType: 'ConversationAppsResponse', statusCodes: [200, 400, 403] } } }, async (req, reply) => {
-        if (!humanOnly(req, reply, 'list the apps a conversation built')) return reply;
-        if (!CONVERSATION_ID_RE.test(chatOf(req))) return refuse(reply, 400, { code: 'bad_request', error: 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -' });
-        return rows(actorOf(req), chatOf(req));
-      });
-      app.post(`${V}/conversations/:chat/apps`, { config: { manifest: { requestType: 'ConversationAppBody', responseType: 'ConversationAppsResponse', statusCodes: [200, 400, 403, 404, 409] } } }, async (req, reply) => {
-        if (!humanOnly(req, reply, 'say a conversation built an app')) return reply;
-        if (!CONVERSATION_ID_RE.test(chatOf(req))) return refuse(reply, 400, { code: 'bad_request', error: 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -' });
-        const parsed = ConversationAppSchema.safeParse(req.body);
-        if (!parsed.success) return badRequest(reply, parsed.error);
-        if (!store.has(parsed.data.app)) return refuse(reply, 404, { code: 'unknown_app', error: `no app ${JSON.stringify(parsed.data.app)}` });
-        if (parsed.data.run !== undefined && !store.hasTurn(parsed.data.app, parsed.data.run)) return refuse(reply, 409, { code: 'bad_request', error: `${parsed.data.app} has no turn ${parsed.data.run}` });
-        try {
-          assoc.record(actorOf(req).id, chatOf(req), parsed.data.app, parsed.data.run);
-          return rows(actorOf(req), chatOf(req));
-        } catch (err) {
-          return fail(reply, err);
-        }
-      });
-    }
     app.get(`${V}/conversations/:chat/lineage`, { config: { manifest: { responseType: 'ConversationLineageResponse', statusCodes: [200, 400, 403] } } }, async (req, reply) => {
       if (!humanOnly(req, reply, 'read a conversation lineage')) return reply;
       if (!CONVERSATION_ID_RE.test(chatOf(req))) return refuse(reply, 400, { code: 'bad_request', error: 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -' });
@@ -736,13 +713,40 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
       const parsed = ConversationLineageSchema.safeParse(req.body);
       if (!parsed.success) return badRequest(reply, parsed.error);
       try {
-        lineage.link(actorOf(req).id, chatOf(req), parsed.data.parent);
+        lineage.link(actorOf(req).id, chatOf(req), parsed.data.parent, { ownsStages: (c) => deps.stages?.ownsScope(actorOf(req), c) === true });
         return answer(actorOf(req), chatOf(req));
       } catch (err) {
         return fail(reply, err);
       }
     });
   }
+
+  // Which apps a conversation built (HUMAN only, per person). Independent of the lineage routes: with no lineage a chat is its own
+  // whole lineage.
+  const chatOf2 = (req: FastifyRequest): string => String((req.params as { chat?: string }).chat ?? '');
+  if (deps.conversationApps !== undefined) {
+      const assoc = deps.conversationApps;
+      const rows = (actor: Actor, chat: string) => ({ conversationId: (deps.lineage?.rootOf(actor.id, chat) ?? chat), apps: assoc.list(actor.id, (deps.lineage?.membersOf(actor.id, chat) ?? new Set([chat]))).filter((a) => store.has(a.app)) });
+      app.get(`${V}/conversations/:chat/apps`, { config: { manifest: { responseType: 'ConversationAppsResponse', statusCodes: [200, 400, 403] } } }, async (req, reply) => {
+        if (!humanOnly(req, reply, 'list the apps a conversation built')) return reply;
+        if (!CONVERSATION_ID_RE.test(chatOf2(req))) return refuse(reply, 400, { code: 'bad_request', error: 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -' });
+        return rows(actorOf(req), chatOf2(req));
+      });
+      app.post(`${V}/conversations/:chat/apps`, { config: { manifest: { requestType: 'ConversationAppBody', responseType: 'ConversationAppsResponse', statusCodes: [200, 400, 403, 404, 409] } } }, async (req, reply) => {
+        if (!humanOnly(req, reply, 'say a conversation built an app')) return reply;
+        if (!CONVERSATION_ID_RE.test(chatOf2(req))) return refuse(reply, 400, { code: 'bad_request', error: 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -' });
+        const parsed = ConversationAppSchema.safeParse(req.body);
+        if (!parsed.success) return badRequest(reply, parsed.error);
+        // One answer for an app that does not exist and a turn that is not on record: the reply never says which.
+        if (!store.has(parsed.data.app) || (parsed.data.run !== undefined && !store.hasTurn(parsed.data.app, parsed.data.run))) return refuse(reply, 404, { code: 'unknown_app', error: 'no such app or turn' });
+        try {
+          assoc.record(actorOf(req).id, chatOf2(req), parsed.data.app, parsed.data.run);
+          return rows(actorOf(req), chatOf2(req));
+        } catch (err) {
+          return fail(reply, err);
+        }
+      });
+    }
 
   // WORKER-FACING (bearer-exempt, `isUnitTokenRoute`): the capability token in the body is the credential,
   // verified on every call. Nothing here reads `req.actor`.

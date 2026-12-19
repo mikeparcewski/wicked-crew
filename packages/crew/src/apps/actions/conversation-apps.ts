@@ -61,6 +61,7 @@ export class ConversationApps {
   /** `person`'s chat built `app` (optionally in turn `run`). Idempotent per (chat, app, run). */
   record(person: string, chat: string, app: string, run?: string): void {
     const at = this.now();
+    const before = structuredClone(this.state);
     const chats = (this.state.people[person] ??= []);
     let c = chats.find((x) => x.chat === chat);
     if (c === undefined) {
@@ -78,7 +79,12 @@ export class ConversationApps {
       a.runs.push({ runId: run, at });
       while (a.runs.length > MAX_RUNS) a.runs.shift();
     }
-    writeJsonDurable(this.file, this.state);
+    try {
+      writeJsonDurable(this.file, this.state);
+    } catch (err) {
+      this.state = before; // the file was not written: neither is the in-memory record
+      throw err;
+    }
   }
 
   /** Every app `person` associated with ANY of `chats` (a lineage), newest first, runs merged. */

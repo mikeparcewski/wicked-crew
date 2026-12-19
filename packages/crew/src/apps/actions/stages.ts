@@ -149,6 +149,11 @@ export class AppStageStore {
     return s === undefined ? null : structuredClone(s);
   }
 
+  /** Whether `viewer` has any stage scoped by `root` (its lineage root, or the chat id for a stage made before lineage existed). */
+  hasScope(viewer: string, root: string): boolean {
+    return Object.values(this.state.stages).some((s) => s.viewer === viewer && (s.lineageRoot ?? s.conversation) === root);
+  }
+
   list(app: string, viewer: string): StageRecord[] {
     return Object.values(this.state.stages)
       .filter((s) => s.app === app && s.viewer === viewer)
@@ -332,6 +337,11 @@ export class AppStageService {
     if (out.superseded !== null) this.audit('apps.stage.superseded', input.actor, out.superseded);
     if (out.created) this.audit('apps.stage.staged', input.actor, out.stage);
     return { stage: out.stage, created: out.created };
+  }
+
+  /** Whether `actor` already has stages scoped by `chat` (a lineage link of that chat under another would split them). */
+  ownsScope(actor: Actor, chat: string): boolean {
+    return this.deps.stages.hasScope(actor.id, chat);
   }
 
   /** The person's own stage. Anyone else's, or none, is 404. */
