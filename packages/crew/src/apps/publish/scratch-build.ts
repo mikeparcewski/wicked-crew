@@ -6,7 +6,7 @@
  * config directory holding only `cli-plugins`, no credentials). `registerScratchMode` reads both ONCE at boot, deletes them
  * from the process environment and holds them here; only the publish build reads them. An ordinary daemon holds nothing.
  */
-import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { lstatSync, readdirSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 
 export interface ScratchBuildEnv { DOCKER_HOST: string; DOCKER_CONFIG: string; scratchId: string }
@@ -20,24 +20,27 @@ export const SCRATCH_BUILD_DEADLINE_MS = 5 * 60 * 1000;
 export const SCRATCH_IMAGE_LABEL = 'org.wicked.scratch';
 
 /**
- * A docker config directory that is safe to hand a recording's build: a real directory holding `cli-plugins` and at most a
- * `config.json` that names no `auths`, `credsStore`, `credHelpers`, `proxies` or `currentContext`; nothing else in it.
+ * A docker config directory that is safe to hand a recording's build, as an ALLOW-list: a real, non-link directory holding
+ * exactly one entry, `cli-plugins`, itself a real directory whose entries are plain files named `docker-<name>` (the plugin
+ * binaries, copied, not linked). Nothing else: no `config.json` (so no registry credential, helper, proxy or context can be
+ * named), no link, no other file or directory.
  */
 export function validDockerConfigDir(dir: unknown): dir is string {
   if (typeof dir !== 'string' || dir.length > 512 || !isAbsolute(dir) || dir.split('/').includes('..')) return false;
   try {
     const st = lstatSync(dir);
     if (!st.isDirectory() || st.isSymbolicLink()) return false;
-    for (const name of readdirSync(dir)) {
-      if (name === 'cli-plugins') continue;
-      if (name === 'config.json') {
-        const cfg = JSON.parse(readFileSync(join(dir, name), 'utf8')) as Record<string, unknown>;
-        if (cfg === null || typeof cfg !== 'object' || Array.isArray(cfg)) return false;
-        for (const k of ['auths', 'credsStore', 'credHelpers', 'proxies', 'currentContext', 'plugins', 'aliases']) if (k in cfg) return false;
-        continue;
-      }
-      return false;
+    if (readdirSync(dir).join('|') !== 'cli-plugins') return false;
+    const plugins = join(dir, 'cli-plugins');
+    const ps = lstatSync(plugins);
+    if (!ps.isDirectory() || ps.isSymbolicLink()) return false;
+    const names = readdirSync(plugins);
+    if (names.length === 0) return false;
+    for (const n of names) {
+      if (!/^docker-[A-Za-z0-9_-]{1,40}$/.test(n)) return false;
+      const f = lstatSync(join(plugins, n));
+      if (!f.isFile() || f.isSymbolicLink() || f.nlink > 1) return false;
     }
-    return existsSync(join(dir, 'cli-plugins'));
+    return true;
   } catch { return false; }
 }

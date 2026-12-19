@@ -1,5 +1,5 @@
 // Flow d integration 7: what a recording's Apps publish image build may use (crew#2292 follow-up).
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, readFileSync } from 'node:fs';
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPairSync } from 'node:crypto';
@@ -7,23 +7,28 @@ import Fastify from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildImage } from '../src/apps/publish/image.js';
 import { holdScratchBuildEnv, scratchBuildEnv, validDockerConfigDir } from '../src/apps/publish/scratch-build.js';
-import { registerScratchMode, scratchEnv, scratchImageCleanup } from '../src/api/scratch-daemon.js';
+import { registerScratchMode, scratchEnv, scratchImageCleanup, scratchStaleImageSweep } from '../src/api/scratch-daemon.js';
 
 const dirs: string[] = [];
 const mk = (): string => { const d = mkdtempSync(join(tmpdir(), 'scratch-build-')); dirs.push(d); return d; };
 afterEach(() => { holdScratchBuildEnv(null); while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true }); });
-const config = (extra: Record<string, unknown> | null = {}): string => { const d = mk(); mkdirSync(join(d, 'cli-plugins')); if (extra !== null) writeFileSync(join(d, 'config.json'), JSON.stringify(extra)); return d; };
+const config = (extra: Record<string, unknown> | null = null): string => { const d = mk(); mkdirSync(join(d, 'cli-plugins')); writeFileSync(join(d, 'cli-plugins', 'docker-buildx'), 'x'); if (extra !== null) writeFileSync(join(d, 'config.json'), JSON.stringify(extra)); return d; };
 const jwk = generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' });
 const ID = 'launch-0001-abcd';
 
-describe('a docker config handed to a recording\'s build', () => {
-  it('is a real directory with cli-plugins and no credential, and nothing else', () => {
-    expect(validDockerConfigDir(config(null))).toBe(true);
-    expect(validDockerConfigDir(config({}))).toBe(true);
-    for (const bad of [{ auths: { 'registry.example': { auth: 'x' } } }, { credsStore: 'desktop' }, { credHelpers: { a: 'b' } }, { proxies: {} }, { currentContext: 'x' }]) expect(validDockerConfigDir(config(bad)), JSON.stringify(bad)).toBe(false);
+describe('a docker config handed to a recording\'s build (an ALLOW-list)', () => {
+  it('is a real directory holding exactly cli-plugins, whose entries are plain docker-<name> files: no config.json at all, no link, nothing else', () => {
+    expect(validDockerConfigDir(config())).toBe(true);
+    for (const bad of [{}, { auths: { 'registry.example': { auth: 'x' } } }, { credsStore: 'desktop' }, { anything: 1 }]) expect(validDockerConfigDir(config(bad)), JSON.stringify(bad)).toBe(false); // any config.json refuses
     const noPlugins = mk(); expect(validDockerConfigDir(noPlugins)).toBe(false);
-    const extra = config(null); writeFileSync(join(extra, 'key.pem'), 'x'); expect(validDockerConfigDir(extra)).toBe(false);
-    const link = join(mk(), 'cfg'); symlinkSync(config(null), link); expect(validDockerConfigDir(link)).toBe(false);
+    const emptyPlugins = mk(); mkdirSync(join(emptyPlugins, 'cli-plugins')); expect(validDockerConfigDir(emptyPlugins)).toBe(false);
+    const extra = config(); writeFileSync(join(extra, 'key.pem'), 'x'); expect(validDockerConfigDir(extra)).toBe(false);
+    const badName = config(); writeFileSync(join(badName, 'cli-plugins', 'not-a-plugin'), 'x'); expect(validDockerConfigDir(badName)).toBe(false);
+    const linked = config(); symlinkSync('/etc/hosts', join(linked, 'cli-plugins', 'docker-evil')); expect(validDockerConfigDir(linked)).toBe(false);
+    const nested = config(); mkdirSync(join(nested, 'cli-plugins', 'docker-dir')); expect(validDockerConfigDir(nested)).toBe(false);
+    const hard = config(); linkSync(join(hard, 'cli-plugins', 'docker-buildx'), join(hard, 'cli-plugins', 'docker-alias')); expect(validDockerConfigDir(hard)).toBe(false);
+    const link = join(mk(), 'cfg'); symlinkSync(config(), link); expect(validDockerConfigDir(link)).toBe(false);
+    const pluginsLink = mk(); symlinkSync(config(), join(pluginsLink, 'cli-plugins')); expect(validDockerConfigDir(pluginsLink)).toBe(false);
     for (const nope of ['relative/dir', '', 3, null, '/a/../b']) expect(validDockerConfigDir(nope)).toBe(false);
   });
 });
@@ -31,7 +36,7 @@ describe('a docker config handed to a recording\'s build', () => {
 describe('the throwaway daemon\'s environment for the build', () => {
   const base = (extra: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({ PATH: '/usr/bin', ...extra });
   it('passes the build opt-in only when BOTH a clean socket and a clean config are named, with or without a cluster, never as DOCKER_*', () => {
-    const cfg = config(null);
+    const cfg = config();
     const env = scratchEnv(base({ WICKED_SCRATCH_DOCKER_HOST: 'unix:///home/someone/.rd/docker.sock', WICKED_SCRATCH_DOCKER_CONFIG: cfg }), '/scratch/x', { id: ID, jwk }, 1, 1000, 'c'.repeat(48));
     expect(env['WICKED_SCRATCH_BUILD_DOCKER_HOST']).toBe('unix:///home/someone/.rd/docker.sock');
     expect(env['WICKED_SCRATCH_BUILD_DOCKER_CONFIG']).toBe(cfg);
@@ -42,7 +47,7 @@ describe('the throwaway daemon\'s environment for the build', () => {
     }
   });
   it('is read once at boot, removed from the process environment, and only a scratch daemon holds it', () => {
-    const cfg = config(null);
+    const cfg = config();
     registerScratchMode(Fastify({ logger: false }), {});
     expect(scratchBuildEnv()).toBeNull();
     const saved = { ...process.env };
@@ -83,7 +88,7 @@ describe('the image build itself in a recording', () => {
 const HEXID = '7582520f20d2464968ef9852';
 describe('the launching daemon removes only this launch\'s images', () => {
   it('lists by this launch id and removes exactly those; refuses without the opt-in or with a malformed id', () => {
-    const cfg = config(null);
+    const cfg = config();
     const calls: string[][] = [];
     const sha = (c: string): string => 'sha256:' + c.repeat(64);
     const run = (args: string[]): string | null => { calls.push(args); return args[1] === 'ls' ? `${sha('a')}\n${sha('a')}\nnot-an-id\n${sha('b')}\n` : ''; };
@@ -94,6 +99,21 @@ describe('the launching daemon removes only this launch\'s images', () => {
     calls.length = 0;
     expect(scratchImageCleanup(HEXID, { PATH: '/usr/bin' }, run)).toBe(0);
     expect(scratchImageCleanup('x;rm -rf', base, run)).toBe(0);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe('the stale-image sweep at the start of a launch', () => {
+  it('removes images labelled with a launch id that is not live, never a live one, never an unlabelled one', () => {
+    const cfg = config();
+    const sha = (c: string): string => 'sha256:' + c.repeat(64);
+    const calls: string[][] = [];
+    const run = (args: string[]): string | null => { calls.push(args); return args[1] === 'ls' ? `${sha('a')} 7582520f20d2464968ef9852\n${sha('b')} aaaaaaaabbbbbbbbcccccccc\n${sha('c')} \nnot a row\n` : ''; };
+    const base = { PATH: '/usr/bin', WICKED_SCRATCH_DOCKER_HOST: 'unix:///home/someone/.rd/docker.sock', WICKED_SCRATCH_DOCKER_CONFIG: cfg };
+    expect(scratchStaleImageSweep(base, new Set(['aaaaaaaabbbbbbbbcccccccc']), run)).toBe(1);
+    expect(calls.slice(1).map((c) => c[3])).toEqual([sha('a')]);
+    calls.length = 0;
+    expect(scratchStaleImageSweep({ PATH: '/usr/bin' }, new Set(), run)).toBe(0);
     expect(calls).toHaveLength(0);
   });
 });

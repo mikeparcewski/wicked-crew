@@ -315,6 +315,8 @@ async function wipeScratchDir(dir: string): Promise<void> {
 }
 const MAX_LIVE_SCRATCH = 2;
 const live = new Set<string>();
+/** The launch ids of the recordings running in this process (the stale-image sweep never touches these). */
+const liveIds = new Set<string>();
 
 export class ScratchCapError extends Error {
   readonly code = 'scratch_cap';
@@ -328,6 +330,7 @@ export class ScratchCapError extends Error {
 export async function startScratchDaemon(opts: StartOpts): Promise<ScratchHandle> {
   if (live.size >= MAX_LIVE_SCRATCH) throw new ScratchCapError(`at most ${MAX_LIVE_SCRATCH} throwaway Studios run at once: wait for one to finish`);
   live.add(opts.dir);
+  try { scratchStaleImageSweep(opts.env ?? process.env, liveIds); } catch { /* best effort */ }
   try {
     let last: unknown = null;
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -360,12 +363,29 @@ export function clusterNamesOf(listing: { namespaces: string[]; cluster: string[
  * launching daemon lists the ones labelled with THIS launch's id and removes only those. Best effort; the same opt-in socket
  * and config the build used, never anything else. `run` is injectable for tests.
  */
-export function scratchImageCleanup(id: string, base: NodeJS.ProcessEnv, run: (args: string[], env: NodeJS.ProcessEnv) => string | null = (args, env) => { const r = spawnSync('docker', args, { env, encoding: 'utf8', timeout: 60_000 }); return r.status === 0 ? r.stdout : null; }): number {
+export function scratchImageCleanup(id: string, base: NodeJS.ProcessEnv, run: (args: string[], env: NodeJS.ProcessEnv) => string | null = (args, env) => { const r = spawnSync('docker', args, { env: childEnvWithBootEstateDb(env), encoding: 'utf8', timeout: 60_000 }); return r.status === 0 ? r.stdout : null; }): number {
   if (!validDockerSocket(base['WICKED_SCRATCH_DOCKER_HOST']) || !validDockerConfigDir(base['WICKED_SCRATCH_DOCKER_CONFIG']) || !/^[0-9a-f-]{8,64}$/i.test(id)) return 0;
   const env: NodeJS.ProcessEnv = { PATH: base['PATH'] ?? '', DOCKER_HOST: base['WICKED_SCRATCH_DOCKER_HOST'], DOCKER_CONFIG: base['WICKED_SCRATCH_DOCKER_CONFIG'] };
   const ids = (run(['image', 'ls', '-q', '--no-trunc', '--filter', `label=${SCRATCH_IMAGE_LABEL}=${id}`], env) ?? '').split('\n').map((x) => x.trim()).filter((x) => /^sha256:[0-9a-f]{64}$/.test(x));
   for (const img of new Set(ids)) run(['image', 'rm', '-f', img], env);
   return new Set(ids).size;
+}
+
+/**
+ * At the start of a launch: remove images a CRASHED earlier recording left behind, i.e. labelled with a launch id that is not
+ * live in this process. Never touches an image whose id is live (a concurrent recording) or one without the label.
+ */
+export function scratchStaleImageSweep(base: NodeJS.ProcessEnv, liveIds: ReadonlySet<string>, run: (args: string[], env: NodeJS.ProcessEnv) => string | null = (args, env) => { const r = spawnSync('docker', args, { env: childEnvWithBootEstateDb(env), encoding: 'utf8', timeout: 60_000 }); return r.status === 0 ? r.stdout : null; }): number {
+  if (!validDockerSocket(base['WICKED_SCRATCH_DOCKER_HOST']) || !validDockerConfigDir(base['WICKED_SCRATCH_DOCKER_CONFIG'])) return 0;
+  const env: NodeJS.ProcessEnv = { PATH: base['PATH'] ?? '', DOCKER_HOST: base['WICKED_SCRATCH_DOCKER_HOST'], DOCKER_CONFIG: base['WICKED_SCRATCH_DOCKER_CONFIG'] };
+  const rows = (run(['image', 'ls', '--no-trunc', '--filter', `label=${SCRATCH_IMAGE_LABEL}`, '--format', `{{.ID}} {{.Label "${SCRATCH_IMAGE_LABEL}"}}`], env) ?? '').split('\n');
+  const stale = new Set<string>();
+  for (const row of rows) {
+    const m = /^(sha256:[0-9a-f]{64}) ([0-9a-f-]{8,64})$/i.exec(row.trim());
+    if (m !== null && !liveIds.has(m[2]!)) stale.add(m[1]!);
+  }
+  for (const img of stale) run(['image', 'rm', '-f', img], env);
+  return stale.size;
 }
 
 /** Best-effort removal of those objects (only when the daemon was given a cluster at all); returns how many were deleted. */
@@ -387,6 +407,7 @@ async function startOnce(opts: StartOpts): Promise<ScratchHandle> {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const pub = publicKey.export({ format: 'jwk' }).x as string;
   const id = randomBytes(12).toString('hex');
+  liveIds.add(id);
   const control = randomBytes(24).toString('hex');
   for (const d of [...SCRATCH_DIRS, 'logs']) mkdirSync(join(opts.dir, d), { recursive: true });
   // git inside the daemon finds this file only: no credential helper, no includes.
@@ -414,6 +435,7 @@ async function startOnce(opts: StartOpts): Promise<ScratchHandle> {
       try { clusterCleanup(stateHome, base['WICKED_KUBECTL'] ?? 'kubectl', base['WICKED_SCRATCH_K8S_CONTEXT'], base['WICKED_SCRATCH_KUBECONFIG']); } catch { /* best effort: the boot sweep tries again */ }
     }
     scratchImageCleanup(id, base);
+    liveIds.delete(id);
     await wipeScratchDir(opts.dir);
     live.delete(opts.dir);
   };
