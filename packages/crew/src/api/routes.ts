@@ -2392,6 +2392,7 @@ export function registerRoutes(
       ? new AppStageService({
           stages: runtime.appsStages,
           basis: (slug, action, version) => appsWritePath.stageBasis(slug, action, version),
+          headVersion: async (slug) => (await runtime.apps!.detail(slug)).head.version,
           audit,
           ...(runtime.apps !== undefined && runtime.appsActions !== undefined
             ? { apply: stageApplyOver({ writePath: appsWritePath, actions: runtime.appsActions, store: runtime.apps, ...(appsExecutor !== undefined ? { executor: appsExecutor } : {}) }) }
