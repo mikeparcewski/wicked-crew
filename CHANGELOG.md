@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A run whose helper is mid-step when the model gateway goes down reads stalled at once on `GET /system` (Closes #2293).** `runs[]` said `working: last event N s ago` until the engine failed the step, beside the run's own `infra:gateway` attention item. A seat step held by a gateway that reads down on the container floor now reads `stalled`, with the cause in `reason` and a new optional `runs[].blockedBy: "gateway"` (wicked-crew-api-types, additive). Tool steps, gated runs, Power pauses and a returned worker's checks are not held. Known limits: the checks mark is in memory (a daemon restart in that phase reads the run as stalled until the next dispatch), and a one-read gateway blip shows the label for that read. Studio half: wicked-studio#1599.
+
 ## [0.28.4] — 2026-12-18
 
 Patch release on 0.28.3. Requires wicked-core-ts 0.19.1 exactly and bundles wicked-studio 0.24.2 exactly; wicked-crew-api-types stays at 0.244.0 (no contract change). What changed: an Apps build turn on one usable seat is refused up front instead of spending a build (crew#2284, Refs #2283), the governed demo recorder can connect and ask questions of an uploaded SQLite file and attach fixtures in a throwaway copy (crew#2285; Studio side in wicked-studio 0.24.2), and the demo scratch daemon's cleanup and spawn environment are tightened (crew#2282). Known limits and the certification status are those of 0.28.2 (not certified as unattended).
