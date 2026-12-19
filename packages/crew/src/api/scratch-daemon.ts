@@ -12,14 +12,14 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, timingSafeEqual, verify, type JsonWebKey } from 'node:crypto';
 import { createServer as netServer } from 'node:net';
-import { mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, openSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance } from 'fastify';
 import { resolveAuthMode } from './auth.js';
 import { SCRATCH_WRITES } from './scratch-routes.js';
-import { repoAllowed } from './scratch-repos.js';
+import { escapingLinks, repoAllowed } from './scratch-repos.js';
 import { armScratchSources } from '../sources/scratch-guard.js';
 import { ADVANCED_ENV_KEYS } from '../core/env-settings.js';
 import { ESTATE_DB_ENGINE_ENV, childEnvWithBootEstateDb } from '../core/governance-store.js';
@@ -57,7 +57,9 @@ export const SCRATCH_DENY: ReadonlyArray<RegExp> = [
   /^\/api\/v1\/mcp\/(servers\/(?!preview$).+|oauth|call|registry|ask)(\/|$)/,
   /^\/api\/v1\/terminals(\/|$)/,
   /^\/api\/v1\/system\/(restart|cluster|seat-images)(\/|$)/,
-  /^\/api\/v1\/editors(\/|$)/,
+  // Editors: install (guarded to the daemon's own editor-packs directory), enable and remove are taken; per-editor grants and
+  // entry grants stay denied (an install is consent to nothing a recording could grant itself).
+  /^\/api\/v1\/editors\/[^/]+\/(grants|[^/]+\/entry-grant)$/,
   /^\/api\/v1\/sources\/web\/install$/,
   /^\/api\/v1\/skills\/(publish|[^/]+\/(files|replace)|support)(\/|$)/,
   /^\/api\/v1\/(projects\/[^/]+\/demo|runs\/[^/]+\/(demo(?!\/(export|script)$)|walkthrough))(\/|$)/,
@@ -159,6 +161,27 @@ export function restFixtureSpec(origin: string): Record<string, unknown> {
 }
 export const REST_FIXTURE_ROWS = [{ id: 1, title: 'Printer offline', status: 'open' }, { id: 2, title: 'Reset a password', status: 'closed' }, { id: 3, title: 'Slow VPN', status: 'open' }];
 
+/** Where a recording's editor pack fixtures live: a directory inside the throwaway home that only crew fills (never a path the page names). */
+export const SCRATCH_ENV_EDITOR_PACKS = 'WICKED_SCRATCH_EDITOR_PACKS';
+/**
+ * An editor install in a recording: only `{packRoot, enabled?}`, no `approve` (a recording approves no skill or block), and
+ * `packRoot` is a real directory inside the editor-packs directory, with no link in it that leaves the pack. A pack is code that
+ * runs in Studio's editor frame; this keeps it to the fixture crew placed there.
+ */
+export function editorInstallAllowed(body: unknown, packsDir: string): boolean {
+  if (packsDir === '' || body === null || typeof body !== 'object' || Array.isArray(body)) return false;
+  const b = body as Record<string, unknown>;
+  if (!Object.keys(b).every((k) => k === 'packRoot' || k === 'enabled')) return false;
+  if (typeof b['packRoot'] !== 'string' || !isAbsolute(b['packRoot'])) return false;
+  if (b['enabled'] !== undefined && typeof b['enabled'] !== 'boolean') return false;
+  try {
+    const root = realpathSync(packsDir);
+    const pack = realpathSync(b['packRoot']);
+    if (pack === root || !pack.startsWith(root + sep)) return false;
+    return escapingLinks(pack).length === 0;
+  } catch { return false; }
+}
+
 export interface ScratchIdentity { id: string; privateJwk: JsonWebKey; pub: string }
 
 /** Secrets are read once and removed from this process's environment, so nothing B spawns (a seat, a tool executor, git) inherits them. */
@@ -256,6 +279,10 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
     // Review and export of a demo run the copy already holds (never a new demo run: POST projects/:id/demo stays denied, so
     // no recorder can be started inside a recording). An export spawns ffmpeg, so it spends its own small cap.
     if (m === 'POST' && p !== null && /^\/api\/v1\/runs\/[^/]+\/demo\/export$/.test(p) && ++used.exports > SCRATCH_EXPORT_CAP) return refuse(reply, 'this recording has used its demo exports', 'scratch_cap');
+    // An editor pack install: only a fixture crew placed in this daemon's own editor-packs directory.
+    if (m === 'POST' && p === '/api/v1/editors' && !editorInstallAllowed(req.body, env[SCRATCH_ENV_EDITOR_PACKS] ?? '')) {
+      return refuse(reply, 'a recording installs only an editor pack crew placed for it', 'scratch_editor_refused');
+    }
     // Schedules, learn schedules, campaigns: on demand only, agent scenarios only, and every run they start spends the run cap.
     if (m === 'PUT' && p !== null && /^\/api\/v1\/(learn\/)?schedules\/[^/]+$/.test(p) && !scheduleAllowed(req.body)) {
       return refuse(reply, 'a recording\'s schedule runs on demand only: save it with "enabled": false', 'scratch_schedule_refused');
@@ -343,7 +370,7 @@ export function scratchEnv(base: NodeJS.ProcessEnv, dir: string, ident: { id: st
     // git and gh find no system or user configuration, no credential helper (the macOS keychain is not tied to HOME), no ssh agent.
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(dir, 'gitconfig'), GIT_TERMINAL_PROMPT: '0', GH_CONFIG_DIR: join(dir, 'home', 'gh'), GIT_SSH_COMMAND: '/bin/false',
     [SCRATCH_ENV_KEY]: JSON.stringify(ident.jwk), [SCRATCH_ENV_ID]: ident.id, [SCRATCH_ENV_PARENT]: String(parentPid), [SCRATCH_ENV_TTL]: String(ttlMs),
-    [SCRATCH_ENV_REPO_DIR]: join(dir, 'repos'), [SCRATCH_ENV_CONTROL]: control, [SCRATCH_ENV_CAPS]: JSON.stringify(caps),
+    [SCRATCH_ENV_REPO_DIR]: join(dir, 'repos'), [SCRATCH_ENV_EDITOR_PACKS]: join(dir, 'editor-packs'), [SCRATCH_ENV_CONTROL]: control, [SCRATCH_ENV_CAPS]: JSON.stringify(caps),
   });
   return env;
 }
@@ -375,7 +402,7 @@ async function freePort(range: [number, number] | null): Promise<number> {
 }
 
 /** Directories a scratch daemon owns; removed (with everything in them) when it stops. `logs` and `scratch.json` stay: the receipt's companions. */
-const SCRATCH_DIRS = ['tmp', 'home', 'whome', 'worker', 'bus', 'state', 'state-demos', 'demos', 'run-documents', 'repos'];
+const SCRATCH_DIRS = ['editor-packs', 'tmp', 'home', 'whome', 'worker', 'bus', 'state', 'state-demos', 'demos', 'run-documents', 'repos'];
 const KEEP = new Set(['logs', 'scratch.json']);
 /** Remove everything a scratch daemon made, whatever it named it (the daemon adds siblings of its state home), except the receipt's companions. */
 async function wipeScratchDir(dir: string): Promise<void> {
