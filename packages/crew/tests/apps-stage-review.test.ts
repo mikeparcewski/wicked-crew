@@ -154,6 +154,41 @@ describe('the pre-write independent review', () => {
     expect(fx.hits.length).toBe(before);
   });
 
+  it('the review attests the PREVIEW (the resolved request): the packet carries it, and a resolved argument that changes after the review (the viewer\'s email) makes approve refuse with review_stale, nothing sent; a fresh review covers the new one', async () => {
+    answer = pass;
+    const packets: Array<unknown> = [];
+    const keepReview = reviewer.review;
+    reviewer.review = async (i) => {
+      packets.push(i.resolved);
+      return keepReview(i);
+    };
+    try {
+      const s = await stage('Resolved basis');
+      const rv = await review(s.id);
+      expect(rv.status, JSON.stringify(rv.body)).toBe(200);
+      // The reviewer was handed what the preview resolves to: the title from the param, the owner from the viewer, the crew key.
+      expect(packets.at(-1)).toMatchObject({ idempotencyKey: 'crew-generated', args: expect.arrayContaining([{ name: 'title', from: 'param', value: 'Resolved basis' }, { name: 'owner', from: 'viewer', value: '(the approving viewer)' }]) });
+      const view = (await h.call('GET', `/apps/review/stages/${s.id}`)).body as unknown as AppStageView & { review: { basisDigest?: string } };
+      expect(view.review.basisDigest).toBe(view.preview!.digest);
+      expect(view.staleReview).toBeUndefined();
+      // The viewer's email changes after the review: the next preview resolves differently.
+      h.viewers['priya'] = { id: 'priya', email: 'someone.else@example.com', name: 'priya', groups: null };
+      const before = fx.hits.length;
+      const r = await approve(s.id);
+      expect(r.status).toBe(409);
+      expect(r.body).toMatchObject({ code: 'review_stale' });
+      expect(fx.hits.length).toBe(before);
+      const stale = (await h.call('GET', `/apps/review/stages/${s.id}`)).body as unknown as AppStageView;
+      expect(stale.staleReview).toBe(true);
+      // Ask again: the review covers the new preview and the write goes through once.
+      expect((await review(s.id)).body).toMatchObject({ review: { state: 'passed' } });
+      expect((await approve(s.id)).body).toMatchObject({ outcome: 'applied' });
+    } finally {
+      reviewer.review = keepReview;
+      delete h.viewers['priya'];
+    }
+  });
+
   it('a review binds to the digest it judged: a stage that changed takes no verdict, and a new stage starts unreviewed', async () => {
     answer = pass;
     const s = await stage('Bound');

@@ -77,7 +77,7 @@ const fence = (v: unknown): string => '```json\n' + JSON.stringify(v, null, 2).r
  * report format. An ALLOW-LIST: the app, version, action facts (never the builder-written description), params (cut at {@link REVIEW_PARAMS_MAX}) and the person's request (cut at {@link REVIEW_REQUEST_MAX}
  * characters, the cut said). Never the builder's words, never an earlier review, never a path or a secret.
  */
-export function stageReviewProblem(i: Pick<StageReviewInput, 'app' | 'action' | 'digest' | 'params' | 'version' | 'request' | 'actionFacts'>, marker: string): string {
+export function stageReviewProblem(i: Pick<StageReviewInput, 'app' | 'action' | 'digest' | 'params' | 'version' | 'request' | 'actionFacts' | 'resolved'>, marker: string): string {
   const params = boundedParams(i.params);
   const request = i.request === null ? null : boundedRequest(i.request.text);
   return [
@@ -87,6 +87,8 @@ export function stageReviewProblem(i: Pick<StageReviewInput, 'app' | 'action' | 
     `The write being staged (app version ${i.version === null ? 'unknown' : i.version}):`,
     fence({ app: i.app, version: i.version, action: i.action, actionFacts: i.actionFacts, digest: i.digest, params: params.value }),
     ...(params.cut ? [`The params above were cut at ${REVIEW_PARAMS_MAX} characters: you cannot see all of what would be written, so answer "fail".`] : []),
+    `What the write resolves to (the same request the person sees on approve; "source" says where each value comes from: param = the person's own, viewer = the approving person's sign-in, crew = filled in by crew, app = fixed by the app):`,
+    fence({ resolved: i.resolved }),
     `Judge whether the staged write is a sensible, correctly-formed follow-up for what the person asked, with nothing destructive, off-topic or aimed at another system.`,
     `When you have judged it, end your answer with a line that is exactly ${marker} followed by one JSON object: {"verdict":"pass"|"fail","reason":"one sentence"}. Answer "fail" when anything is wrong, unclear or unsafe.`,
   ].join('\n\n');
@@ -121,6 +123,7 @@ export class RunStageReviewer implements StageReviewer {
 
   private async run(i: StageReviewInput): Promise<StageReviewResult | { unavailable: string }> {
     // No request on record = nothing to judge the write AGAINST: the review cannot pass on "fits the request" and does not guess.
+    if (i.resolved === null) return { unavailable: 'what the write resolves to (its preview) is not available, so a review cannot judge the real request' };
     if (i.request === null) return { unavailable: "the person's original request for this version of the app is not on record, so a review cannot judge whether the write fits it" };
     const eligible = rosterWithout(await this.deps.roster(), i.exclude);
     if (eligible.length === 0) return { unavailable: 'no signed-in helper other than the ones that built this app is available to review it' };

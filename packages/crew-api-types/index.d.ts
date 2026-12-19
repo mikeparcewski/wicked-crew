@@ -20376,6 +20376,8 @@ export interface AppStageView {
   reviewRequirement?: 'independent' | 'none';
   /** The separate-seat review of this stage's exact digest, when one was asked for (see `AppStageReview`). */
   review?: AppStageReview;
+  /** True when a passed `review` attested a different preview than the one now held (or none was recorded): ask for the review again before approving. Absent otherwise. */
+  staleReview?: boolean;
   /** The prepared request the person was shown; approve must echo `preview.digest`. `card` is the same card a prepare answers (method, path, every argument, who). */
   preview?: { digest: string; card: AppActionCard; expiresAt: number };
   createdAt: number;
@@ -20391,6 +20393,12 @@ export interface AppStageReview {
   state: 'passed' | 'failed' | 'not_independent' | 'unavailable';
   /** The stage digest the review judged. */
   digest: string;
+  /**
+   * The preview digest (`preview.digest`: the resolved request, every argument and its source) this review attested. Approve
+   * runs only a preview whose digest equals it; another one (a different viewer, target or resolved argument) is refused with
+   * `review_stale` until it is reviewed again. Absent on a review recorded before this field existed (then it never covers a preview).
+   */
+  basisDigest?: string;
   seat: string | null;
   model: string | null;
   modelSource: 'provider_report' | 'explicit_pin' | 'unknown';
