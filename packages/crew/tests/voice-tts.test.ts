@@ -13,7 +13,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 import { TTS_ENGINE, TTS_VOICES, ttsVoiceUrl, type TtsVoice, type TtsVoiceFile } from '../src/voice/tts-manifest.js';
 import { pickWheel, readPins, sizeLines, withSizes } from '../scripts/voice-lock-sizes.mjs';
-import { TTS_MAX_WAV_BYTES, TTS_MIN_PLATFORM, TtsService, lockPath, normalizeSpeakText, probePython, ttsWavProblem, type PythonInfo, type TtsDeps } from '../src/voice/tts.js';
+import { TTS_LONG_ENGINE_PATH, TTS_MAX_WAV_BYTES, TTS_MIN_PLATFORM, TTS_SHORT_DATA_LAUNCHER, TtsService, lockPath, normalizeSpeakText, probePython, ttsWavProblem, type PythonInfo, type TtsDeps } from '../src/voice/tts.js';
 import { VoiceError, type VoiceSpawn } from '../src/voice/service.js';
 import { registerVoiceRoutes } from '../src/voice/routes.js';
 import { registerServerErrorBody } from '../src/api/server-error-body.js';
@@ -151,6 +151,63 @@ function piper(out: () => Buffer | null, seen: Call[] = []): Behaviour {
     if (o !== null) writeFileSync(outputArg(call.args), o);
   };
 }
+
+describe('tts under a long state home (crew#2296: espeak-ng keeps its data path in a fixed buffer)', () => {
+  it('uses the plain piper argv under a short home and the short-link launcher under a long one', async () => {
+    const seen: Call[] = [];
+    const short = service({ spawn: fakeSpawn(piper(() => wav(), seen)).spawn });
+    installed(short);
+    await short.speak('hello', VOICE_A.id);
+    expect(seen[0]!.args.slice(0, 3)).toEqual(['-I', '-m', 'piper']);
+    const deep = join(dir, 'a'.repeat(TTS_LONG_ENGINE_PATH));
+    const saved = dir;
+    dir = deep;
+    try {
+      const longSeen: Call[] = [];
+      const longS = service({ spawn: fakeSpawn((call) => { longSeen.push(call); writeFileSync(call.args[call.args.length - 1]!, wav()); }).spawn });
+      installed(longS);
+      await longS.speak('-m /etc/passwd hello', VOICE_A.id);
+      const c = longSeen[0]!;
+      expect(c.args.slice(0, 3)).toEqual(['-I', '-c', TTS_SHORT_DATA_LAUNCHER]);
+      expect(c.args[3]).toMatch(/en_test-a\.onnx$/);
+      expect(c.args[4]).toMatch(/en_test-a\.onnx\.json$/);
+      expect(c.args.join(' ')).not.toContain('passwd'); // the text still goes only on stdin
+      expect(c.stdin).toBe('-m /etc/passwd hello\n');
+    } finally { dir = saved; }
+  });
+
+  it('the launcher reaches the data through a short temp-dir symlink and writes the wav (real python, stand-in piper)', () => {
+    const py = spawnSync('python3', ['--version']);
+    if (py.status !== 0) return;
+    const root = mkdtempSync(join(tmpdir(), 'tts-launch-'));
+    try {
+      const deepData = join(root, 'x'.repeat(200), 'piper', 'espeak-ng-data');
+      mkdirSync(deepData, { recursive: true });
+      const pkg = join(root, 'site', 'piper');
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(join(pkg, 'phonemize_espeak.py'), `from pathlib import Path\nESPEAK_DATA_DIR = Path(${JSON.stringify(deepData)})\n`);
+      writeFileSync(join(pkg, '__init__.py'), [
+        'import wave',
+        'class PiperVoice:',
+        '    @staticmethod',
+        '    def load(model, config_path=None, espeak_data_dir=None):',
+        '        v = PiperVoice(); v.data = str(espeak_data_dir); return v',
+        '    def synthesize_wav(self, text, w):',
+        '        w.setnchannels(1); w.setsampwidth(2); w.setframerate(22050)',
+        '        w.writeframes(b"\\0\\0" * 100)',
+        '        open(w._file.name + ".seen", "w").write(self.data + "|" + text)',
+      ].join('\n'));
+      const out = join(root, 'out.wav');
+      const r = spawnSync('python3', ['-c', TTS_SHORT_DATA_LAUNCHER, 'm.onnx', 'm.json', out], { input: 'hi there\n', env: { PATH: process.env['PATH'] ?? '', PYTHONPATH: join(root, 'site'), TMPDIR: root }, encoding: 'utf8' });
+      expect(r.status, r.stderr).toBe(0);
+      const [data, text] = readFileSync(out + '.seen', 'utf8').split('|');
+      expect(text).toBe('hi there');
+      expect(data!.length).toBeLessThan(130);
+      expect(lstatSync(data!).isSymbolicLink()).toBe(true);
+      expect(ttsWavProblem(readFileSync(out))).toBeNull();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
 
 describe('tts install', () => {
   it('runs pip hash-locked, isolated, binary-only, from one index, with no config file', async () => {

@@ -55,6 +55,33 @@ export const TTS_DOWNLOAD_IDLE_MS = 30_000;
 export const TTS_MAX_REDIRECTS = 5;
 /** The Python probe result is kept this long. */
 export const TTS_PROBE_TTL_MS = 60_000;
+/**
+ * espeak-ng (inside piper) keeps its data path in a fixed buffer: a data directory under a long state home (an engine path
+ * past about 85 characters) is not found and synthesis exits with an empty file (crew#2296). Past this engine-path length the
+ * launcher below points piper at a short symlink in the temp directory instead; below it, the plain `-m piper` argv is used.
+ */
+export const TTS_LONG_ENGINE_PATH = 80;
+/** `python -I -c`: piper with its espeak data reached through a short temp-dir symlink. argv: model, config, output. Text on stdin. */
+export const TTS_SHORT_DATA_LAUNCHER = [
+  'import hashlib, os, sys, tempfile, wave',
+  'from piper import PiperVoice',
+  'from piper.phonemize_espeak import ESPEAK_DATA_DIR',
+  'real = str(ESPEAK_DATA_DIR)',
+  'link = os.path.join(tempfile.gettempdir(), "wicked-espeak-" + hashlib.sha256(real.encode()).hexdigest()[:12])',
+  'try:',
+  '    os.makedirs(link, mode=0o700, exist_ok=True)',
+  '    target = os.path.join(link, "espeak-ng-data")',
+  '    if os.path.islink(target) and os.readlink(target) != real: os.unlink(target)',
+  '    if not os.path.lexists(target): os.symlink(real, target)',
+  '    data = target',
+  'except OSError:',
+  '    data = real',
+  'model, config, out = sys.argv[1:4]',
+  'voice = PiperVoice.load(model, config_path=config, espeak_data_dir=data)',
+  'text = sys.stdin.read().strip()',
+  'with wave.open(out, "wb") as w:',
+  '    voice.synthesize_wav(text, w)',
+].join('\n');
 /** The error text of a failed synthesis: fixed, because the child's stderr can echo the spoken text. */
 const SYNTH_FAILED = 'The speech engine could not read that aloud.';
 /**
@@ -729,9 +756,12 @@ export class TtsService {
     const scratch = mkdtempSync(join(workDir, 's-'));
     const out = join(scratch, 'out.wav');
     try {
-      const r = await this.run(this.enginePython(), [
-        '-I', '-m', 'piper', '-m', join(this.voiceDir(v.id), basename(v.model.path)), '-c', join(this.voiceDir(v.id), basename(v.config.path)), '-f', out,
-      ], { env: this.childEnv(), timeoutMs: this.timeoutMs, stdin: `${line}\n`, signal, cancelled: () => new VoiceError(409, 'voice_tts_missing', 'The speech engine was removed while it was reading.'), watch: { file: out, maxBytes: this.maxWav } });
+      const model = join(this.voiceDir(v.id), basename(v.model.path));
+      const config = join(this.voiceDir(v.id), basename(v.config.path));
+      const argv = this.enginePath().length > TTS_LONG_ENGINE_PATH
+        ? ['-I', '-c', TTS_SHORT_DATA_LAUNCHER, model, config, out]
+        : ['-I', '-m', 'piper', '-m', model, '-c', config, '-f', out];
+      const r = await this.run(this.enginePython(), argv, { env: this.childEnv(), timeoutMs: this.timeoutMs, stdin: `${line}\n`, signal, cancelled: () => new VoiceError(409, 'voice_tts_missing', 'The speech engine was removed while it was reading.'), watch: { file: out, maxBytes: this.maxWav } });
       // The child's stderr can echo the spoken text: it is never put in an error.
       if (r.code !== 0) throw new VoiceError(500, 'voice_tts_failed', SYNTH_FAILED);
       const st = lstatOrNull(out);
