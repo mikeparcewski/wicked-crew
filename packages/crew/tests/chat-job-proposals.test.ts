@@ -437,6 +437,20 @@ describe('document title from the person (#1537)', () => {
     return r;
   };
 
+  it('a one-seat document sentence says so: the same-seat, different-model check, never "undefined checks"', async () => {
+    const r = make();
+    r.roster = [{ key: 'claude', name: 'Claude' }];
+    const deps = (r.svc as unknown as { deps: ChatProposalDeps }).deps;
+    deps.standInsFor = () => true;
+    deps.sameSeatCheck = async () => ({ ok: true, writerModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5' });
+    await pick(r, 'document');
+    const p = open(r);
+    expect(p.helpers?.seats).toEqual(['claude']);
+    const label = p.sentence?.tokens.find((t) => t.kind === 'seats')?.label ?? '';
+    expect(label).toBe('Claude writes, then a different-model check of the page (not independent)');
+    expect(label).not.toContain('undefined');
+  });
+
   it('a document revision records the chosen writer and checker and launches them (#1538)', async () => {
     const r = make();
     await pick(r, 'document');

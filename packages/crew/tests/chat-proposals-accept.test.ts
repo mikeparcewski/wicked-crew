@@ -1,6 +1,7 @@
 // DES-CHAT-ARTIFACTS-001 §4.2-§4.3 (slice A2): the resolver and the accept flow over in-memory deps — the cases the
 // server harness cannot stage (a live job filed under the chat, a document being revised, a launcher that fails or
 // stays live, a chat id reused mid-accept, a slow resolution). Every refusal is checked to record and start nothing.
+import type { SameSeatPlan } from '../src/interactive/review-models.js';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -74,6 +75,8 @@ interface Rig {
   roster: Array<{ key: string; name: string }>;
   hold: { runs: Promise<void> | null };
   attachments: Array<{ id: string; name: string }>;
+  /** The one-seat check: the engine takes stand-ins for the workflow, and what the seat's models allow. */
+  oneSeat: { standIns: boolean; plan: SameSeatPlan; only?: string };
 }
 
 function rig(): Rig {
@@ -91,6 +94,7 @@ function rig(): Rig {
     roster: [{ key: 'claude', name: 'Claude Code' }, { key: 'codex', name: 'Codex' }],
     hold: { runs: null },
     attachments: [],
+    oneSeat: { standIns: false, plan: { ok: false, blocker: 'unset' } },
   };
   const registry = new LaunchOnceRegistry();
   for (const k of ['create', 'refine', 'theme', 'demo'] as const) registry.register(k, r.launcher);
@@ -108,6 +112,8 @@ function rig(): Rig {
     projectOf: (c) => r.chats.get(c)?.projectId ?? null,
     chat: (c) => r.chats.get(c) ?? null,
     rosterEligible: () => r.roster,
+    standInsFor: (w) => r.oneSeat.standIns && (r.oneSeat.only === undefined || r.oneSeat.only === w),
+    sameSeatCheck: async () => r.oneSeat.plan,
     runs: async () => {
       if (r.hold.runs !== null) await r.hold.runs;
       return r.runs;
@@ -451,6 +457,58 @@ describe('the accept flow', () => {
     expect((await r.svc.decide('c1', p.pid, { decision: 'go' }, ME, 'i1')).body).toMatchObject({ code: 'helper_unavailable', error: "codex can't work now; pick another helper" });
     expect(r.launcher.launched).toHaveLength(0);
     expect(kinds(r, 'c1')).toStrictEqual(['proposal']);
+  });
+
+  it.each(['presentation', 'document-interactive'])('one helper that has two models gets a one-seat card for %s: the real seat, labelled, never an independent review; Go launches with that one seat', async (entry) => {
+    const r = rig();
+    r.roster = [{ key: 'claude', name: 'Claude Code' }];
+    r.oneSeat = { standIns: true, plan: { ok: true, writerModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5' } };
+    const t = chatWith(r, 'c1');
+    const p = (await propose(r, 'c1', t, { entry, title: 'Deck' }))!;
+    expect(p.blocked).toBeNull();
+    expect(p.helpers).toEqual({
+      seats: ['claude'],
+      label: 'Claude Code: writes, then a same CLI / different-model check of the page (not an independent review; the writing run\'s own check is not model-checked yet)',
+      check: { kind: 'same_cli_different_model', writerModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5' },
+    });
+    expect((await r.svc.decide('c1', p.pid, { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    expect(r.launcher.launched[0]!.resolution.helpers?.seats).toEqual(['claude']);
+  });
+
+  it('Go plans the one-seat card again: a seat whose models moved, or an engine that stopped taking stand-ins, refuses; two seats launch as before with the check wired', async () => {
+    const r = rig();
+    r.roster = [{ key: 'claude', name: 'Claude Code' }];
+    r.oneSeat = { standIns: true, plan: { ok: true, writerModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5' } };
+    const p = (await propose(r, 'c1', chatWith(r, 'c1'), { entry: 'presentation', title: 'Deck' }))!;
+    r.oneSeat = { standIns: true, plan: { ok: true, writerModel: 'claude-sonnet-5-5', reviewerModel: 'claude-haiku-5-5' } };
+    expect((await r.svc.decide('c1', p.pid, { decision: 'go' }, ME, 'i1')).body).toMatchObject({ code: 'helper_unavailable', error: "this helper's models changed; check the card again" });
+    r.oneSeat = { standIns: false, plan: { ok: true, writerModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5' } };
+    expect((await r.svc.decide('c1', p.pid, { decision: 'go' }, ME, 'i1')).body).toMatchObject({ code: 'helper_unavailable' });
+    expect(r.launcher.launched).toHaveLength(0);
+    const two = rig();
+    two.oneSeat = { standIns: true, plan: { ok: false, blocker: 'never consulted with two helpers' } };
+    const q = (await propose(two, 'c1', chatWith(two, 'c1'), { entry: 'presentation', title: 'Deck' }))!;
+    expect(q.helpers?.seats).toHaveLength(2);
+    expect(q.helpers?.check).toBeUndefined();
+    expect((await two.svc.decide('c1', q.pid, { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    expect(two.launcher.launched).toHaveLength(1);
+  });
+
+  it('one helper with no second model, or an engine that takes no stand-ins for the job, stays blocked with the reason (never a same-model check)', async () => {
+    const r = rig();
+    r.roster = [{ key: 'claude', name: 'Claude Code' }];
+    const t = chatWith(r, 'c1');
+    r.oneSeat = { standIns: true, plan: { ok: false, blocker: 'Claude Code offers only one model, so a check by Claude Code would not be a different model' } };
+    const p = (await propose(r, 'c1', t, { entry: 'presentation', title: 'Deck' }))!;
+    expect(p.helpers).toBeNull();
+    expect(p.blocked).toBe('Needs a second helper to check it: Claude Code offers only one model, so a check by Claude Code would not be a different model. Sign in a second helper.');
+    // Stand-ins allowed for another workflow than the one this card launches: still blocked.
+    r.oneSeat = { standIns: true, only: 'interactive-chat', plan: { ok: true, writerModel: 'a', reviewerModel: 'b' } };
+    expect((await propose(r, 'c1', chatWith(r, 'c1'), { entry: 'presentation', title: 'Deck 1' }))!.blocked).toBe('Needs a second helper to check it');
+    r.oneSeat = { standIns: false, plan: { ok: true, writerModel: 'a', reviewerModel: 'b' } };
+    const q = (await propose(r, 'c1', chatWith(r, 'c1'), { entry: 'presentation', title: 'Deck 2' }))!;
+    expect(q.blocked).toBe('Needs a second helper to check it');
+    expect((await r.svc.decide('c1', q.pid, { decision: 'go' }, ME, 'i1')).body).toMatchObject({ code: 'proposal_blocked' });
   });
 
   it('a missing second helper is lifted by choosing two; the decided card shows what was accepted', async () => {

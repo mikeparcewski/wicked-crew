@@ -78,3 +78,18 @@ describe('AuthorModelStore', () => {
     removeScratch(dir);
   });
 });
+
+describe('one-seat card launch roster', () => {
+  it('pins the one seat\'s writer to the card\'s model; two seats and unknown seats are unchanged or null', async () => {
+    const { oneSeatClisJson, planSameSeatCheck } = await import('../src/interactive/review-models.js');
+    const roster = [claude, { key: 'codex', headless_invocation: 'codex exec "{PROMPT}"' }];
+    const one = JSON.parse(oneSeatClisJson(roster, ['claude'], { writerModel: 'claude-sonnet-5-5' })!) as Array<Record<string, unknown>>;
+    expect(one).toEqual([{ key: 'claude', headless_invocation: 'claude -p --model claude-sonnet-5-5 "{PROMPT}"' }]);
+    expect(JSON.parse(oneSeatClisJson(roster, ['claude', 'codex'])!)).toHaveLength(2);
+    expect(oneSeatClisJson(roster, ['pi'])).toBeNull();
+    expect(planSameSeatCheck(claude, catalog)).toEqual({ ok: true, writerModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5' });
+    expect(planSameSeatCheck(claude, { ...catalog, models: () => ['claude-sonnet-5-5'] })).toMatchObject({ ok: false });
+    // A template that cannot be pinned blocks the card instead of an enabled card that cannot launch.
+    expect(planSameSeatCheck({ key: 'claude', headless_invocation: 'claude -p --model sonnet "{PROMPT}"' }, catalog)).toMatchObject({ ok: false, blocker: expect.stringMatching(/already pins/u) });
+  });
+});

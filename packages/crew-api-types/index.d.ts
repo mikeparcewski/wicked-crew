@@ -10897,6 +10897,11 @@ export interface ProposalSource {
 export interface ProposalHelpers {
   seats: string[];
   label: string;
+  /**
+   * Present only on a ONE-seat card: the one real helper writes on `writerModel`, then checks on `reviewerModel`
+   * (a same CLI / different-model check, a labelled stand-in, never an independent review). Both are canonical ids.
+   */
+  check?: { kind: 'same_cli_different_model'; writerModel: string; reviewerModel: string };
 }
 
 /** "About 10–20 min · 3 agent steps · median of 4 past documents here: 9 min, $0.62". Unknown parts are left out. */
