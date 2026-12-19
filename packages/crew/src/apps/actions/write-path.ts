@@ -30,7 +30,7 @@ import { pgReadOnly } from '../../sources/drivers/postgres.js';
 import { sqlConnectArgs } from '../../sources/kinds.js';
 import { pgTableSafety, type SafetyColumn } from '../../sources/safety/postgres.js';
 import { actionHash } from '../check.js';
-import { buildApiCard, buildRowCard, cardCell, ViewerClaimUnavailable } from './card.js';
+import { buildApiCard, buildRowCard, cardCell, IdempotencyKeyConflict, ViewerClaimUnavailable } from './card.js';
 import { graphqlMutationContract, graphqlRootSignatures, rowWriteContract, splitTable, toolActionContract } from '../exec/contract.js';
 import { type AppExecutor, type AppFilesSource, graphqlVariablesProblem } from '../exec/executor.js';
 import { AppLimits, RateLimited } from '../exec/limits.js';
@@ -302,7 +302,7 @@ export class AppWritePath {
     await this.recheck(app, action, at.tree);
   }
 
-  async prepareAction(app: string, id: string, input: { version: number | string; params?: Record<string, unknown>; actor: Actor }): Promise<AppActionPrepareResponse> {
+  async prepareAction(app: string, id: string, input: { version: number | string; params?: Record<string, unknown>; idempotencyKey?: string; actor: Actor }): Promise<AppActionPrepareResponse> {
     this.refuseReadOnly();
     this.rate(app, input.actor, 'prepare');
     const { at, action } = await this.actionAt(app, input.version, id);
@@ -335,12 +335,25 @@ export class AppWritePath {
     let card: AppActionCard;
     let operation: ResolvedOperation;
     if (action.kind === 'row-write') ({ card, operation } = await this.prepareRow(app, action, resolved, value, nowAt));
-    else ({ card, operation } = this.prepareApi(app, action, resolved, value, nowAt, bound.absent, recordId));
+    else {
+      try {
+        ({ card, operation } = this.prepareApi(app, action, resolved, value, nowAt, bound.absent, recordId, input.idempotencyKey));
+      } catch (err) {
+        if (err instanceof IdempotencyKeyConflict) throw refuse(409, 'idempotency_key_conflict', err.message);
+        throw err;
+      }
+    }
+    // A caller-owned key is bound to what it first stood for (app, action, bound parameters): the same key with other
+    // parameters is refused HERE, not left to the target's own check.
+    const keyBinding = input.idempotencyKey === undefined ? '' : sha({ app, action: id, params: bound.byName });
     const t = this.now();
     const rec = await this.deps.actions.locked((tx) => {
       // The grant is read again under the lock: a revoke meanwhile wins.
       const g = tx.grant(app, id);
       if (g === null || g.contractHash !== grant.contractHash || g.actionHash !== grant.actionHash || g.descriptorHash !== grant.descriptorHash) throw refuse(409, 'not_granted', `action ${id} was revoked or granted again while it was being prepared`);
+      if (input.idempotencyKey !== undefined && tx.recordsWithKey(input.idempotencyKey).some((r) => r.keyBinding !== keyBinding)) {
+        throw refuse(409, 'idempotency_key_reused', 'that idempotency key already stands for a different write: a key belongs to one action with one set of parameters');
+      }
       return tx.addRecord({
         id: recordId,
         app,
@@ -354,6 +367,7 @@ export class AppWritePath {
         source: action.source,
         ...(grant.fingerprint !== undefined ? { fingerprint: grant.fingerprint } : {}),
         paramHash: sha(operation),
+        ...(input.idempotencyKey !== undefined ? { idempotencyKey: input.idempotencyKey, keyBinding } : {}),
         viewer: input.actor.id,
         state: 'prepared',
         card,
@@ -419,6 +433,7 @@ export class AppWritePath {
     nowAt: Date,
     absent: ReadonlySet<string>,
     recordId: string,
+    idempotencyKey?: string,
   ): { card: AppActionCard; operation: ResolvedOperation } {
     return buildApiCard(app, action, {
       config: (resolved.source as Extract<AppSource, { kind: 'rest' | 'mcp-http' | 'mcp-stdio' | 'graphql' }>).config,
@@ -429,7 +444,7 @@ export class AppWritePath {
         const problem = introspection === undefined ? 'the source is not described' : graphqlVariablesProblem(action.call.kind === 'mutation' ? action.call.mutation : '', introspection, args);
         if (problem !== null) throw refuse(400, 'bad_params', problem);
       },
-    }, value, nowAt, absent, recordId);
+    }, value, nowAt, absent, recordId, idempotencyKey);
   }
 
   private rate(app: string, actor: Actor, bucket: 'action' | 'prepare'): void {

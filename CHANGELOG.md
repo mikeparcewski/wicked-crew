@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Added
+
+- **Apps: a staged API write keeps one Idempotency-Key across prepares (Refs #2313).** `POST /apps/:app/actions/:id/prepare` takes an optional `idempotencyKey` (8-64 of `A-Za-z0-9_-`) that is shown on the card and sent instead of the record id; one key stands for one action with one set of parameters (another set is `409 idempotency_key_reused`), and an action that sets the header itself cannot also be given one (`409 idempotency_key_conflict`). A required `Idempotency-Key` header no longer fails the source check: crew fills it at prepare.
+
 ## [0.28.4] — 2026-12-18
 
 Patch release on 0.28.3. Requires wicked-core-ts 0.19.1 exactly and bundles wicked-studio 0.24.2 exactly; wicked-crew-api-types stays at 0.244.0 (no contract change). What changed: an Apps build turn on one usable seat is refused up front instead of spending a build (crew#2284, Refs #2283), the governed demo recorder can connect and ask questions of an uploaded SQLite file and attach fixtures in a throwaway copy (crew#2285; Studio side in wicked-studio 0.24.2), and the demo scratch daemon's cleanup and spawn environment are tightened (crew#2282). Known limits and the certification status are those of 0.28.2 (not certified as unattended).

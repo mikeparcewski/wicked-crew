@@ -44,6 +44,7 @@ import { snapshotPath } from '../../sources/uploads.js';
 import { baseTypeSql, pgExactFitIn, type FitItem } from '../actions/pg-fit.js';
 import { generateStatement } from '../actions/pg-write.js';
 import { crewNow, crewValueFits, inputForm, paramFits, writableKind } from '../actions/values.js';
+import { idempotencyArg } from '../actions/api-action.js';
 import { ArgTypeError, checkGraphqlVariables, checkToolArgs, type Provider, providerOf } from './arg-types.js';
 import type { AppSourceStage, AppSourceStageInput, AppSourceStageResult } from '../check.js';
 import { crewQueryContract, recallQueryContract, graphqlMutationContract, graphqlQueryContract, graphqlRootSignatures, paramOrder, relationTerms, rowWriteContract, splitTable, sqlQueryContract, toolActionContract, toolQueryContract } from './contract.js';
@@ -374,7 +375,7 @@ export class AppsSourceStage implements AppSourceStage {
     if (a.call.kind === 'tool') {
       if (s.kind !== 'rest' && s.kind !== 'mcp-http' && s.kind !== 'mcp-stdio') throw new Refused('source_kind', `a tool action calls a REST or MCP server; ${a.source} is a ${s.kind} source`);
       const t = await this.tool(s, a.call.tool);
-      checkToolArgs(actionProviders(a.args, a.params), t.inputSchema);
+      checkToolArgs(actionProviders(a.args, a.params), t.inputSchema, idempotencyArg(t.rest));
       return toolActionContract(s.kind, t);
     }
     if (s.kind !== 'graphql') throw new Refused('source_kind', `a mutation action calls a GraphQL source; ${a.source} is a ${s.kind} source`);

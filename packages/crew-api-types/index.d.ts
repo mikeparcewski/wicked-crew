@@ -20314,6 +20314,8 @@ export type AppActionCard =
 export interface AppActionPrepareBody {
   version: number | string;
   params?: Record<string, unknown>;
+  /** A caller-owned key (8-64 of A-Z a-z 0-9 _ -) sent as the operation's Idempotency-Key instead of the record id, so every prepare of one staged write sends the same key. */
+  idempotencyKey?: string;
 }
 
 /** `POST /apps/:app/actions/:id/prepare` 200: the record to run within 2 minutes, and its card. */
