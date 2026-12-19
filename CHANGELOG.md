@@ -14,19 +14,11 @@ mentioned only where a daemon release depends on them.
 
 - A demo recording's throwaway daemon may start one plain, read-only demo of ITSELF (`POST /projects/:id/demo` with its own `http://127.0.0.1:<its port>/…` url, one run of the recording's cap), so a finished demo run exists inside the copy for the video review and export steps (crew#2292). A throwaway Studio still never starts another throwaway Studio, and no demo of any other address starts inside one. The same check guards a chat "Demo video" job.
 
-### Changed
-
 - A demo recording's throwaway daemon takes `POST /editors` for an editor pack that crew placed in the daemon's own `editor-packs` directory. The install uses a hashed COPY of the pack made inside the daemon's home, made read-only (which stops other users and accidents, not a process running as the same user; the hash is logged, not re-checked at install); a pack with a link, hardlink or special file, with blocks, skills or a run plugin, or whose editor declares a permission is refused, so the install writes no grant. No approvals. `POST /editors/:id/enabled` and `DELETE /editors/:id`; per-editor grants and entry grants stay denied.
-
-### Changed
 
 - A demo recording's throwaway daemon takes `PUT /runs/:id/demo/script` and `POST /runs/:id/demo/export` (capped at 4 exports) for a demo run the copy already holds; `POST /projects/:id/demo`, the document import and the walkthrough routes stay denied (crew#2292).
 
-### Changed
-
 - A demo recording's throwaway daemon can add one kind of connector: a REST source on the daemon's own read-only fixture (`/api/v1/scratch/fixtures/rest`), previewed and saved with the loopback confirmation. MCP servers, other hosts, credentials and write grants stay refused, and every other registry route is still denied.
-
-### Changed
 
 - A demo recording's throwaway daemon now takes on-demand schedules (saved with `enabled: false`), one run of a schedule or learn schedule at a time, a campaign of at most four agent scenarios on named repository copies (a `tool.cmd` scenario, a seat list or a project fan-out is refused), and the default evals run. Each run they start spends the recording's run cap; every other schedule, campaign and eval route stays refused.
 

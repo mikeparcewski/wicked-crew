@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { childEnvWithBootEstateDb } from '../src/core/governance-store.js';
 import { ADVANCED_ENV_KEYS } from '../src/core/env-settings.js';
-import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, campaignNodes, scratchNestedDemoRefusal, chmodRw, editorInstallAllowed, stageEditorPack, SCRATCH_EXPORT_CAP, restPreviewAllowed, restSaveAllowed, SCRATCH_REST_FIXTURE_PATH, REST_FIXTURE_ROWS, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
+import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, campaignNodes, scratchNestedDemoRefusal, scratchSpendRun, scratchCanonicalDemoUrl, chmodRw, editorInstallAllowed, stageEditorPack, SCRATCH_EXPORT_CAP, restPreviewAllowed, restSaveAllowed, SCRATCH_REST_FIXTURE_PATH, REST_FIXTURE_ROWS, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
 import { SCRATCH_WRITES } from '../src/api/scratch-routes.js';
 import { escapingLinks, prepareScratchRepos, repoAllowed, repoSourceProblem } from '../src/api/scratch-repos.js';
 
@@ -337,9 +337,9 @@ describe('scratch daemon: a bounded, read-only demo of its own origin (flow d, C
     }
     expect(scratchNestedDemoRefusal({ ...ok, url: 'http://127.0.0.1:7701/' }, 9501)).toBeNull(); // an ordinary daemon is never refused here
   });
-  it('through the daemon: the route is taken for its own origin and spends the run cap; sub-paths and a foreign origin are 403', async () => {
+  it('through the daemon: the route is taken for its own origin; sub-paths, a foreign origin and a scratch body are 403 (the run cap is spent in demoLaunch)', async () => {
     const app = Fastify({ logger: false });
-    registerScratchMode(app, envFor({ WICKED_SCRATCH_CAPS: JSON.stringify({ messages: 5, runs: 2 }) }), () => {});
+    registerScratchMode(app, envFor(), () => {});
     app.post('/api/v1/projects/p1/demo', async () => ({ ok: true }));
     app.post('/api/v1/projects/p1/demo/file', async () => ({ ok: true }));
     await app.listen({ port: 0, host: '127.0.0.1' });
@@ -354,11 +354,18 @@ describe('scratch daemon: a bounded, read-only demo of its own origin (flow d, C
     expect(((await foreign.json()) as { code: string }).code).toBe('scratch_demo_refused');
     expect((await send('/api/v1/projects/p1/demo', { ...mine, scratch: { consent: true } })).status).toBe(403);
     expect((await send('/api/v1/projects/p1/demo/file', mine)).status).toBe(403);
-    expect((await send('/api/v1/projects/p1/demo', mine)).status).toBe(200); // second run of the cap
-    const over = await send('/api/v1/projects/p1/demo', mine);
-    expect(over.status).toBe(403);
-    expect(((await over.json()) as { code: string }).code).toBe('scratch_cap');
     registerScratchMode(Fastify({ logger: false }), {});
+  });
+  it('spends one run of the cap per demo (route and chat job share demoLaunch) and hands the recorder a canonical own-origin URL', () => {
+    registerScratchMode(Fastify({ logger: false }), envFor({ WICKED_SCRATCH_CAPS: JSON.stringify({ messages: 5, runs: 2 }) }), () => {});
+    try {
+      expect([scratchSpendRun(), scratchSpendRun(), scratchSpendRun()]).toEqual([true, true, false]);
+      expect(scratchCanonicalDemoUrl('http://127.0.0.1:9501/apps?x=1#frag', 9501)).toBe('http://127.0.0.1:9501/apps?x=1');
+      expect(scratchCanonicalDemoUrl('http://127.0.0.1:9501', 9501)).toBe('http://127.0.0.1:9501/');
+    } finally {
+      registerScratchMode(Fastify({ logger: false }), {});
+    }
+    expect(scratchSpendRun()).toBe(true); // an ordinary daemon has no cap here
   });
 });
 

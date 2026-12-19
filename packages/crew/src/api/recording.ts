@@ -91,7 +91,7 @@ import { API_PREFIX } from './api-prefix.js';
 import { coreUnitId } from './evidence.js';
 import { stepIdOf, WALKTHROUGH_AUTHOR_SUBDIR, walkthroughProofRoot } from '../core/walkthrough-root.js';
 import { LOCAL_ACTOR } from './auth.js';
-import { ScratchCapError, scratchNestedDemoRefusal, startScratchDaemon, stopWhenDone, type ScratchHandle } from './scratch-daemon.js';
+import { ScratchCapError, scratchCanonicalDemoUrl, scratchModeActive, scratchNestedDemoRefusal, scratchOwnPort, scratchSpendRun, startScratchDaemon, stopWhenDone, type ScratchHandle } from './scratch-daemon.js';
 import { prepareScratchRepos } from './scratch-repos.js';
 import { FixtureRefused, prepareScratchFixtures, type FixtureRecord } from './scratch-fixtures.js';
 import { RunHistoryUnreadable } from '../core/run-history.js';
@@ -416,6 +416,11 @@ export async function demoLaunch(
   // Inside a throwaway recording daemon only a read-only demo of that daemon's own origin may start (route and chat job alike).
   const nested = scratchNestedDemoRefusal(rawBody);
   if (nested !== null) return { code: 403, body: { error: nested, code: 'scratch_demo_refused' } };
+  if (scratchModeActive()) {
+    // The recorder gets the canonical own-origin URL; the run is one of the recording's cap whichever way it was started.
+    if (!scratchSpendRun()) return { code: 403, body: { error: 'this recording has used its runs', code: 'scratch_cap' } };
+    parsed.data.url = scratchCanonicalDemoUrl(parsed.data.url, scratchOwnPort()!);
+  }
   const scratchBody = parsed.data.scratch;
   // The engine must record on the host (wicked-core's `demo_record` Tool): an engine without it would hand the
   // recording to a seat that cannot reach the app (wicked-core#1249). Refuse rather than launch a demo that can

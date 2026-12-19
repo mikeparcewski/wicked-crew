@@ -250,6 +250,11 @@ export function chmodRw(dir: string): void {
 
 let scratchActive = false;
 let ownPort: number | null = null;
+/** Spends one run of the recording's cap; set by registerScratchMode (null on an ordinary daemon). Returns false when the cap is used up. */
+let runSpender: (() => boolean) | null = null;
+export function scratchSpendRun(): boolean { return runSpender === null ? true : runSpender(); }
+/** The URL handed to the nested recorder: this daemon's own origin with the path and query only (no userinfo, no fragment, no odd spelling). */
+export function scratchCanonicalDemoUrl(url: string, port: number): string { const u = new URL(url); return `http://127.0.0.1:${port}${u.pathname}${u.search}`; }
 /** Whether this process is a throwaway recording daemon, and the port it listens on (read when it starts listening). */
 export function scratchModeActive(): boolean { return scratchActive; }
 export function scratchOwnPort(): number | null { return ownPort; }
@@ -308,6 +313,7 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
   const ident = scratchIdentityFromEnv(env);
   scratchActive = false;
   ownPort = null;
+  runSpender = null;
   if (ident === null) return;
   scratchActive = true;
   app.addHook('onListen', async () => { const a = app.server.address(); ownPort = a !== null && typeof a === 'object' ? a.port : null; });
@@ -318,6 +324,7 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
   let caps = SCRATCH_DEFAULT_CAPS;
   try { const c = JSON.parse(env[SCRATCH_ENV_CAPS] ?? 'null') as { messages?: unknown; runs?: unknown } | null; if (c && Number.isInteger(c.messages) && Number.isInteger(c.runs)) caps = { messages: c.messages as number, runs: c.runs as number }; } catch { /* the default caps */ }
   const used = { messages: 0, runs: 0, exports: 0 };
+  runSpender = () => ++used.runs <= caps.runs;
   const hasControl = (h: unknown): boolean => {
     if (control === undefined || typeof h !== 'string' || h.length !== control.length) return false;
     return timingSafeEqual(Buffer.from(h), Buffer.from(control));
@@ -386,7 +393,7 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
     if (m === 'POST' && p !== null && /^\/api\/v1\/projects\/[^/]+\/demo$/.test(p)) {
       const why = scratchNestedDemoRefusal(req.body, req.socket.localPort ?? null);
       if (why !== null) return refuse(reply, why, 'scratch_demo_refused');
-      if (++used.runs > caps.runs) return refuse(reply, 'this recording has used its runs', 'scratch_cap');
+      // The run cap is spent in demoLaunch (the one function the route and a chat job share), not here.
     }
     // Schedules, learn schedules, campaigns: on demand only, agent scenarios only, and every run they start spends the run cap.
     if (m === 'PUT' && p !== null && /^\/api\/v1\/(learn\/)?schedules\/[^/]+$/.test(p) && !scheduleAllowed(req.body)) {
