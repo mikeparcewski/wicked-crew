@@ -243,6 +243,65 @@ describe('approve a staged write', () => {
     expect(fx.hits.filter((x: { key: string | null }) => x.key === s.key)).toHaveLength(2);
   });
 
+  it('rows for OTHER keys are no proof of absence: a reconcile whose query ignores the key stays unknown even though the write never happened', async () => {
+    const s = await stageOf('create_unfiltered', 'Other keys only');
+    fx.setMode({ failBeforeCommit: true });
+    expect((await approve(s.id)).body).toMatchObject({ code: 'outcome_unknown' });
+    fx.setMode({ failBeforeCommit: false });
+    const rec = await reconcile(s.id);
+    expect(rec.status).toBe(409);
+    expect(rec.body).toMatchObject({ code: 'outcome_unknown', stage: { state: 'needs_reconcile' } });
+    expect(String(rec.body['reason'])).toMatch(/other keys|carry no idempotency key/);
+    expect(fx.tasks.some((t: { title: string }) => t.title === 'Other keys only')).toBe(false);
+  });
+
+  it('a second preview ends the first record: only the shown (latest) request can run; the earlier record is no longer runnable', async () => {
+    const s = await stage('Two previews');
+    const first = (await h.call('POST', `/apps/review/stages/${s.id}/preview`)).body as unknown as AppStageView;
+    const rec1 = first.record!;
+    const second = (await h.call('POST', `/apps/review/stages/${s.id}/preview`)).body as unknown as AppStageView;
+    expect(second.record).not.toBe(rec1);
+    const before = fx.hits.length;
+    const old = await h.call('POST', '/apps/review/actions/create_followup/run', { record: rec1 });
+    expect(old.status).toBe(409);
+    expect(fx.hits.length).toBe(before);
+    expect((await h.call('POST', `/apps/review/stages/${s.id}/approve`, { preview: second.preview!.digest })).body).toMatchObject({ outcome: 'applied' });
+  });
+
+  it('declining a previewed stage gives the preview back: its record stops being runnable and the grant it made is withdrawn', async () => {
+    await h.call('DELETE', '/apps/review/actions/create_followup/grant');
+    const s = await stage('Preview then decline');
+    const pv = (await h.call('POST', `/apps/review/stages/${s.id}/preview`)).body as unknown as AppStageView;
+    expect(h.writePath.getGrant('review', 'create_followup')).not.toBeNull();
+    await h.call('POST', `/apps/review/stages/${s.id}/decline`);
+    expect(h.writePath.getGrant('review', 'create_followup')).toBeNull();
+    const before = fx.hits.length;
+    expect((await h.call('POST', '/apps/review/actions/create_followup/run', { record: pv.record! })).status).toBe(409);
+    expect(fx.hits.length).toBe(before);
+  });
+
+  it('both stores recover together after a stop in the middle of a call: the action record is unknown, the stage needs_reconcile, nothing is re-sent, reconcile finds the task by key', async () => {
+    const s = await stage('Crash recovery');
+    const before = posts().length;
+    fx.setMode({ failAfterCommit: true });
+    expect((await approve(s.id)).body).toMatchObject({ code: 'outcome_unknown' });
+    fx.setMode({ failAfterCommit: false });
+    const rec = ((await get(s.id)) as unknown as { record: string }).record;
+    // The daemon stops with the call out: the record is `running` and the stage `applying` on disk under an old epoch.
+    await h.actions.locked((tx) => tx.update(tx.record(rec)!, { state: 'running', epoch: 'old-epoch' }));
+    await h.stages.locked((tx) => tx.update(tx.get(s.id)!, { state: 'applying', epoch: 'old-epoch' }));
+    const { AppActionStore } = await import('../src/apps/actions/store.js');
+    const actions2 = new AppActionStore(h.actions.stateFile);
+    const stages2 = new AppStageStore(h.stageFile);
+    expect(actions2.record(rec)?.state).toBe('unknown');
+    expect(stages2.get(s.id)?.state).toBe('needs_reconcile');
+    const svc = new AppStageService({ stages: stages2, basis: (a1, a2, a3) => h.writePath.stageBasis(a1, a2, a3), headVersion: async (x) => (await h.store.detail(x)).head.version, audit: h.audit, apply: stageApplyOver({ writePath: h.writePath, actions: actions2, store: h.store, executor: h.executor }) });
+    const actor = { id: 'priya', kind: 'human' as const, trust: 'operator' as const };
+    expect(await svc.approve('review', s.id, actor)).toMatchObject({ outcome: 'unknown' });
+    expect(await svc.reconcile('review', s.id, actor)).toMatchObject({ outcome: 'applied', result: { title: 'Crash recovery' } });
+    expect(posts().length - before).toBe(1);
+  });
+
   it('a reconcile whose read fails stays unknown; the person can say what happened (audited, no value in the audit)', async () => {
     const s = await stage('Person says');
     fx.setMode({ failAfterCommit: true });
