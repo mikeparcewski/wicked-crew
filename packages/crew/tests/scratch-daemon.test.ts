@@ -5,13 +5,13 @@ import { generateKeyPairSync, createPublicKey, verify } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { childEnvWithBootEstateDb } from '../src/core/governance-store.js';
 import { ADVANCED_ENV_KEYS } from '../src/core/env-settings.js';
-import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, campaignNodes, editorInstallAllowed, SCRATCH_EXPORT_CAP, restPreviewAllowed, restSaveAllowed, SCRATCH_REST_FIXTURE_PATH, REST_FIXTURE_ROWS, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
+import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, campaignNodes, chmodRw, editorInstallAllowed, stageEditorPack, SCRATCH_EXPORT_CAP, restPreviewAllowed, restSaveAllowed, SCRATCH_REST_FIXTURE_PATH, REST_FIXTURE_ROWS, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
 import { SCRATCH_WRITES } from '../src/api/scratch-routes.js';
 import { escapingLinks, prepareScratchRepos, repoAllowed, repoSourceProblem } from '../src/api/scratch-repos.js';
 
@@ -24,7 +24,7 @@ const envFor = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({ WICKED_S
 
 const apps: FastifyInstance[] = [];
 const tmp: string[] = [];
-afterEach(async () => { while (apps.length) await apps.pop()!.close(); while (tmp.length) rmSync(tmp.pop()!, { recursive: true, force: true }); });
+afterEach(async () => { while (apps.length) await apps.pop()!.close(); while (tmp.length) { const d = tmp.pop()!; chmodRw(d); rmSync(d, { recursive: true, force: true }); } });
 const mk = (): string => { const d = mkdtempSync(join(tmpdir(), 'scratch-t-')); tmp.push(d); return d; };
 
 const WRITE_PATHS = ['/api/v1/repos', '/api/v1/chats', '/api/v1/terminals', '/api/v1/auth/tokens', '/api/v1/open', '/api/v1/scripts', '/api/v1/skills', '/api/v1/runs/r1/deliver', '/api/v1/brand-new-thing', '/api/v1/runs', '/api/v1/chats/c1/messages', '/api/v1/system/cluster/install', '/api/v1/schedules', '/api/v1/sources/s/describe', '/api/v1/mcp-inspect/sessions', '/api/v1/memory/retire'];
@@ -226,36 +226,70 @@ describe('scratch daemon: review and export of a demo run the copy holds (flow d
 });
 
 describe('scratch daemon: editor pack install (flow d, integration 4)', () => {
-  it('installs only a pack crew placed in the editor-packs directory: no approvals, no other path, no link out', () => {
+  const good = (): { base: string; packs: string; pack: string } => {
     const base = mk();
     const packs = join(base, 'editor-packs'); mkdirSync(packs);
-    const pack = join(packs, 'demo-pack'); mkdirSync(pack); writeFileSync(join(pack, 'manifest.json'), '{}');
-    const outside = join(base, 'elsewhere'); mkdirSync(outside); writeFileSync(join(outside, 'manifest.json'), '{}');
+    const pack = join(packs, 'demo-pack'); mkdirSync(pack);
+    writeFileSync(join(pack, 'wicked-pack.json'), JSON.stringify({ spec: 2, name: 'demo-pack', editors: [{ id: 'demo-ed', version: '1.0.0' }] }));
+    mkdirSync(join(pack, 'editors')); writeFileSync(join(pack, 'editors', 'index.html'), '<p>hi</p>');
+    return { base, packs, pack };
+  };
+  it('the path guard: only {packRoot, enabled?} for a real directory strictly inside editor-packs (no approvals)', () => {
+    const { base, packs, pack } = good();
+    const outside = join(base, 'elsewhere'); mkdirSync(outside);
+    const viaLink = join(packs, 'link-to-outside'); symlinkSync(outside, viaLink);
     expect(editorInstallAllowed({ packRoot: pack }, packs)).toBe(true);
     expect(editorInstallAllowed({ packRoot: pack, enabled: false }, packs)).toBe(true);
-    const linked = join(packs, 'linked-pack'); mkdirSync(linked); symlinkSync(outside, join(linked, 'out'));
-    const viaLink = join(packs, 'link-to-outside'); symlinkSync(outside, viaLink);
     const bad: Array<[string, unknown, string]> = [
-      ['a pack outside the directory', { packRoot: outside }, packs],
-      ['the directory itself', { packRoot: packs }, packs],
-      ['a link to a directory outside', { packRoot: viaLink }, packs],
-      ['a pack holding a link that leaves it', { packRoot: linked }, packs],
-      ['a relative path', { packRoot: 'editor-packs/demo-pack' }, packs],
-      ['an approval smuggled in', { packRoot: pack, approve: { skills: ['x'], blocks: [], digest: 'd' } }, packs],
-      ['another key', { packRoot: pack, force: true }, packs],
-      ['a non-boolean enabled', { packRoot: pack, enabled: 'yes' }, packs],
-      ['no directory configured', { packRoot: pack }, ''],
-      ['a missing pack', { packRoot: join(packs, 'nope') }, packs],
-      ['not an object', 'x', packs],
+      ['a pack outside the directory', { packRoot: outside }, packs], ['the directory itself', { packRoot: packs }, packs], ['a link to a directory outside', { packRoot: viaLink }, packs],
+      ['a relative path', { packRoot: 'editor-packs/demo-pack' }, packs], ['an approval smuggled in', { packRoot: pack, approve: { skills: ['x'], blocks: [], digest: 'd' } }, packs],
+      ['another key', { packRoot: pack, force: true }, packs], ['a non-boolean enabled', { packRoot: pack, enabled: 'yes' }, packs], ['no directory configured', { packRoot: pack }, ''],
+      ['a missing pack', { packRoot: join(packs, 'nope') }, packs], ['not an object', 'x', packs],
     ];
     for (const [why, body, dir] of bad) expect(editorInstallAllowed(body, dir), why).toBe(false);
   });
-  it('through the daemon: install, enable and remove are taken behind the guard; per-editor grants and entry grants stay denied', async () => {
-    const base = mk(); const packs = join(base, 'editor-packs'); mkdirSync(packs);
-    const pack = join(packs, 'demo-pack'); mkdirSync(pack);
+  it('stages a read-only copy, hashes the COPY, and the install gets the copy (a later change to the original changes nothing)', () => {
+    const { base, pack } = good();
+    const staging = join(base, 'editor-staging'); mkdirSync(staging);
+    const r = stageEditorPack(pack, staging);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.root.startsWith(staging)).toBe(true);
+    expect(r.sha256).toMatch(/^[0-9a-f]{64}$/);
+    writeFileSync(join(pack, 'editors', 'index.html'), '<p>changed after the check</p>');
+    expect(readFileSync(join(r.root, 'editors', 'index.html'), 'utf8')).toBe('<p>hi</p>');
+    expect(() => writeFileSync(join(r.root, 'editors', 'index.html'), 'x')).toThrow(); // read-only
+    const again = stageEditorPack(pack, staging);
+    expect(again.ok && again.sha256 !== r.sha256).toBe(true); // a different content hashes differently
+  });
+  it.skipIf(process.platform === 'win32')('refuses every kind of non-plain content, .git included, and any pack whose install would write a grant', () => {
+    const staging = (): string => { const d = mk(); mkdirSync(join(d, 's')); return join(d, 's'); };
+    const cases: Array<[string, (pack: string) => void, RegExp]> = [
+      ['a symlink', (p) => symlinkSync('/etc', join(p, 'out')), /is a link/],
+      ['a symlink inside .git', (p) => { mkdirSync(join(p, '.git')); symlinkSync('/etc', join(p, '.git', 'hook')); }, /is a link/],
+      ['a hardlink', (p) => linkSync(join(p, 'wicked-pack.json'), join(p, 'alias.json')), /hardlink/],
+      ['a fifo', (p) => { spawnSync('mkfifo', [join(p, 'pipe')]); }, /not a plain file/],
+      ['an editor that declares a permission', (p) => writeFileSync(join(p, 'wicked-pack.json'), JSON.stringify({ spec: 2, editors: [{ id: 'e', permissions: [{ id: 'mcp.session' }] }] })), /permission/],
+      ['a run plugin', (p) => writeFileSync(join(p, 'wicked-pack.json'), JSON.stringify({ spec: 2, editors: [{ id: 'e' }], plugins: [{ id: 'p', observe: [{ topic: 't' }] }] })), /plugin/],
+      ['blocks', (p) => writeFileSync(join(p, 'wicked-pack.json'), JSON.stringify({ spec: 2, editors: [{ id: 'e' }], blocks: [{ id: 'b' }] })), /blocks/],
+      ['skills', (p) => { mkdirSync(join(p, 'skills')); writeFileSync(join(p, 'skills', 's.md'), 'x'); }, /skills/],
+      ['no manifest', (p) => rmSync(join(p, 'wicked-pack.json')), /wicked-pack\.json/],
+    ];
+    for (const [why, mutate, re] of cases) {
+      const { pack } = good();
+      mutate(pack);
+      const r = stageEditorPack(pack, staging());
+      expect(r.ok, why).toBe(false);
+      if (!r.ok) expect(r.why, why).toMatch(re);
+    }
+  });
+  it('through the daemon: the handler receives the staged copy; refused packs, grants and entry grants answer 403', async () => {
+    const { base, packs, pack } = good();
+    mkdirSync(join(base, 'editor-staging'));
     const app = Fastify({ logger: false });
     registerScratchMode(app, envFor({ WICKED_SCRATCH_EDITOR_PACKS: packs }));
-    app.post('/api/v1/editors', async () => ({ ok: true }));
+    let seen = '';
+    app.post('/api/v1/editors', async (req) => { seen = (req.body as { packRoot: string }).packRoot; return { ok: true }; });
     app.post('/api/v1/editors/e1/enabled', async () => ({ ok: true }));
     app.delete('/api/v1/editors/e1', async () => ({ ok: true }));
     app.post('/api/v1/editors/e1/grants', async () => ({ ok: true }));
@@ -265,9 +299,13 @@ describe('scratch daemon: editor pack install (flow d, integration 4)', () => {
     const origin = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
     const send = (m: string, p: string, body: unknown = {}): Promise<Response> => fetch(origin + p, { method: m, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
     expect((await send('POST', '/api/v1/editors', { packRoot: pack })).status).toBe(200);
-    const refused = await send('POST', '/api/v1/editors', { packRoot: base });
-    expect(refused.status).toBe(403);
-    expect(((await refused.json()) as { code: string }).code).toBe('scratch_editor_refused');
+    expect(seen.startsWith(join(base, 'editor-staging'))).toBe(true);
+    expect(seen).not.toBe(pack);
+    const outside = await send('POST', '/api/v1/editors', { packRoot: base });
+    expect(outside.status).toBe(403);
+    expect(((await outside.json()) as { code: string }).code).toBe('scratch_editor_refused');
+    writeFileSync(join(pack, 'wicked-pack.json'), JSON.stringify({ spec: 2, editors: [{ id: 'e', permissions: [{ id: 'mcp.session' }] }] }));
+    expect((await send('POST', '/api/v1/editors', { packRoot: pack })).status).toBe(403);
     expect((await send('POST', '/api/v1/editors/e1/enabled', { enabled: true })).status).toBe(200);
     expect((await send('DELETE', '/api/v1/editors/e1')).status).toBe(200);
     expect((await send('POST', '/api/v1/editors/e1/grants')).status).toBe(403);

@@ -10,16 +10,16 @@
 // The recorder (wicked-garden `scripts/demo/readonly.mjs`) verifies the signature before it lets a write through.
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, timingSafeEqual, verify, type JsonWebKey } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, timingSafeEqual, verify, type JsonWebKey } from 'node:crypto';
 import { createServer as netServer } from 'node:net';
-import { mkdirSync, openSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
-import { isAbsolute, join, sep } from 'node:path';
+import { dirname, isAbsolute, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance } from 'fastify';
 import { resolveAuthMode } from './auth.js';
 import { SCRATCH_WRITES } from './scratch-routes.js';
-import { escapingLinks, repoAllowed } from './scratch-repos.js';
+import { repoAllowed } from './scratch-repos.js';
 import { armScratchSources } from '../sources/scratch-guard.js';
 import { ADVANCED_ENV_KEYS } from '../core/env-settings.js';
 import { ESTATE_DB_ENGINE_ENV, childEnvWithBootEstateDb } from '../core/governance-store.js';
@@ -165,8 +165,8 @@ export const REST_FIXTURE_ROWS = [{ id: 1, title: 'Printer offline', status: 'op
 export const SCRATCH_ENV_EDITOR_PACKS = 'WICKED_SCRATCH_EDITOR_PACKS';
 /**
  * An editor install in a recording: only `{packRoot, enabled?}`, no `approve` (a recording approves no skill or block), and
- * `packRoot` is a real directory inside the editor-packs directory, with no link in it that leaves the pack. A pack is code that
- * runs in Studio's editor frame; this keeps it to the fixture crew placed there.
+ * `packRoot` a real directory strictly inside the editor-packs directory. This checks WHERE the pack is; {@link stageEditorPack}
+ * checks WHAT it is and gives the handler a copy nothing else can change.
  */
 export function editorInstallAllowed(body: unknown, packsDir: string): boolean {
   if (packsDir === '' || body === null || typeof body !== 'object' || Array.isArray(body)) return false;
@@ -177,9 +177,70 @@ export function editorInstallAllowed(body: unknown, packsDir: string): boolean {
   try {
     const root = realpathSync(packsDir);
     const pack = realpathSync(b['packRoot']);
-    if (pack === root || !pack.startsWith(root + sep)) return false;
-    return escapingLinks(pack).length === 0;
+    return pack !== root && pack.startsWith(root + sep);
   } catch { return false; }
+}
+
+/**
+ * The pack the recorder installs is a daemon-owned, read-only COPY of the fixture, validated as copied (crew#2314 review): a
+ * check on the original would be a check of a directory the handler re-resolves later. Refuses any link, hardlink or special
+ * file anywhere in the pack (`.git` included), and any pack that would make the install write a grant: an editor that declares a
+ * permission (the install consent writes `mcp.session` for it), a run plugin (its observe topics are granted), blocks, or
+ * skills. Returns the staged root and the sha256 over every path and byte of the copy.
+ */
+export function stageEditorPack(packRoot: string, stagingDir: string): { ok: true; root: string; sha256: string } | { ok: false; why: string } {
+  const files: string[] = [];
+  const walk = (dir: string, rel: string): string | null => {
+    for (const name of readdirSync(dir).sort()) {
+      const p = join(dir, name); const r = rel === '' ? name : `${rel}/${name}`;
+      const st = lstatSync(p);
+      if (st.isSymbolicLink()) return `${r} is a link`;
+      if (st.isDirectory()) { const why = walk(p, r); if (why !== null) return why; continue; }
+      if (!st.isFile()) return `${r} is not a plain file`;
+      if (st.nlink > 1) return `${r} is a hardlink`;
+      files.push(r);
+    }
+    return null;
+  };
+  let root: string;
+  try { root = realpathSync(packRoot); } catch { return { ok: false, why: 'the pack is not readable' }; }
+  const refused = walk(root, '');
+  if (refused !== null) return { ok: false, why: refused };
+  const staged = join(stagingDir, `pack-${randomBytes(8).toString('hex')}`);
+  try {
+    mkdirSync(staged, { recursive: true, mode: 0o700 });
+    const hash = createHash('sha256');
+    for (const r of files) {
+      const to = join(staged, r);
+      mkdirSync(dirname(to), { recursive: true, mode: 0o700 });
+      copyFileSync(join(root, r), to);
+      const bytes = readFileSync(to); // hashed from the COPY
+      hash.update(`${r}\0${bytes.length}\0`).update(bytes);
+    }
+    const sha256 = hash.digest('hex');
+    // Policy on the copy's own manifest.
+    let manifest: { spec?: unknown; editors?: unknown; plugins?: unknown; blocks?: unknown; skills_dir?: unknown };
+    try { manifest = JSON.parse(readFileSync(join(staged, 'wicked-pack.json'), 'utf8')); } catch { throw new Error('the pack has no readable wicked-pack.json'); }
+    const eds = Array.isArray(manifest.editors) ? manifest.editors as Array<{ permissions?: unknown }> : [];
+    if (Array.isArray(manifest.plugins) && manifest.plugins.length > 0) throw new Error('a run plugin would be granted its observe topics');
+    if (Array.isArray(manifest.blocks) && manifest.blocks.length > 0) throw new Error('blocks need an approval a recording does not give');
+    if (eds.some((e) => Array.isArray(e.permissions) && e.permissions.length > 0)) throw new Error('an editor that declares a permission would be granted it by the install');
+    const skillsDir = typeof manifest.skills_dir === 'string' ? manifest.skills_dir : 'skills';
+    if (files.some((f) => f.startsWith(skillsDir.replace(/\/+$/, '') + '/'))) throw new Error('skills need an approval a recording does not give');
+    // Read-only, so nothing that can reach the daemon's home rewrites it between this check and the install handler's read.
+    for (const r of [...files].reverse()) chmodSync(join(staged, r), 0o400);
+    const dirs = new Set<string>(); for (const r of files) { let d = dirname(r); while (d !== '.') { dirs.add(d); d = dirname(d); } }
+    for (const d of [...dirs].sort((x, y) => y.length - x.length)) chmodSync(join(staged, d), 0o500);
+    chmodSync(staged, 0o500);
+    return { ok: true, root: staged, sha256 };
+  } catch (e) {
+    try { chmodRw(staged); rmSync(staged, { recursive: true, force: true }); } catch { /* best effort */ }
+    return { ok: false, why: e instanceof Error ? e.message : String(e) };
+  }
+}
+/** Make a staged (read-only) tree removable again. */
+export function chmodRw(dir: string): void {
+  try { chmodSync(dir, 0o700); for (const n of readdirSync(dir)) { const p = join(dir, n); const st = lstatSync(p); if (st.isDirectory()) chmodRw(p); else chmodSync(p, 0o600); } } catch { /* gone */ }
 }
 
 export interface ScratchIdentity { id: string; privateJwk: JsonWebKey; pub: string }
@@ -280,8 +341,14 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
     // no recorder can be started inside a recording). An export spawns ffmpeg, so it spends its own small cap.
     if (m === 'POST' && p !== null && /^\/api\/v1\/runs\/[^/]+\/demo\/export$/.test(p) && ++used.exports > SCRATCH_EXPORT_CAP) return refuse(reply, 'this recording has used its demo exports', 'scratch_cap');
     // An editor pack install: only a fixture crew placed in this daemon's own editor-packs directory.
-    if (m === 'POST' && p === '/api/v1/editors' && !editorInstallAllowed(req.body, env[SCRATCH_ENV_EDITOR_PACKS] ?? '')) {
-      return refuse(reply, 'a recording installs only an editor pack crew placed for it', 'scratch_editor_refused');
+    if (m === 'POST' && p === '/api/v1/editors') {
+      const packs = env[SCRATCH_ENV_EDITOR_PACKS] ?? '';
+      if (!editorInstallAllowed(req.body, packs)) return refuse(reply, 'a recording installs only an editor pack crew placed for it', 'scratch_editor_refused');
+      const staged = stageEditorPack((req.body as { packRoot: string }).packRoot, join(dirname(packs), 'editor-staging'));
+      if (!staged.ok) return refuse(reply, `this editor pack is not one a recording installs (${staged.why})`, 'scratch_editor_refused');
+      // The handler installs the validated, hashed copy, never the directory that was checked.
+      (req.body as { packRoot: string }).packRoot = staged.root;
+      req.log.info({ staged: staged.sha256 }, 'editor pack staged');
     }
     // Schedules, learn schedules, campaigns: on demand only, agent scenarios only, and every run they start spends the run cap.
     if (m === 'PUT' && p !== null && /^\/api\/v1\/(learn\/)?schedules\/[^/]+$/.test(p) && !scheduleAllowed(req.body)) {
@@ -402,12 +469,13 @@ async function freePort(range: [number, number] | null): Promise<number> {
 }
 
 /** Directories a scratch daemon owns; removed (with everything in them) when it stops. `logs` and `scratch.json` stay: the receipt's companions. */
-const SCRATCH_DIRS = ['editor-packs', 'tmp', 'home', 'whome', 'worker', 'bus', 'state', 'state-demos', 'demos', 'run-documents', 'repos'];
+const SCRATCH_DIRS = ['editor-packs', 'editor-staging', 'tmp', 'home', 'whome', 'worker', 'bus', 'state', 'state-demos', 'demos', 'run-documents', 'repos'];
 const KEEP = new Set(['logs', 'scratch.json']);
 /** Remove everything a scratch daemon made, whatever it named it (the daemon adds siblings of its state home), except the receipt's companions. */
 async function wipeScratchDir(dir: string): Promise<void> {
   let names: string[] = [];
   try { names = readdirSync(dir); } catch { return; }
+  chmodRw(join(dir, 'editor-staging')); // staged packs are read-only; make them removable first
   for (const n of names) if (!KEEP.has(n)) await rm(join(dir, n), { recursive: true, force: true }).catch(() => {});
 }
 const MAX_LIVE_SCRATCH = 2;
