@@ -1,6 +1,5 @@
 // c-weekly-review W-PR1: the fixture's own contract. The journey's exactly-once proofs rest on these behaviours.
 import { afterEach, describe, expect, it } from 'vitest';
-// @ts-expect-error plain ESM fixture
 import { HARBOR_NOTES, HARBOR_TASKS, startWeeklyTracker } from './fixtures/weekly-review/tracker.mjs';
 
 type Fx = Awaited<ReturnType<typeof startWeeklyTracker>>;
