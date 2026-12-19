@@ -76,7 +76,7 @@ interface Rig {
   hold: { runs: Promise<void> | null };
   attachments: Array<{ id: string; name: string }>;
   /** The one-seat check: the engine takes stand-ins for the workflow, and what the seat's models allow. */
-  oneSeat: { standIns: boolean; plan: SameSeatPlan };
+  oneSeat: { standIns: boolean; plan: SameSeatPlan; only?: string };
 }
 
 function rig(): Rig {
@@ -112,7 +112,7 @@ function rig(): Rig {
     projectOf: (c) => r.chats.get(c)?.projectId ?? null,
     chat: (c) => r.chats.get(c) ?? null,
     rosterEligible: () => r.roster,
-    standInsFor: () => r.oneSeat.standIns,
+    standInsFor: (w) => r.oneSeat.standIns && (r.oneSeat.only === undefined || r.oneSeat.only === w),
     sameSeatCheck: async () => r.oneSeat.plan,
     runs: async () => {
       if (r.hold.runs !== null) await r.hold.runs;
@@ -468,7 +468,7 @@ describe('the accept flow', () => {
     expect(p.blocked).toBeNull();
     expect(p.helpers).toEqual({
       seats: ['claude'],
-      label: 'Claude Code: writes, then a same CLI / different-model check (not an independent review)',
+      label: 'Claude Code: writes, then a same CLI / different-model check of the page (not an independent review)',
       check: { kind: 'same_cli_different_model', writerModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5' },
     });
     expect((await r.svc.decide('c1', p.pid, { decision: 'go' }, ME, 'i1')).code).toBe(200);
@@ -483,6 +483,9 @@ describe('the accept flow', () => {
     const p = (await propose(r, 'c1', t, { entry: 'presentation', title: 'Deck' }))!;
     expect(p.helpers).toBeNull();
     expect(p.blocked).toBe('Needs a second helper to check it: Claude Code offers only one model, so a check by Claude Code would not be a different model. Sign in a second helper.');
+    // Stand-ins allowed for another workflow than the one this card launches: still blocked.
+    r.oneSeat = { standIns: true, only: 'interactive-chat', plan: { ok: true, writerModel: 'a', reviewerModel: 'b' } };
+    expect((await propose(r, 'c1', chatWith(r, 'c1'), { entry: 'presentation', title: 'Deck 1' }))!.blocked).toBe('Needs a second helper to check it');
     r.oneSeat = { standIns: false, plan: { ok: true, writerModel: 'a', reviewerModel: 'b' } };
     const q = (await propose(r, 'c1', chatWith(r, 'c1'), { entry: 'presentation', title: 'Deck 2' }))!;
     expect(q.blocked).toBe('Needs a second helper to check it');

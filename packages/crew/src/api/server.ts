@@ -1992,7 +1992,7 @@ export async function createServer(
     const o = options.interactiveReviewEvents;
     const resolveDocsRoot = o.resolveDocsRoot ?? interactiveDocsRoot;
     const discoveredModels = new DiscoveredModelCatalog();
-    const authorModelStore = new AuthorModelStore(join(crewStateHome(), 'interactive-author-models.json'));
+    const authorModelStore = new AuthorModelStore(join(crewStateHome(), 'interactive-edits', '_author-models', 'models.json'));
     reviewSub = await startInteractiveReviewSubscriber(adapter, {
       isWorkingDoc: (projectId, documentId) => isWorkingDocAt(resolveDocsRoot(projectId), documentId),
       ...busOf(o.dbPath),

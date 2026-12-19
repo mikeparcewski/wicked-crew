@@ -1307,7 +1307,7 @@ export class ChatProposals {
         }
       }
       const sources = await this.resolveSources(block.sources, { chatId, turnId, records, binding, turnHas, chat, words, personNamed: false });
-      const { helpers, block: helperBlock, seatsUnread } = await this.docHelpers(chat);
+      const { helpers, block: helperBlock, seatsUnread } = await this.docHelpers(chat, undefined, true, 'refine');
       if (helperBlock !== null) blocked.push(helperBlock);
       const title = target?.title ?? (ref !== null ? humanDoc(ref.doc) : block.refine);
       return {
@@ -1373,7 +1373,7 @@ export class ChatProposals {
       demo = { url, audience: block.audience ?? null, show: block.show ?? null };
     }
     const sources = kind === 'create' ? await this.resolveSources(block.sources, { chatId, turnId, records, binding, turnHas, chat, words, personNamed: false }) : [];
-    const { helpers, block: helperBlock, seatsUnread } = await this.docHelpers(chat, input.helperSeats, input.helperWriterNamed ?? true);
+    const { helpers, block: helperBlock, seatsUnread } = await this.docHelpers(chat, input.helperSeats, input.helperWriterNamed ?? true, kind === 'create' ? 'create' : null);
     if (helperBlock !== null) blocked.push(helperBlock);
     return {
       pid, chatId, turnId, kind, seat,
@@ -2674,7 +2674,7 @@ export class ChatProposals {
   /** Refuse an unreadable setting, or redraw a card that was drawn without it. Called under the chat lock. */
   private async seatsSettingRefusal(chatId: string, p: ArtifactProposal, folded: FoldedProposal, instance: string | null): Promise<DecideResult | null> {
     if (!SEATED_KINDS.has(p.kind)) return null;
-    const { pool, refusal } = await this.seatPool();
+    const { refusal } = await this.seatPool();
     if (refusal !== undefined) return { code: 409, body: { code: refusal.code, error: refusal.message, view: viewOf(folded) } };
     if (!p.seatsUnread && !folded.proposal.seatsUnread) return null;
     const current = foldProposals(this.deps.records(chatId)).get(p.pid);
@@ -2699,8 +2699,8 @@ export class ChatProposals {
         });
         fresh = { ...base, ...keepReshape(await this.proposalOf(chatId, recorded.pid, { ...factsOf(recorded), lead: null, seats: null }, ctx, this.deps.records(chatId), true, recorded), recorded) };
       } else {
-        const helpers = this.helpers({ lead: null, seats: [] }, undefined, pool);
-        fresh = { ...base, helpers, blocked: helpers === null ? NEEDS_HELPER : isNeedsHelper(recorded.blocked) ? null : recorded.blocked };
+        const drawn = await this.docHelpers({ lead: null, seats: [] }, undefined, true, recorded.kind === 'create' || recorded.kind === 'refine' ? recorded.kind : null);
+        fresh = { ...base, helpers: drawn.helpers, blocked: drawn.helpers === null ? (drawn.block ?? NEEDS_HELPER) : isNeedsHelper(recorded.blocked) ? null : recorded.blocked };
       }
       if (!this.write(chatId, { at: this.now(), turnId: current.turnId, kind: 'proposal', proposal: fresh }, instance)) return this.gone(chatId);
     }
@@ -2742,7 +2742,7 @@ export class ChatProposals {
   }
 
   /** A document's two default helpers from the pool, and the line that blocks it when there are none. */
-  private async docHelpers(chat: ProposalChat, chosen?: readonly string[], writerNamed = true): Promise<{ helpers: ProposalHelpers | null; block: string | null; seatsUnread?: boolean }> {
+  private async docHelpers(chat: Pick<ProposalChat, 'lead' | 'seats'>, chosen?: readonly string[], writerNamed = true, oneSeat: 'create' | 'refine' | null = null): Promise<{ helpers: ProposalHelpers | null; block: string | null; seatsUnread?: boolean }> {
     const { pool, refusal } = await this.seatPool();
     const eligible = new Set(this.deps.rosterEligible().map((s) => s.key));
     let seats = chosen === undefined ? undefined : [...new Set(chosen)].filter((k) => eligible.has(k)).slice(0, 2);
@@ -2755,14 +2755,14 @@ export class ChatProposals {
     }
     const helpers = this.helpers(chat, seats, pool);
     const only = pool.filter((s) => eligible.has(s.key));
-    if (helpers === null && only.length === 1 && eligible.size === 1 && this.deps.sameSeatCheck !== undefined && this.deps.standInsFor?.(PROPOSAL_WORKFLOWS.create) === true) {
+    if (helpers === null && only.length === 1 && eligible.size === 1 && this.deps.sameSeatCheck !== undefined && oneSeat !== null && this.deps.standInsFor?.(PROPOSAL_WORKFLOWS[oneSeat]) === true) {
       // The engine must take labelled stand-ins for this workflow; a job whose checks must be independent never gets here.
       // One signed-in helper: it may write on one model and check on another, said plainly, or the card says why not.
       const key = only[0]!.key;
       const name = this.deps.rosterEligible().find((s) => s.key === key)?.name ?? key;
       const plan = await this.deps.sameSeatCheck(key).catch((): SameSeatPlan => ({ ok: false, blocker: `${name}'s models could not be read` }));
       if (plan.ok) {
-        return { helpers: { seats: [key], label: `${name}: writes, then a same CLI / different-model check (not an independent review)`, check: { kind: 'same_cli_different_model', writerModel: plan.writerModel, reviewerModel: plan.reviewerModel } }, block: null, ...(refusal !== undefined ? { seatsUnread: true } : {}) };
+        return { helpers: { seats: [key], label: `${name}: writes, then a same CLI / different-model check of the page (not an independent review)`, check: { kind: 'same_cli_different_model', writerModel: plan.writerModel, reviewerModel: plan.reviewerModel } }, block: null, ...(refusal !== undefined ? { seatsUnread: true } : {}) };
       }
       return { helpers: null, block: `${NEEDS_HELPER}: ${plan.blocker}. Sign in a second helper.`, ...(refusal !== undefined ? { seatsUnread: true } : {}) };
     }
@@ -2937,7 +2937,7 @@ export class ChatProposals {
     const choices = (ctx.pool ?? ctx.roster).filter((s) => s.key !== made.helpers?.seats[0]).slice(0, 4).map((s) => ({ label: `${s.name} writes`, edit: { lead: s.key } }));
     const seatsTok: ProposalToken = {
       id: 'seats', kind: 'seats',
-      label: made.helpers === null ? 'two helpers needed' : `${nameOf(made.helpers.seats[0]!)} writes, ${nameOf(made.helpers.seats[1]!)} checks`,
+      label: made.helpers === null ? 'two helpers needed' : made.helpers.seats.length === 1 ? `${nameOf(made.helpers.seats[0]!)} writes, then a different-model check of the page (not independent)` : `${nameOf(made.helpers.seats[0]!)} writes, ${nameOf(made.helpers.seats[1]!)} checks`,
       swap: choices.length > 0 ? { choices } : null,
     };
     const kindTok = { id: 'kind', kind: (card.variant !== undefined ? 'option' : 'card') as 'option' | 'card', label: nounOf(card, shape.option), swap: null };

@@ -111,6 +111,14 @@ export function planSameSeatCheck(record: SeatRecord, catalog: ModelCatalog, nam
   if (PIN_FLAG[cliOf(record.key)] === undefined) return { ok: false, blocker: `${name} cannot be told which model to use, so it cannot check its own work on a different one` };
   const models = modelsOf(record, catalog);
   if (models.length < 2) return { ok: false, blocker: `${name} offers only one model, so a check by ${name} would not be a different model` };
+  // Both pins must be possible NOW (a template that already pins a model, or embeds the prompt, cannot be pinned).
+  for (const m of [models[0]!, models[1]!]) {
+    try {
+      pinSeatRecord(record, m);
+    } catch (err) {
+      return { ok: false, blocker: `${name} cannot be pinned to a model: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
   return { ok: true, writerModel: models[0]!, reviewerModel: models[1]! };
 }
 

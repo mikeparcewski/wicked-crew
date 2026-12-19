@@ -2149,7 +2149,7 @@ export function registerRoutes(
     : { context: true, instructions: true, proposals: true, create: realCreate, refine: realRefine, theme: true, demo: false, onboard: true, cutInView: true, cut: true };
   const proposalLaunchers = new LaunchOnceRegistry();
   const discoveredModels = new DiscoveredModelCatalog();
-  const authorModelsOnDisk = new AuthorModelStore(join(crewStateHome(), 'interactive-author-models.json'));
+  const authorModelsOnDisk = new AuthorModelStore(join(crewStateHome(), 'interactive-edits', '_author-models', 'models.json'));
   proposalLaunchers.register('theme', new ThemeLauncher());
   // studio#1140 (a): Go on a cut card posts its frozen ops to the video tool's recut (real in the test configuration
   // too: it starts no run, and the video tool is the authority on every change).
