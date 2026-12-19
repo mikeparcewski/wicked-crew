@@ -373,7 +373,7 @@ describe('liveness (each verdict)', () => {
     const fresh = view('r-new', 'executing', [], { created_at: Math.floor((NOW - MIN) / 1000) });
     expect(runLiveness({ view: fresh, now: NOW, evidence: null, gate: null, quietAfterMs, stallAfterMs }).liveness).toBe('quiet');
   });
-  // wicked-crew#2293 (J-CONTROL.03 / J-TROUBLE.02): the engine fails a step behind a dead gateway in ~140 s, long before the
+  // wicked-crew#2293 (J-CONTROL.03 / J-TROUBLE.02): the engine fails a step behind a dead gateway after 1 to 4 minutes (60 s to 237 s seen live), inside or near the
   // 5/15-min clock; the run's row said "working: last event 5 s ago" beside its own `infra:gateway` attention item.
   describe('a seat step held by a down model gateway (wicked-crew#2293)', () => {
     const GW = 'stopped: scaled to no replicas (a quarantine), so seats have no route to their models';

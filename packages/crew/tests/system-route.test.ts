@@ -40,6 +40,8 @@ let seatStatusFile: string;
 let app: FastifyInstance;
 /** The open gate's opening: Unix millis, as the engine's InteractionRequest row carries it (crew-api-types
  *  `InteractionRequest.created_at`; core stamps it at each opening). A test moves it to re-open the gate. */
+/** The server's own engine-event subscriptions: a test feeds the daemon the frames the engine would emit. */
+const engineEvents: Array<(e: unknown) => void> = [];
 let gateOpenedAt = Date.now() - 300_000;
 /** The open gate's kind; `escalation` holds the run (red). */
 let gateKind = 'plan_approval';
@@ -145,13 +147,14 @@ beforeAll(async () => {
     ping: async () => 'ok',
     listRepos: async () => [],
     sessionsDetail: async () => views,
+    runView: async (id: string) => views.find((v) => v.session.id === id) ?? null,
     runEvents: async () => [],
     interactionRequests: async () => [
       { id: 'ir_gate1', session_id: 'run-gate', kind: 'gate', ord: 1, reviewing_ord: null, prompt: 'Approve the plan?', gate_kind: gateKind, status: 'open', created_at: gateOpenedAt },
     ],
     listConformanceRules: async () => [{ id: 'r1' }, { id: 'r2', retired: true }],
     onLaunch: (): (() => void) => () => undefined,
-    onEvent: () => () => {},
+    onEvent: (h: (e: unknown) => void) => { engineEvents.push(h); return () => {}; },
   } as unknown as CoreAdapter;
 
   app = await createServer(adapter, {
@@ -159,7 +162,8 @@ beforeAll(async () => {
     auditPath: join(scratch, 'audit.log'),
     projectEvents: { disabled: true },
     interactiveWsRelay: { disabled: true },
-    stallWatchdog: { enabled: false },
+    // Armed so the route reads the watchdog's marks (wicked-crew#2293); the hour-long sweep never fires inside a test.
+    stallWatchdog: { enabled: true, sweepIntervalMs: 3_600_000 },
   });
   await app.ready();
 });
@@ -271,6 +275,22 @@ describe('GET /api/v1/system', () => {
     expect(healed.liveness).toBe('working');
     expect(healed).not.toHaveProperty('blockedBy');
   }, 120_000);
+
+  // R-B (wicked-crew#2293): the worker returned and the engine's own check runs (the checks floor, the validator, the judge).
+  // The cursor unit still reads `distributed`, so only the watchdog's `evaluating` mark tells it from a seat's turn: with the
+  // gateway down that run is NOT held by it. Deleting the `runEvaluating` term in routes.ts fails this.
+  it.runIf(posix)('a returned worker whose checks run is not called held by a down gateway; the next dispatch is', async () => {
+    const emit = (e: Record<string, unknown>): void => engineEvents.forEach((h) => h(e));
+    writeFileSync(modeFile, 'stopped', 'utf8');
+    emit({ type: 'unitOutputCaptured', session: 'run-live', ord: 0 });
+    const checking = (await gatewayUntil('down')).runs.find((r) => r.runId === 'run-live')!;
+    expect(checking.liveness).toBe('working');
+    expect(checking).not.toHaveProperty('blockedBy');
+    emit({ type: 'unitDispatched', session: 'run-live', ord: 0, attempt: 1 });
+    const turn = (await snapshot()).body.runs.find((r) => r.runId === 'run-live')!;
+    expect(turn).toMatchObject({ liveness: 'stalled', blockedBy: 'gateway' });
+    writeFileSync(modeFile, 'running', 'utf8');
+  }, 60_000);
 
   it.runIf(posix)('gateway that hangs → unknown after its timeout, and the endpoint still answers within its bound', async () => {
     writeFileSync(modeFile, 'hang', 'utf8');
