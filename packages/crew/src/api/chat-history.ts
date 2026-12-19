@@ -362,13 +362,6 @@ export class ChatHistoryStore {
     return this.read(id) !== null;
   }
 
-  /** A legacy resume wrote an opening of its own: keep the flag so the NEXT resume proves the scope again. */
-  markLegacyOpening(id: string): void {
-    const e = this.read(id);
-    if (e === null) return;
-    this.write({ ...e, opening: boundedOpening({ ...(e.opening ?? {}), legacy: true }) });
-  }
-
   /** What the chat was opened with (a chat opened before this was kept has none), and when it closed. */
   resumeInfoOf(id: string): { opening: ChatOpening | null; cli: string | null; closedAt: number | null; projectId: string | null } | null {
     const e = this.read(id);

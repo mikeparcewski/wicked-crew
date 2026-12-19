@@ -216,6 +216,32 @@ describe('resume under pressure: concurrent resumes, the real refusal reason, le
     }
   });
 
+  it('the legacy flag lands in the SAME write that reopens the chat (no crash window), and it survives a real restart: a boot on the same state home still re-proves the scope', async () => {
+    seedClosed('harbor-atomic', { projectId: 'p-harbor' });
+    const a = await bootWith({ mode: 'off' });
+    try {
+      projectRepos = [];
+      expect((await a.inject({ method: 'POST', url: '/api/v1/chats/harbor-atomic/resume' })).statusCode).toBe(200);
+      // The entry on disk is open AND already legacy: there is no second write between them to lose.
+      const onDisk = JSON.parse(readFileSync(join(home2, 'chats', 'history', 'harbor-atomic.json'), 'utf8')) as { status: string; opening?: { legacy?: boolean } };
+      expect(onDisk.status).toBe('open');
+      expect(onDisk.opening?.legacy).toBe(true);
+    } finally {
+      await a.close();
+    }
+    // A restart folds the open chat closed; the entry re-read from disk still says legacy, so a project that has since gained a repository refuses.
+    const b = await bootWith({ mode: 'off' });
+    try {
+      projectRepos = ['r-crew'];
+      const res = await b.inject({ method: 'POST', url: '/api/v1/chats/harbor-atomic/resume' });
+      expect(res.statusCode).toBe(409);
+      expect(res.json()).toMatchObject({ code: 'opening_unrecoverable' });
+    } finally {
+      projectRepos = [];
+      await b.close();
+    }
+  });
+
   it('LEGACY entries (no opening): a project with no repositories resumes scoped to THAT project only; a project with repositories, an unreadable one, and no project at all are refused (opening_unrecoverable); never unscoped', async () => {
     seedClosed('harbor-legacy', { projectId: 'p-harbor' });
     seedClosed('legacy-repos', { projectId: 'p-repos' });

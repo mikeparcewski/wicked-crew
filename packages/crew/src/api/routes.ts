@@ -6258,7 +6258,7 @@ export function registerRoutes(
             startedOn: b.startedOn,
             resume: chatResumes.has(chatId) && req.headers['x-crew-internal-resume'] === resumeSecret,
             // What this chat was opened with (ids only, bounded): a closed chat is resumed from it.
-            opening: { ...(scopeKind !== undefined ? { scopeKind } : {}), ...(b.projectId !== undefined ? { projectId: b.projectId } : {}), repoRefs: [...new Set(requestedRefs)], ...((b.primary ?? clis[0]) !== undefined ? { primary: (b.primary ?? clis[0])! } : {}), clis: [...clis] },
+            opening: { ...(chatResumes.has(chatId) && req.headers['x-crew-internal-resume'] === resumeSecret && legacyResumes.has(chatId) ? { legacy: true as const } : {}), ...(scopeKind !== undefined ? { scopeKind } : {}), ...(b.projectId !== undefined ? { projectId: b.projectId } : {}), repoRefs: [...new Set(requestedRefs)], ...((b.primary ?? clis[0]) !== undefined ? { primary: (b.primary ?? clis[0])! } : {}), clis: [...clis] },
             cli: b.primary ?? clis[0] ?? null,
             actorId: security.authMode === 'required' ? actorOf(req).id : null,
             // A2: an ended chat's proposal frames still name its project.
@@ -6609,6 +6609,8 @@ export function registerRoutes(
   // and the 202 returns the `turnId` the reply frames are stamped with (`turn_id`) on `/ws`.
   // POST /chats/:id/resume: a closed chat (the daemon restarted) comes back under its own id, history and lead seat.
   const chatResumes = new Map<string, symbol>();
+  // Chats whose in-flight resume came from a legacy entry: the open route writes the flag in the SAME write as the reopen.
+  const legacyResumes = new Set<string>();
   const resumeSecret = randomUUID();
   app.post(`${V}/chats/:id/resume`, { config: { manifest: { responseType: 'ChatResumeResponse', statusCodes: [200, 400, 403, 404, 409, 501] } } }, async (req, reply) => {
     const { id } = req.params as { id: string };
@@ -6660,6 +6662,7 @@ export function registerRoutes(
     }
     // The internal marker (a per-process secret no client has) is what tells the open route this call is OUR resume, not another
     // client's open of the same id.
+    if (legacy) legacyResumes.add(id);
     const res = await app.inject({ method: 'POST', url: `${V}/chats`, headers: { ...carry, 'x-crew-internal-resume': resumeSecret }, payload: body });
     if (res.statusCode !== 201 && res.statusCode !== 200) {
       let reason: { error?: string; refused?: unknown } = {};
@@ -6681,7 +6684,6 @@ export function registerRoutes(
     } catch (err) {
       req.log.warn({ chatId: id }, `the resume receipt was not written: ${message(err)}`);
     }
-    if (legacy) chatHistory.markLegacyOpening(id);
     audit.record('chat.resumed', actor, { detail: { chat: id, lead } });
     let scope: unknown = null;
     try {
@@ -6692,6 +6694,7 @@ export function registerRoutes(
     return { chatId: id, lead, scope, resumed: { at, ...receipt } };
     } finally {
       if (chatResumes.get(id) === token) chatResumes.delete(id);
+      legacyResumes.delete(id);
     }
   });
 
