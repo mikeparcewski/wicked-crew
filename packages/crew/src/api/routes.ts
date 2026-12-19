@@ -502,6 +502,7 @@ import { broadcast } from '../events/bus.js';
 import type { AppActionStore } from '../apps/actions/store.js';
 import { AppWritePath } from '../apps/actions/write-path.js';
 import { AppStageService, type AppStageStore, stageApplyOver, writeReviewRequirementFromEnv } from '../apps/actions/stages.js';
+import { RunStageReviewer, receiptFromView, type ReviewEngine } from '../apps/actions/stage-reviewer.js';
 import { AppExecutor } from '../apps/exec/executor.js';
 import { localViewerOf, type Viewer } from '../apps/exec/viewer.js';
 import type { Actor, Actor as AppsActor } from '../core/types.js';
@@ -2394,7 +2395,26 @@ export function registerRoutes(
           basis: (slug, action, version) => appsWritePath.stageBasis(slug, action, version),
           headVersion: async (slug) => (await runtime.apps!.detail(slug)).head.version,
           audit,
-          review: { requirement: async () => writeReviewRequirementFromEnv(process.env), authorsOf: (slug) => runtime.apps?.authorSeats(slug) ?? null },
+          review: {
+            requirement: async () => writeReviewRequirementFromEnv(process.env),
+            authorsOf: (slug) => runtime.apps?.authorSeats(slug) ?? null,
+            // The real reviewer: a read-only run on a verified seat that did not build the app. It exists only on an engine that can
+            // launch, register and read runs; otherwise a required review reports itself unavailable with the way out.
+            ...(typeof adapter.registerWorkflow === 'function' && typeof adapter.launchRun === 'function' && typeof adapter.runView === 'function' && typeof adapter.cancelRun === 'function'
+              ? {
+                  reviewer: new RunStageReviewer({
+                    engine: adapter as unknown as ReviewEngine,
+                    roster: async () => {
+                      await rosterWithStanding.ready?.();
+                      const json = benchUnverifiedForApps(JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined)), APPS_PUBLISH_MIN_OTHERS);
+                      const parsed: unknown = JSON.parse(json);
+                      return Array.isArray(parsed) ? parsed : [];
+                    },
+                  }),
+                  receiptOf: async (runId: string) => receiptFromView(await adapter.runView(runId)),
+                }
+              : {}),
+          },
           ...(runtime.apps !== undefined && runtime.appsActions !== undefined
             ? { apply: stageApplyOver({ writePath: appsWritePath, actions: runtime.appsActions, store: runtime.apps, ...(appsExecutor !== undefined ? { executor: appsExecutor } : {}) }) }
             : {}),
