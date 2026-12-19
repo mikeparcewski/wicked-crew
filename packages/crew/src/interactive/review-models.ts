@@ -35,13 +35,39 @@ export interface SeatRecord {
 const PIN_FLAG: Readonly<Record<string, string>> = { claude: '--model', codex: '-m', pi: '--model', opencode: '--model', copilot: '--model' };
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$/u;
 
+/** Whitespace-split a command template, keeping quoted runs together (quotes kept on the token). */
+function splitArgs(template: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let quote: string | null = null;
+  for (const ch of template) {
+    if (quote !== null) {
+      cur += ch;
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+    } else if (/\s/u.test(ch)) {
+      if (cur !== '') out.push(cur);
+      cur = '';
+    } else cur += ch;
+  }
+  if (quote !== null) throw new Error('the invocation has an unclosed quote');
+  if (cur !== '') out.push(cur);
+  return out;
+}
+const unquote = (t: string): string => (t.length >= 2 && (t[0] === '"' || t[0] === "'") && t.endsWith(t[0]!) ? t.slice(1, -1) : t);
+
 export const cliOf = (seat: string): string => (seat.includes('#') ? seat.slice(0, seat.indexOf('#')) : seat);
 
 /** The models this seat can be pinned to, canonical, in preference order: the record's declared list, else the catalog's. */
 export function modelsOf(record: SeatRecord, catalog?: ModelCatalog): string[] {
   const declared = Array.isArray(record.review_models) ? record.review_models.filter((m): m is string => typeof m === 'string' && MODEL_ID.test(m)) : [];
-  const raw = declared.length > 0 ? declared : (catalog?.models(record.key) ?? []);
-  const canon = raw.map((m) => catalog?.canonical(record.key, m) ?? m);
+  // Only a model the catalog can resolve to a canonical id counts: a name it cannot resolve might be the author's model
+  // under another spelling, so it is dropped, never compared raw. No catalog proves nothing.
+  if (catalog === undefined) return [];
+  const raw = declared.length > 0 ? declared : (catalog.models(record.key) ?? []);
+  const canon = raw.map((m) => catalog.canonical(record.key, m)).filter((m): m is string => m !== null);
   return [...new Set(canon)];
 }
 
@@ -58,20 +84,20 @@ export function pickReviewModel(record: SeatRecord, authorModels: readonly strin
   if (PIN_FLAG[cli] === undefined) return { ok: false, blocker: `${name} cannot be told which model to use, so it cannot check its own work on a different one. Sign in a second helper and ask again.` };
   const models = modelsOf(record, catalog);
   if (models.length < 2) {
-    return { ok: false, blocker: `${name} wrote this and I know only one model for it, so a check by ${name} would use the same model. Declare a second model for it (review_models), or sign in a second helper.` };
+    return { ok: false, blocker: `${name} wrote this and I can identify only one model for it, so a check by ${name} would use the same model. Sign in a second helper.` };
   }
   if (authorModels === null || authorModels.length === 0) {
     return { ok: false, blocker: `${name} wrote this, but which model it used was not recorded, so I cannot show that a check would use a different one. Make the document again with this helper to record it, or sign in a second helper.` };
   }
   // Aliases are resolved first; an author id the catalog cannot resolve cannot be shown to differ, so it stops.
-  const resolved = authorModels.map((m) => catalog?.canonical(record.key, m) ?? (catalog === undefined ? m : null));
+  const resolved = authorModels.map((m) => catalog?.canonical(record.key, m) ?? null);
   if (resolved.some((m) => m === null)) {
     return { ok: false, blocker: `${name} wrote this on a model I cannot identify (${authorModels.join(', ')}), so I cannot show that a check would use a different one. Sign in a second helper, or make the document again with this helper.` };
   }
   const wrote = new Set((resolved as string[]).map((m) => m.toLowerCase()));
   const reviewerModel = models.find((m) => !wrote.has(m.toLowerCase()));
   if (reviewerModel === undefined) {
-    return { ok: false, blocker: `${name} wrote this on ${[...wrote].join(', ')}, which is every model I know for it. Declare another model for it (review_models), or sign in a second helper.` };
+    return { ok: false, blocker: `${name} wrote this on ${[...wrote].join(', ')}, which is every model I can identify for it. Sign in a second helper.` };
   }
   return { ok: true, reviewerModel, authorModels: [...wrote], authorSource: 'explicit_pin', reviewerSource: 'explicit_pin' };
 }
@@ -100,10 +126,14 @@ export function pinSeatRecord(record: SeatRecord, model: string): SeatRecord {
   if (!MODEL_ID.test(model)) throw new Error(`"${model.slice(0, 40)}" is not a model id`);
   const template = record.headless_invocation;
   if (typeof template !== 'string' || template.trim() === '') throw new Error(`${record.key} has no invocation to pin`);
-  const tokens = template.split(/\s+/u);
-  if (tokens.some((t) => t === '-m' || t === '--model' || t.startsWith('--model='))) throw new Error(`${record.key}'s invocation already pins a model`);
-  const at = tokens.findIndex((t) => t.includes('{PROMPT}'));
-  tokens.splice(at === -1 ? tokens.length : at, 0, flag, model);
+  const tokens = splitArgs(template);
+  if (tokens.some((t) => ['-m', '--model'].includes(unquote(t)) || unquote(t).startsWith('--model='))) throw new Error(`${record.key}'s invocation already pins a model`);
+  const prompt = tokens.findIndex((t) => t.includes('{PROMPT}'));
+  // The pin must be an argument of its own: a prompt placeholder inside a larger argument means the flag would be prompt text.
+  if (prompt !== -1 && unquote(tokens[prompt]!) !== '{PROMPT}') throw new Error(`${record.key}'s invocation embeds the prompt in a larger argument, so a model cannot be pinned safely`);
+  const guard = tokens.findIndex((t) => t === '--');
+  const at = guard !== -1 && (prompt === -1 || guard < prompt) ? guard : prompt === -1 ? tokens.length : prompt;
+  tokens.splice(at, 0, flag, model);
   const pinned: SeatRecord = { ...record, headless_invocation: tokens.join(' ') };
   delete pinned.acp;
   return pinned;
@@ -133,9 +163,12 @@ export class AuthorModelStore {
     const all = this.read();
     const out: string[] = [];
     for (const id of runIds) {
-      const e = all[id];
-      if (e === undefined) return null;
-      if (e.seat === cliOf(seat)) out.push(e.model);
+      const e = all[id] as unknown;
+      if (typeof e !== 'object' || e === null) return null;
+      const { seat: by, model } = e as { seat?: unknown; model?: unknown };
+      // A partial or foreign record is unknown attribution, never a smaller answer.
+      if (by !== cliOf(seat) || typeof model !== 'string' || !MODEL_ID.test(model)) return null;
+      out.push(model);
     }
     return out.length > 0 ? [...new Set(out)] : null;
   }

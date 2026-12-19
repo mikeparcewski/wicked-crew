@@ -711,6 +711,14 @@ describe('one seat that wrote the document checks it on a different model (label
     expect(events.find((e) => e.payload['state'] === 'error')!.payload['message']).toMatch(/Claude Code wrote this, but which model it used was not recorded/u);
     expect(unknown.engine.launches).toEqual([]);
   });
+
+  it('a template that cannot be pinned is an actionable status, not a silent log line, and launches nothing', async () => {
+    const pinned = JSON.stringify([{ key: 'claude', display_name: 'Claude Code', headless_invocation: 'claude -p --model sonnet "{PROMPT}"' }]);
+    const r = await run(['claude-sonnet-5-5'], pinned);
+    await waitFor(() => events.some((e) => e.event_type === STATUS_POSTED && e.payload['state'] === 'error'));
+    expect(events.find((e) => e.payload['state'] === 'error')!.payload['message']).toMatch(/Claude Code cannot check this on a different model: claude's invocation already pins a model/u);
+    expect(r.engine.launches).toEqual([]);
+  });
 });
 
 describe('GET /projects/:projectId/interactive/docs/:doc/checks', () => {

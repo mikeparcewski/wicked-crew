@@ -865,15 +865,20 @@ export async function startInteractiveReviewSubscriber(
       const author = seatKey(excluded[0]!);
       const record = fullRoster.find((s): s is SeatRecord => typeof s === 'object' && s !== null && seatKey((s as SeatRecord).key) === author);
       if (record !== undefined) {
-        await opts.modelCatalog?.ensure?.(author);
-        const authorModels = opts.authorModels(runIds, author);
-        const pick = pickReviewModel(record, authorModels, typeof record['display_name'] === 'string' ? record['display_name'] : author, opts.modelCatalog);
+        let pick: ReturnType<typeof pickReviewModel>;
+        try {
+          await opts.modelCatalog?.ensure?.(author);
+          const authorModels = opts.authorModels(runIds, author);
+          pick = pickReviewModel(record, authorModels, typeof record['display_name'] === 'string' ? record['display_name'] : author, opts.modelCatalog);
+          if (pick.ok) roster = [pinSeatRecord(record, pick.reviewerModel)];
+        } catch (err) {
+          pick = { ok: false, blocker: `${typeof record['display_name'] === 'string' ? record['display_name'] : author} cannot check this on a different model: ${oneLine(err instanceof Error ? err.message : String(err), 200)}. Sign in a second helper.` };
+        }
         if (!pick.ok) {
           await emitStatus({ ...scope, state: 'error', message: pick.blocker });
           log(`[interactive-review] ${key}: same-seat different-model review refused — ${pick.blocker}`);
           return;
         }
-        roster = [pinSeatRecord(record, pick.reviewerModel)];
         reviewExcluded = [];
         standIn = { authorModel: pick.authorModels.join(', '), reviewerModel: pick.reviewerModel, authorSource: pick.authorSource, reviewerSource: pick.reviewerSource };
       }
