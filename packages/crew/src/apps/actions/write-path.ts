@@ -467,7 +467,19 @@ export class AppWritePath {
 
   // ── run ──────────────────────────────────────────────────────────────────────────────────────
 
-  async runAction(app: string, id: string, input: { record: string; actor: Actor }): Promise<AppActionRunResponse> {
+  /**
+   * A record a stage made (`POST .../stages/:sid/preview`) is the STAGE's: it runs only through that stage's approve, which
+   * moves the stage to `applying` first and is where the review gate sits. `bound` says whether a record belongs to a stage;
+   * the stage service sets it. A direct run of such a record is refused.
+   */
+  private stageBound: (record: string) => boolean = () => false;
+  bindStageRecords(bound: (record: string) => boolean): void {
+    this.stageBound = bound;
+  }
+
+  /** `viaStage` is set ONLY by the stage service's own approve; no route passes it. */
+  async runAction(app: string, id: string, input: { record: string; actor: Actor; viaStage?: true }): Promise<AppActionRunResponse> {
+    if (input.viaStage !== true && this.stageBound(input.record)) throw refuse(409, 'staged_record', 'this request belongs to a staged write: approve it from the stage (after its preview); it cannot be run directly');
     this.refuseReadOnly();
     this.rate(app, input.actor, 'action');
     const snap = this.deps.actions.record(input.record);
