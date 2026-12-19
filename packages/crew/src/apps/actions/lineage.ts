@@ -57,8 +57,21 @@ export class ConversationLineage {
     return out;
   }
 
-  /** `chat` continues `parent`, as `person` says. Idempotent; refuses a second parent, a cycle, a bad id, a chain too deep. */
-  link(person: string, chat: string, parent: string): void {
+  /** The number of chats on the longest chain that hangs under `chat` (itself included), as `person` linked them. */
+  height(person: string, chat: string): number {
+    const mine = Object.hasOwn(this.state.links, person) ? this.state.links[person]! : {};
+    const kids = new Map<string, string[]>();
+    for (const [c, p] of Object.entries(mine)) kids.set(p, [...(kids.get(p) ?? []), c]);
+    const walk = (c: string, seen: Set<string>): number => (seen.has(c) ? 0 : 1 + Math.max(0, ...(kids.get(c) ?? []).map((k) => walk(k, new Set([...seen, c])))));
+    return walk(chat, new Set());
+  }
+
+  /**
+   * `chat` continues `parent`, as `person` says. Idempotent; refuses a second parent, a cycle, a bad id, a joined chain too deep (the
+   * parent's chain PLUS everything already hanging under `chat`), and a chat that already staged writes under its own id
+   * (`ownsStages`): linking it under another would give the same write a second stage and key.
+   */
+  link(person: string, chat: string, parent: string, opts: { ownsStages?: (chat: string) => boolean } = {}): void {
     for (const id of [chat, parent]) if (!CONVERSATION_ID_RE.test(id)) throw new AppWriteError(400, 'bad_conversation', 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -');
     if (chat === parent) throw new AppWriteError(409, 'lineage_cycle', 'a conversation cannot continue itself');
     const mine = (this.state.links[person] ??= {});
@@ -67,7 +80,8 @@ export class ConversationLineage {
       throw new AppWriteError(409, 'lineage_has_parent', `${chat} already continues ${mine[chat]}; a conversation has one parent`);
     }
     if (this.chain(person, parent).includes(chat)) throw new AppWriteError(409, 'lineage_cycle', `${parent} already continues ${chat}: that would be a loop`);
-    if (this.chain(person, parent).length >= MAX_DEPTH) throw new AppWriteError(409, 'lineage_too_deep', `a lineage is at most ${MAX_DEPTH} conversations`);
+    if (this.chain(person, parent).length + this.height(person, chat) > MAX_DEPTH) throw new AppWriteError(409, 'lineage_too_deep', `a lineage is at most ${MAX_DEPTH} conversations`);
+    if (opts.ownsStages?.(chat) === true) throw new AppWriteError(409, 'lineage_scope_has_stages', `${chat} already staged writes under its own id; linking it under ${parent} would give the same write a second stage and key. Nothing was linked.`);
     mine[chat] = parent;
     try {
       writeJsonDurable(this.file, this.state);

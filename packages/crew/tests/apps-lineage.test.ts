@@ -54,6 +54,26 @@ describe('the lineage store', () => {
     }
   });
 
+  it('joining two chains refuses a total over the depth cap (the parent chain plus everything already under the child), so a root is always a root', () => {
+    const dir = tmp();
+    try {
+      const l = new ConversationLineage(join(dir, 'l.json'));
+      // Chain A: a0 <- a1 <- ... (40 long). Chain B: b0 <- b1 <- ... (40 long).
+      for (let i = 1; i < 40; i++) l.link('priya', `a${i}`, `a${i - 1}`);
+      for (let i = 1; i < 40; i++) l.link('priya', `b${i}`, `b${i - 1}`);
+      expect(l.height('priya', 'b0')).toBe(40);
+      // b0 under a39 would make 80 chats deep: refused, and nothing changed.
+      expect(() => l.link('priya', 'b0', 'a39')).toThrow(/at most/);
+      expect(l.rootOf('priya', 'b39')).toBe('b0');
+      // A join that fits is fine and the deepest chat resolves to the true root.
+      l.link('priya', 'b0', 'a10');
+      expect(l.rootOf('priya', 'b39')).toBe('a0');
+      expect(l.chain('priya', 'b39').length).toBe(11 + 40);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('a damaged lineage file throws a cause that names the file, never a silent empty lineage', () => {
     const dir = tmp();
     try {
@@ -102,6 +122,18 @@ describe('a model switch that opens a new chat keeps the staged write (A13: the 
     const sam = await stage('Switch me', 'chat-c', 'sam');
     expect(sam.stage.id).not.toBe(first.stage.id);
     expect(sam.stage.key).not.toBe(first.stage.key);
+  });
+
+  it('linking a chat that already staged writes under its own id is refused (it would split them), and nothing is linked', async () => {
+    const own = await stage('Staged first', 'chat-own');
+    const r = await h.call('POST', '/conversations/chat-own/lineage', { parent: 'chat-a' });
+    expect(r.status).toBe(409);
+    expect(r.body).toMatchObject({ code: 'lineage_scope_has_stages' });
+    expect(((await h.call('GET', '/conversations/chat-own/lineage')).body as unknown as ConversationLineageResponse).conversationId).toBe('chat-own');
+    // The stage and its key are unchanged and still answer from its own chat.
+    expect((await stage('Staged first', 'chat-own')).stage.key).toBe(own.stage.key);
+    // A chat that staged nothing links fine.
+    expect((await h.call('POST', '/conversations/chat-fresh/lineage', { parent: 'chat-a' })).status).toBe(200);
   });
 
   it('lineage routes are human only and validate', async () => {

@@ -701,7 +701,7 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
       const parsed = ConversationLineageSchema.safeParse(req.body);
       if (!parsed.success) return badRequest(reply, parsed.error);
       try {
-        lineage.link(actorOf(req).id, chatOf(req), parsed.data.parent);
+        lineage.link(actorOf(req).id, chatOf(req), parsed.data.parent, { ownsStages: (c) => deps.stages?.ownsScope(actorOf(req), c) === true });
         return answer(actorOf(req), chatOf(req));
       } catch (err) {
         return fail(reply, err);
