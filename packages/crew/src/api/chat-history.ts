@@ -47,6 +47,44 @@ interface StoredEntry {
   instance?: string;
   /** A2: the project the chat was filed in, so an ended chat's proposal frames still say it. */
   projectId?: string | null;
+  /** What the chat was opened with, so a closed one can be RESUMED the same way (never a seat or scope the person did not have). */
+  opening?: ChatOpening;
+  /** Why it closed; absent on an entry closed before this was recorded. */
+  closeReason?: ChatCloseReason;
+}
+
+/**
+ * What a chat was opened with: ids and names only (no token, credential, path or free text), each list bounded. Enough to open the
+ * same chat again under the same id: the scope kind, its project and repositories, and the lead seat (`primary`).
+ */
+/** Why a chat is closed: the boot fold of a daemon restart, the person's own Close, or the engine (idle or pool-cap close). */
+export type ChatCloseReason = 'restart_orphan' | 'closed_by_person' | 'engine_closed';
+
+export interface ChatOpening {
+  scopeKind?: string;
+  projectId?: string;
+  repoRefs?: string[];
+  primary?: string;
+  clis?: string[];
+}
+const OPENING_IDS_MAX = 32;
+const OPENING_ID_LEN = 128;
+/** The opening as stored: only the known fields, strings cut to {@link OPENING_ID_LEN}, lists to {@link OPENING_IDS_MAX}. */
+export function boundedOpening(o: ChatOpening): ChatOpening {
+  const id = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v.slice(0, OPENING_ID_LEN) : undefined);
+  const list = (v: unknown): string[] | undefined => (Array.isArray(v) ? v.map(id).filter((x): x is string => x !== undefined).slice(0, OPENING_IDS_MAX) : undefined);
+  const out: ChatOpening = {};
+  const sk = id(o.scopeKind);
+  const pj = id(o.projectId);
+  const pr = id(o.primary);
+  const refs = list(o.repoRefs);
+  const clis = list(o.clis);
+  if (sk !== undefined) out.scopeKind = sk;
+  if (pj !== undefined) out.projectId = pj;
+  if (pr !== undefined) out.primary = pr;
+  if (refs !== undefined && refs.length > 0) out.repoRefs = refs;
+  if (clis !== undefined && clis.length > 0) out.clis = clis;
+  return out;
 }
 
 /** The transcript reader the history derives from (the live store). */
@@ -170,9 +208,26 @@ export class ChatHistoryStore {
   }
 
   /** A chat was opened: a fresh entry. A CLOSED entry under the same id is kept under a new id. */
-  opened(id: string, opts: { startedOn?: ChatStartedOn | undefined; cli: string | null; actorId: string | null; projectId?: string | null }): void {
+  opened(id: string, opts: { startedOn?: ChatStartedOn | undefined; cli: string | null; actorId: string | null; projectId?: string | null; opening?: ChatOpening; resume?: boolean }): void {
     if (!this.valid(id)) return;
     let prev = this.read(id);
+    // A RESUME reopens the SAME conversation: the entry (its id, instance, opener and start time) stays, the kept transcript is put
+    // back as the live one, and nothing is archived under `<id>--<closedAt>`. Only a closed entry resumes.
+    if (opts.resume === true) {
+      if (prev === null || prev.status !== 'closed') throw new Error(`chat ${id} is not a closed chat: nothing to resume`);
+      const kept = this.keptPath(id);
+      const live = this.transcripts.pathOf(id);
+      if (live !== null && existsSync(kept) && !existsSync(live)) {
+        mkdirSync(join(live, '..'), { recursive: true, mode: 0o700 });
+        copyFileSync(kept, live);
+        if (process.platform !== 'win32') chmodSync(live, 0o600);
+      }
+      const rest: StoredEntry = { ...prev };
+      delete rest.closedAt;
+      delete rest.closeReason;
+      this.write({ ...rest, status: 'open', cli: opts.cli ?? prev.cli, ...(opts.opening !== undefined ? { opening: boundedOpening(opts.opening) } : {}) });
+      return;
+    }
     // An entry still `open` here is stale: this daemon only opens an id it does not hold, so that
     // chat ended without the close fold seeing it. Close it (keeping its transcript) first.
     if (prev !== null && prev.status === 'open') {
@@ -195,6 +250,7 @@ export class ChatHistoryStore {
       actorId: opts.actorId,
       instance: randomUUID(),
       ...(opts.projectId !== undefined ? { projectId: opts.projectId } : {}),
+      ...(opts.opening !== undefined ? { opening: boundedOpening(opts.opening) } : {}),
     });
   }
 
@@ -218,7 +274,15 @@ export class ChatHistoryStore {
 
   /** The chat ended (any reason): keep its transcript. Idempotent; no entry ⇒ nothing (a chat this
    *  daemon never opened). */
-  closed(id: string): void {
+  /** In-memory: a close the PERSON asked for is about to run its fold, which would otherwise read as the engine's. */
+  private readonly intended = new Map<string, ChatCloseReason>();
+  intendClose(id: string, reason: ChatCloseReason): void {
+    this.intended.set(id, reason);
+  }
+
+  closed(id: string, given?: ChatCloseReason): void {
+    const reason = this.intended.get(id) ?? given;
+    this.intended.delete(id);
     const e = this.read(id);
     if (e === null || e.status === 'closed') return;
     const live = this.transcripts.pathOf(id);
@@ -231,7 +295,7 @@ export class ChatHistoryStore {
       const st = statSync(live);
       utimesSync(this.keptPath(id), st.atime, st.mtime);
     }
-    this.write({ ...e, status: 'closed', closedAt: this.now() });
+    this.write({ ...e, status: 'closed', closedAt: this.now(), ...(reason !== undefined ? { closeReason: reason } : {}) });
   }
 
   /** `DELETE /chats/:id`: the entry, its kept transcript and its attachments go. */
@@ -251,7 +315,7 @@ export class ChatHistoryStore {
       if (!f.endsWith('.json')) continue;
       const e = this.read(f.slice(0, -5));
       if (e?.status === 'open') {
-        this.closed(e.id);
+        this.closed(e.id, 'restart_orphan');
         n += 1;
       }
     }
@@ -295,6 +359,12 @@ export class ChatHistoryStore {
     return this.read(id) !== null;
   }
 
+  /** What the chat was opened with (a chat opened before this was kept has none), and when it closed. */
+  resumeInfoOf(id: string): { opening: ChatOpening | null; cli: string | null; closedAt: number | null } | null {
+    const e = this.read(id);
+    return e === null ? null : { opening: e.opening ?? null, cli: e.cli, closedAt: e.closedAt ?? null };
+  }
+
   /** The entry's status, instance (its own nonce; `createdAt` for an older entry) and project, or null. */
   stateOf(id: string): { status: 'open' | 'closed'; instance: string; actorId: string | null; projectId: string | null } | null {
     const e = this.read(id);
@@ -328,7 +398,10 @@ export class ChatHistoryStore {
     // An entry still marked open whose chat this daemon no longer holds ended without the close fold
     // seeing it (a route set without the fold): it reads closed, never a live chat that is not.
     const records = readRecords(this.sourceOf(e) ?? '');
-    if (e.status === 'open' && isLive !== undefined && !isLive(e.id)) e = { ...e, status: 'closed' };
+    // An entry still marked open whose chat this daemon does not hold belongs to a previous process: it reads (and resumes) as closed by that restart.
+    if (e.status === 'open' && isLive !== undefined && !isLive(e.id)) e = { ...e, status: 'closed', closeReason: e.closeReason ?? 'restart_orphan' };
+    // Resumable: closed, with a lead seat on record: exactly what `POST /chats/:id/resume` accepts.
+    const resumable = e.status === 'closed' && (e.opening?.primary ?? e.cli) !== null && (e.opening?.primary ?? e.cli) !== undefined;
     return {
       id: e.id,
       title: titleOf(records),
@@ -340,6 +413,8 @@ export class ChatHistoryStore {
       attachmentCount: this.attachments?.count(e.id) ?? 0,
       status: e.status,
       ...(e.status === 'closed' && e.closedAt !== undefined ? { closedAt: new Date(e.closedAt).toISOString() } : {}),
+      ...(e.status === 'closed' && e.closeReason !== undefined ? { closeReason: e.closeReason } : {}),
+      resumable,
     };
   }
 

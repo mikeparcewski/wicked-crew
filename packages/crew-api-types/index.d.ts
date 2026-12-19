@@ -10520,7 +10520,9 @@ export type ChatTranscriptRecord =
    * person's words as a plan edit or a change of job, and wicked OFFERS it ({@link ChatPlanOffer}). An offer decides
    * nothing: only the person's press on one of its choices calls a route, bound to the plan version it was made for.
    */
-  | { at: number; turnId: string; kind: 'plan_offer'; offer: ChatPlanOffer };
+  | { at: number; turnId: string; kind: 'plan_offer'; offer: ChatPlanOffer }
+  /** A closed chat was resumed (`POST /chats/:id/resume`): the conversation id and everything bound to it are unchanged; only the transport is new. */
+  | { at: number; turnId: string; kind: 'transport_resumed'; by: string; from: { status: 'closed'; closedAt: number | null }; to: { status: 'open'; lead: string } };
 
 /**
  * (api-types 0.194.0, DES-CATALOG-002 §2.4 "Typing at the plan without Change", §2.5) wicked's offer at a job's held
@@ -10537,6 +10539,13 @@ export type ChatTranscriptRecord =
  * Bound to `ord` and `planRev`: a plan revised since makes the press a 409 `gate_changed` (or `reshape_after_work`),
  * and a newer offer for the same run replaces this one.
  */
+/** `POST /chats/:id/resume` 200: the closed chat is open again under the SAME id, with its history, on the SAME lead seat. */
+export interface ChatResumeResponse {
+  chatId: string;
+  lead: string;
+  resumed: { at: number; by: string; from: { status: 'closed'; closedAt: number | null }; to: { status: 'open'; lead: string } };
+}
+
 export interface ChatPlanOffer {
   id: string;
   kind: 'send_back' | 'reshape';
@@ -11256,6 +11265,10 @@ export interface ChatHistoryEntry {
   status: 'open' | 'closed';
   /** ISO-8601 of the end; present with `status: 'closed'`. */
   closedAt?: string;
+  /** Why it ended, when recorded: `restart_orphan` (a daemon restart: the chat can be resumed), `closed_by_person` (their own Close) or `engine_closed` (idle or pool-cap). Absent for a chat closed before this was recorded. */
+  closeReason?: 'restart_orphan' | 'closed_by_person' | 'engine_closed';
+  /** Whether `POST /chats/:id/resume` would take this chat now: it is stored closed and its lead seat is on record. Read-only; whether that seat is signed in is checked at the resume. Optional: older daemons omit it. */
+  resumable?: boolean;
 }
 
 /** `GET /chats/:id/messages` → 200 (404 for an id with no history). An open chat answers its live

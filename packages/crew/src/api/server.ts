@@ -2364,7 +2364,7 @@ export async function createServer(
       // idle-TTL'd before the run finishes, and Continue-in-Build needs the transcript.
       // DES-SYSTEM-CHAT: any close (Close, idle, pool cap, DELETE) keeps the transcript in the
       // history first; DELETE then removes the history entry itself.
-      chatHistory.closed(event.chat);
+      chatHistory.closed(event.chat, 'engine_closed');
       const retaining = chatRetained.get(event.chat);
       if (retaining === undefined || retaining.size === 0) {
         // ONE mechanism for DELETE / idle / pool_cap alike: the transcript goes with the chat.

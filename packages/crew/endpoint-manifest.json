@@ -691,6 +691,20 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/chats/:id/resume",
+      "requestType": null,
+      "responseType": "ChatResumeResponse",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        404,
+        409,
+        501
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/chats/:id/seats",
       "requestType": "ChatSeatsBody",
       "responseType": "ChatSeatsResponse",
