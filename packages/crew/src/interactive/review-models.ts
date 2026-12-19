@@ -158,9 +158,12 @@ export class AuthorModelStore {
       return {};
     }
   }
+  /** Read-modify-write with no await between: one daemon process, so no two writers interleave. Keeps the newest 500. */
   record(runId: string, seat: string, model: string): void {
     const all = this.read();
+    delete all[runId];
     all[runId] = { seat: cliOf(seat), model };
+    for (const old of Object.keys(all).slice(0, Math.max(0, Object.keys(all).length - 500))) delete all[old];
     mkdirSync(dirname(this.path), { recursive: true });
     const tmp = `${this.path}.tmp.${process.pid}`;
     writeFileSync(tmp, `${JSON.stringify(all)}\n`, 'utf8');

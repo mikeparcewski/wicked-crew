@@ -13,7 +13,8 @@ import { resolveOnPath } from '../api/seat-version.js';
 export interface AgentModelCatalog {
   /** The canonical id the CLI resolves its default to, or `null` when it did not say. */
   defaultModel: string | null;
-  models: Array<{ id: string; label: string; alias?: string }>;
+  /** `unresolved`: the CLI gave an alias and no resolved id for it, so `id` is the alias itself, not a canonical id. */
+  models: Array<{ id: string; label: string; alias?: string; unresolved?: boolean }>;
 }
 /**
  * Where a seat's models come from, read synchronously by a consumer. `canonical` turns an alias or id into the
@@ -107,7 +108,8 @@ const claudeCatalog = fromCliSeat('claude', (env) => readFrames(
       const value = row['value'];
       if (!isModelId(value)) continue;
       const resolved = row['resolvedModel'];
-      const id = isModelId(resolved) && resolved !== 'default' ? resolved : value;
+      const known = isModelId(resolved) && resolved !== 'default';
+      const id = known ? resolved : value;
       if (value === 'default') {
         catalog.defaultModel = id === 'default' ? null : id;
         continue;
@@ -117,7 +119,8 @@ const claudeCatalog = fromCliSeat('claude', (env) => readFrames(
       const label = description?.startsWith(name + ' ') && /\d/.test(description)
         ? description.slice(0, 100) : name === id ? id : name + ' (' + id + ')';
       if (!catalog.models.some((model) => model.id === id)) {
-        catalog.models.push({ id, label, ...(id !== value ? { alias: value } : {}) });
+        // A row with no resolved id carries only the alias: flagged, so one model is never listed under two ids.
+        catalog.models.push({ id, label, ...(id !== value ? { alias: value } : {}), ...(known ? {} : { unresolved: true }) });
       }
     }
     return catalog;
@@ -176,7 +179,8 @@ export class DiscoveredModelCatalog implements ModelCatalog {
     if (this.seen.has(cli)) return;
     try {
       const found = await this.read(cli);
-      if (found !== undefined) this.seen.set(cli, found);
+      // An empty or alias-only answer is not cached (a transient failure must not stand until restart).
+      if (found !== undefined && found.models.some((m) => m.unresolved !== true)) this.seen.set(cli, found);
     } catch {
       // Not cached: the next review asks again.
     }
@@ -186,13 +190,14 @@ export class DiscoveredModelCatalog implements ModelCatalog {
   }
   models(seat: string): string[] | null {
     const c = this.of(seat);
-    return c === undefined || c.models.length === 0 ? null : c.models.map((m) => m.id);
+    const ids = c?.models.filter((m) => m.unresolved !== true).map((m) => m.id) ?? [];
+    return ids.length === 0 ? null : ids;
   }
   /** An id or alias the catalog lists, as its canonical id; `null` for anything else (never assumed). */
   canonical(seat: string, idOrAlias: string): string | null {
     const c = this.of(seat);
     if (c === undefined) return null;
-    const hit = c.models.find((m) => m.id === idOrAlias || m.alias === idOrAlias) ?? (c.defaultModel === idOrAlias ? { id: idOrAlias } : undefined);
+    const hit = c.models.find((m) => m.unresolved !== true && (m.id === idOrAlias || m.alias === idOrAlias)) ?? (c.defaultModel === idOrAlias ? { id: idOrAlias } : undefined);
     return hit?.id ?? null;
   }
 }

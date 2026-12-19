@@ -2007,6 +2007,10 @@ export async function createServer(
       authoringRuns: (documentId, version) => authoringRunsFromLedgers(docLedgerSources(), documentId, version),
       authorModels: (runIds, seat) => authorModelStore.modelsOf(runIds, seat),
       modelCatalog: discoveredModels,
+      standInConsent: async (explicit) => {
+        const saved = await Promise.resolve().then(() => adapter.getSettings()).catch(() => undefined);
+        return consentFor(explicit, saved?.standInReview, 'the document review', Date.now(), saved?.standInConsent);
+      },
       skillHeld,
       ...armAfter,
       onRunFiled: fileRun,
