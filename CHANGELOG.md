@@ -12,6 +12,8 @@ mentioned only where a daemon release depends on them.
 
 ### Changed
 
+- wicked-crew now pins wicked-core-ts 0.19.2 exactly (was 0.19.1): it carries the demo plan's `take_minutes`, stand-ins on a seat that declares `review_models`, and the `apps-turn-solo` preset (defaults unchanged). Needed so crew's declared engine range admits the engine its CI is built against.
+
 - A demo recording's throwaway daemon can add one kind of connector: a REST source on the daemon's own read-only fixture (`/api/v1/scratch/fixtures/rest`), previewed and saved with the loopback confirmation. MCP servers, other hosts, credentials and write grants stay refused, and every other registry route is still denied.
 ### Added
 
