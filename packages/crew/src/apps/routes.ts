@@ -35,7 +35,7 @@ import { LOCAL_ACTOR, trustAtLeast, viewOf } from '../api/auth.js';
 import type { AuditLog } from '../api/audit.js';
 import type { Actor, AppEditOp, AppErrorBody, AppPublishBody } from '../core/types.js';
 import { APP_NAMED_ID_RE, parseSpec } from './spec.js';
-import { APP_SLUG_RE, AppStore, AppStoreError, type AppListKey } from './store.js';
+import { APP_SLUG_RE, AppStore, AppStoreError, candidateDigest, type AppListKey } from './store.js';
 import { QUERY_TEXT_MAX_BYTES } from './check.js';
 import { AppWriteError, type AppWritePath } from './actions/write-path.js';
 import type { AppStageService, StageRecord } from './actions/stages.js';
@@ -189,6 +189,8 @@ export const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
 /** `commit`: the builder's candidate COMMIT in the app repo (crew reads its tree and writes the lock on it). */
 export const AppActionPrepareSchema = z.strictObject({ version, params: record(z.string(), z.unknown()).optional(), idempotencyKey: z.string().regex(IDEMPOTENCY_KEY_RE, 'an idempotency key is 8-64 of A-Z a-z 0-9 _ -').optional() });
 // `z.guid()`: any 8-4-4-4-12 hex id, as zod 3's `.uuid()` accepted (zod 4's `z.uuid()` also checks the RFC variant).
+export const AppTurnAcceptSchema = z.strictObject({ expectedDigest: z.string().regex(/^[0-9a-f]{64}$/).optional() });
+export const AppTurnPreviewQuerySchema = z.strictObject({ query: z.string().regex(APP_NAMED_ID_RE), params: record(z.string(), z.unknown()).optional() });
 export const AppStageSchema = z.strictObject({ version, params: record(z.string(), z.unknown()).optional(), conversation: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/, 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -').optional() });
 export const ConversationLineageSchema = z.strictObject({ parent: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/, 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -') });
 export const AppStageApproveSchema = z.strictObject({ preview: z.string().regex(/^[0-9a-f]{64}$/).optional() });
@@ -669,15 +671,55 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
     },
   );
 
+  // What the person is asked to accept (read-only, HUMAN only): the CANDIDATE's checked spec and queries, and reads pinned to it.
+  const turnOf = (req: FastifyRequest): string => String((req.params as { runId?: string }).runId ?? '');
+  app.get(`${V}/apps/:app/turns/:runId/preview`, { config: { manifest: { responseType: 'AppTurnPreview', statusCodes: [200, 403, 404, 409] } } }, async (req, reply) => {
+    if (!humanOnly(req, reply, 'preview a turn waiting for acceptance')) return reply;
+    const slug = slugOf(req, reply);
+    if (slug === null) return reply;
+    try {
+      const c = await store.turnCandidate(slug, turnOf(req));
+      const texts = c.files.queryText;
+      const truncated = c.truncated;
+      const digest = candidateDigest(c.tree, c.files.spec, texts);
+      return {
+        runId: turnOf(req), app: slug, state: 'awaiting_acceptance', base: c.base, head: c.head, headMoved: c.head !== c.base, acceptable: c.head === c.base && !c.truncated,
+        candidate: { tree: c.tree, commit: c.commit, digest, spec: c.files.spec, queries: c.files.spec.queries.map((q) => ({ id: q.id, kind: q.kind, source: q.source, ...(q.description !== undefined ? { description: q.description } : {}) })), queryText: truncated ? {} : texts, check: c.check, truncated },
+        lands: { receipt: 'accepted', reviewer: null, label: 'accepted by the person, no independent review' },
+        builder: c.builder, summary: c.summary, change: c.change,
+      };
+    } catch (err) {
+      return fail(reply, err);
+    }
+  });
+  app.post(`${V}/apps/:app/turns/:runId/preview/query`, { config: { manifest: { requestType: 'AppTurnPreviewQueryBody', responseType: 'AppQueryResponse', statusCodes: [200, 400, 403, 404, 409, 429, 502, 503] } } }, async (req, reply) => {
+    if (!humanOnly(req, reply, 'read through a turn preview')) return reply;
+    const slug = slugOf(req, reply);
+    if (slug === null) return reply;
+    const parsed = AppTurnPreviewQuerySchema.safeParse(req.body);
+    if (!parsed.success) return badRequest(reply, parsed.error);
+    if (deps.executor === undefined) return refuse(reply, 501, { code: 'not_implemented', error: 'queries do not run on this daemon yet; nothing was sent to a source' });
+    const actor = actorOf(req);
+    try {
+      const c = await store.turnCandidate(slug, turnOf(req));
+      const auth = req.headers.authorization;
+      return await deps.executor.runQuery({ app: slug, version: c.base, query: parsed.data.query, ...(parsed.data.params !== undefined ? { params: parsed.data.params } : {}), actor, candidate: { files: c.files, tree: c.tree }, ...(typeof auth === 'string' ? { authorization: auth } : {}) });
+    } catch (err) {
+      return fail(reply, err, actor);
+    }
+  });
+
   // A one-seat turn waits for the person: accept it (it lands as `accepted`) or discard it. HUMAN only; an agent seat can do
   // neither, so no seat can land its own work.
-  app.post(`${V}/apps/:app/turns/:runId/accept`, { config: { manifest: { statusCodes: [200, 403, 404, 409] } } }, async (req, reply) => {
+  app.post(`${V}/apps/:app/turns/:runId/accept`, { config: { manifest: { requestType: 'AppTurnAcceptBody', statusCodes: [200, 400, 403, 404, 409] } } }, async (req, reply) => {
     if (!humanOnly(req, reply, 'accept a turn')) return reply;
     const slug = slugOf(req, reply);
     if (slug === null) return reply;
     const runId = String((req.params as { runId?: string }).runId ?? '');
     try {
-      const v = await store.acceptTurn(slug, runId, actorOf(req));
+      const body = AppTurnAcceptSchema.safeParse(req.body ?? {});
+      if (!body.success) return badRequest(reply, body.error);
+      const v = await store.acceptTurn(slug, runId, actorOf(req), body.data.expectedDigest);
       deps.audit.record('apps.turn.accepted', actorOf(req), { runId, detail: { app: slug, version: v.version, receipt: 'accepted' } });
       return await landed(slug, v);
     } catch (err) {

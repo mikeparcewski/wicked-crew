@@ -361,10 +361,11 @@
     {
       "method": "POST",
       "path": "/api/v1/apps/:app/turns/:runId/accept",
-      "requestType": null,
+      "requestType": "AppTurnAcceptBody",
       "responseType": null,
       "statusCodes": [
         200,
+        400,
         403,
         404,
         409
@@ -380,6 +381,34 @@
         403,
         404,
         409
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/apps/:app/turns/:runId/preview",
+      "requestType": null,
+      "responseType": "AppTurnPreview",
+      "statusCodes": [
+        200,
+        403,
+        404,
+        409
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/apps/:app/turns/:runId/preview/query",
+      "requestType": "AppTurnPreviewQueryBody",
+      "responseType": "AppQueryResponse",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        404,
+        409,
+        429,
+        502,
+        503
       ]
     },
     {

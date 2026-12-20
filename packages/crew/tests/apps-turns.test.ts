@@ -132,7 +132,7 @@ function fakeEngine() {
   return { engine, views, outputs, launched, cancelled, set, emit, events, ctl };
 }
 
-function setup(opts: { conversationApps?: import('../src/apps/actions/conversation-apps.js').ConversationApps; reviewRequirement?: AppTurnServiceDeps['reviewRequirement']; roster?: string; standIns?: AppTurnServiceDeps['standIns']; knowledge?: PackageKnowledge; auth?: boolean; verify?: (t: string) => Promise<{ runId: string; phase: string } | null> } = {}) {
+function setup(opts: { previewTextMax?: number; executor?: Parameters<typeof registerAppRoutes>[1]['executor']; conversationApps?: import('../src/apps/actions/conversation-apps.js').ConversationApps; reviewRequirement?: AppTurnServiceDeps['reviewRequirement']; roster?: string; standIns?: AppTurnServiceDeps['standIns']; knowledge?: PackageKnowledge; auth?: boolean; verify?: (t: string) => Promise<{ runId: string; phase: string } | null> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'apps-turns-'));
   dirs.push(dir);
   const e = fakeEngine();
@@ -145,7 +145,7 @@ function setup(opts: { conversationApps?: import('../src/apps/actions/conversati
     knowledge: opts.knowledge ?? new PackageKnowledge({ sources: async () => [] }),
     store: () => store,
   });
-  store = new AppStore({ stateFile: join(dir, 'daemon-apps.json'), appsRoot: join(dir, 'apps'), registry: fakeRegistry(), sourceStage: fakeStage(), turns: service });
+  store = new AppStore({ stateFile: join(dir, 'daemon-apps.json'), appsRoot: join(dir, 'apps'), registry: fakeRegistry(), sourceStage: fakeStage(), turns: service, ...(opts.previewTextMax !== undefined ? { previewTextMax: opts.previewTextMax } : {}) });
   service.attach();
   // crew#1780: the event path settles a turn in the background (AppTurnService.attach calls settleTurn and does not
   // wait). The tests await the settlements the LAST emitted event started, instead of polling against a fixed timeout.
@@ -173,7 +173,7 @@ function setup(opts: { conversationApps?: import('../src/apps/actions/conversati
   apps.push(app);
   const tokens: Record<string, Actor> = { human: HUMAN, agent: AGENT };
   if (opts.auth === true) registerAuthHooks(app, { mode: 'required', verifiers: [{ name: 'test', verify: async (t) => tokens[t] ?? null }], allowedOrigins: null });
-  registerAppRoutes(app, { store, audit: { record: vi.fn() }, ...(opts.conversationApps !== undefined ? { conversationApps: opts.conversationApps } : {}), ...(opts.verify !== undefined ? { verifyUnitToken: opts.verify } : {}) });
+  registerAppRoutes(app, { store, audit: { record: vi.fn() }, ...(opts.conversationApps !== undefined ? { conversationApps: opts.conversationApps } : {}), ...(opts.executor !== undefined ? { executor: opts.executor } : {}), ...(opts.verify !== undefined ? { verifyUnitToken: opts.verify } : {}) });
   const call = async (method: 'GET' | 'POST', url: string, payload?: unknown, token?: string) => {
     const res = await app.inject({ method, url: `/api/v1${url}`, ...(payload !== undefined ? { payload: payload as object } : {}), ...(token !== undefined ? { headers: { authorization: `Bearer ${token}` } } : {}) });
     return { status: res.statusCode, body: res.json() as Record<string, unknown> & { app: AppDetail; code?: string } };
@@ -1814,6 +1814,14 @@ describe('apps turns: a git identity for the seats\' commits (crew#2138)', () =>
 
 // c-weekly-review W-PR6b: the one-seat turn (the `apps-turn-solo` preset). A policy-permitted internal path with its own
 // floor; it lands only on the person's explicit acceptance, as `accepted`, never as `reviewed`.
+
+// What a person does: open the preview, read it, accept with its digest (the accept names the candidate it was shown).
+const acceptWith = async (s: ReturnType<typeof setup>, runId: string, token?: string, digest?: string) => {
+  const p = await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, token);
+  const shown = digest ?? (p.body as unknown as { candidate?: { digest?: string } }).candidate?.digest;
+  return s.call('POST', `/apps/escalations/turns/${runId}/accept`, shown !== undefined ? { expectedDigest: shown } : undefined, token);
+};
+
 describe('apps turns: the one-seat turn (explicit choice, person acceptance, no independent review)', () => {
   const solo = { oneSeat: true };
   const floor = async () => 'floor';
@@ -1871,7 +1879,7 @@ describe('apps turns: the one-seat turn (explicit choice, person acceptance, no 
     const runId = await startTurn(s, 'add a chart', [], solo);
     await finish(s, runId);
     required = 'independent';
-    const r = await s.call('POST', `/apps/escalations/turns/${runId}/accept`);
+    const r = await acceptWith(s, runId);
     expect(r.status).toBe(409);
     expect(r.body).toMatchObject({ code: 'independent_required' });
     const d = (await s.call('GET', '/apps/escalations')).body.app;
@@ -1886,7 +1894,7 @@ describe('apps turns: the one-seat turn (explicit choice, person acceptance, no 
       const s = setup({ roster: '[{"key":"claude"}]', reviewRequirement: floor });
       const runId = await startTurn(s, 'add a chart', [], solo);
       await finish(s, runId);
-      const [acc, dis] = await Promise.all([s.call('POST', `/apps/escalations/turns/${runId}/accept`), s.call('POST', `/apps/escalations/turns/${runId}/discard`)]);
+      const [acc, dis] = await Promise.all([acceptWith(s, runId), s.call('POST', `/apps/escalations/turns/${runId}/discard`)]);
       const d = (await s.call('GET', '/apps/escalations')).body.app;
       expect([acc.status, dis.status].sort()).toEqual([200, 409]);
       if (acc.status === 200) {
@@ -1921,7 +1929,7 @@ describe('apps turns: the one-seat turn (explicit choice, person acceptance, no 
     // An agent seat can neither accept nor discard its own work.
     expect((await s.call('POST', `/apps/escalations/turns/${runId}/accept`, undefined, 'agent')).status).toBe(403);
     expect((await s.call('POST', `/apps/escalations/turns/${runId}/discard`, undefined, 'agent')).status).toBe(403);
-    const ok = await s.call('POST', `/apps/escalations/turns/${runId}/accept`, undefined, 'human');
+    const ok = await acceptWith(s, runId, 'human');
     expect(ok.status, JSON.stringify(ok.body)).toBe(200);
     const d = (await s.call('GET', '/apps/escalations', undefined, 'human')).body.app;
     expect(d.head.version).toBe(3);
@@ -1932,17 +1940,17 @@ describe('apps turns: the one-seat turn (explicit choice, person acceptance, no 
     expect(d.turns![0]).toMatchObject({ state: 'landed', builder: 'claude', reviewer: null });
     expect(d.turn).toBeNull();
     // Never twice.
-    expect((await s.call('POST', `/apps/escalations/turns/${runId}/accept`, undefined, 'human')).status).toBe(409);
+    expect((await acceptWith(s, runId, 'human')).status).toBe(409);
   });
 
   it('accept refuses a turn that is not a one-seat turn waiting for it, and never lands an ordinary turn without its review', async () => {
     const s = setup();
     const runId = await startTurn(s, 'add a chart', []);
-    expect((await s.call('POST', `/apps/escalations/turns/${runId}/accept`)).status).toBe(409);
+    expect((await acceptWith(s, runId)).status).toBe(409);
     // Still running: not ready either.
     const one = setup({ reviewRequirement: floor, roster: '[{"key":"claude"}]' });
     const solo1 = await startTurn(one, 'add a chart', [], solo);
-    expect((await one.call('POST', `/apps/escalations/turns/${solo1}/accept`)).body).toMatchObject({ code: 'not_ready' });
+    expect((await acceptWith(one, solo1)).body).toMatchObject({ code: 'not_ready' });
   });
 
   it('discard ends the waiting turn with nothing landed; a one-seat run with a failed check or a review unit lands nothing', async () => {
@@ -1963,6 +1971,162 @@ describe('apps turns: the one-seat turn (explicit choice, person acceptance, no 
     bad.emit({ type: 'sessionCompleted', session: r2 });
     await bad.settled(r2);
     expect((await bad.call('GET', '/apps/escalations')).body.app.turns![0]).toMatchObject({ state: 'refused', code: 'not_checked' });
+  });
+
+  describe('the preview of a turn waiting for acceptance (read-only, human only, pinned to the candidate)', () => {
+    const queryCalls: Array<Record<string, unknown>> = [];
+    const executor = { runQuery: async (i: Record<string, unknown>) => { queryCalls.push(i); return { columns: [], rows: [], truncated: false, hasMore: false, ms: 0, cachedAt: null }; } } as never;
+    const held = async (extra: { previewTextMax?: number } = {}) => {
+      const s = setup({ ...extra, roster: '[{"key":"claude"}]', reviewRequirement: floor, auth: true, executor });
+      const created = await s.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' }, 'human');
+      expect(created.status).toBe(201);
+      await s.call('POST', '/apps/escalations/edits', { base: 1, ops: [{ op: 'spec', spec: spec('Escalations') }, { op: 'query-text', query: 'open_count', text: 'select count(*) as open from support.tickets' }] }, 'human');
+      const runId = (await s.call('POST', '/apps/escalations/turns', { base: 2, message: 'add a chart', oneSeat: true }, 'human')).body['runId'] as string;
+      await finish(s, runId);
+      return { s, runId };
+    };
+
+    it('answers the CANDIDATE (its checked spec, queries and texts, the digest, what it lands as), not the head, and writes nothing', async () => {
+      const { s, runId } = await held();
+      const before = JSON.stringify((await s.call('GET', '/apps/escalations', undefined, 'human')).body);
+      const stateBefore = readFileSync(join(s.dir, 'daemon-apps.json'), 'utf8');
+      const r = await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, 'human');
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      const p = r.body as unknown as { state: string; base: number; head: number; acceptable: boolean; candidate: { spec: { name: string; queries: Array<{ id: string }> }; queryText: Record<string, string>; digest: string; tree: string }; lands: unknown; builder: string };
+      expect(p).toMatchObject({ state: 'awaiting_acceptance', base: 2, head: 2, acceptable: true, builder: 'claude', lands: { receipt: 'accepted', reviewer: null, label: 'accepted by the person, no independent review' } });
+      expect(p.candidate.spec.name).toBe('Escalations by priority');
+      expect(p.candidate.spec.queries.map((q) => q.id)).toEqual(['open_count', 'breaches_by_priority']);
+      expect(Object.keys(p.candidate.queryText).sort()).toEqual(['breaches_by_priority', 'open_count']);
+      expect(p.candidate.digest).toMatch(/^[0-9a-f]{64}$/);
+      expect(JSON.stringify((await s.call('GET', '/apps/escalations', undefined, 'human')).body)).toBe(before);
+      expect(readFileSync(join(s.dir, 'daemon-apps.json'), 'utf8')).toBe(stateBefore);
+      expect(((await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, 'human')).body as unknown as { candidate: { digest: string } }).candidate.digest).toBe(p.candidate.digest);
+    });
+
+    it('a candidate whose query texts are too large to be shown is not acceptable: the preview says so and accept refuses even its digest', async () => {
+      const { s, runId } = await held({ previewTextMax: 50 });
+      const p = (await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, 'human')).body as unknown as { acceptable: boolean; candidate: { truncated: boolean; queryText: Record<string, string>; digest: string } };
+      expect(p.candidate.truncated).toBe(true);
+      expect(p.candidate.queryText).toEqual({});
+      expect(p.acceptable).toBe(false);
+      const r = await s.call('POST', `/apps/escalations/turns/${runId}/accept`, { expectedDigest: p.candidate.digest }, 'human');
+      expect(r.status).toBe(409);
+      expect(r.body).toMatchObject({ code: 'preview_truncated' });
+      const d = (await s.call('GET', '/apps/escalations', undefined, 'human')).body.app;
+      expect(d.head.version).toBe(2);
+      expect(d.turns![0]).toMatchObject({ state: 'awaiting_acceptance' });
+      expect((await s.call('POST', `/apps/escalations/turns/${runId}/discard`, undefined, 'human')).status).toBe(200);
+    });
+
+    it('is human only: an agent seat gets 403 on the preview and on a preview read', async () => {
+      const { s, runId } = await held();
+      queryCalls.length = 0;
+      expect((await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, 'agent')).status).toBe(403);
+      expect((await s.call('POST', `/apps/escalations/turns/${runId}/preview/query`, { query: 'open_count' }, 'agent')).status).toBe(403);
+      expect(queryCalls).toHaveLength(0);
+    });
+
+    it('is pinned to the candidate when the head moved after the turn started: it says so and still shows the candidate', async () => {
+      const { s, runId } = await held();
+      const headNow = (s.store as unknown as { head: (a: unknown) => { version: number } }).head.bind(s.store);
+      (s.store as unknown as { head: (a: unknown) => { version: number } }).head = ((a: unknown) => ({ ...headNow(a), version: headNow(a).version + 1 })) as never;
+      const r = await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, 'human');
+      expect(r.body).toMatchObject({ base: 2, head: 3, headMoved: true, acceptable: false });
+      expect((r.body as unknown as { candidate: { spec: { queries: unknown[] } } }).candidate.spec.queries).toHaveLength(2);
+    });
+
+    it('reads through the candidate only: the preview query hands the executor the CANDIDATE files and tree', async () => {
+      const { s, runId } = await held();
+      queryCalls.length = 0;
+      const r = await s.call('POST', `/apps/escalations/turns/${runId}/preview/query`, { query: 'breaches_by_priority' }, 'human');
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      expect(queryCalls).toHaveLength(1);
+      const call = queryCalls[0] as { candidate: { files: { spec: { queries: Array<{ id: string }> } }; tree: string }; query: string };
+      expect(call.query).toBe('breaches_by_priority');
+      expect(call.candidate.files.spec.queries.map((q) => q.id)).toContain('breaches_by_priority');
+      expect((await s.call('POST', `/apps/escalations/turns/${runId}/preview/query`, { query: 'bad id!' }, 'human')).status).toBe(400);
+    });
+
+    const digestOf = async (s: ReturnType<typeof setup>, runId: string) => ((await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, 'human')).body as unknown as { candidate: { digest: string } }).candidate.digest;
+    const accept = (s: ReturnType<typeof setup>, runId: string, body?: unknown) => s.call('POST', `/apps/escalations/turns/${runId}/accept`, body, 'human');
+
+    it('accept names the preview it was shown: no digest, a wrong digest or a malformed one lands nothing and the turn stays held; the right one lands once as accepted', async () => {
+      const { s, runId } = await held();
+      const d = await digestOf(s, runId);
+      expect((await accept(s, runId)).body).toMatchObject({ code: 'digest_required' });
+      expect((await accept(s, runId, {})).body).toMatchObject({ code: 'digest_required' });
+      expect((await accept(s, runId, { expectedDigest: 'f'.repeat(64) })).body).toMatchObject({ code: 'preview_stale' });
+      expect((await accept(s, runId, { expectedDigest: 'nope' })).status).toBe(400);
+      expect((await accept(s, runId, { expectedDigest: d, extra: 1 })).status).toBe(400);
+      let detail = (await s.call('GET', '/apps/escalations', undefined, 'human')).body.app;
+      expect(detail.head.version).toBe(2);
+      expect(detail.turns![0]).toMatchObject({ state: 'awaiting_acceptance' });
+      const ok = await accept(s, runId, { expectedDigest: d });
+      expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+      detail = (await s.call('GET', '/apps/escalations', undefined, 'human')).body.app;
+      expect(detail.head.version).toBe(3);
+      expect(detail.head.receipt).toBe('accepted');
+      expect((await accept(s, runId, { expectedDigest: d })).status).toBe(409); // never twice
+    });
+
+    it('the candidate is IMMUTABLE while the turn waits: a later check of another tree is refused, the digest is unchanged, and accepting with the old digest lands the tree that was shown', async () => {
+      const { s, runId } = await held();
+      const d = await digestOf(s, runId);
+      const shownTree = ((await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, 'human')).body as unknown as { candidate: { tree: string } }).candidate.tree;
+      const other = { ...builtFiles(), 'apps.json': builtFiles()['apps.json']!.replace('Escalations by priority', 'Escalations by priority, changed after the preview') };
+      await expect(s.store.checkTurn('escalations', runId, { tree: snapshotTree(join(s.dir, 'apps', 'escalations'), other) })).rejects.toMatchObject({ code: 'candidate_locked' });
+      expect(await digestOf(s, runId)).toBe(d);
+      expect((await accept(s, runId, { expectedDigest: d })).status).toBe(200);
+      const landed = await s.store.acceptedFiles('escalations', 3);
+      expect(landed.tree).toBe(shownTree);
+    });
+
+    it('a superseding turn: accept of the old run after a discard and a new turn is refused, and the new candidate has its own digest', async () => {
+      const { s, runId } = await held();
+      const d1 = await digestOf(s, runId);
+      expect((await s.call('POST', `/apps/escalations/turns/${runId}/discard`, undefined, 'human')).status).toBe(200);
+      const next = (await s.call('POST', '/apps/escalations/turns', { base: 2, message: 'a different change', oneSeat: true }, 'human')).body['runId'] as string;
+      const root = join(s.dir, 'apps', 'escalations');
+      const v2 = { ...builtFiles(), 'apps.json': builtFiles()['apps.json']!.replace('Escalations by priority', 'Escalations, the second change') };
+      await s.store.checkTurn('escalations', next, { tree: snapshotTree(root, v2) });
+      s.outputs.set(`${next}:build`, '- Changed the title');
+      soloDone(s, next);
+      s.emit({ type: 'sessionCompleted', session: next });
+      await s.settled();
+      const d2 = await digestOf(s, next);
+      expect(d2).not.toBe(d1);
+      expect((await accept(s, runId, { expectedDigest: d1 })).status).toBe(409); // the old turn is gone
+      expect((await accept(s, next, { expectedDigest: d1 })).body).toMatchObject({ code: 'preview_stale' }); // another candidate's digest
+      expect((await accept(s, next, { expectedDigest: d2 })).status).toBe(200);
+    });
+
+    it('accept racing a discard: exactly one wins, and a discard never reports success for a version that landed', async () => {
+      for (let i = 0; i < 3; i++) {
+        const { s, runId } = await held();
+        const d = await digestOf(s, runId);
+        const [acc, dis] = await Promise.all([accept(s, runId, { expectedDigest: d }), s.call('POST', `/apps/escalations/turns/${runId}/discard`, undefined, 'human')]);
+        expect([acc.status, dis.status].sort()).toEqual([200, 409]);
+        expect((await s.call('GET', '/apps/escalations', undefined, 'human')).body.app.head.version).toBe(acc.status === 200 ? 3 : 2);
+      }
+    });
+
+    it('refuses every other state: an ordinary turn, a landed one, a discarded one, an unknown one', async () => {
+      const ordinary = setup({ auth: true, executor });
+      await ordinary.call('POST', '/apps', { slug: 'escalations', projectId: 'p1' }, 'human');
+      await ordinary.call('POST', '/apps/escalations/edits', { base: 1, ops: [{ op: 'spec', spec: spec('Escalations') }, { op: 'query-text', query: 'open_count', text: 'select count(*) as open from support.tickets' }] }, 'human');
+      const plain = (await ordinary.call('POST', '/apps/escalations/turns', { base: 2, message: 'x' }, 'human')).body['runId'] as string;
+      expect((await ordinary.call('GET', `/apps/escalations/turns/${plain}/preview`, undefined, 'human')).body).toMatchObject({ code: 'not_awaiting_acceptance' });
+      const { s, runId } = await held();
+      expect((await s.call('GET', '/apps/escalations/turns/no-such-run/preview', undefined, 'human')).status).toBe(404);
+      expect((await acceptWith(s, runId, 'human')).status).toBe(200);
+      queryCalls.length = 0;
+      expect((await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, 'human')).body).toMatchObject({ code: 'not_awaiting_acceptance' });
+      expect((await s.call('POST', `/apps/escalations/turns/${runId}/preview/query`, { query: 'open_count' }, 'human')).body).toMatchObject({ code: 'not_awaiting_acceptance' });
+      expect(queryCalls).toHaveLength(0);
+      const d = await held();
+      expect((await d.s.call('POST', `/apps/escalations/turns/${d.runId}/discard`, undefined, 'human')).status).toBe(200);
+      expect((await d.s.call('GET', `/apps/escalations/turns/${d.runId}/preview`, undefined, 'human')).body).toMatchObject({ code: 'not_awaiting_acceptance' });
+    });
   });
 });
 
