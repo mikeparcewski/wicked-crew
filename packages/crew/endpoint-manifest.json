@@ -322,6 +322,18 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/apps/:app/stages/:sid/review",
+      "requestType": null,
+      "responseType": "AppStageView",
+      "statusCodes": [
+        200,
+        403,
+        404,
+        409
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/apps/:app/turns",
       "requestType": "AppTurnBody",
       "responseType": "AppTurnResponse",
@@ -333,6 +345,30 @@
         409,
         501,
         503
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/apps/:app/turns/:runId/accept",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": [
+        200,
+        403,
+        404,
+        409
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/apps/:app/turns/:runId/discard",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": [
+        200,
+        403,
+        404,
+        409
       ]
     },
     {

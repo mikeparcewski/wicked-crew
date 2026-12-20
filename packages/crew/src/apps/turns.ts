@@ -37,6 +37,14 @@ import { ENGINE_LAUNCH_REFUSED, benchedSeatReasons } from '../core/engine-roster
 export { packageJson, type KnowledgePackage };
 
 /** How many sources the turn's knowledge summary names (each about 80 bytes: the block stays a few KB). */
+/** The words of the refusal when the one-seat turn is not allowed. */
+export const ONE_SEAT_REFUSAL = 'Your organisation requires a reviewer who did not write this change, so the one-seat turn is not available. Sign in a second helper (Agents page), or ask your admin to change the requirement.';
+
+/** The daemon's reading of `WICKED_APPS_REVIEW_REQUIREMENT`: only the exact lower-case word `floor` allows the one-seat turn; unset, empty, any other spelling or `independent` do not. */
+export function reviewRequirementFromEnv(env: NodeJS.ProcessEnv): 'floor' | 'independent' {
+  return env['WICKED_APPS_REVIEW_REQUIREMENT'] === 'floor' ? 'floor' : 'independent';
+}
+
 export const SUMMARY_SOURCES_MAX = 50;
 
 /** How many of the app's last turns the builder is told about. */
@@ -143,6 +151,14 @@ export interface AppTurnServiceDeps {
    * the turn is launched aware, so a short judge holds at the engine's stand-in gate instead of failing as unavailable).
    */
   standIns?: () => Promise<{ consent?: StandInConsent } | null>;
+  /**
+   * Whether the organisation or workflow REQUIRES an independent review of an app turn. `independent` refuses the one-seat
+   * turn (`409 independent_required`, naming the helper to sign in), whatever the person chose: the one-seat path is a
+   * policy-permitted internal path with its own floor and never waives a configured requirement. FAILS CLOSED: only an
+   * explicit `floor` answer allows the one-seat turn; an absent dependency, a throw, `independent` or anything else reads as
+   * independent. (The requirement class of the runtime contract, S4, replaces this seam; until then a daemon wires it.)
+   */
+  reviewRequirement?: () => Promise<string>;
   log?: (msg: string) => void;
 }
 
@@ -835,7 +851,21 @@ export class AppTurnService implements AppTurnLauncher {
     this.log = deps.log ?? (() => undefined);
   }
 
-  async launch(input: { runId: string; app: string; repoId: string; base: number; message: string; about: string[]; actor: { id: string } ; projectId?: string; name?: string; spec?: AppSpec; recent?: AppTurnRecord[] }): Promise<void> {
+  /**
+   * Why the one-seat turn is not allowed now, or `null` when it is. Read at launch AND again when the person accepts a held
+   * turn, so a requirement that became independent meanwhile also stops the landing. Fails closed (see `reviewRequirement`).
+   */
+  async oneSeatRefusal(): Promise<string | null> {
+    let required: string;
+    try {
+      required = this.deps.reviewRequirement === undefined ? 'independent' : await this.deps.reviewRequirement();
+    } catch {
+      required = 'independent';
+    }
+    return required === 'floor' ? null : ONE_SEAT_REFUSAL;
+  }
+
+  async launch(input: { solo?: boolean; runId: string; app: string; repoId: string; base: number; message: string; about: string[]; actor: { id: string } ; projectId?: string; name?: string; spec?: AppSpec; recent?: AppTurnRecord[] }): Promise<void> {
     const spec = input.spec;
     if (spec === undefined || input.projectId === undefined) throw new Error('a turn needs the app at head (an older store called the launcher)');
     // (crew#2272) A source the message names that the project may not see is the person's switch to turn on: say so
@@ -848,7 +878,13 @@ export class AppTurnService implements AppTurnLauncher {
     // (crew#2260) With two signed-in seats the judge has no third seat: the person's standing consent (the setting)
     // lets the engine seat a labelled stand-in for it; with none the turn still launches aware, so the engine says
     // so at its gate. Builder != reviewer is the engine's, untouched; a stand-in never replaces a QE verdict.
-    const standIns = (await this.deps.standIns?.().catch(() => null)) ?? null;
+    // The one-seat turn: the person's explicit choice, refused where an independent review is required, otherwise the
+    // `apps-turn-solo` preset with the engine's reduced-assurance word (it names no reviewer and takes no stand-in).
+    if (input.solo === true) {
+      const why = await this.oneSeatRefusal();
+      if (why !== null) throw new AppStoreError(409, 'independent_required', why);
+    }
+    const standIns = input.solo === true ? null : ((await this.deps.standIns?.().catch(() => null)) ?? null);
     const clisJson = await this.deps.roster();
     try {
       await this.deps.engine.launchRun({
@@ -856,7 +892,8 @@ export class AppTurnService implements AppTurnLauncher {
         problem,
         sessionId: input.runId,
         clisJson,
-        workflow: 'apps-turn',
+        workflow: input.solo === true ? 'apps-turn-solo' : 'apps-turn',
+        ...(input.solo === true ? { reducedAssurance: true, appsOneSeat: true as const } : {}),
         repoRef: input.repoId,
         projectId: input.projectId,
         humanConfirm: 'none',
@@ -911,7 +948,7 @@ export class AppTurnService implements AppTurnLauncher {
     return parkedRefusal(v, events) === null;
   }
 
-  async settlement(input: { slug: string; runId: string; checkedTree: string | null; base: () => Promise<AppFiles>; landedSpec: (tree: string) => Promise<AppFiles> }): Promise<AppTurnSettlement> {
+  async settlement(input: { slug: string; runId: string; solo?: boolean; checkedTree: string | null; base: () => Promise<AppFiles>; landedSpec: (tree: string) => Promise<AppFiles> }): Promise<AppTurnSettlement> {
     let v: SessionView | null;
     try {
       v = await this.view(input.runId);
@@ -930,9 +967,31 @@ export class AppTurnService implements AppTurnLauncher {
     }
   }
 
-  private async settleView(input: { slug: string; runId: string; checkedTree: string | null; base: () => Promise<AppFiles>; landedSpec: (tree: string) => Promise<AppFiles> }, v: SessionView): Promise<AppTurnSettlement> {
+  private async settleView(input: { slug: string; runId: string; solo?: boolean; checkedTree: string | null; base: () => Promise<AppFiles>; landedSpec: (tree: string) => Promise<AppFiles> }, v: SessionView): Promise<AppTurnSettlement> {
     const unit = (phase: string) => v.units.find((u) => u.id === `${input.runId}:${phase}`) ?? null;
     const status = v.session.status;
+    if (status === 'completed' && input.solo === true) {
+      // The one-seat turn has no review step and no reviewer: it is held for the person once crew's check passed on the tree
+      // crew offered. A review unit on it, a failed check or no checked tree is no one-seat completion.
+      const check = unit('check');
+      const build = unit('build');
+      const seat = typeof build?.assigned_cli === 'string' ? build.assigned_cli : '';
+      const why = unit('review') !== null ? 'a one-seat turn has no review step' : check === null || check.status !== 'done' ? 'its check did not pass' : input.checkedTree === null ? "crew's check offered no tree" : seat === '' ? 'the seat that built it is not recorded' : null;
+      if (why !== null) return { kind: 'end', state: 'refused', code: 'not_checked', reason: `Nothing landed: ${why}.` };
+      let summary = '';
+      try {
+        summary = build === null ? '' : builderLines(await this.deps.engine.workOutput(build.id));
+      } catch {
+        summary = '';
+      }
+      let change = 'Changed the app';
+      try {
+        change = changeLine(await input.base(), await input.landedSpec(input.checkedTree!));
+      } catch {
+        /* crew's description only */
+      }
+      return { kind: 'hold', builder: seat, summary: summary !== '' ? summary : change, change };
+    }
     if (status === 'completed') {
       const review = unit('review');
       const a = review?.assurance;

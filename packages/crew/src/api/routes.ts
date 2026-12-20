@@ -504,7 +504,7 @@ import { unitTokenProbe, type UnitTokenProbe } from './seat-token.js';
 import { broadcast } from '../events/bus.js';
 import type { AppActionStore } from '../apps/actions/store.js';
 import { AppWritePath } from '../apps/actions/write-path.js';
-import { AppStageService, type AppStageStore, stageApplyOver } from '../apps/actions/stages.js';
+import { AppStageService, type AppStageStore, stageApplyOver, writeReviewRequirementFromEnv } from '../apps/actions/stages.js';
 import { AppExecutor } from '../apps/exec/executor.js';
 import { localViewerOf, type Viewer } from '../apps/exec/viewer.js';
 import type { Actor, Actor as AppsActor } from '../core/types.js';
@@ -2401,6 +2401,7 @@ export function registerRoutes(
           basis: (slug, action, version) => appsWritePath.stageBasis(slug, action, version),
           headVersion: async (slug) => (await runtime.apps!.detail(slug)).head.version,
           audit,
+          review: { requirement: async () => writeReviewRequirementFromEnv(process.env), authorsOf: (slug) => runtime.apps?.authorSeats(slug) ?? null },
           ...(runtime.apps !== undefined && runtime.appsActions !== undefined
             ? { apply: stageApplyOver({ writePath: appsWritePath, actions: runtime.appsActions, store: runtime.apps, ...(appsExecutor !== undefined ? { executor: appsExecutor } : {}) }) }
             : {}),

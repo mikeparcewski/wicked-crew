@@ -70,7 +70,7 @@ export interface Harness {
   close(): Promise<void>;
 }
 
-export async function appsHarness(opts: { extra?: (app: FastifyInstance, h: Pick<Harness, 'registry' | 'store' | 'audit' | 'executor'>) => void | Promise<void>; now?: () => number; crewDeadlineMs?: number; snapshotDir?: string; visibleSources?: (projectId: string | null) => Promise<ReadonlySet<string>>; knowledge?: AppKnowledgeDeps; routes?: Pick<AppRoutesDeps, 'publish' | 'verifyUnitToken'> } = {}): Promise<Harness> {
+export async function appsHarness(opts: { stageReview?: ConstructorParameters<typeof AppStageService>[0]['review']; extra?: (app: FastifyInstance, h: Pick<Harness, 'registry' | 'store' | 'audit' | 'executor'>) => void | Promise<void>; now?: () => number; crewDeadlineMs?: number; snapshotDir?: string; visibleSources?: (projectId: string | null) => Promise<ReadonlySet<string>>; knowledge?: AppKnowledgeDeps; routes?: Pick<AppRoutesDeps, 'publish' | 'verifyUnitToken'> } = {}): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), 'apps-k2b-'));
   const env: Record<string, string> = {};
   const secrets: SecretStore = { available: false, get: async () => null, has: async () => false, set: async () => undefined, delete: async () => undefined };
@@ -118,7 +118,7 @@ export async function appsHarness(opts: { extra?: (app: FastifyInstance, h: Pick
   registerSourceRoutes(app, { registry, audit, actorOf, rowWriteGrants: writePath });
   const stageFile = join(dir, 'daemon-apps-stages.json');
   const stages = new AppStageStore(stageFile, opts.now);
-  const stageService = new AppStageService({ stages, basis: (slug, action, version) => writePath.stageBasis(slug, action, version), headVersion: async (slug) => (await store.detail(slug)).head.version, audit, apply: stageApplyOver({ writePath, actions, store, executor }), ...(opts.now !== undefined ? { now: opts.now } : {}) });
+  const stageService = new AppStageService({ ...(opts.stageReview !== undefined ? { review: opts.stageReview } : {}), stages, basis: (slug, action, version) => writePath.stageBasis(slug, action, version), headVersion: async (slug) => (await store.detail(slug)).head.version, audit, apply: stageApplyOver({ writePath, actions, store, executor }), ...(opts.now !== undefined ? { now: opts.now } : {}) });
   registerAppRoutes(app, { store, audit, executor, writePath, stages: stageService, ...opts.routes });
   await opts.extra?.(app, { registry, store, audit, executor });
   await app.ready();

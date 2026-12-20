@@ -19922,7 +19922,7 @@ export interface KnowledgeSummaryResponse {
  * app's ACCEPTED HISTORY (undo, redo and restore move only within it); `published` binds a tree that
  * already held one of those to a publish manifest.
  */
-export type AppReceiptKind = 'you' | 'reviewed' | 'restored' | 'published';
+export type AppReceiptKind = 'you' | 'reviewed' | 'accepted' | 'restored' | 'published';
 
 /**
  * crew's record that a tree of THIS app passed a check and was accepted. Keyed by (app, tree): the same
@@ -19943,7 +19943,9 @@ export interface AppReceipt {
    * `restored`: the version restored, and that version's own provenance followed through any chain of
    * restores (`originKind` is `you` or `reviewed`, `originVersion` the version that first held it).
    */
-  restoredFrom?: { version: number; originKind: 'you' | 'reviewed'; originVersion: number };
+  restoredFrom?: { version: number; originKind: 'you' | 'reviewed' | 'accepted'; originVersion: number };
+  /** `accepted`: a one-seat turn the person accepted: the run, the seat that built it and who accepted it. No reviewer exists. */
+  acceptance?: { runId: string; builder: string; acceptedBy: string };
   /** `reviewed`: the turn's run and the seats that built and reviewed it (always distinct). */
   review?: { runId: string; builder: string; reviewer: string };
   /** `published`: the publish run, the manifest digest and each produced artifact's digest. */
@@ -20024,7 +20026,8 @@ export interface AppTurnRecord {
   about: string[];
   /** The version it was sent on. */
   base: number;
-  state: 'running' | 'landed' | 'refused' | 'failed' | 'cancelled';
+  /** `awaiting_acceptance`: a one-seat turn whose check passed; nothing landed until the person accepts or discards it. */
+  state: 'running' | 'awaiting_acceptance' | 'landed' | 'refused' | 'failed' | 'cancelled';
   /** Unix millis, or `null` while it runs. */
   endedAt: number | null;
   /** `landed`: the version it made. */
@@ -20223,6 +20226,12 @@ export interface AppTurnBody {
   message: string;
   /** Component ids the message is about (the composer's chips), at most 20. */
   about?: string[];
+  /**
+   * The person's explicit one-seat choice: the turn runs on the `apps-turn-solo` preset (build and crew's check, NO review) and
+   * lands only after the person accepts it (`POST /apps/:app/turns/:runId/accept`), as a receipt `accepted`: "accepted by the person,
+   * no independent review". Refused (`409 independent_required`) where the organisation or workflow requires an independent review.
+   */
+  oneSeat?: boolean;
 }
 
 /** `POST /apps/:app/turns` 202. */
@@ -20381,10 +20390,32 @@ export interface AppStageView {
   reason?: string;
   record?: string;
   result?: unknown;
+  /** The separate-seat review of this stage's exact digest, when one was asked for (see `AppStageReview`). */
+  review?: AppStageReview;
   /** The prepared request the person was shown; approve must echo `preview.digest`. `card` is the same card a prepare answers (method, path, every argument, who). */
   preview?: { digest: string; card: AppActionCard; expiresAt: number };
   createdAt: number;
   updatedAt: number;
+}
+
+/**
+ * The pre-write review of a staged write (where org or workflow policy requires an independent one). It is bound to the
+ * stage's digest; `evidenceClass` is `E3` only for a real seat that is not a party to the app and is no stand-in. What ran is
+ * recorded, never what was planned: `model` is null when nothing reported it.
+ */
+export interface AppStageReview {
+  state: 'passed' | 'failed' | 'not_independent' | 'unavailable';
+  /** The stage digest the review judged. */
+  digest: string;
+  seat: string | null;
+  model: string | null;
+  modelSource: 'provider_report' | 'explicit_pin' | 'unknown';
+  contextKind: 'fresh' | 'packet' | 'session';
+  evidenceClass: 'E3' | 'E2' | 'none';
+  standIn: boolean;
+  runId: string | null;
+  reason?: string;
+  at: number;
 }
 
 /** `POST /apps/:app/actions/:id/stage` 200. `created: false` = the same params were already staged (that stage). */
