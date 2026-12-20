@@ -65,9 +65,11 @@ export function docCheckOf(row: DocReviewLedgerRow & { reviewer: DocReviewerId }
     findings: findingsOf(row.findings),
     by: {
       seat: row.seat,
-      evaluator: row.authorKnown && row.seat !== null && !row.excludedSeats.map(cliKey).includes(cliKey(row.seat)),
+      // A same-seat different-model check is never an evaluator, whatever the exclusion list says.
+      evaluator: row.reviewKind === null && row.authorKnown && row.seat !== null && !row.excludedSeats.map(cliKey).includes(cliKey(row.seat)),
       excluded_seats: row.excludedSeats,
       author_known: row.authorKnown,
+      ...(row.reviewKind !== null ? { review_kind: 'stand_in_model' as const, author_model: row.authorModel, reviewer_model: row.reviewerModel, author_model_source: row.authorModelSource, reviewer_model_source: row.reviewerModelSource } : {}),
     },
     skill: row.skill,
     run_id: row.runId,
