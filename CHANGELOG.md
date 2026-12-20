@@ -12,7 +12,7 @@ mentioned only where a daemon release depends on them.
 
 ## [0.28.5] — 2026-12-19
 
-Patch release on 0.28.4. Requires wicked-core-ts 0.19.1 exactly and bundles wicked-studio 0.24.3 exactly; wicked-crew-api-types moves to 0.245.0 (an optional `blockedBy` field on `/system` runs, no breaking change). What changed: a run held by a down model gateway reads stalled at once, a recording can film an interactive document's restore and export, and a recording's scratch daemon takes on-demand schedules, campaigns and default evals, and reading a reply aloud no longer fails under a long state home (crew#2297, closes #2296).
+Patch release on 0.28.4. Requires wicked-core-ts 0.19.1 exactly and bundles wicked-studio 0.24.3 exactly; wicked-crew-api-types moves to 0.245.0 (an optional `blockedBy` field on `/system` runs, no breaking change). What changed: a run held by a down model gateway reads stalled at once, a recording can film an interactive document's restore and export, and a recording's scratch daemon takes on-demand schedules, campaigns and default evals, and reading a reply aloud no longer fails under a long state home (crew#2297, Refs #2296).
 
 ### Added
 
