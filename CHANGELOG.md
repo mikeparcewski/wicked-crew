@@ -10,9 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
-### Fixed
+## [0.28.5] — 2026-12-19
 
-- Reading a reply aloud no longer fails under a long state home: espeak-ng keeps its data path in a fixed buffer, so a speech engine installed past about 85 characters of path installed fine but answered every read-aloud with an empty file. Crew now reaches the engine's data through a short temp-dir link in that case (crew#2296).
+Patch release on 0.28.4. Requires wicked-core-ts 0.19.1 exactly and bundles wicked-studio 0.24.3 exactly; wicked-crew-api-types moves to 0.245.0 (an optional `blockedBy` field on `/system` runs, no breaking change). What changed: a run held by a down model gateway reads stalled at once, a recording can film an interactive document's restore and export, and a recording's scratch daemon takes on-demand schedules, campaigns and default evals, and reading a reply aloud no longer fails under a long state home (crew#2297, Refs #2296).
+
 ### Added
 
 - A demo recording on a machine whose container runtime is not at the default socket (Rancher Desktop, colima) can set up its throwaway Studio's cluster: name the runtime's unix socket in `WICKED_SCRATCH_DOCKER_HOST` on the daemon that launches recordings (off by default; only a local unix socket path is taken). The throwaway Studio hands it to its own cluster install only, never to its other child processes (crew#2276). This stops inheritance by children, not inspection by the same user: a seat with a shell on the host can still find the operator's own runtime socket, as it can today.
@@ -23,6 +24,7 @@ mentioned only where a daemon release depends on them.
 
 ### Fixed
 
+- Reading a reply aloud no longer fails under a long state home: espeak-ng keeps its data path in a fixed buffer, so a speech engine installed past about 85 characters of path installed fine but answered every read-aloud with an empty file. Crew now reaches the engine's data through a short temp-dir link in that case (crew#2296).
 - A demo recording can film an interactive document's restore and export: the scratch daemon now signs the write proof at the raw response, so the interactive proxy's hijacked fork and export answers carry it (and a proof an upstream sends is dropped). Before, the recorder rejected those answers and failed the take (crew#2294, Refs #2298).
 - **A run whose helper is mid-step when the model gateway goes down reads stalled at once on `GET /system` (Closes #2293).** `runs[]` said `working: last event N s ago` until the engine failed the step, beside the run's own `infra:gateway` attention item. A seat step held by a gateway that reads down on the container floor now reads `stalled`, with the cause in `reason` and a new optional `runs[].blockedBy: "gateway"` (wicked-crew-api-types, additive). Tool steps, gated runs, Power pauses and a returned worker's checks are not held. Known limits: the checks mark is in memory (a daemon restart in that phase reads the run as stalled until the next dispatch), and a one-read gateway blip shows the label for that read. Studio half: wicked-studio#1599.
 
