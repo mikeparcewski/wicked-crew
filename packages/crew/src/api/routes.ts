@@ -504,7 +504,8 @@ import { unitTokenProbe, type UnitTokenProbe } from './seat-token.js';
 import { broadcast } from '../events/bus.js';
 import type { AppActionStore } from '../apps/actions/store.js';
 import { AppWritePath } from '../apps/actions/write-path.js';
-import { AppStageService, type AppStageStore, stageApplyOver, writeReviewRequirementFromEnv } from '../apps/actions/stages.js';
+import { actionFactsOf, AppStageService, type AppStageStore, type StageReviewInput, stageApplyOver, writeReviewRequirementFromEnv } from '../apps/actions/stages.js';
+import { RunStageReviewer, receiptFromView, type ReviewEngine } from '../apps/actions/stage-reviewer.js';
 import type { ConversationLineage } from '../apps/actions/lineage.js';
 import type { ConversationApps } from '../apps/actions/conversation-apps.js';
 import { AppExecutor } from '../apps/exec/executor.js';
@@ -2408,7 +2409,39 @@ export function registerRoutes(
           basis: (slug, action, version) => appsWritePath.stageBasis(slug, action, version),
           headVersion: async (slug) => (await runtime.apps!.detail(slug)).head.version,
           audit,
-          review: { requirement: async () => writeReviewRequirementFromEnv(process.env), authorsOf: (slug) => runtime.apps?.authorSeats(slug) ?? null },
+          review: {
+            requirement: async () => writeReviewRequirementFromEnv(process.env),
+            authorsOf: (slug) => runtime.apps?.authorSeats(slug) ?? null,
+            // The review packet's allow-list: the person's own request behind this version, and what the named action is.
+            originOf: async (slug, version, action) => {
+              const origin = runtime.apps?.turnOriginOf(slug, version) ?? null;
+              let actionFacts: StageReviewInput['actionFacts'] = null;
+              try {
+                const files = await runtime.apps?.acceptedFiles(slug, version ?? 0);
+                const a = files?.files.spec.actions.find((x) => x.id === action);
+                if (a !== undefined) actionFacts = actionFactsOf(a);
+              } catch {
+                actionFacts = null;
+              }
+              return { request: origin === null ? null : origin.message, actionFacts };
+            },
+            // The real reviewer: a read-only run on a verified seat that did not build the app. It exists only on an engine that can
+            // launch, register and read runs; otherwise a required review reports itself unavailable with the way out.
+            ...(typeof adapter.registerWorkflow === 'function' && typeof adapter.launchRun === 'function' && typeof adapter.runView === 'function' && typeof adapter.cancelRun === 'function'
+              ? {
+                  reviewer: new RunStageReviewer({
+                    engine: adapter as unknown as ReviewEngine,
+                    roster: async () => {
+                      await rosterWithStanding.ready?.();
+                      const json = benchUnverifiedForApps(JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined)), APPS_PUBLISH_MIN_OTHERS);
+                      const parsed: unknown = JSON.parse(json);
+                      return Array.isArray(parsed) ? parsed : [];
+                    },
+                  }),
+                  receiptOf: async (runId: string) => receiptFromView(await adapter.runView(runId)),
+                }
+              : {}),
+          },
           ...(runtime.apps !== undefined && runtime.appsActions !== undefined
             ? { apply: stageApplyOver({ writePath: appsWritePath, actions: runtime.appsActions, store: runtime.apps, ...(appsExecutor !== undefined ? { executor: appsExecutor } : {}) }) }
             : {}),

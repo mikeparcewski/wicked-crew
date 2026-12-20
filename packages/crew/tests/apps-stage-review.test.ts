@@ -3,13 +3,14 @@
 // was sent. The reviewer here is a fake port (the run-based reviewer follows the review seam of crew#2304).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { StageReviewReceipt, StageReviewResult, StageReviewer } from '../src/apps/actions/stages.js';
-import { writeReviewRequirementFromEnv } from '../src/apps/actions/stages.js';
+import { actionFactsOf, writeReviewRequirementFromEnv } from '../src/apps/actions/stages.js';
 import type { AppAction, AppStageResponse, AppStageView } from '../src/core/types.js';
 import { startWeeklyTracker } from './fixtures/weekly-review/tracker.mjs';
 import { appsHarness, type Harness, specWith } from './support/apps-harness.js';
 
 const LOOP = { allow: ['127.0.0.0/8'] };
 type Fx = Awaited<ReturnType<typeof startWeeklyTracker>>;
+const uuidAction: AppAction = { id: 'create_followup_uuid', kind: 'api', source: 'harbor', call: { kind: 'tool', tool: 'createTask' }, args: { title: { kind: 'param', name: 'title' }, owner: { kind: 'viewer', claim: 'email' }, note: { kind: 'crew', value: 'uuid' } }, params: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] } };
 const action: AppAction = { id: 'create_followup', kind: 'api', source: 'harbor', call: { kind: 'tool', tool: 'createTask' }, args: { title: { kind: 'param', name: 'title' }, owner: { kind: 'viewer', claim: 'email' } }, params: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] } };
 
 describe('the pre-write independent review', () => {
@@ -31,10 +32,10 @@ describe('the pre-write independent review', () => {
   const version = 2;
   beforeAll(async () => {
     fx = await startWeeklyTracker();
-    h = await appsHarness({ stageReview: { requirement: async () => requirement, reviewer, receiptOf: async (id) => receipts.get(id) ?? null, authorsOf: () => authors } });
+    h = await appsHarness({ stageReview: { requirement: async () => requirement, reviewer, receiptOf: async (id) => receipts.get(id) ?? null, authorsOf: () => authors, originOf: async (_app, _v, id) => ({ request: 'Add a follow-up task', actionFacts: actionFactsOf([action, uuidAction].find((x) => x.id === id)!) }) } });
     await h.register({ name: 'harbor', kind: 'rest', url: `${fx.origin}/v1`, openapiUrl: `${fx.origin}/openapi.json`, address: LOOP });
     await h.newApp('review');
-    expect((await h.land('review', specWith([], [action]))).status).toBe(200);
+    expect((await h.land('review', specWith([], [action, uuidAction]))).status).toBe(200);
   }, 60_000);
   afterAll(async () => {
     await h?.close();
@@ -154,6 +155,84 @@ describe('the pre-write independent review', () => {
     expect(fx.hits.length).toBe(before);
   });
 
+  it('the review attests the PREVIEW (the resolved request): the packet carries it, and a resolved argument that changes after the review (the viewer\'s email) makes approve refuse with review_stale, nothing sent; a fresh review covers the new one', async () => {
+    answer = pass;
+    const packets: Array<unknown> = [];
+    const keepReview = reviewer.review;
+    reviewer.review = async (i) => {
+      packets.push(i.resolved);
+      return keepReview(i);
+    };
+    try {
+      const s = await stage('Resolved basis');
+      const rv = await review(s.id);
+      expect(rv.status, JSON.stringify(rv.body)).toBe(200);
+      // The reviewer was handed what the preview resolves to: the title from the param, the owner from the viewer, the crew key.
+      expect(packets.at(-1)).toMatchObject({ idempotencyKey: 'crew-generated', args: expect.arrayContaining([{ name: 'title', from: 'param', value: 'Resolved basis' }, { name: 'owner', from: 'viewer', value: "(the approving viewer's email)" }]) });
+      const view = (await h.call('GET', `/apps/review/stages/${s.id}`)).body as unknown as AppStageView & { review: { basisDigest?: string } };
+      expect(view.review.basisDigest).toBe(view.preview!.digest);
+      expect(view.staleReview).toBe(false);
+      // The viewer's email changes after the review: the next preview resolves differently.
+      h.viewers['priya'] = { id: 'priya', email: 'someone.else@example.com', name: 'priya', groups: null };
+      const before = fx.hits.length;
+      const r = await approve(s.id);
+      expect(r.status).toBe(409);
+      expect(r.body).toMatchObject({ code: 'review_stale' });
+      expect(fx.hits.length).toBe(before);
+      const stale = (await h.call('GET', `/apps/review/stages/${s.id}`)).body as unknown as AppStageView;
+      expect(stale.staleReview).toBe(true);
+      // Ask again: the review covers the new preview and the write goes through once.
+      expect((await review(s.id)).body).toMatchObject({ review: { state: 'passed' } });
+      expect((await approve(s.id)).body).toMatchObject({ outcome: 'applied' });
+    } finally {
+      reviewer.review = keepReview;
+      delete h.viewers['priya'];
+    }
+  });
+
+  it('the preview digest is stable across previews of the same stage even with a generated uuid in the card; a changed viewer or argument changes it', async () => {
+    const st = async (title: string) => ((await h.call('POST', '/apps/review/actions/create_followup_uuid/stage', { version, params: { title } })).body as unknown as AppStageResponse).stage;
+    const prev = async (id: string) => ((await h.call('POST', `/apps/review/stages/${id}/preview`)).body as unknown as AppStageView).preview!;
+    const s = await st('Stable digest');
+    const a = await prev(s.id);
+    const b = await prev(s.id);
+    // The cards really do differ per preview (a fresh uuid), the digest does not.
+    expect(JSON.stringify(a.card)).not.toBe(JSON.stringify(b.card));
+    expect(a.digest).toBe(b.digest);
+    h.viewers['priya'] = { id: 'priya', email: 'changed@example.com', name: 'priya', groups: null };
+    try {
+      expect((await prev(s.id)).digest).not.toBe(a.digest);
+    } finally {
+      delete h.viewers['priya'];
+    }
+    expect((await prev(s.id)).digest).toBe(a.digest);
+    const other = await st('A different argument');
+    expect((await prev(other.id)).digest).not.toBe(a.digest);
+  });
+
+  it('approve re-checks the record and the echoed digest INSIDE the lock: a preview made between the read and the lock refuses the approve, nothing sent', async () => {
+    answer = pass;
+    const s = await stage('Racing preview');
+    await review(s.id);
+    const first = ((await h.call('POST', `/apps/review/stages/${s.id}/preview`)).body as unknown as AppStageView).preview!;
+    const before = fx.hits.length;
+    const svc = h.stageService as unknown as { deps: { review: { requirement: () => Promise<string> } } };
+    const keep = svc.deps.review.requirement;
+    // The requirement is read after the record and echo were read and before the lock: a second preview lands exactly there.
+    svc.deps.review.requirement = async () => {
+      await h.stageService.preview('review', s.id, { id: 'priya', kind: 'human', trust: 'operator' } as never);
+      return 'independent';
+    };
+    try {
+      const r = await h.call('POST', `/apps/review/stages/${s.id}/approve`, { preview: first.digest });
+      expect(r.status).toBe(409);
+      expect(r.body).toMatchObject({ code: 'preview_required' });
+    } finally {
+      svc.deps.review.requirement = keep;
+    }
+    expect(fx.hits.length).toBe(before);
+  });
+
   it('a review binds to the digest it judged: a stage that changed takes no verdict, and a new stage starts unreviewed', async () => {
     answer = pass;
     const s = await stage('Bound');
@@ -208,5 +287,28 @@ describe('the pre-write independent review', () => {
     } finally {
       await plain.close();
     }
+  });
+
+  it('the stage view says the requirement in force, from the SAME policy approve enforces: none, independent, and independent when it cannot be read', async () => {
+    const reqOf = async (id: string) => ((await h.call('GET', `/apps/review/stages/${id}`)).body as unknown as AppStageView).reviewRequirement;
+    const s = await stage('Requirement shown');
+    for (const [setting, shown, enforced] of [['none', 'none', 'applied'], ['independent', 'independent', 'refused'], ['garbage', 'independent', 'refused']] as const) {
+      requirement = setting;
+      const t = await stage(`Requirement ${setting}`);
+      expect(await reqOf(t.id), setting).toBe(shown);
+      const r = await approve(t.id);
+      if (enforced === 'applied') expect(r.body, setting).toMatchObject({ outcome: 'applied' });
+      else expect(r.body, setting).toMatchObject({ code: 'independent_review_required' });
+    }
+    // Every stage response carries it: stage, list, preview, review and the approve outcome.
+    requirement = 'independent';
+    expect(((await h.call('POST', '/apps/review/actions/create_followup/stage', { version: 2, params: { title: 'Requirement shown' } })).body as unknown as AppStageResponse).stage.reviewRequirement).toBe('independent');
+    expect(((await h.call('GET', '/apps/review/stages')).body as unknown as { stages: AppStageView[] }).stages.every((x) => x.reviewRequirement === 'independent')).toBe(true);
+    expect(((await h.call('POST', `/apps/review/stages/${s.id}/preview`)).body as unknown as AppStageView).reviewRequirement).toBe('independent');
+    answer = pass;
+    expect(((await h.call('POST', `/apps/review/stages/${s.id}/review`)).body as unknown as AppStageView).reviewRequirement).toBe('independent');
+    // The daemon's own reading: only an explicit none is none.
+    expect(writeReviewRequirementFromEnv({ WICKED_APPS_WRITE_REVIEW: 'none' })).toBe('none');
+    expect(writeReviewRequirementFromEnv({ WICKED_APPS_WRITE_REVIEW: 'nope' })).toBe('independent');
   });
 });

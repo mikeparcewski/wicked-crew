@@ -597,6 +597,24 @@ export class AppStore {
   }
 
   /**
+   * The person's own request behind `version` (the message of the turn that made it): an ALLOW-LIST fact for a review packet. Only the
+   * words the person sent, never the builder's lines or a verdict. `null` when the version came from an edit, has no turn on record
+   * any more (the turn log is capped), or is unknown: the review then cannot judge the write against a request.
+   */
+  turnOriginOf(slug: string, version: number | null): { runId: string; message: string } | null {
+    if (version === null || !this.has(slug)) return null;
+    const a = this.app(slug);
+    const v = a.versions[version - 1];
+    if (v === undefined) return null;
+    // The NEWEST such receipt for the tree: after a revert an earlier turn's tree comes back, and the latest turn that produced it is the origin.
+    const receipt = [...(a.receipts[v.tree] ?? [])].reverse().find((r) => r.kind === 'reviewed' || r.kind === 'accepted');
+    const runId = receipt?.review?.runId ?? receipt?.acceptance?.runId;
+    if (runId === undefined) return null;
+    const rec = (a.turnLog ?? []).find((r) => r.runId === runId);
+    return rec === undefined ? null : { runId, message: rec.message };
+  }
+
+  /**
    * The seats that built any version of this app (a one-seat turn's builder or a reviewed turn's): parties to it, never its
    * independent reviewer. `null` = the receipts do not establish who built it (none at all, or an agent-built version whose
    * builder is not recorded): unknown, so a reviewer cannot be shown to be independent. An app only people edited is `[]`.

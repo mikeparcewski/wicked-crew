@@ -1758,7 +1758,7 @@ export interface WorkUnitRepoChecks {
   rerun?: FloorRerunMode;
   /** Checks the operator waived for this unit. Absent when empty. */
   waived?: string[];
-  /** The re-run armed at the gate and not yet consumed. Absent otherwise. */
+  /** The re-run armed at the gate and not yet consumed. False otherwise. */
   requested_rerun?: FloorRerun;
   /** (api-types 0.205.0, wicked-core#1392) On a floor that did not finish: the source of the test
    *  command a `targeted` re-run would run (`.wicked/checks.json` `test_targeted`, or the derived
@@ -20456,8 +20456,16 @@ export interface AppStageView {
   reason?: string;
   record?: string;
   result?: unknown;
+  /**
+   * The pre-write review requirement in force NOW, from the same server policy approve enforces (read-only, never client-set):
+   * `independent` = approve is refused until a real non-builder seat has passed this digest; `none` = no review is required. Unknown or
+   * unreadable policy reads `independent`. Optional: older daemons omit it.
+   */
+  reviewRequirement?: 'independent' | 'none';
   /** The separate-seat review of this stage's exact digest, when one was asked for (see `AppStageReview`). */
   review?: AppStageReview;
+  /** True when a passed `review` attested a different preview than the one now held (or none was recorded): ask for the review again before approving. Absent otherwise. */
+  staleReview: boolean;
   /** The prepared request the person was shown; approve must echo `preview.digest`. `card` is the same card a prepare answers (method, path, every argument, who). */
   preview?: { digest: string; card: AppActionCard; expiresAt: number };
   createdAt: number;
@@ -20473,10 +20481,17 @@ export interface AppStageReview {
   state: 'passed' | 'failed' | 'not_independent' | 'unavailable';
   /** The stage digest the review judged. */
   digest: string;
+  /**
+   * The preview digest (`preview.digest`: the resolved request, every argument and its source) this review attested. Approve
+   * runs only a preview whose digest equals it; another one (a different viewer, target or resolved argument) is refused with
+   * `review_stale` until it is reviewed again. Absent on a review recorded before this field existed (then it never covers a preview).
+   */
+  basisDigest?: string;
   seat: string | null;
   model: string | null;
   modelSource: 'provider_report' | 'explicit_pin' | 'unknown';
-  contextKind: 'fresh' | 'packet' | 'session';
+  /** `unknown` when the engine's receipt does not say. */
+  contextKind: 'fresh' | 'packet' | 'session' | 'unknown';
   evidenceClass: 'E3' | 'E2' | 'none';
   standIn: boolean;
   runId: string | null;

@@ -471,6 +471,10 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
     const stages = deps.stages;
     if (stages !== undefined) {
       const view = (s: StageRecord) => ({ id: s.id, app: s.app, action: s.action, version: s.version, tree: s.tree, conversation: s.conversation, ...(s.lineageRoot !== undefined ? { conversationId: s.lineageRoot } : {}), state: s.state, key: s.key, attempt: s.attempt, digest: s.digest, params: s.params, ...(s.reason !== undefined ? { reason: s.reason } : {}), ...(s.record !== undefined ? { record: s.record } : {}), ...(s.result !== undefined ? { result: s.result } : {}), ...(s.preview !== undefined ? { preview: s.preview } : {}), ...(s.review !== undefined ? { review: s.review } : {}), createdAt: s.createdAt, updatedAt: s.updatedAt });
+      // The effective pre-write review requirement the SAME server policy enforces on approve (read-only; unknown or unreadable = independent).
+      // staleReview (always present): a passed review that attested another preview than the one held (or no recorded basis). Added here, not in `view`, so it never competes with the other view fields.
+      const staleReview = (s: StageRecord): boolean => s.review?.state === 'passed' && (s.review.basisDigest === undefined || (s.preview !== undefined && s.review.basisDigest !== s.preview.digest));
+      const viewR = async (s: StageRecord) => ({ ...view(s), staleReview: staleReview(s), reviewRequirement: await stages.effectiveReviewRequirement() });
       const sid = (req: FastifyRequest): string => String((req.params as { sid?: string }).sid ?? '');
       app.post(`${V}/apps/:app/actions/:id/stage`, { config: { manifest: { requestType: 'AppStageBody', responseType: 'AppStageResponse', statusCodes: [200, 400, 403, 404, 409] } } }, async (req, reply) => {
         if (!humanOnly(req, reply, 'stage a write')) return reply;
@@ -482,7 +486,7 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         if (!parsed.success) return badRequest(reply, parsed.error);
         try {
           const out = await stages.stage(slug, id, { version: parsed.data.version, ...(parsed.data.params !== undefined ? { params: parsed.data.params } : {}), ...(parsed.data.conversation !== undefined ? { conversation: parsed.data.conversation } : {}), actor: actorOf(req) });
-          return { stage: view(out.stage), created: out.created };
+          return { stage: await viewR(out.stage), created: out.created };
         } catch (err) {
           return fail(reply, err);
         }
@@ -491,20 +495,20 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         if (!humanOnly(req, reply, 'read staged writes')) return reply;
         const slug = slugOf(req, reply);
         if (slug === null) return reply;
-        return { stages: stages.list(slug, actorOf(req)).map(view) };
+        return { stages: await Promise.all(stages.list(slug, actorOf(req)).map(viewR)) };
       });
       app.get(`${V}/apps/:app/stages/:sid`, { config: { manifest: { responseType: 'AppStageView', statusCodes: [200, 403, 404] } } }, async (req, reply) => {
         if (!humanOnly(req, reply, 'read a staged write')) return reply;
         const slug = slugOf(req, reply);
         if (slug === null) return reply;
         try {
-          return view(stages.view(slug, sid(req), actorOf(req)));
+          return await viewR(stages.view(slug, sid(req), actorOf(req)));
         } catch (err) {
           return fail(reply, err);
         }
       });
-      const outcomeReply = (reply: FastifyReply, out: { stage: StageRecord; outcome: string; reason?: string; result?: unknown }) => {
-        const body = { stage: view(out.stage), outcome: out.outcome, ...(out.reason !== undefined ? { reason: out.reason } : {}), ...(out.result !== undefined ? { result: out.result } : {}) };
+      const outcomeReply = async (reply: FastifyReply, out: { stage: StageRecord; outcome: string; reason?: string; result?: unknown }) => {
+        const body = { stage: await viewR(out.stage), outcome: out.outcome, ...(out.reason !== undefined ? { reason: out.reason } : {}), ...(out.result !== undefined ? { result: out.result } : {}) };
         return out.outcome === 'unknown' ? reply.code(409).send({ code: 'outcome_unknown', error: 'whether it happened is not known; nothing was sent again: reconcile it', ...body }) : body;
       };
       app.post(`${V}/apps/:app/stages/:sid/preview`, { config: { manifest: { responseType: 'AppStageView', statusCodes: [200, 403, 404, 409, 501] } } }, async (req, reply) => {
@@ -512,7 +516,7 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         const slug = slugOf(req, reply);
         if (slug === null) return reply;
         try {
-          return view(await stages.preview(slug, sid(req), actorOf(req)));
+          return await viewR(await stages.preview(slug, sid(req), actorOf(req)));
         } catch (err) {
           return fail(reply, err);
         }
@@ -524,7 +528,7 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         const parsed = AppStageApproveSchema.safeParse(req.body ?? {});
         if (!parsed.success) return badRequest(reply, parsed.error);
         try {
-          return outcomeReply(reply, await stages.approve(slug, sid(req), actorOf(req), parsed.data.preview));
+          return await outcomeReply(reply, await stages.approve(slug, sid(req), actorOf(req), parsed.data.preview));
         } catch (err) {
           return fail(reply, err);
         }
@@ -536,7 +540,7 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         const parsed = AppStageReconcileSchema.safeParse(req.body ?? {});
         if (!parsed.success) return badRequest(reply, parsed.error);
         try {
-          return outcomeReply(reply, await stages.reconcile(slug, sid(req), actorOf(req), parsed.data.person));
+          return await outcomeReply(reply, await stages.reconcile(slug, sid(req), actorOf(req), parsed.data.person));
         } catch (err) {
           return fail(reply, err);
         }
@@ -546,7 +550,7 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         const slug = slugOf(req, reply);
         if (slug === null) return reply;
         try {
-          return view(await stages.requestReview(slug, sid(req), actorOf(req)));
+          return await viewR(await stages.requestReview(slug, sid(req), actorOf(req)));
         } catch (err) {
           return fail(reply, err);
         }
@@ -563,7 +567,7 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         const slug = slugOf(req, reply);
         if (slug === null) return reply;
         try {
-          return view(await stages.decline(slug, sid(req), actorOf(req)));
+          return await viewR(await stages.decline(slug, sid(req), actorOf(req)));
         } catch (err) {
           return fail(reply, err);
         }

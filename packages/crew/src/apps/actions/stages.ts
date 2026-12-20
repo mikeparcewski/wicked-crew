@@ -22,7 +22,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 
-import type { Actor, AppStageState } from '../../core/types.js';
+import type { Actor, AppAction, AppStageState } from '../../core/types.js';
 import type { AuditLog } from '../../api/audit.js';
 import { canonicalJson } from '../../mcp/classify.js';
 import type { AppExecutor } from '../exec/executor.js';
@@ -226,7 +226,7 @@ export interface AppStageDeps {
    * names the seats that built the app (parties: never the reviewer); `null` = not known, which fails closed. The reviewing seat and
    * stand-in state come from `receiptOf` (the engine's receipt of the review run), never from the reviewer's own answer.
    */
-  review?: { requirement: () => Promise<string>; reviewer?: StageReviewer; receiptOf?: (runId: string) => Promise<StageReviewReceipt | null>; authorsOf: (app: string) => string[] | null };
+  review?: { requirement: () => Promise<string>; /** What the packet carries beyond the stage: the person's request and the action's facts, from the accepted turn (allow-list). */ originOf?: (app: string, version: number | null, action: string) => Promise<{ request: string | null; actionFacts: StageReviewInput['actionFacts'] }>; reviewer?: StageReviewer; receiptOf?: (runId: string) => Promise<StageReviewReceipt | null>; authorsOf: (app: string) => string[] | null };
   /** Which chat continues which (per person): a stage is scoped by the lineage root, so a continuing chat answers the same stage. */
   lineage?: Pick<ConversationLineage, 'rootOf'>;
   /** The accepted version the app is at NOW (an approve compares the stage with it, not with the version it was staged on). */
@@ -251,13 +251,108 @@ export interface StageReviewReceipt {
   seat: string;
   model: string | null;
   modelSource: 'provider_report' | 'explicit_pin' | 'unknown';
-  contextKind: 'fresh' | 'packet' | 'session';
+  contextKind: 'fresh' | 'packet' | 'session' | 'unknown';
   standIn: boolean;
 }
 
 /** The port that runs the review. It is handed the stage's facts only and the seats it must not use; it launches a read-only run. */
 export interface StageReviewer {
-  review(input: { app: string; action: string; digest: string; params: Record<string, unknown>; exclude: string[] }): Promise<StageReviewResult | { unavailable: string }>;
+  review(input: StageReviewInput): Promise<StageReviewResult | { unavailable: string }>;
+}
+
+/** The reviewer's packet: an ALLOW-LIST of facts. The person's own request and the named action, never the builder's words. */
+export interface StageReviewInput {
+  app: string;
+  action: string;
+  digest: string;
+  params: Record<string, unknown>;
+  exclude: string[];
+  version: number | null;
+  /** The person's ORIGINAL request that made this version (bounded, `truncated` when cut); `null` = not on record. */
+  request: { text: string; truncated: boolean } | null;
+  /** What the named action is, from the accepted version: id, source, the operation it performs, the app's own description. */
+  actionFacts: { id: string; source: string; operation: string; viewerClaims?: Record<string, string> } | null;
+  /** What the preview resolved the write to (target, every argument and its source); `null` = no preview to read it from. */
+  resolved: ResolvedWrite | null;
+  /** The preview digest the review attests (what approve can run). */
+  basisDigest: string;
+}
+
+/** One resolved argument of the write as the preview shows it, bounded and safe to put in a review packet. */
+export interface ResolvedArg { name: string; from: 'param' | 'viewer' | 'crew' | 'app'; value: string }
+/** What the write will do, as the ONE resolution (the preview's card) says: the target and each argument with its source. */
+export interface ResolvedWrite { source: string; operation: string; idempotencyKey: 'crew-generated' | 'none'; args: ResolvedArg[]; argsCut: boolean }
+const RESOLVED_ARG_MAX = 30;
+const RESOLVED_VALUE_MAX = 200;
+const SENSITIVE = /pass|pwd|secret|token|key|auth|credential|cookie|bearer/i;
+const CLAIMS: ReadonlySet<string> = new Set(['email', 'name', 'id']);
+
+/** A copy of `v` with the value of every sensitive-named property replaced (any depth, bounded): what the packet may show of raw params. */
+export function redactSensitive(v: unknown, depth = 0): unknown {
+  if (depth > 8) return '[cut]';
+  if (Array.isArray(v)) return v.slice(0, 100).map((x) => redactSensitive(x, depth + 1));
+  if (v !== null && typeof v === 'object') return Object.fromEntries(Object.entries(v as Record<string, unknown>).slice(0, 100).map(([k, x]) => [k, SENSITIVE.test(k) ? '[redacted]' : redactSensitive(x, depth + 1)]));
+  return v;
+}
+
+/**
+ * The preview's digest: over the STABLE executable inputs only (target, every argument by name, source and value; the stage's own
+ * idempotency key). A per-preview nonce (a generated uuid, the clock) and the rendered request text that embeds them are left out,
+ * so previewing the same stage again gives the same digest, while a changed viewer, target or argument gives another.
+ */
+export function previewDigestOf(card: unknown): string {
+  const c = card as Record<string, unknown> | null;
+  if (c === null || typeof c !== 'object') return sha(canonicalJson(card));
+  const norm = (list: unknown): unknown =>
+    Array.isArray(list) ? list.map((a: { name?: unknown; value?: unknown; from?: unknown; label?: unknown }) => (a.from === 'crew' && !/key/i.test(String(a.label ?? '')) ? { name: a.name, from: a.from, value: '(per-preview)' } : { name: a.name, from: a.from, value: a.value })) : list;
+  if (c['kind'] === 'row-write') return sha(canonicalJson({ kind: 'row-write', app: c['app'], action: c['action'], source: c['source'], login: c['login'], verb: c['verb'], table: c['table'], columns: norm(c['columns']), key: norm(c['key']) }));
+  return sha(canonicalJson({ kind: c['kind'], app: c['app'], action: c['action'], source: c['source'], sourceKind: c['sourceKind'], operation: c['operation'], args: norm(c['args']) }));
+}
+
+/**
+ * The packet's view of the preview's card (the same resolution the person is shown and approve runs; never re-derived here).
+ * Viewer-derived and crew-generated values are said by their source, not shown; others are cut at {@link RESOLVED_VALUE_MAX};
+ * sensitive-looking names are redacted. The app's own description (builder-written) is never read from the card.
+ */
+export function resolvedWriteOf(card: unknown, viewerClaims?: Record<string, string>): ResolvedWrite | null {
+  const c = card as { kind?: string; source?: string; operation?: string; verb?: string; table?: string; args?: unknown[]; columns?: unknown[]; key?: unknown[] } | null;
+  if (c === null || typeof c !== 'object') return null;
+  const raw = c.kind === 'row-write' ? [...(c.columns ?? []), ...(c.key ?? [])] : (c.args ?? []);
+  const operation = c.kind === 'row-write' ? `${c.verb ?? '?'} ${c.table ?? '?'}` : String(c.operation ?? '');
+  let keyed = false;
+  const args: ResolvedArg[] = [];
+  for (const a of raw.slice(0, RESOLVED_ARG_MAX) as Array<{ name?: unknown; value?: unknown; from?: unknown; label?: unknown }>) {
+    const name = String(a.name ?? '').slice(0, 80);
+    const from = a.from === 'viewer' || a.from === 'crew' || a.from === 'app' ? a.from : 'param';
+    let value: string;
+    if (from === 'crew') {
+      const isKey = /key/i.test(String(a.label ?? ''));
+      if (isKey) keyed = true;
+      value = isKey ? '(crew-generated idempotency key, present)' : '(generated by crew)';
+    } else if (from === 'viewer') {
+      // The claim comes from the version's action spec (allow-list), never the viewer's value.
+      const claim = viewerClaims?.[name];
+      value = claim !== undefined && CLAIMS.has(claim) ? `(the approving viewer's ${claim})` : '(the approving viewer)';
+    } else if (SENSITIVE.test(name)) value = '[redacted]';
+    else {
+      const t = typeof a.value === 'string' ? a.value : JSON.stringify(a.value ?? null);
+      value = t.length > RESOLVED_VALUE_MAX ? `${t.slice(0, RESOLVED_VALUE_MAX)} [... cut]` : t;
+    }
+    args.push({ name, from, value });
+  }
+  return { source: String(c.source ?? '').slice(0, 120), operation: operation.slice(0, 200), idempotencyKey: keyed ? 'crew-generated' : 'none', args, argsCut: raw.length > RESOLVED_ARG_MAX };
+}
+
+/** The packet's facts of an action from the accepted spec: id, source, the operation, and which argument takes which viewer claim (names only). */
+export function actionFactsOf(a: AppAction): NonNullable<StageReviewInput['actionFacts']> {
+  return { id: a.id, source: a.source, operation: a.kind === 'api' ? (a.call.kind === 'tool' ? `tool ${a.call.tool}` : 'a mutation') : `${a.op} ${a.table}`, ...(a.kind === 'api' ? { viewerClaims: Object.fromEntries(Object.entries(a.args).flatMap(([k, v]) => (v.kind === 'viewer' ? [[k, v.claim]] : []))) } : {}) };
+}
+
+/** The most of the person's request a review packet carries (characters). */
+export const REVIEW_REQUEST_MAX = 4096;
+/** The packet's text of the request: cut at {@link REVIEW_REQUEST_MAX} with the fact said, never silently. */
+export function boundedRequest(text: string): { text: string; truncated: boolean } {
+  return text.length <= REVIEW_REQUEST_MAX ? { text, truncated: false } : { text: text.slice(0, REVIEW_REQUEST_MAX), truncated: true };
 }
 
 /** What approve and reconcile call. All of it is the existing write path; the stage adds the order and the key. */
@@ -376,6 +471,11 @@ export class AppStageService {
     return s;
   }
 
+  /** The pre-write review requirement now in force, from the SAME policy approve enforces: `none` only when it is explicitly none; unknown, unreadable or anything else is `independent`. */
+  async effectiveReviewRequirement(): Promise<'none' | 'independent'> {
+    return this.requirement();
+  }
+
   private async requirement(): Promise<'none' | 'independent'> {
     const r = this.deps.review;
     if (r === undefined) return 'none';
@@ -396,7 +496,7 @@ export class AppStageService {
     if (cur.state !== 'staged') throw refuse(409, 'stage_not_reviewable', `stage ${id} is ${cur.state}: only a staged write is reviewed`);
     // A recorded pass is final for its digest: another review neither repeats it nor overwrites it (a changed write is a new
     // stage, a new digest). Failed, unavailable and not-independent records may be replaced by a later review.
-    if (cur.review?.state === 'passed' && cur.review.digest === cur.digest) return cur;
+    if (cur.review?.state === 'passed' && cur.review.digest === cur.digest && cur.preview !== undefined && cur.review.basisDigest === cur.preview.digest) return cur;
     const r = this.deps.review;
     const at = this.now();
     const authors = r?.authorsOf(app) ?? null;
@@ -405,17 +505,44 @@ export class AppStageService {
         const c = tx.get(id);
         // Only the digest the review judged: a stage that moved on meanwhile takes no verdict.
         if (c === null || c.state !== 'staged' || c.digest !== review.digest) throw refuse(409, 'stage_stale', 'the stage changed while it was being reviewed: ask again');
-        if (c.review?.state === 'passed' && c.review.digest === c.digest) return structuredClone(c); // a pass already recorded stands
+        if (c.review?.state === 'passed' && c.review.digest === c.digest && c.review.basisDigest === review.basisDigest) return structuredClone(c); // a pass already recorded for this basis stands
         return structuredClone(tx.update(c, { review }));
       });
-    const none = { digest: cur.digest, seat: null, model: null, modelSource: 'unknown' as const, contextKind: 'fresh' as const, standIn: false, runId: null, at };
+    // The review judges what approve can run: the preview's resolved request. A missing or expired preview is made (the same
+    // route the person's own preview takes; nothing is sent), and the review attests that preview's digest.
+    let basis: StageRecord = cur;
+    if (cur.preview === undefined || this.now() >= cur.preview.expiresAt) {
+      try {
+        basis = await this.preview(app, id, actor);
+      } catch (err) {
+        basis = cur;
+        if (cur.preview === undefined) {
+          const why = err instanceof Error ? err.message : 'error';
+          return this.deps.stages.locked((tx) => {
+            const c = tx.get(id);
+            if (c === null || c.state !== 'staged') throw refuse(409, 'stage_stale', 'the stage changed: ask again');
+            return structuredClone(tx.update(c, { review: { digest: c.digest, seat: null, model: null, modelSource: 'unknown', contextKind: 'unknown', standIn: false, runId: null, at, state: 'unavailable', evidenceClass: 'none', reason: `the resolved write could not be prepared for review (${why}): nothing was sent` } }));
+          });
+        }
+      }
+    }
+    const basisDigest = basis.preview?.digest ?? cur.preview?.digest ?? '';
+        let resolved: ResolvedWrite | null = null;
+    const none = { digest: cur.digest, basisDigest, seat: null, model: null, modelSource: 'unknown' as const, contextKind: 'unknown' as const, standIn: false, runId: null, at };
     const unavailable = (reason: string) => record({ ...none, state: 'unavailable', evidenceClass: 'none', reason });
     if (r?.reviewer === undefined) return unavailable('no reviewer is wired on this daemon: sign in a second helper that did not build this app, or ask your admin to change the requirement');
     // Unknown builders fail closed: without them no seat can be shown not to be a party.
     if (authors === null) return unavailable("this app's builders are not recorded, so no reviewer can be shown to be independent of them: ask your admin");
     let out: StageReviewResult | { unavailable: string };
     try {
-      out = await r.reviewer.review({ app, action: cur.action, digest: cur.digest, params: cur.params, exclude: authors });
+      let origin: { request: string | null; actionFacts: StageReviewInput['actionFacts'] } = { request: null, actionFacts: null };
+      try {
+        origin = (await r.originOf?.(app, cur.version, cur.action)) ?? origin;
+      } catch {
+        /* unreadable = not on record: the reviewer then cannot pass on "fits the request" */
+      }
+      resolved = basis.preview === undefined ? null : resolvedWriteOf(basis.preview.card, origin.actionFacts?.viewerClaims);
+      out = await r.reviewer.review({ app, action: cur.action, digest: cur.digest, params: cur.params, exclude: authors, version: cur.version, request: origin.request === null ? null : boundedRequest(origin.request), actionFacts: origin.actionFacts, resolved, basisDigest });
     } catch (err) {
       out = { unavailable: `the review could not run (${err instanceof Error ? err.message : 'error'})` };
     }
@@ -432,7 +559,7 @@ export class AppStageService {
     const party = authors.some((x) => base(x) === base(receipt.seat));
     const independent = !receipt.standIn && !party;
     const review: StageReview = {
-      digest: cur.digest, seat: receipt.seat.trim(), model: receipt.model, modelSource: receipt.modelSource, contextKind: receipt.contextKind, standIn: receipt.standIn, runId: out.runId, at,
+      digest: cur.digest, basisDigest, seat: receipt.seat.trim(), model: receipt.model, modelSource: receipt.modelSource, contextKind: receipt.contextKind, standIn: receipt.standIn, runId: out.runId, at,
       evidenceClass: independent ? 'E3' : receipt.standIn ? 'E2' : 'none',
       state: !independent ? 'not_independent' : out.verdict === 'pass' ? 'passed' : 'failed',
       ...(!independent ? { reason: receipt.standIn ? 'a stand-in on the same helper checked it: that never satisfies an independent review' : 'a seat that built this app (or another instance of the same helper) checked it: it is a party, not an independent reviewer' } : out.reason !== undefined ? { reason: out.reason } : {}),
@@ -445,7 +572,7 @@ export class AppStageService {
   /** The refusal of an approve when this stage holds no passing independent review of its digest (the caller knows the requirement is independent). */
   private reviewWords(s: StageRecord): string | null {
     const v = s.review;
-    if (v !== undefined && v.state === 'passed' && v.evidenceClass === 'E3' && !v.standIn && v.digest === s.digest) return null;
+    if (v !== undefined && v.state === 'passed' && v.evidenceClass === 'E3' && !v.standIn && v.digest === s.digest && v.basisDigest !== undefined && v.basisDigest === s.preview?.digest) return null;
     const why = v === undefined ? 'It has not been reviewed yet.' : v.state === 'passed' ? 'Its review does not cover this version.' : v.state === 'failed' ? 'Its reviewer did not pass it.' : v.state === 'not_independent' ? `Its review does not count: ${v.reason ?? 'the reviewer was not independent'}.` : `${v.reason ?? 'No reviewer was available.'}`;
     return `Your organisation requires a reviewer who did not build this app to pass this write before it is applied. ${why} Ask for the review (sign in a helper that did not build the app first if none is available); nothing was sent.`;
   }
@@ -521,7 +648,7 @@ export class AppStageService {
       madeGrant = true;
     }
     const p = await ap.prepareWrite(app, cur.action, { version: cur.version, params: cur.params, idempotencyKey: cur.key, actor });
-    const digest = sha(canonicalJson(p.card));
+    const digest = previewDigestOf(p.card);
     return this.deps.stages.locked((tx) => {
       const c = tx.get(id);
       if (c === null || c.state !== 'staged' || c.digest !== cur.digest) throw refuse(409, 'stage_stale', 'the stage changed while its preview was made: ask again');
@@ -560,9 +687,15 @@ export class AppStageService {
       const c = tx.get(id);
       if (c === null || c.viewer !== actor.id) throw refuse(404, 'unknown_stage', `no stage ${id} of ${app} for you`);
       if (c.state !== 'staged') return null;
+      // What was read before the lock is compared again HERE: a preview made meanwhile (another record, another digest) is not what the person echoed.
+      if (c.preview === undefined || c.preview.digest !== previewDigest || c.record !== record) throw refuse(409, 'preview_required', 'the preview changed while you approved: open it again and approve what you are shown; nothing was sent');
       if (need === 'independent') {
         const words = this.reviewWords(c);
-        if (words !== null) throw refuse(409, 'independent_review_required', words);
+        if (words !== null) {
+          const v = c.review;
+          const stale = v !== undefined && v.state === 'passed' && v.digest === c.digest && v.basisDigest !== c.preview?.digest;
+          throw refuse(409, stale ? 'review_stale' : 'independent_review_required', stale ? 'The review passed a different request than the one you are approving (the target, the viewer or a resolved argument changed after it). Ask for the review again; nothing was sent.' : words);
+        }
       }
       return structuredClone(tx.update(c, { state: 'applying', epoch: this.deps.stages.epoch }));
     });
