@@ -194,9 +194,13 @@ export function assertScratchBoot(host: string, env: NodeJS.ProcessEnv = process
  */
 export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv = process.env, exit: () => void = () => process.kill(process.pid, 'SIGTERM')): void {
   const ident = scratchIdentityFromEnv(env);
+  installDockerHost = null;
   if (ident === null) return;
   armScratchSources();
   const key = createPrivateKey({ key: ident.privateJwk, format: 'jwk' });
+  const dockerHost = env[SCRATCH_INSTALL_DOCKER_HOST_ENV];
+  if (env === process.env) delete process.env[SCRATCH_INSTALL_DOCKER_HOST_ENV];
+  installDockerHost = validDockerSocket(dockerHost) ? dockerHost : null;
   const control = takeSecrets(env);
   const repoDir = env[SCRATCH_ENV_REPO_DIR] ?? '';
   let caps = SCRATCH_DEFAULT_CAPS;
@@ -225,11 +229,40 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
   // A write's answer vouches for its origin: the recorder sends a nonce and checks this signature on the answer, so a write
   // that landed on some other daemon (a swapped port) is caught and fails the take. The signature binds the nonce, origin and
   // daemon id, NOT the response status or body: the recorder must read the status itself.
-  app.addHook('onSend', async (req, reply, payload) => {
+  const PROOF_HEADER = 'x-wicked-scratch-proof';
+  const proofFor = (req: import('fastify').FastifyRequest): string | null => {
     const n = req.headers['x-wicked-scratch-nonce'];
-    if (typeof n === 'string' && /^[0-9a-f]{16,64}$/.test(n)) {
-      reply.header('x-wicked-scratch-proof', sign(null, Buffer.from(`wicked-scratch-write|${n}|http://127.0.0.1:${req.socket.localPort}|${ident.id}`), key).toString('base64url'));
-    }
+    if (typeof n !== 'string' || !/^[0-9a-f]{16,64}$/.test(n)) return null;
+    return sign(null, Buffer.from(`wicked-scratch-write|${n}|http://127.0.0.1:${req.socket.localPort}|${ident.id}`), key).toString('base64url');
+  };
+  // A hijacked reply (the interactive proxy's fork/export answers) skips onSend and writes its own headers: sign at the raw
+  // response instead, and drop any proof an upstream sent, so the proof is always this daemon's own.
+  // Every request gets the wrapper (a reply with no nonce still must not pass an upstream's proof through as if it were ours).
+  // Only the final writeHead is covered: a 1xx informational reply (writeContinue / writeEarlyHints / writeProcessing) is
+  // never a write's answer, and the recorder reads the proof off the final response.
+  app.addHook('onRequest', async (req, reply) => {
+    const proof = proofFor(req);
+    const raw = reply.raw;
+    const writeHead = raw.writeHead.bind(raw) as (...a: unknown[]) => unknown;
+    (raw as { writeHead: unknown }).writeHead = (...a: unknown[]): unknown => {
+      // Copy, never edit, what the caller passed (it may be frozen): native writeHead accepts those.
+      const last = a.length - 1;
+      const h = a[last];
+      if (h !== null && typeof h === 'object' && !Array.isArray(h)) {
+        a[last] = Object.fromEntries(Object.entries(h as Record<string, unknown>).filter(([k]) => k.toLowerCase() !== PROOF_HEADER));
+      } else if (Array.isArray(h)) {
+        const kept: unknown[] = [];
+        for (let i = 0; i < h.length; i += 2) if (!(typeof h[i] === 'string' && (h[i] as string).toLowerCase() === PROOF_HEADER)) kept.push(h[i], h[i + 1]);
+        a[last] = kept;
+      }
+      if (proof !== null) raw.setHeader(PROOF_HEADER, proof);
+      else raw.removeHeader(PROOF_HEADER);
+      return writeHead(...a);
+    };
+  });
+  app.addHook('onSend', async (req, reply, payload) => {
+    const proof = proofFor(req);
+    if (proof !== null) reply.header(PROOF_HEADER, proof);
     return payload;
   });
   app.addHook('preHandler', async (req, reply) => {
@@ -321,6 +354,24 @@ export function dropBootEstateStore(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return env;
 }
 
+/**
+ * (crew#2276) The container runtime socket a throwaway daemon's own cluster install may use. The operator names it in the
+ * PARENT daemon's `WICKED_SCRATCH_DOCKER_HOST` (off by default, next to `WICKED_SCRATCH_KUBECONFIG`); only a local unix socket
+ * path is taken (no tcp or ssh endpoint, no `..`). The scratch daemon receives it as `WICKED_SCRATCH_INSTALL_DOCKER_HOST`, which
+ * only the install child reads: it is never `DOCKER_HOST` in the daemon's own environment, so no other child inherits it.
+ * LIMIT, plainly: this stops INHERITANCE by children, not same-uid inspection. `ps eww` (macOS) and `/proc/<pid>/environ` (Linux) still
+ * show the environment block the daemon started with, and seats run as the operator's own user on the host, so a seat with a shell can
+ * find the socket today (it is also just the operator's own runtime socket). A seat with a shell is host-trusted at that level.
+ */
+export const SCRATCH_INSTALL_DOCKER_HOST_ENV = 'WICKED_SCRATCH_INSTALL_DOCKER_HOST';
+const DOCKER_SOCKET_RE = /^unix:\/\/\/[A-Za-z0-9._\/@ +-]+$/;
+export function validDockerSocket(v: unknown): v is string {
+  return typeof v === 'string' && v.length <= 512 && DOCKER_SOCKET_RE.test(v) && !v.split('/').includes('..');
+}
+// Read once at boot by registerScratchMode and removed from the process environment (as takeSecrets does for the key and the
+// control secret), so no child this daemon starts inherits it. Null on an ordinary daemon: it never reaches that install route.
+let installDockerHost: string | null = null;
+export function scratchInstallDockerHost(): string | null { return installDockerHost; }
 /** Cluster cleanup runs only for a daemon given its own cluster AND an explicit context: without a context kubectl would use the real daemon's current one. */
 export function clusterCleanupWanted(base: NodeJS.ProcessEnv): boolean {
   return base['WICKED_SCRATCH_KUBECONFIG'] !== undefined && base['WICKED_SCRATCH_K8S_CONTEXT'] !== undefined && base['WICKED_SCRATCH_K8S_CONTEXT'] !== '';
@@ -333,6 +384,7 @@ export function scratchEnv(base: NodeJS.ProcessEnv, dir: string, ident: { id: st
   if (clusterCleanupWanted(base)) {
     env['KUBECONFIG'] = base['WICKED_SCRATCH_KUBECONFIG'];
     env['WICKED_K8S_CONTEXT'] = base['WICKED_SCRATCH_K8S_CONTEXT'];
+    if (validDockerSocket(base['WICKED_SCRATCH_DOCKER_HOST'])) env[SCRATCH_INSTALL_DOCKER_HOST_ENV] = base['WICKED_SCRATCH_DOCKER_HOST'];
   }
   Object.assign(env, {
     // Temporary files (an export's ffmpeg staging copy, a clone's scratch space) stay inside the throwaway home, never the host's TMPDIR.

@@ -1,6 +1,6 @@
 {
   "name": "wicked-crew",
-  "version": "0.28.4",
+  "version": "0.28.5",
   "description": "The harness for the coding agents you already use: runs Claude Code, Codex, GitHub Copilot, OpenCode and Pi in sandboxes. By default a different agent reviews the work, and built-in feature, bug-fix, migration, MCP-server and editor-plugin jobs are acceptance-tested before delivery unless a labelled waiver or skip says otherwise. It also connects your databases, files, APIs and issue trackers for apps you build by chat, and agents read a database only through one data gate.",
   "keywords": [
     "coding-agents",
@@ -83,8 +83,8 @@
     "undici": "^6.28.1",
     "vitest": "^5.0.2",
     "wicked-bus": "^2.5.0",
-    "wicked-crew-api-types": "^0.244.0",
-    "wicked-studio": "0.24.2"
+    "wicked-crew-api-types": "^0.245.0",
+    "wicked-studio": "0.24.3"
   },
   "engines": {
     "node": ">=22.12.0"
