@@ -9801,7 +9801,20 @@ export interface DocCheck {
    * reviewing seat is not one of their seats — shown, never inferred. `author_known: false` (a version
    * the operator typed, or runs no longer on record) means no seat could be excluded, and says so.
    */
-  by: { seat: string | null; evaluator: boolean; excluded_seats: string[]; author_known: boolean };
+  by: {
+    seat: string | null;
+    evaluator: boolean;
+    excluded_seats: string[];
+    author_known: boolean;
+    /** Present only on a same-seat check: the seat that wrote the document checked it on a different model. A labelled stand-in; `evaluator` is false. */
+    review_kind?: 'stand_in_model';
+    /** The model(s) it was written on, and the one it was checked on (pinned by crew; never guessed). */
+    author_model?: string | null;
+    reviewer_model?: string | null;
+    /** Whether each model id was pinned by crew (`explicit_pin`) or reported by the provider (`provider_report`). */
+    author_model_source?: 'explicit_pin' | 'provider_report' | null;
+    reviewer_model_source?: 'explicit_pin' | 'provider_report' | null;
+  };
   /** The skill the reviewer loaded; `null` when it worked from the built-in rubric (the skill is not installed). */
   skill: string | null;
   run_id: string;
@@ -10884,6 +10897,11 @@ export interface ProposalSource {
 export interface ProposalHelpers {
   seats: string[];
   label: string;
+  /**
+   * Present only on a ONE-seat card: the one real helper writes on `writerModel`, then checks on `reviewerModel`
+   * (a same CLI / different-model check, a labelled stand-in, never an independent review). Both are canonical ids.
+   */
+  check?: { kind: 'same_cli_different_model'; writerModel: string; reviewerModel: string };
 }
 
 /** "About 10–20 min · 3 agent steps · median of 4 past documents here: 9 min, $0.62". Unknown parts are left out. */
