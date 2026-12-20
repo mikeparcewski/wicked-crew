@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+## [0.28.6] — 2026-12-20
+
+Patch release on 0.28.5. Requires wicked-core-ts 0.19.2 exactly and bundles wicked-studio 0.24.3 exactly; wicked-crew-api-types moves to 0.246.0 (adds the Apps weekly-review surfaces: staged writes, review, lineage and assignments, one-seat turn preview, chat resume; it adds fields and widens a few unions, so a consumer with an exhaustive switch on those unions must handle the new members). What changed: the weekly-review Apps path (stage, approve, reconcile, separate-seat review, conversation lineage, one-seat turn and its preview), chat resume, the shared per-seat model catalog and review models, the recorder's scratch daemon routes (REST fixture source, a bounded demo of the daemon's own origin, demo script and export, editor pack install) and the wicked-core-ts 0.19.2 pin.
+
 ### Added
 
 - **Apps: a staged write can require a separate-seat review before it is applied (Refs #2313).** `POST /apps/:app/stages/:sid/review` asks for a review of the stage's exact digest; where `WICKED_APPS_WRITE_REVIEW` is set to anything but `none` (unset = no review required, as before), approve is refused (`409 independent_review_required`, nothing sent) until a real seat that did not build the app has passed it. A stand-in, a seat that built the app, a failed or unavailable review never satisfies it. The stage records the seat, model, context, provenance and evidence class. Who reviewed (seat, stand-in or not) is read from the engine's receipt of the review run, never from the reviewer's answer; unknown app builders fail closed; a recorded pass is final for its digest. The run-based reviewer is wired separately; until then a required review reports itself unavailable with the way out.
