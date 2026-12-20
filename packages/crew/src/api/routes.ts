@@ -345,6 +345,8 @@ const BRIEF_COPY_MAX = 512 * 1024;
 import { registerInteractiveDocDelete } from '../interactive/doc-delete-routes.js';
 import { registerInteractiveDocChecks } from '../interactive/doc-checks-routes.js';
 import { crewStateHome, stateHomeOfDb, wickedWorkRoot } from '../projects/state-home.js';
+import { DiscoveredModelCatalog } from '../interactive/model-catalog.js';
+import { AuthorModelStore, oneSeatClisJson, planSameSeatCheck, type SeatRecord } from '../interactive/review-models.js';
 import { chatStartStandIns, demoShowOf, factsOf, inputLines, jobInputsOfProposal, jobLaunchCommon, jobLaunchRoster, jobRevisionLaunch, personPid, requestDigest, SELF_SEATED, type JobFacts } from './chat-jobs.js';
 import { DocumentsRefused, documentsClause, RUN_DOCS_TOKENS_MAX, removeStagedDocuments, stagedDocumentsRemoved, stagedDocumentsOf, stageRunDocuments, type StagedDocuments } from './run-documents.js';
 import { checkSourcePick, projectSources, RUN_SOURCES_MAX, runSourcesDeps, type RunSourcePicks, webScopeReason } from './run-sources.js';
@@ -502,6 +504,7 @@ import { unitTokenProbe, type UnitTokenProbe } from './seat-token.js';
 import { broadcast } from '../events/bus.js';
 import type { AppActionStore } from '../apps/actions/store.js';
 import { AppWritePath } from '../apps/actions/write-path.js';
+import { AppStageService, type AppStageStore, stageApplyOver, writeReviewRequirementFromEnv } from '../apps/actions/stages.js';
 import { AppExecutor } from '../apps/exec/executor.js';
 import { localViewerOf, type Viewer } from '../apps/exec/viewer.js';
 import type { Actor, Actor as AppsActor } from '../core/types.js';
@@ -1793,6 +1796,8 @@ interface RuntimeServices {
   appsVerifyUnitToken?: (token: string) => Promise<{ runId: string; phase: string } | null>;
   /** (K2b) Grants and action records (`daemon-apps-actions.json`); with `apps`, the action routes serve for real. */
   appsActions?: AppActionStore;
+  /** (weekly review) Staged writes' durable store; absent = no stage routes. */
+  appsStages?: AppStageStore;
   /** (K2b) Who a viewer is (email, name) for viewer-bound parameters; default: the global git identity for the local actor. */
   appsViewerOf?: (actor: AppsActor) => Promise<Viewer>;
   /** The eval RUN history store behind `/testing/evals[/:id]` — `createServer` builds one over the
@@ -2149,6 +2154,8 @@ export function registerRoutes(
     ? { context: true, instructions: true, proposals: true, create: true, refine: true, theme: true, demo: true, stub: true, stubOps, onboard: true, cutInView: true, cut: true }
     : { context: true, instructions: true, proposals: true, create: realCreate, refine: realRefine, theme: true, demo: false, onboard: true, cutInView: true, cut: true };
   const proposalLaunchers = new LaunchOnceRegistry();
+  const discoveredModels = new DiscoveredModelCatalog();
+  const authorModelsOnDisk = new AuthorModelStore(join(crewStateHome(), 'interactive-edits', '_author-models', 'models.json'));
   proposalLaunchers.register('theme', new ThemeLauncher());
   // studio#1140 (a): Go on a cut card posts its frozen ops to the video tool's recut (real in the test configuration
   // too: it starts no run, and the video tool is the authority on every change).
@@ -2387,6 +2394,19 @@ export function registerRoutes(
           ...(appsExecutor !== undefined ? { executor: appsExecutor } : {}),
         })
       : undefined;
+  const appsStages =
+    appsWritePath !== undefined && runtime.appsStages !== undefined
+      ? new AppStageService({
+          stages: runtime.appsStages,
+          basis: (slug, action, version) => appsWritePath.stageBasis(slug, action, version),
+          headVersion: async (slug) => (await runtime.apps!.detail(slug)).head.version,
+          audit,
+          review: { requirement: async () => writeReviewRequirementFromEnv(process.env), authorsOf: (slug) => runtime.apps?.authorSeats(slug) ?? null },
+          ...(runtime.apps !== undefined && runtime.appsActions !== undefined
+            ? { apply: stageApplyOver({ writePath: appsWritePath, actions: runtime.appsActions, store: runtime.apps, ...(appsExecutor !== undefined ? { executor: appsExecutor } : {}) }) }
+            : {}),
+        })
+      : undefined;
   if (runtime.apps !== undefined) {
     registerAppRoutes(app, {
       store: runtime.apps,
@@ -2412,6 +2432,7 @@ export function registerRoutes(
       },
       ...(appsExecutor !== undefined ? { executor: appsExecutor } : {}),
       ...(appsWritePath !== undefined ? { writePath: appsWritePath } : {}),
+      ...(appsStages !== undefined ? { stages: appsStages } : {}),
       ...(runtime.appsVerifyUnitToken !== undefined ? { verifyUnitToken: runtime.appsVerifyUnitToken } : {}),
       ...(typeof adapter.projectsSupported === 'function' && adapter.projectsSupported()
         ? { projectExists: async (id: string) => (await adapter.projectGet(id)) !== null }
@@ -6458,6 +6479,12 @@ export function registerRoutes(
       return { ok: true, name: scope.repos[0]!.name };
     },
     rosterEligible: () => proposalRoster(rosterWithStanding()),
+    sameSeatCheck: async (seat) => {
+      const record = (rosterWithStanding() as SeatRecord[]).find((s) => s.key === seat);
+      if (record === undefined) return { ok: false, blocker: `${seat} is not on the roster` };
+      await discoveredModels.ensure(seat);
+      return planSameSeatCheck(record, discoveredModels, typeof record['display_name'] === 'string' ? record['display_name'] : seat);
+    },
     coverage: (keys, bound, relaunch) => {
       const p = { seats: { keys: [...keys], lead: keys[0] ?? null, label: '' }, ...(relaunch !== undefined ? { relaunch } : {}) };
       const { roster } = jobLaunchRoster(launchRosterNaming(rosterWithStanding({ launch: true }), p.seats.lead ?? undefined, keys), p);
@@ -13642,11 +13669,8 @@ export function registerRoutes(
       ...(runtime.fenceBoundDraft !== undefined ? { fence: runtime.fenceBoundDraft } : {}),
       records: (chatId) => chatHistory?.messages(chatId) ?? chatTranscripts?.read(chatId) ?? [],
       instanceOf: (chatId) => chatHistory?.stateOf(chatId)?.instance ?? null,
-      clisJsonFor: (seats) => {
-        const roster = rosterWithStanding() as Array<{ key?: unknown }>;
-        const picked = seats.map((k) => roster.find((s) => s.key === k));
-        return picked.some((s) => s === undefined) ? null : JSON.stringify(picked);
-      },
+      clisJsonFor: (seats, check) => oneSeatClisJson(rosterWithStanding() as SeatRecord[], seats, check),
+      recordAuthorModel: (runId, seat, model) => authorModelsOnDisk.record(runId, seat, model),
       log: (m) => app.log.warn(m),
     }));
   }
@@ -13676,11 +13700,8 @@ export function registerRoutes(
         const decision = await resolveProjectGraphBinding(adapter, projectId, undefined).catch(() => ({ binding: null }));
         return decision.binding?.dbPath ?? null;
       },
-      clisJsonFor: (seats) => {
-        const roster = rosterWithStanding() as Array<{ key?: unknown }>;
-        const picked = seats.map((k) => roster.find((s) => s.key === k));
-        return picked.some((s) => s === undefined) ? null : JSON.stringify(picked);
-      },
+      clisJsonFor: (seats, check) => oneSeatClisJson(rosterWithStanding() as SeatRecord[], seats, check),
+      recordAuthorModel: (runId, seat, model) => authorModelsOnDisk.record(runId, seat, model),
       styleOf: (entry) => {
         const seed = CATALOG_SEEDS.find((c) => c.id === entry);
         return seed !== undefined && seed.launch.kind === 'document' ? seed.launch.style : 'web';

@@ -125,6 +125,7 @@ import { OnboardBlock, resolveOnboard, type OnboardBlockBody, type OnboardResolv
 import { CUT_BLOCKING, CutBlock, cutInterruptedWords, resolveCut, type CutBlockBody, type CutResolveDeps } from './proposal-cut.js';
 import { STAND_IN_CARD_ASK, STAND_IN_CHOICE_ASK } from '../core/stand-in.js';
 import { lostFrom } from '../core/run-history.js';
+import type { SameSeatPlan } from '../interactive/review-models.js';
 
 // ── the block ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -712,6 +713,8 @@ export interface ChatProposalDeps {
    *  out), opt-in seats included (`proposalRoster` in routes.ts, F43, crew#1590): the default launch rule applies to the
    *  pool drawn from when nobody chose (`jobSeatPool`). */
   rosterEligible(): ReadonlyArray<{ key: string; name: string }>;
+  /** (c-xmodel-review) With ONE eligible seat: can it write on one model and check on another? Absent = a document still needs two helpers. */
+  sameSeatCheck?(seat: string): Promise<SameSeatPlan>;
   /** (F1/F2) The `newWorkSeats` setting: the seats new work is drawn from (`core/job-seats.ts`); `null` or absent =
    *  the default launch rule over the eligible seats (no opt-in seat unless it is the only one). Throws (`NewWorkSeatsRefusal` with the reason) when it is set but can't be read or is invalid. */
   newWorkSeats?(): Promise<readonly string[] | null | undefined>;
@@ -991,6 +994,7 @@ class EditRefusal extends Error {}
 
 /** The one block a person can lift from the card (Change something → two helpers); every other block is the record's. */
 const NEEDS_HELPER = 'Needs a second helper to check it';
+const isNeedsHelper = (blocked: string | null | undefined): boolean => blocked != null && blocked.startsWith(NEEDS_HELPER);
 /** (F1/F2) The proposal kinds whose seats or helpers come from `newWorkSeats` (a theme and an onboard start no seat). */
 const SEATED_KINDS: ReadonlySet<string> = new Set(['job', 'create', 'refine', 'demo']);
 
@@ -1303,7 +1307,7 @@ export class ChatProposals {
         }
       }
       const sources = await this.resolveSources(block.sources, { chatId, turnId, records, binding, turnHas, chat, words, personNamed: false });
-      const { helpers, block: helperBlock, seatsUnread } = await this.docHelpers(chat);
+      const { helpers, block: helperBlock, seatsUnread } = await this.docHelpers(chat, undefined, true, 'refine');
       if (helperBlock !== null) blocked.push(helperBlock);
       const title = target?.title ?? (ref !== null ? humanDoc(ref.doc) : block.refine);
       return {
@@ -1369,7 +1373,7 @@ export class ChatProposals {
       demo = { url, audience: block.audience ?? null, show: block.show ?? null };
     }
     const sources = kind === 'create' ? await this.resolveSources(block.sources, { chatId, turnId, records, binding, turnHas, chat, words, personNamed: false }) : [];
-    const { helpers, block: helperBlock, seatsUnread } = await this.docHelpers(chat, input.helperSeats, input.helperWriterNamed ?? true);
+    const { helpers, block: helperBlock, seatsUnread } = await this.docHelpers(chat, input.helperSeats, input.helperWriterNamed ?? true, kind === 'create' ? 'create' : null);
     if (helperBlock !== null) blocked.push(helperBlock);
     return {
       pid, chatId, turnId, kind, seat,
@@ -1855,6 +1859,16 @@ export class ChatProposals {
       if (lost.length > 0) {
         return { code: 409, body: { code: 'helper_unavailable', error: `${lost.join(' and ')} can't work now; pick another helper`, view: viewOf(folded) } };
       }
+      // A one-seat card is planned again at Go: the seat's models, the engine's stand-in support and the pins may have
+      // moved since the card was drawn, and a card never launches on a plan it no longer holds.
+      const check = resolution.helpers.check;
+      if (check !== undefined && resolution.helpers.seats.length === 1) {
+        const op = kind === 'refine' ? 'refine' : 'create';
+        const again = this.deps.sameSeatCheck !== undefined && this.deps.standInsFor?.(PROPOSAL_WORKFLOWS[op]) === true ? await this.deps.sameSeatCheck(resolution.helpers.seats[0]!).catch(() => null) : null;
+        if (again === null || !again.ok || again.writerModel !== check.writerModel || again.reviewerModel !== check.reviewerModel) {
+          return { code: 409, body: { code: 'helper_unavailable', error: `${again !== null && !again.ok ? again.blocker : "this helper's models changed"}; check the card again`, view: viewOf(folded) } };
+        }
+      }
     }
     // A job's seats can still work: Go never launches with fewer of them than the proposal names (codex r2).
     if (kind === 'job' && resolution.seats !== undefined && resolution.seats.keys.length > 0) {
@@ -2205,7 +2219,7 @@ export class ChatProposals {
       const helpers = this.helpers(chat, edits.helpers, pool);
       if (helpers === null) throw new EditRefusal('pick two different helpers that can work now');
       // Two helpers lift the block a person can lift: a missing second helper, or none drawn while the setting was bad.
-      next = { ...next, helpers, blocked: next.blocked === NEEDS_HELPER ? null : next.blocked };
+      next = { ...next, helpers, blocked: isNeedsHelper(next.blocked) ? null : next.blocked };
     }
     // A3 (§4.2 Change something, create): the project — only in a chat filed in no project. Every source, repository
     // and turn is re-checked against the target below; what is outside it is struck (a `message:` whole).
@@ -2670,7 +2684,7 @@ export class ChatProposals {
   /** Refuse an unreadable setting, or redraw a card that was drawn without it. Called under the chat lock. */
   private async seatsSettingRefusal(chatId: string, p: ArtifactProposal, folded: FoldedProposal, instance: string | null): Promise<DecideResult | null> {
     if (!SEATED_KINDS.has(p.kind)) return null;
-    const { pool, refusal } = await this.seatPool();
+    const { refusal } = await this.seatPool();
     if (refusal !== undefined) return { code: 409, body: { code: refusal.code, error: refusal.message, view: viewOf(folded) } };
     if (!p.seatsUnread && !folded.proposal.seatsUnread) return null;
     const current = foldProposals(this.deps.records(chatId)).get(p.pid);
@@ -2695,8 +2709,8 @@ export class ChatProposals {
         });
         fresh = { ...base, ...keepReshape(await this.proposalOf(chatId, recorded.pid, { ...factsOf(recorded), lead: null, seats: null }, ctx, this.deps.records(chatId), true, recorded), recorded) };
       } else {
-        const helpers = this.helpers({ lead: null, seats: [] }, undefined, pool);
-        fresh = { ...base, helpers, blocked: helpers === null ? NEEDS_HELPER : recorded.blocked === NEEDS_HELPER ? null : recorded.blocked };
+        const drawn = await this.docHelpers({ lead: null, seats: [] }, undefined, true, recorded.kind === 'create' || recorded.kind === 'refine' ? recorded.kind : null);
+        fresh = { ...base, helpers: drawn.helpers, blocked: drawn.helpers === null ? (drawn.block ?? NEEDS_HELPER) : isNeedsHelper(recorded.blocked) ? null : recorded.blocked };
       }
       if (!this.write(chatId, { at: this.now(), turnId: current.turnId, kind: 'proposal', proposal: fresh }, instance)) return this.gone(chatId);
     }
@@ -2738,7 +2752,7 @@ export class ChatProposals {
   }
 
   /** A document's two default helpers from the pool, and the line that blocks it when there are none. */
-  private async docHelpers(chat: ProposalChat, chosen?: readonly string[], writerNamed = true): Promise<{ helpers: ProposalHelpers | null; block: string | null; seatsUnread?: boolean }> {
+  private async docHelpers(chat: Pick<ProposalChat, 'lead' | 'seats'>, chosen?: readonly string[], writerNamed = true, oneSeat: 'create' | 'refine' | null = null): Promise<{ helpers: ProposalHelpers | null; block: string | null; seatsUnread?: boolean }> {
     const { pool, refusal } = await this.seatPool();
     const eligible = new Set(this.deps.rosterEligible().map((s) => s.key));
     let seats = chosen === undefined ? undefined : [...new Set(chosen)].filter((k) => eligible.has(k)).slice(0, 2);
@@ -2750,6 +2764,18 @@ export class ChatProposals {
       if (other !== undefined) seats = writerNamed && chosen?.[0] === seats[0] ? [seats[0]!, other] : [other, seats[0]!];
     }
     const helpers = this.helpers(chat, seats, pool);
+    const only = pool.filter((s) => eligible.has(s.key));
+    if (helpers === null && only.length === 1 && eligible.size === 1 && this.deps.sameSeatCheck !== undefined && oneSeat !== null && this.deps.standInsFor?.(PROPOSAL_WORKFLOWS[oneSeat]) === true) {
+      // The engine must take labelled stand-ins for this workflow; a job whose checks must be independent never gets here.
+      // One signed-in helper: it may write on one model and check on another, said plainly, or the card says why not.
+      const key = only[0]!.key;
+      const name = this.deps.rosterEligible().find((s) => s.key === key)?.name ?? key;
+      const plan = await this.deps.sameSeatCheck(key).catch((): SameSeatPlan => ({ ok: false, blocker: `${name}'s models could not be read` }));
+      if (plan.ok) {
+        return { helpers: { seats: [key], label: `${name}: writes, then a same CLI / different-model check of the page (not an independent review; the writing run's own check is not model-checked yet)`, check: { kind: 'same_cli_different_model', writerModel: plan.writerModel, reviewerModel: plan.reviewerModel } }, block: null, ...(refusal !== undefined ? { seatsUnread: true } : {}) };
+      }
+      return { helpers: null, block: `${NEEDS_HELPER}: ${plan.blocker}. Sign in a second helper.`, ...(refusal !== undefined ? { seatsUnread: true } : {}) };
+    }
     return { helpers, block: helpers === null ? NEEDS_HELPER : null, ...(refusal !== undefined ? { seatsUnread: true } : {}) };
   }
 
@@ -2921,7 +2947,7 @@ export class ChatProposals {
     const choices = (ctx.pool ?? ctx.roster).filter((s) => s.key !== made.helpers?.seats[0]).slice(0, 4).map((s) => ({ label: `${s.name} writes`, edit: { lead: s.key } }));
     const seatsTok: ProposalToken = {
       id: 'seats', kind: 'seats',
-      label: made.helpers === null ? 'two helpers needed' : `${nameOf(made.helpers.seats[0]!)} writes, ${nameOf(made.helpers.seats[1]!)} checks`,
+      label: made.helpers === null ? 'two helpers needed' : made.helpers.seats.length === 1 ? `${nameOf(made.helpers.seats[0]!)} writes, then a different-model check of the page (not independent)` : `${nameOf(made.helpers.seats[0]!)} writes, ${nameOf(made.helpers.seats[1]!)} checks`,
       swap: choices.length > 0 ? { choices } : null,
     };
     const kindTok = { id: 'kind', kind: (card.variant !== undefined ? 'option' : 'card') as 'option' | 'card', label: nounOf(card, shape.option), swap: null };

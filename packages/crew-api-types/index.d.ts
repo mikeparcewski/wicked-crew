@@ -9801,7 +9801,20 @@ export interface DocCheck {
    * reviewing seat is not one of their seats — shown, never inferred. `author_known: false` (a version
    * the operator typed, or runs no longer on record) means no seat could be excluded, and says so.
    */
-  by: { seat: string | null; evaluator: boolean; excluded_seats: string[]; author_known: boolean };
+  by: {
+    seat: string | null;
+    evaluator: boolean;
+    excluded_seats: string[];
+    author_known: boolean;
+    /** Present only on a same-seat check: the seat that wrote the document checked it on a different model. A labelled stand-in; `evaluator` is false. */
+    review_kind?: 'stand_in_model';
+    /** The model(s) it was written on, and the one it was checked on (pinned by crew; never guessed). */
+    author_model?: string | null;
+    reviewer_model?: string | null;
+    /** Whether each model id was pinned by crew (`explicit_pin`) or reported by the provider (`provider_report`). */
+    author_model_source?: 'explicit_pin' | 'provider_report' | null;
+    reviewer_model_source?: 'explicit_pin' | 'provider_report' | null;
+  };
   /** The skill the reviewer loaded; `null` when it worked from the built-in rubric (the skill is not installed). */
   skill: string | null;
   run_id: string;
@@ -10884,6 +10897,11 @@ export interface ProposalSource {
 export interface ProposalHelpers {
   seats: string[];
   label: string;
+  /**
+   * Present only on a ONE-seat card: the one real helper writes on `writerModel`, then checks on `reviewerModel`
+   * (a same CLI / different-model check, a labelled stand-in, never an independent review). Both are canonical ids.
+   */
+  check?: { kind: 'same_cli_different_model'; writerModel: string; reviewerModel: string };
 }
 
 /** "About 10–20 min · 3 agent steps · median of 4 past documents here: 9 min, $0.62". Unknown parts are left out. */
@@ -19727,6 +19745,11 @@ export interface AppApiAction {
   params?: AppParamsSchema;
   /** Shown on the card as "The app says" (at most 500 characters). */
   description?: string;
+  /**
+   * A read that finds what this write made by its idempotency key: `query` is one of the app's queries and `param` the
+   * parameter that takes the key. A staged write whose outcome is unknown is checked with it (never re-sent).
+   */
+  reconcile?: { query: string; param: string; /** The query's output column that holds the idempotency key: a row counts only if it carries the stage's key there. */ field: string };
 }
 
 /**
@@ -19899,7 +19922,7 @@ export interface KnowledgeSummaryResponse {
  * app's ACCEPTED HISTORY (undo, redo and restore move only within it); `published` binds a tree that
  * already held one of those to a publish manifest.
  */
-export type AppReceiptKind = 'you' | 'reviewed' | 'restored' | 'published';
+export type AppReceiptKind = 'you' | 'reviewed' | 'accepted' | 'restored' | 'published';
 
 /**
  * crew's record that a tree of THIS app passed a check and was accepted. Keyed by (app, tree): the same
@@ -19920,7 +19943,9 @@ export interface AppReceipt {
    * `restored`: the version restored, and that version's own provenance followed through any chain of
    * restores (`originKind` is `you` or `reviewed`, `originVersion` the version that first held it).
    */
-  restoredFrom?: { version: number; originKind: 'you' | 'reviewed'; originVersion: number };
+  restoredFrom?: { version: number; originKind: 'you' | 'reviewed' | 'accepted'; originVersion: number };
+  /** `accepted`: a one-seat turn the person accepted: the run, the seat that built it and who accepted it. No reviewer exists. */
+  acceptance?: { runId: string; builder: string; acceptedBy: string };
   /** `reviewed`: the turn's run and the seats that built and reviewed it (always distinct). */
   review?: { runId: string; builder: string; reviewer: string };
   /** `published`: the publish run, the manifest digest and each produced artifact's digest. */
@@ -20001,7 +20026,8 @@ export interface AppTurnRecord {
   about: string[];
   /** The version it was sent on. */
   base: number;
-  state: 'running' | 'landed' | 'refused' | 'failed' | 'cancelled';
+  /** `awaiting_acceptance`: a one-seat turn whose check passed; nothing landed until the person accepts or discards it. */
+  state: 'running' | 'awaiting_acceptance' | 'landed' | 'refused' | 'failed' | 'cancelled';
   /** Unix millis, or `null` while it runs. */
   endedAt: number | null;
   /** `landed`: the version it made. */
@@ -20200,6 +20226,12 @@ export interface AppTurnBody {
   message: string;
   /** Component ids the message is about (the composer's chips), at most 20. */
   about?: string[];
+  /**
+   * The person's explicit one-seat choice: the turn runs on the `apps-turn-solo` preset (build and crew's check, NO review) and
+   * lands only after the person accepts it (`POST /apps/:app/turns/:runId/accept`), as a receipt `accepted`: "accepted by the person,
+   * no independent review". Refused (`409 independent_required`) where the organisation or workflow requires an independent review.
+   */
+  oneSeat?: boolean;
 }
 
 /** `POST /apps/:app/turns` 202. */
@@ -20318,6 +20350,8 @@ export type AppActionCard =
 export interface AppActionPrepareBody {
   version: number | string;
   params?: Record<string, unknown>;
+  /** A caller-owned key (8-64 of A-Z a-z 0-9 _ -) sent as the operation's Idempotency-Key instead of the record id, so every prepare of one staged write sends the same key. */
+  idempotencyKey?: string;
 }
 
 /** `POST /apps/:app/actions/:id/prepare` 200: the record to run within 2 minutes, and its card. */
@@ -20326,6 +20360,91 @@ export interface AppActionPrepareResponse {
   card: AppActionCard;
   /** Unix millis. */
   expiresAt: number;
+}
+
+/** `POST /apps/:app/actions/:id/stage` (HUMAN): stage ONE write for later approval. Nothing is prepared or sent. */
+export interface AppStageBody {
+  version: number | string;
+  params?: Record<string, unknown>;
+  /** The conversation (chat id) the stage belongs to; the stage's key is scoped to it. */
+  conversation?: string;
+}
+
+/** A staged write's states: `staged -> applying -> applied | needs_reconcile`; `staged -> declined | superseded`. */
+export type AppStageState = 'staged' | 'applying' | 'applied' | 'declined' | 'needs_reconcile' | 'superseded';
+
+/** A staged write as its person sees it. */
+export interface AppStageView {
+  id: string;
+  app: string;
+  action: string;
+  version: number | null;
+  tree: string;
+  conversation: string | null;
+  state: AppStageState;
+  /** The Idempotency-Key every prepare of this stage sends. */
+  key: string;
+  attempt: number;
+  digest: string;
+  params: Record<string, unknown>;
+  reason?: string;
+  record?: string;
+  result?: unknown;
+  /** The separate-seat review of this stage's exact digest, when one was asked for (see `AppStageReview`). */
+  review?: AppStageReview;
+  /** The prepared request the person was shown; approve must echo `preview.digest`. `card` is the same card a prepare answers (method, path, every argument, who). */
+  preview?: { digest: string; card: AppActionCard; expiresAt: number };
+  createdAt: number;
+  updatedAt: number;
+}
+
+/**
+ * The pre-write review of a staged write (where org or workflow policy requires an independent one). It is bound to the
+ * stage's digest; `evidenceClass` is `E3` only for a real seat that is not a party to the app and is no stand-in. What ran is
+ * recorded, never what was planned: `model` is null when nothing reported it.
+ */
+export interface AppStageReview {
+  state: 'passed' | 'failed' | 'not_independent' | 'unavailable';
+  /** The stage digest the review judged. */
+  digest: string;
+  seat: string | null;
+  model: string | null;
+  modelSource: 'provider_report' | 'explicit_pin' | 'unknown';
+  contextKind: 'fresh' | 'packet' | 'session';
+  evidenceClass: 'E3' | 'E2' | 'none';
+  standIn: boolean;
+  runId: string | null;
+  reason?: string;
+  at: number;
+}
+
+/** `POST /apps/:app/actions/:id/stage` 200. `created: false` = the same params were already staged (that stage). */
+export interface AppStageResponse {
+  stage: AppStageView;
+  created: boolean;
+}
+
+/** `POST /apps/:app/stages/:sid/approve` and `/reconcile` 200 (a 409 `outcome_unknown` carries the same body). `unknown`: it may or may not have happened and nothing was sent again. */
+export interface AppStageOutcomeResponse {
+  stage: AppStageView;
+  outcome: 'applied' | 'already_applied' | 'failed' | 'unknown' | 'not_applied';
+  reason?: string;
+  result?: unknown;
+}
+
+/** `POST /apps/:app/stages/:sid/approve` body: the digest of the preview the person was shown. */
+export interface AppStageApproveBody {
+  preview?: string;
+}
+
+/** `POST /apps/:app/stages/:sid/reconcile` body: absent = look the write up by the stage's key; `person` = the person's own statement. */
+export interface AppStageReconcileBody {
+  person?: 'applied' | 'not_applied';
+}
+
+/** `GET /apps/:app/stages` (HUMAN): the person's own stages of this app, newest first. */
+export interface AppStageList {
+  stages: AppStageView[];
 }
 
 /** `POST /apps/:app/actions/:id/run` (HUMAN operator, the person who prepared it). */
