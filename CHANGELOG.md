@@ -10,6 +10,9 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Changed
+
+- A demo recording's throwaway daemon can add one kind of connector: a REST source on the daemon's own read-only fixture (`/api/v1/scratch/fixtures/rest`), previewed and saved with the loopback confirmation. MCP servers, other hosts, credentials and write grants stay refused, and every other registry route is still denied.
 ### Added
 
 - **Apps: a staged write can require a separate-seat review before it is applied (Refs #2313).** `POST /apps/:app/stages/:sid/review` asks for a review of the stage's exact digest; where `WICKED_APPS_WRITE_REVIEW` is set to anything but `none` (unset = no review required, as before), approve is refused (`409 independent_review_required`, nothing sent) until a real seat that did not build the app has passed it. A stand-in, a seat that built the app, a failed or unavailable review never satisfies it. The stage records the seat, model, context, provenance and evidence class. Who reviewed (seat, stand-in or not) is read from the engine's receipt of the review run, never from the reviewer's answer; unknown app builders fail closed; a recorded pass is final for its digest. The run-based reviewer is wired separately; until then a required review reports itself unavailable with the way out.

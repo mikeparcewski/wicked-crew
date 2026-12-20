@@ -50,7 +50,9 @@ export const SCRATCH_DENY: ReadonlyArray<RegExp> = [
   /^\/api\/v1\/auth(\/|$)/,
   /^\/api\/v1\/seats\/[^/]+\/(login|logout|login-callback|container-login|container-logout)$/,
   /^\/api\/v1\/local-models\/[^/]+\/secret$/,
-  /^\/api\/v1\/mcp\/(servers|oauth|call|registry|ask)(\/|$)/,
+  // The connector registry stays refused except the two calls a recording's REST fixture source makes (guarded below):
+  // `POST /mcp/servers/preview` and `POST /mcp/servers`; every other path under servers/ (secret, oauth, rename, test, patch, delete) is denied.
+  /^\/api\/v1\/mcp\/(servers\/(?!preview$).+|oauth|call|registry|ask)(\/|$)/,
   /^\/api\/v1\/terminals(\/|$)/,
   /^\/api\/v1\/system\/(restart|cluster|seat-images)(\/|$)/,
   /^\/api\/v1\/editors(\/|$)/,
@@ -107,6 +109,53 @@ export function campaignNodes(body: unknown): number | null {
   const n = b.scenarios.length * b.repoRefs.length;
   return n <= SCRATCH_CAMPAIGN_NODES ? n : null;
 }
+
+/** Where a recording's REST fixture lives: the daemon's own origin, under this path (read-only, static, served by registerScratchMode). */
+export const SCRATCH_REST_FIXTURE_PATH = '/api/v1/scratch/fixtures/rest';
+const REST_PREVIEW_KEYS = new Set(['name', 'kind', 'url', 'openapiUrl', 'address']);
+const REST_SAVE_KEYS = new Set(['previewHash', 'allowOrigin', 'acceptedReads']);
+function onFixture(u: unknown, origin: string): boolean {
+  if (typeof u !== 'string') return false;
+  let url: URL;
+  try { url = new URL(u); } catch { return false; }
+  return url.origin === origin && url.username === '' && url.password === '' && (url.pathname === SCRATCH_REST_FIXTURE_PATH || url.pathname.startsWith(SCRATCH_REST_FIXTURE_PATH + '/'));
+}
+/**
+ * The one connector a recording may preview: a `rest` source whose URL and OpenAPI document are this daemon's own read-only
+ * fixture (no credential, no inline spec, no other kind: an MCP server would be a process or a foreign host), the loopback
+ * confirmation limited to 127.0.0.1.
+ */
+export function restPreviewAllowed(body: unknown, origin: string): boolean {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return false;
+  const b = body as Record<string, unknown>;
+  if (!Object.keys(b).every((k) => REST_PREVIEW_KEYS.has(k)) || b['kind'] !== 'rest') return false;
+  if (b['url'] === undefined && b['openapiUrl'] === undefined) return false;
+  for (const k of ['url', 'openapiUrl']) if (b[k] !== undefined && !onFixture(b[k], origin)) return false;
+  const a = b['address'];
+  if (a !== undefined) {
+    if (a === null || typeof a !== 'object' || Array.isArray(a)) return false;
+    const o = a as { allow?: unknown; plaintext?: unknown };
+    if (!Object.keys(o).every((k) => k === 'allow' || k === 'plaintext')) return false;
+    if (!Array.isArray(o.allow) || o.allow.length !== 1 || o.allow[0] !== '127.0.0.1/32') return false;
+  }
+  return true;
+}
+/** Saving the previewed fixture source: by its preview hash, no write tool granted, no disclosure review, egress only to the fixture's origin. */
+export function restSaveAllowed(body: unknown, origin: string): boolean {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return false;
+  const b = body as Record<string, unknown>;
+  if (!Object.keys(b).every((k) => REST_SAVE_KEYS.has(k)) || typeof b['previewHash'] !== 'string') return false;
+  if (b['allowOrigin'] !== undefined && b['allowOrigin'] !== origin) return false;
+  return true;
+}
+/** The OpenAPI document and the rows of the fixture (static, read-only). */
+export function restFixtureSpec(origin: string): Record<string, unknown> {
+  return {
+    openapi: '3.0.3', info: { title: 'Recording fixture: tickets', version: '1.0.0' }, servers: [{ url: origin + SCRATCH_REST_FIXTURE_PATH }],
+    paths: { '/tickets': { get: { operationId: 'listTickets', summary: 'List the demo tickets', responses: { '200': { description: 'The tickets', content: { 'application/json': { schema: { type: 'array', items: { type: 'object', properties: { id: { type: 'integer' }, title: { type: 'string' }, status: { type: 'string' } } } } } } } } } } },
+  };
+}
+export const REST_FIXTURE_ROWS = [{ id: 1, title: 'Printer offline', status: 'open' }, { id: 2, title: 'Reset a password', status: 'closed' }, { id: 3, title: 'Slow VPN', status: 'open' }];
 
 export interface ScratchIdentity { id: string; privateJwk: JsonWebKey; pub: string }
 
@@ -228,6 +277,13 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
     // A typed loop must not spend the person's seat quota: a recording starts a bounded number of turns and runs.
     if (m === 'POST' && p !== null && (/^\/api\/v1\/chats\/[^/]+\/messages$/.test(p) || /^\/api\/v1\/sources\/[^/]+\/ask$/.test(p)) && ++used.messages > caps.messages) return refuse(reply, 'this recording has used its chat turns', 'scratch_cap');
     if (m === 'POST' && p === '/api/v1/runs' && ++used.runs > caps.runs) return refuse(reply, 'this recording has used its runs', 'scratch_cap');
+    // The REST fixture source: preview then save, nothing else of the connector registry.
+    if (m === 'POST' && p === '/api/v1/mcp/servers/preview' && !restPreviewAllowed(req.body, `http://127.0.0.1:${req.socket.localPort}`)) {
+      return refuse(reply, 'a recording previews only a REST source on its own fixture (kind rest, the fixture url, no credential)', 'scratch_source_refused');
+    }
+    if (m === 'POST' && p === '/api/v1/mcp/servers' && !restSaveAllowed(req.body, `http://127.0.0.1:${req.socket.localPort}`)) {
+      return refuse(reply, 'a recording saves only the previewed REST fixture source, with no write tool granted', 'scratch_source_refused');
+    }
     // Schedules, learn schedules, campaigns: on demand only, agent scenarios only, and every run they start spends the run cap.
     if (m === 'PUT' && p !== null && /^\/api\/v1\/(learn\/)?schedules\/[^/]+$/.test(p) && !scheduleAllowed(req.body)) {
       return refuse(reply, 'a recording\'s schedule runs on demand only: save it with "enabled": false', 'scratch_schedule_refused');
@@ -250,6 +306,9 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
     const sig = sign(null, Buffer.from(attestMessage(c, origin, ident.id)), key).toString('base64url');
     return { scratch: true, id: ident.id, origin, auth: 'off', sig };
   });
+  // The REST source a recording may add reads these (the daemon's own origin, so no foreign host and no second process).
+  app.get(SCRATCH_REST_FIXTURE_PATH + '/openapi.json', async (req) => restFixtureSpec(`http://127.0.0.1:${req.socket.localPort}`));
+  app.get(SCRATCH_REST_FIXTURE_PATH + '/tickets', async () => REST_FIXTURE_ROWS);
   const parent = Number(env[SCRATCH_ENV_PARENT]);
   const ttl = Number(env[SCRATCH_ENV_TTL] ?? SCRATCH_DEFAULT_TTL_MS);
   const watcher = Number.isInteger(parent) && parent > 1

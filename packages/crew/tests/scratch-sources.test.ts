@@ -57,7 +57,9 @@ describe('the four source routes on a scratch daemon', () => {
     for (const r of ['describe', 'profile', 'privileges', 'safety', 'test-call']) expect(on('POST', `/api/v1/sources/x/${r}`), r).toBe(false);
     expect(on('PUT', '/api/v1/sources/x/allow-writes')).toBe(false);
     expect(on('POST', '/api/v1/sources/web/install')).toBe(false);
-    expect(on('POST', '/api/v1/mcp/servers')).toBe(false);
+    // The connector registry's preview and save are taken (a REST fixture source only, behind a body guard: scratch-daemon.test.ts); the rest of it is not.
+    expect(on('POST', '/api/v1/mcp/servers')).toBe(true);
+    expect(on('PUT', '/api/v1/mcp/servers/x/secret')).toBe(false);
     expect(on('POST', '/api/v1/apps/produce')).toBe(false);
     expect(on('GET', '/api/v1/sources/x/test')).toBe(false);
   });
@@ -89,9 +91,9 @@ describe('the four source routes on a scratch daemon', () => {
     expect((await plain.inject({ method: 'POST', url: '/api/v1/mcp/servers', payload: { previewHash: pv.previewHash } })).statusCode).toBe(201);
     await plain.close();
     const o = await scratchApp();
-    // The scratch hook itself keeps /mcp/servers* off the list: no source is connected by URL in a recording.
+    // The scratch hook takes only a REST source on the daemon's own fixture: a graphql source by URL is refused by its body guard.
     const mcp = await send(o, '/mcp/servers/preview', { name: 'x', kind: 'graphql', url: `${gql.origin}/graphql` });
-    expect(((await mcp.json()) as { code: string }).code).toBe('scratch_refused');
+    expect(((await mcp.json()) as { code: string }).code).toBe('scratch_source_refused');
     const bodies: Record<string, unknown> = { test: undefined, check: { text: 'SELECT 1' }, ask: { question: 'q' }, query: { sql: 'SELECT 1' } };
     for (const r of ['test', 'check', 'ask', 'query']) {
       const res = await send(o, `/sources/tix/${r}`, bodies[r]);

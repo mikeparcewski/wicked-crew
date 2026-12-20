@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { childEnvWithBootEstateDb } from '../src/core/governance-store.js';
 import { ADVANCED_ENV_KEYS } from '../src/core/env-settings.js';
-import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, campaignNodes, registerScratchMode, scratchEnv, scratchInstallDockerHost, validDockerSocket, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest } from '../src/api/scratch-daemon.js';
+import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, campaignNodes, registerScratchMode, scratchEnv, scratchInstallDockerHost, validDockerSocket, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest, restPreviewAllowed, restSaveAllowed, SCRATCH_REST_FIXTURE_PATH, REST_FIXTURE_ROWS } from '../src/api/scratch-daemon.js';
 import { SCRATCH_WRITES } from '../src/api/scratch-routes.js';
 import { escapingLinks, prepareScratchRepos, repoAllowed, repoSourceProblem } from '../src/api/scratch-repos.js';
 
@@ -179,6 +179,59 @@ describe('scratch daemon: schedules, learn schedules, campaigns, default evals (
     const origin = await serveSched({ messages: 5, runs: 3 });
     expect((await postJson(origin, '/api/v1/campaigns', { scenarios: [agent, { ...agent, id: 'b' }], repoRefs: ['r1'] })).status).toBe(200);
     expect(((await (await postJson(origin, '/api/v1/campaigns', { scenarios: [agent, { ...agent, id: 'b' }], repoRefs: ['r1'] })).json()) as { code: string }).code).toBe('scratch_cap');
+  });
+});
+
+describe('scratch daemon: the REST fixture source (flow d, integration 2)', () => {
+  const O = 'http://127.0.0.1:41000';
+  const good = { name: 'tickets', kind: 'rest', url: O + SCRATCH_REST_FIXTURE_PATH, openapiUrl: O + SCRATCH_REST_FIXTURE_PATH + '/openapi.json', address: { allow: ['127.0.0.1/32'], plaintext: true } };
+  it('previews only a rest source on the daemon\'s own fixture, with the loopback confirmation and nothing else', () => {
+    expect(restPreviewAllowed(good, O)).toBe(true);
+    const bad: Array<[string, unknown]> = [
+      ['an mcp-stdio server (a process)', { name: 'x', kind: 'mcp-stdio', command: 'sh', args: ['-c', 'id'] }],
+      ['an mcp-http server', { name: 'x', kind: 'mcp-http', url: O + SCRATCH_REST_FIXTURE_PATH }],
+      ['a foreign host', { ...good, url: 'http://127.0.0.1:41001' + SCRATCH_REST_FIXTURE_PATH }],
+      ['another loopback port in the spec url', { ...good, openapiUrl: 'http://127.0.0.1:7701/api/v1/openapi.json' }],
+      ['a path outside the fixture', { ...good, url: O + '/api/v1/runs' }],
+      ['a sibling path prefix', { ...good, url: O + SCRATCH_REST_FIXTURE_PATH + '-evil' }],
+      ['userinfo on the url', { ...good, url: 'http://u:p@127.0.0.1:41000' + SCRATCH_REST_FIXTURE_PATH }],
+      ['an auth block', { ...good, auth: { ref: 'env:HOME' } }],
+      ['a secret', { ...good, secret: 'x' }],
+      ['an inline spec', { ...good, openapi: { servers: [{ url: 'http://evil.example' }] } }],
+      ['a wider address range', { ...good, address: { allow: ['10.0.0.0/8'] } }],
+      ['two address ranges', { ...good, address: { allow: ['127.0.0.1/32', '10.0.0.0/8'] } }],
+      ['no url at all', { name: 'x', kind: 'rest' }],
+      ['not an object', 'x'],
+    ];
+    for (const [why, body] of bad) expect(restPreviewAllowed(body, O), why).toBe(false);
+  });
+  it('saves only by preview hash, with no write grant, no disclosure review and egress only to the fixture origin', () => {
+    expect(restSaveAllowed({ previewHash: 'h' }, O)).toBe(true);
+    expect(restSaveAllowed({ previewHash: 'h', allowOrigin: O, acceptedReads: ['listTickets'] }, O)).toBe(true);
+    for (const body of [{}, { previewHash: 'h', enabledWrites: ['x'] }, { previewHash: 'h', enabledWrites: [] }, { previewHash: 'h', disclosures: {} }, { previewHash: 'h', allowOrigin: 'http://evil.example' }, { name: 'x', kind: 'mcp-stdio' }, 'x']) expect(restSaveAllowed(body, O), JSON.stringify(body)).toBe(false);
+  });
+  it('through the daemon: the fixture is served read-only on its own origin, preview and save answer by the guard, and every other registry route stays denied', async () => {
+    const app = Fastify({ logger: false });
+    registerScratchMode(app, envFor());
+    for (const p of ['/api/v1/mcp/servers/preview', '/api/v1/mcp/servers']) app.post(p, async () => ({ ok: true }));
+    for (const [m, p] of [['patch', '/api/v1/mcp/servers/x'], ['delete', '/api/v1/mcp/servers/x'], ['put', '/api/v1/mcp/servers/x/secret'], ['post', '/api/v1/mcp/servers/x/oauth'], ['post', '/api/v1/mcp/servers/x/test'], ['post', '/api/v1/mcp/call']] as const) (app as unknown as Record<string, (p: string, h: () => Promise<unknown>) => void>)[m]!(p, async () => ({ ok: true }));
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    apps.push(app);
+    const origin = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
+    const spec = (await (await fetch(origin + SCRATCH_REST_FIXTURE_PATH + '/openapi.json')).json()) as { servers: Array<{ url: string }> };
+    expect(spec.servers[0]!.url).toBe(origin + SCRATCH_REST_FIXTURE_PATH);
+    expect(await (await fetch(origin + SCRATCH_REST_FIXTURE_PATH + '/tickets')).json()).toEqual(REST_FIXTURE_ROWS);
+    const own = { name: 'tickets', kind: 'rest', url: origin + SCRATCH_REST_FIXTURE_PATH, openapiUrl: origin + SCRATCH_REST_FIXTURE_PATH + '/openapi.json', address: { allow: ['127.0.0.1/32'], plaintext: true } };
+    const send = (m: string, p: string, body: unknown): Promise<Response> => fetch(origin + p, { method: m, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    expect((await send('POST', '/api/v1/mcp/servers/preview', own)).status).toBe(200);
+    const foreign = await send('POST', '/api/v1/mcp/servers/preview', { ...own, url: 'http://127.0.0.1:1/x' });
+    expect(foreign.status).toBe(403);
+    expect(((await foreign.json()) as { code: string }).code).toBe('scratch_source_refused');
+    expect((await send('POST', '/api/v1/mcp/servers', { previewHash: 'h' })).status).toBe(200);
+    expect((await send('POST', '/api/v1/mcp/servers', { previewHash: 'h', enabledWrites: ['t'] })).status).toBe(403);
+    for (const [m, p] of [['PATCH', '/api/v1/mcp/servers/x'], ['DELETE', '/api/v1/mcp/servers/x'], ['PUT', '/api/v1/mcp/servers/x/secret'], ['POST', '/api/v1/mcp/servers/x/oauth'], ['POST', '/api/v1/mcp/servers/x/test'], ['POST', '/api/v1/mcp/call']]) {
+      expect((await send(m!, p!, {})).status, `${m} ${p}`).toBe(403);
+    }
   });
 });
 
@@ -407,8 +460,8 @@ describe('scratch daemon: environment and boot', () => {
 describe('scratch write list: one list in two repositories', () => {
   it('is the list the recorder guard holds (the digest is pinned in both repositories tests)', () => {
     const digest = createHash('sha256').update(SCRATCH_WRITES.map(([m, re]) => `${m} ${re.source.replace(/\\\//g, '/')}`).join('\n')).digest('hex');
-    expect(digest).toBe('fd5a364b585a49dd8c959772d760cbac3954bfa31d8592a3f1e005f051d2c09f');
-    expect(readFileSync(new URL('../src/api/scratch-routes.ts', import.meta.url), 'utf8').split('\n')[0]).toBe('// ROUTES-SHA256 fd5a364b585a49dd8c959772d760cbac3954bfa31d8592a3f1e005f051d2c09f');
+    expect(digest).toBe('cc8ad8ee1e2ca1a488727ef44a8c82228c4189a33efe402597e7acfb99a5611d');
+    expect(readFileSync(new URL('../src/api/scratch-routes.ts', import.meta.url), 'utf8').split('\n')[0]).toBe('// ROUTES-SHA256 cc8ad8ee1e2ca1a488727ef44a8c82228c4189a33efe402597e7acfb99a5611d');
   });
 });
 
@@ -503,7 +556,7 @@ describe('scratch write list against the real route manifest', () => {
     ['POST', '/api/v1/open'], ['POST', '/api/v1/scripts'], ['PUT', '/api/v1/presets/x'], ['POST', '/api/v1/skills'], ['POST', '/api/v1/skills/publish'], ['PUT', '/api/v1/skills/x/files/x'],
     ['POST', '/api/v1/editors'], ['POST', '/api/v1/editors/x/enabled'], ['POST', '/api/v1/editors/x/grants'], ['POST', '/api/v1/terminals'], ['POST', '/api/v1/auth/tokens'],
     ['POST', '/api/v1/seats/x/container-login'], ['POST', '/api/v1/seats/x/login-callback'], ['POST', '/api/v1/seats/x/logout'], ['PUT', '/api/v1/local-models/x/secret'], ['PUT', '/api/v1/local-models'], ['POST', '/api/v1/local-models/test'],
-    ['POST', '/api/v1/mcp/servers'], ['POST', '/api/v1/mcp/call'], ['POST', '/api/v1/mcp/oauth/signins'], ['POST', '/api/v1/mcp-inspect/sessions'], ['POST', '/api/v1/mcp-inspect/sessions/x/rpc'], ['POST', '/api/v1/mcp/servers/preview'], ['PUT', '/api/v1/mcp/servers/x/secret'],
+    ['POST', '/api/v1/mcp/call'], ['POST', '/api/v1/mcp/oauth/signins'], ['POST', '/api/v1/mcp-inspect/sessions'], ['POST', '/api/v1/mcp-inspect/sessions/x/rpc'], ['PUT', '/api/v1/mcp/servers/x/secret'],
     ['POST', '/api/v1/system/restart'], ['POST', '/api/v1/system/cluster/install'], ['POST', '/api/v1/system/seat-images/rebuild'], ['POST', '/api/v1/sources/web/install'], ['POST', '/api/v1/sources/x/describe'], ['PUT', '/api/v1/sources/x/allow-writes'],
     ['POST', '/api/v1/runs/x/deliver'], ['POST', '/api/v1/runs/x/redeliver'], ['POST', '/api/v1/runs/x/tracker-actions'], ['POST', '/api/v1/deliver/text'], ['POST', '/api/v1/projects/x/product/publish'], ['POST', '/api/v1/projects/x/demo'],
     ['POST', '/api/v1/runs/x/demo/export'], ['PUT', '/api/v1/runs/x/demo/script'], ['PUT', '/api/v1/runs/x/walkthrough/storyline'],
