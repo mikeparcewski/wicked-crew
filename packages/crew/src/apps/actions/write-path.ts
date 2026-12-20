@@ -30,7 +30,7 @@ import { pgReadOnly } from '../../sources/drivers/postgres.js';
 import { sqlConnectArgs } from '../../sources/kinds.js';
 import { pgTableSafety, type SafetyColumn } from '../../sources/safety/postgres.js';
 import { actionHash } from '../check.js';
-import { buildApiCard, buildRowCard, cardCell, ViewerClaimUnavailable } from './card.js';
+import { buildApiCard, buildRowCard, cardCell, IdempotencyKeyConflict, ViewerClaimUnavailable } from './card.js';
 import { graphqlMutationContract, graphqlRootSignatures, rowWriteContract, splitTable, toolActionContract } from '../exec/contract.js';
 import { type AppExecutor, type AppFilesSource, graphqlVariablesProblem } from '../exec/executor.js';
 import { AppLimits, RateLimited } from '../exec/limits.js';
@@ -240,6 +240,15 @@ export class AppWritePath {
     return gone;
   }
 
+  /**
+   * What a stage binds to (apps/actions/stages.ts): the accepted version's tree and the action's hash, read now. It sends
+   * and prepares nothing; the action must exist and have been checked in that version (the same refusals as prepare).
+   */
+  async stageBasis(app: string, id: string, version: number | string): Promise<{ version: number | null; tree: string; actionHash: string }> {
+    const { at, action } = await this.actionAt(app, version, id);
+    return { version: at.version, tree: at.tree, actionHash: actionHash(action) };
+  }
+
   getGrant(app: string, id: string): AppActionGrant | null {
     return this.deps.actions.grant(app, id);
   }
@@ -302,7 +311,7 @@ export class AppWritePath {
     await this.recheck(app, action, at.tree);
   }
 
-  async prepareAction(app: string, id: string, input: { version: number | string; params?: Record<string, unknown>; actor: Actor }): Promise<AppActionPrepareResponse> {
+  async prepareAction(app: string, id: string, input: { version: number | string; params?: Record<string, unknown>; idempotencyKey?: string; actor: Actor; viaStage?: true }): Promise<AppActionPrepareResponse> {
     this.refuseReadOnly();
     this.rate(app, input.actor, 'prepare');
     const { at, action } = await this.actionAt(app, input.version, id);
@@ -335,12 +344,25 @@ export class AppWritePath {
     let card: AppActionCard;
     let operation: ResolvedOperation;
     if (action.kind === 'row-write') ({ card, operation } = await this.prepareRow(app, action, resolved, value, nowAt));
-    else ({ card, operation } = this.prepareApi(app, action, resolved, value, nowAt, bound.absent, recordId));
+    else {
+      try {
+        ({ card, operation } = this.prepareApi(app, action, resolved, value, nowAt, bound.absent, recordId, input.idempotencyKey));
+      } catch (err) {
+        if (err instanceof IdempotencyKeyConflict) throw refuse(409, 'idempotency_key_conflict', err.message);
+        throw err;
+      }
+    }
+    // A caller-owned key is bound to what it first stood for (app, action, bound parameters): the same key with other
+    // parameters is refused HERE, not left to the target's own check.
+    const keyBinding = input.idempotencyKey === undefined ? '' : sha({ app, action: id, params: bound.byName });
     const t = this.now();
     const rec = await this.deps.actions.locked((tx) => {
       // The grant is read again under the lock: a revoke meanwhile wins.
       const g = tx.grant(app, id);
       if (g === null || g.contractHash !== grant.contractHash || g.actionHash !== grant.actionHash || g.descriptorHash !== grant.descriptorHash) throw refuse(409, 'not_granted', `action ${id} was revoked or granted again while it was being prepared`);
+      if (input.idempotencyKey !== undefined && tx.recordsWithKey(input.idempotencyKey).some((r) => r.keyBinding !== keyBinding)) {
+        throw refuse(409, 'idempotency_key_reused', 'that idempotency key already stands for a different write: a key belongs to one action with one set of parameters');
+      }
       return tx.addRecord({
         id: recordId,
         app,
@@ -354,6 +376,8 @@ export class AppWritePath {
         source: action.source,
         ...(grant.fingerprint !== undefined ? { fingerprint: grant.fingerprint } : {}),
         paramHash: sha(operation),
+        ...(input.idempotencyKey !== undefined ? { idempotencyKey: input.idempotencyKey, keyBinding } : {}),
+        ...(input.viaStage === true ? { stageOwned: true as const } : {}),
         viewer: input.actor.id,
         state: 'prepared',
         card,
@@ -419,6 +443,7 @@ export class AppWritePath {
     nowAt: Date,
     absent: ReadonlySet<string>,
     recordId: string,
+    idempotencyKey?: string,
   ): { card: AppActionCard; operation: ResolvedOperation } {
     return buildApiCard(app, action, {
       config: (resolved.source as Extract<AppSource, { kind: 'rest' | 'mcp-http' | 'mcp-stdio' | 'graphql' }>).config,
@@ -429,7 +454,7 @@ export class AppWritePath {
         const problem = introspection === undefined ? 'the source is not described' : graphqlVariablesProblem(action.call.kind === 'mutation' ? action.call.mutation : '', introspection, args);
         if (problem !== null) throw refuse(400, 'bad_params', problem);
       },
-    }, value, nowAt, absent, recordId);
+    }, value, nowAt, absent, recordId, idempotencyKey);
   }
 
   private rate(app: string, actor: Actor, bucket: 'action' | 'prepare'): void {
@@ -443,11 +468,18 @@ export class AppWritePath {
 
   // ── run ──────────────────────────────────────────────────────────────────────────────────────
 
-  async runAction(app: string, id: string, input: { record: string; actor: Actor }): Promise<AppActionRunResponse> {
+  /**
+   * A record a stage's preview prepared is marked `stageOwned` AT PREPARE (not after), so no window exists in which it runs
+   * without its stage: it runs only through that stage's approve, which moves the stage to `applying` first and is where the
+   * review gate sits. A direct run of such a record is refused.
+   */
+  /** `viaStage` is set ONLY by the stage service's own approve; no route passes it. */
+  async runAction(app: string, id: string, input: { record: string; actor: Actor; viaStage?: true }): Promise<AppActionRunResponse> {
     this.refuseReadOnly();
     this.rate(app, input.actor, 'action');
     const snap = this.deps.actions.record(input.record);
     if (snap === null || snap.app !== app || snap.action !== id || snap.viewer !== input.actor.id) throw refuse(404, 'unknown_record', `no record ${input.record} of ${app}/${id} for you`);
+    if (snap.stageOwned === true && input.viaStage !== true) throw refuse(409, 'staged_record', 'this request belongs to a staged write: approve it from the stage (after its preview); it cannot be run directly');
     if (snap.state !== 'prepared') throw refuse(409, 'record_used', `record ${snap.id} is ${snap.state}: an action record runs once`);
     if (this.now() >= snap.expiresAt) throw refuse(409, 'record_expired', `record ${snap.id} expired: prepare the action again`);
     const files = await this.deps.store.acceptedFiles(app, snap.commit).catch((err: unknown) => {

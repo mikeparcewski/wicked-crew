@@ -13,6 +13,7 @@ import { AuditLog } from '../../src/api/audit.js';
 import { LOCAL_ACTOR, registerAuthHooks } from '../../src/api/auth.js';
 import { registerMcpRoutes } from '../../src/api/mcp.js';
 import { AppActionStore } from '../../src/apps/actions/store.js';
+import { AppStageService, AppStageStore, stageApplyOver } from '../../src/apps/actions/stages.js';
 import type { WriteHooks } from '../../src/apps/actions/pg-write.js';
 import { AppWritePath } from '../../src/apps/actions/write-path.js';
 import { AppExecutor } from '../../src/apps/exec/executor.js';
@@ -46,6 +47,10 @@ export interface Harness {
   executor: AppExecutor;
   actions: AppActionStore;
   writePath: AppWritePath;
+  /** Staged writes (weekly review): the durable store, its file (a restart test opens a new store on it) and the service the routes use. */
+  stages: AppStageStore;
+  stageFile: string;
+  stageService: AppStageService;
   /** The write path's environment (`APPS_READ_ONLY`). */
   writeEnv: Record<string, string>;
   /** TESTS: the race seams inside a row write's transaction. */
@@ -111,7 +116,10 @@ export async function appsHarness(opts: { extra?: (app: FastifyInstance, h: Pick
   const actorOf = (req: { actor?: Actor | null }): Actor => req.actor ?? LOCAL_ACTOR;
   registerMcpRoutes(app, { registry, audit, actorOf });
   registerSourceRoutes(app, { registry, audit, actorOf, rowWriteGrants: writePath });
-  registerAppRoutes(app, { store, audit, executor, writePath, ...opts.routes });
+  const stageFile = join(dir, 'daemon-apps-stages.json');
+  const stages = new AppStageStore(stageFile, opts.now);
+  const stageService = new AppStageService({ stages, basis: (slug, action, version) => writePath.stageBasis(slug, action, version), headVersion: async (slug) => (await store.detail(slug)).head.version, audit, apply: stageApplyOver({ writePath, actions, store, executor }), ...(opts.now !== undefined ? { now: opts.now } : {}) });
+  registerAppRoutes(app, { store, audit, executor, writePath, stages: stageService, ...opts.routes });
   await opts.extra?.(app, { registry, store, audit, executor });
   await app.ready();
   const call: Harness['call'] = async (method, url, payload, as = 'priya') => {
@@ -133,6 +141,9 @@ export async function appsHarness(opts: { extra?: (app: FastifyInstance, h: Pick
     executor,
     actions,
     writePath,
+    stages,
+    stageFile,
+    stageService,
     writeEnv,
     hooks,
     viewers,

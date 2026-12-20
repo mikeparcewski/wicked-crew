@@ -19745,6 +19745,11 @@ export interface AppApiAction {
   params?: AppParamsSchema;
   /** Shown on the card as "The app says" (at most 500 characters). */
   description?: string;
+  /**
+   * A read that finds what this write made by its idempotency key: `query` is one of the app's queries and `param` the
+   * parameter that takes the key. A staged write whose outcome is unknown is checked with it (never re-sent).
+   */
+  reconcile?: { query: string; param: string; /** The query's output column that holds the idempotency key: a row counts only if it carries the stage's key there. */ field: string };
 }
 
 /**
@@ -20336,6 +20341,8 @@ export type AppActionCard =
 export interface AppActionPrepareBody {
   version: number | string;
   params?: Record<string, unknown>;
+  /** A caller-owned key (8-64 of A-Z a-z 0-9 _ -) sent as the operation's Idempotency-Key instead of the record id, so every prepare of one staged write sends the same key. */
+  idempotencyKey?: string;
 }
 
 /** `POST /apps/:app/actions/:id/prepare` 200: the record to run within 2 minutes, and its card. */
@@ -20344,6 +20351,69 @@ export interface AppActionPrepareResponse {
   card: AppActionCard;
   /** Unix millis. */
   expiresAt: number;
+}
+
+/** `POST /apps/:app/actions/:id/stage` (HUMAN): stage ONE write for later approval. Nothing is prepared or sent. */
+export interface AppStageBody {
+  version: number | string;
+  params?: Record<string, unknown>;
+  /** The conversation (chat id) the stage belongs to; the stage's key is scoped to it. */
+  conversation?: string;
+}
+
+/** A staged write's states: `staged -> applying -> applied | needs_reconcile`; `staged -> declined | superseded`. */
+export type AppStageState = 'staged' | 'applying' | 'applied' | 'declined' | 'needs_reconcile' | 'superseded';
+
+/** A staged write as its person sees it. */
+export interface AppStageView {
+  id: string;
+  app: string;
+  action: string;
+  version: number | null;
+  tree: string;
+  conversation: string | null;
+  state: AppStageState;
+  /** The Idempotency-Key every prepare of this stage sends. */
+  key: string;
+  attempt: number;
+  digest: string;
+  params: Record<string, unknown>;
+  reason?: string;
+  record?: string;
+  result?: unknown;
+  /** The prepared request the person was shown; approve must echo `preview.digest`. `card` is the same card a prepare answers (method, path, every argument, who). */
+  preview?: { digest: string; card: AppActionCard; expiresAt: number };
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** `POST /apps/:app/actions/:id/stage` 200. `created: false` = the same params were already staged (that stage). */
+export interface AppStageResponse {
+  stage: AppStageView;
+  created: boolean;
+}
+
+/** `POST /apps/:app/stages/:sid/approve` and `/reconcile` 200 (a 409 `outcome_unknown` carries the same body). `unknown`: it may or may not have happened and nothing was sent again. */
+export interface AppStageOutcomeResponse {
+  stage: AppStageView;
+  outcome: 'applied' | 'already_applied' | 'failed' | 'unknown' | 'not_applied';
+  reason?: string;
+  result?: unknown;
+}
+
+/** `POST /apps/:app/stages/:sid/approve` body: the digest of the preview the person was shown. */
+export interface AppStageApproveBody {
+  preview?: string;
+}
+
+/** `POST /apps/:app/stages/:sid/reconcile` body: absent = look the write up by the stage's key; `person` = the person's own statement. */
+export interface AppStageReconcileBody {
+  person?: 'applied' | 'not_applied';
+}
+
+/** `GET /apps/:app/stages` (HUMAN): the person's own stages of this app, newest first. */
+export interface AppStageList {
+  stages: AppStageView[];
 }
 
 /** `POST /apps/:app/actions/:id/run` (HUMAN operator, the person who prepared it). */
