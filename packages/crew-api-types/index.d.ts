@@ -1758,7 +1758,7 @@ export interface WorkUnitRepoChecks {
   rerun?: FloorRerunMode;
   /** Checks the operator waived for this unit. Absent when empty. */
   waived?: string[];
-  /** The re-run armed at the gate and not yet consumed. Absent otherwise. */
+  /** The re-run armed at the gate and not yet consumed. False otherwise. */
   requested_rerun?: FloorRerun;
   /** (api-types 0.205.0, wicked-core#1392) On a floor that did not finish: the source of the test
    *  command a `targeted` re-run would run (`.wicked/checks.json` `test_targeted`, or the derived
@@ -10533,7 +10533,9 @@ export type ChatTranscriptRecord =
    * person's words as a plan edit or a change of job, and wicked OFFERS it ({@link ChatPlanOffer}). An offer decides
    * nothing: only the person's press on one of its choices calls a route, bound to the plan version it was made for.
    */
-  | { at: number; turnId: string; kind: 'plan_offer'; offer: ChatPlanOffer };
+  | { at: number; turnId: string; kind: 'plan_offer'; offer: ChatPlanOffer }
+  /** A closed chat was resumed (`POST /chats/:id/resume`): the conversation id and everything bound to it are unchanged; only the transport is new. */
+  | { at: number; turnId: string; kind: 'transport_resumed'; by: string; from: { status: 'closed'; closedAt: number | null }; to: { status: 'open'; lead: string } };
 
 /**
  * (api-types 0.194.0, DES-CATALOG-002 §2.4 "Typing at the plan without Change", §2.5) wicked's offer at a job's held
@@ -10550,6 +10552,15 @@ export type ChatTranscriptRecord =
  * Bound to `ord` and `planRev`: a plan revised since makes the press a 409 `gate_changed` (or `reshape_after_work`),
  * and a newer offer for the same run replaces this one.
  */
+/** `POST /chats/:id/resume` 200: the closed chat is open again under the SAME id, with its history, on the SAME lead seat. */
+export interface ChatResumeResponse {
+  chatId: string;
+  lead: string;
+  /** The scope the chat is open with again: never broader than it was (a chat whose scope was not recorded and cannot be proven is refused `409 opening_unrecoverable`). */
+  scope: unknown;
+  resumed: { at: number; by: string; from: { status: 'closed'; closedAt: number | null }; to: { status: 'open'; lead: string } };
+}
+
 export interface ChatPlanOffer {
   id: string;
   kind: 'send_back' | 'reshape';
@@ -11274,6 +11285,10 @@ export interface ChatHistoryEntry {
   status: 'open' | 'closed';
   /** ISO-8601 of the end; present with `status: 'closed'`. */
   closedAt?: string;
+  /** Why it ended, when recorded: `restart_orphan` (a daemon restart: the chat can be resumed), `closed_by_person` (their own Close) or `engine_closed` (idle or pool-cap). Absent for a chat closed before this was recorded. */
+  closeReason?: 'restart_orphan' | 'closed_by_person' | 'engine_closed';
+  /** Whether `POST /chats/:id/resume` would take this chat now: it is stored closed and its lead seat is on record. Read-only; whether that seat is signed in is checked at the resume. Optional: older daemons omit it. */
+  resumable?: boolean;
 }
 
 /** `GET /chats/:id/messages` → 200 (404 for an id with no history). An open chat answers its live
@@ -20232,6 +20247,55 @@ export interface AppTurnBody {
    * no independent review". Refused (`409 independent_required`) where the organisation or workflow requires an independent review.
    */
   oneSeat?: boolean;
+  /** The conversation (chat id) this turn is started from: the app is remembered against it (`GET /conversations/:chat/apps`). */
+  conversation?: string;
+}
+
+/**
+ * `GET /apps/:app/turns/:runId/preview` 200 (HUMAN, read-only): what a one-seat turn waiting for the person's acceptance would land.
+ * The CANDIDATE's checked files, not the head's. `409 not_awaiting_acceptance` for any other state of the turn.
+ */
+export interface AppTurnPreview {
+  runId: string;
+  app: string;
+  state: 'awaiting_acceptance';
+  /** The version the turn started on, and the head now: when they differ the accept would be `409 stale_base`. */
+  base: number;
+  head: number;
+  headMoved: boolean;
+  acceptable: boolean;
+  candidate: {
+    tree: string;
+    commit: string;
+    /** sha256 of the tree, the spec and the query texts: what the person is shown is what lands. */
+    digest: string;
+    spec: AppSpec;
+    queries: Array<{ id: string; kind: AppQueryKind; source: string; description?: string }>;
+    /** Query texts by id; `{}` with `truncated: true` when they are over 512 KB together. */
+    queryText: Record<string, string>;
+    check: AppCheckSummary | null;
+    truncated: boolean;
+  };
+  /** What accepting lands as: no reviewer exists. */
+  lands: { receipt: 'accepted'; reviewer: null; label: string };
+  builder: string;
+  summary: string | null;
+  change: string | null;
+}
+
+/**
+ * `POST /apps/:app/turns/:runId/accept` body. `expectedDigest` is the `candidate.digest` the preview returned: the person accepts exactly
+ * what was shown. Missing = `409 digest_required`, another candidate = `409 preview_stale`; nothing lands and the turn stays held.
+ * (The type keeps it optional on the wire; the daemon requires it.)
+ */
+export interface AppTurnAcceptBody {
+  expectedDigest?: string;
+}
+
+/** `POST /apps/:app/turns/:runId/preview/query` body: one of the CANDIDATE's queries, answered as `AppQueryResponse`, read-only. */
+export interface AppTurnPreviewQueryBody {
+  query: string;
+  params?: Record<string, unknown>;
 }
 
 /** `POST /apps/:app/turns` 202. */
@@ -20381,6 +20445,8 @@ export interface AppStageView {
   version: number | null;
   tree: string;
   conversation: string | null;
+  /** The lineage root of `conversation`: the id the key is scoped by (equal to `conversation` when it continues nothing). */
+  conversationId?: string | null;
   state: AppStageState;
   /** The Idempotency-Key every prepare of this stage sends. */
   key: string;
@@ -20390,8 +20456,16 @@ export interface AppStageView {
   reason?: string;
   record?: string;
   result?: unknown;
+  /**
+   * The pre-write review requirement in force NOW, from the same server policy approve enforces (read-only, never client-set):
+   * `independent` = approve is refused until a real non-builder seat has passed this digest; `none` = no review is required. Unknown or
+   * unreadable policy reads `independent`. Optional: older daemons omit it.
+   */
+  reviewRequirement?: 'independent' | 'none';
   /** The separate-seat review of this stage's exact digest, when one was asked for (see `AppStageReview`). */
   review?: AppStageReview;
+  /** True when a passed `review` attested a different preview than the one now held (or none was recorded): ask for the review again before approving. Absent otherwise. */
+  staleReview: boolean;
   /** The prepared request the person was shown; approve must echo `preview.digest`. `card` is the same card a prepare answers (method, path, every argument, who). */
   preview?: { digest: string; card: AppActionCard; expiresAt: number };
   createdAt: number;
@@ -20407,15 +20481,72 @@ export interface AppStageReview {
   state: 'passed' | 'failed' | 'not_independent' | 'unavailable';
   /** The stage digest the review judged. */
   digest: string;
+  /**
+   * The preview digest (`preview.digest`: the resolved request, every argument and its source) this review attested. Approve
+   * runs only a preview whose digest equals it; another one (a different viewer, target or resolved argument) is refused with
+   * `review_stale` until it is reviewed again. Absent on a review recorded before this field existed (then it never covers a preview).
+   */
+  basisDigest?: string;
   seat: string | null;
   model: string | null;
   modelSource: 'provider_report' | 'explicit_pin' | 'unknown';
-  contextKind: 'fresh' | 'packet' | 'session';
+  /** `unknown` when the engine's receipt does not say. */
+  contextKind: 'fresh' | 'packet' | 'session' | 'unknown';
   evidenceClass: 'E3' | 'E2' | 'none';
   standIn: boolean;
   runId: string | null;
   reason?: string;
   at: number;
+}
+
+/** `POST /conversations/:chat/lineage` body: `chat` continues `parent` (a model switch that opened a new chat), as the person says. */
+export interface ConversationLineageBody {
+  parent: string;
+}
+
+/** `GET`/`POST /conversations/:chat/lineage` 200: the lineage root is the conversation id a staged write is scoped by. */
+export interface ConversationLineageResponse {
+  conversationId: string;
+  /** root ... the chat asked about. */
+  chain: string[];
+}
+
+/** `POST /conversations/:chat/apps` body: this conversation built `app` (optionally in its turn `run`). Human only. */
+export interface ConversationAppBody {
+  app: string;
+  run?: string;
+}
+
+/**
+ * `GET`/`POST /conversations/:chat/apps` 200: the apps the person associated with ANY chat of this chat's lineage, newest first.
+ * A Build App turn started with `conversation` records the association itself. Scoped to the person.
+ */
+export interface ConversationAppsResponse {
+  conversationId: string;
+  apps: Array<{ app: string; firstAt: number; runs: Array<{ runId: string; at: number }> }>;
+}
+
+/**
+ * One row of the assignments read model (`GET /apps/:app/assignments`): who ran which role on which artifact, derived from
+ * receipts and stage records. `model` is null and `modelSource` `unknown` where nothing reported it (never guessed).
+ */
+export interface AppAssignment {
+  role: 'builder' | 'reviewer' | 'acceptor' | 'writer';
+  seat: string | null;
+  /** `acceptor` / `writer`: the person. */
+  acceptedBy?: string;
+  model: string | null;
+  modelSource: 'provider_report' | 'explicit_pin' | 'unknown';
+  evidenceClass: 'E0' | 'E1' | 'E2' | 'E3' | 'E4' | 'none';
+  artifactRef: { app: string; version: number | null; tree: string };
+  stage: { id: string; state: AppStageState; key: string; digest: string } | null;
+  conversationId: string | null;
+  runId: string | null;
+}
+
+/** `GET /apps/:app/assignments` 200 (HUMAN; the person's own stages). */
+export interface AppAssignmentsResponse {
+  assignments: AppAssignment[];
 }
 
 /** `POST /apps/:app/actions/:id/stage` 200. `created: false` = the same params were already staged (that stage). */

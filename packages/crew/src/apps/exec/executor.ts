@@ -38,6 +38,7 @@ import { checkReadPolicy } from '../../sources/policy/index.js';
 import { readSqlQuery, SourcePolicyError, type SqlSourceHandle } from '../../sources/sql.js';
 import { snapshotPath } from '../../sources/uploads.js';
 import type { AppStore } from '../store.js';
+import type { AppFiles } from '../check.js';
 import { AppReadCache, ttlOf } from './cache.js';
 import { crewQueryContract, recallQueryContract, graphqlQueryContract, graphqlRootSignatures, sqlQueryContract, toolQueryContract } from './contract.js';
 import { AppLimits, RateLimited } from './limits.js';
@@ -138,9 +139,11 @@ export class AppExecutor {
     this.calls.set(r.app, list);
   }
 
-  async runQuery(input: { app: string; version: number | string; query: string; params?: Record<string, unknown>; actor: Actor; authorization?: string }): Promise<AppQueryResponse> {
+  async runQuery(input: { app: string; version: number | string; query: string; params?: Record<string, unknown>; actor: Actor; authorization?: string; candidate?: { files: AppFiles; tree: string } }): Promise<AppQueryResponse> {
     const started = this.now();
-    const { files, tree, version } = await this.deps.store.acceptedFiles(input.app, input.version);
+    // `candidate`: the checked files of a one-seat turn waiting for the person's acceptance (a preview read). The same plan, the
+    // same lock and contract checks, the same read-only source access: only WHICH files differs. Never an action, never a write.
+    const { files, tree, version } = input.candidate !== undefined ? { files: input.candidate.files, tree: input.candidate.tree, version: null } : await this.deps.store.acceptedFiles(input.app, input.version);
     const q = files.spec.queries.find((x) => x.id === input.query);
     if (q === undefined) throw new AppExecError(404, 'unknown_query', `this version of ${input.app} has no query ${input.query}`);
     const viewer = await this.deps.viewerOf(input.actor);

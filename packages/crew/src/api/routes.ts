@@ -504,7 +504,10 @@ import { unitTokenProbe, type UnitTokenProbe } from './seat-token.js';
 import { broadcast } from '../events/bus.js';
 import type { AppActionStore } from '../apps/actions/store.js';
 import { AppWritePath } from '../apps/actions/write-path.js';
-import { AppStageService, type AppStageStore, stageApplyOver, writeReviewRequirementFromEnv } from '../apps/actions/stages.js';
+import { actionFactsOf, AppStageService, type AppStageStore, type StageReviewInput, stageApplyOver, writeReviewRequirementFromEnv } from '../apps/actions/stages.js';
+import { RunStageReviewer, receiptFromView, type ReviewEngine } from '../apps/actions/stage-reviewer.js';
+import type { ConversationLineage } from '../apps/actions/lineage.js';
+import type { ConversationApps } from '../apps/actions/conversation-apps.js';
 import { AppExecutor } from '../apps/exec/executor.js';
 import { localViewerOf, type Viewer } from '../apps/exec/viewer.js';
 import type { Actor, Actor as AppsActor } from '../core/types.js';
@@ -1798,6 +1801,10 @@ interface RuntimeServices {
   appsActions?: AppActionStore;
   /** (weekly review) Staged writes' durable store; absent = no stage routes. */
   appsStages?: AppStageStore;
+  /** (weekly review) Which chat continues which. */
+  appsLineage?: ConversationLineage;
+  /** (weekly review) Which apps a conversation built. */
+  appsConversationApps?: ConversationApps;
   /** (K2b) Who a viewer is (email, name) for viewer-bound parameters; default: the global git identity for the local actor. */
   appsViewerOf?: (actor: AppsActor) => Promise<Viewer>;
   /** The eval RUN history store behind `/testing/evals[/:id]` — `createServer` builds one over the
@@ -2398,10 +2405,43 @@ export function registerRoutes(
     appsWritePath !== undefined && runtime.appsStages !== undefined
       ? new AppStageService({
           stages: runtime.appsStages,
+          ...(runtime.appsLineage !== undefined ? { lineage: runtime.appsLineage } : {}),
           basis: (slug, action, version) => appsWritePath.stageBasis(slug, action, version),
           headVersion: async (slug) => (await runtime.apps!.detail(slug)).head.version,
           audit,
-          review: { requirement: async () => writeReviewRequirementFromEnv(process.env), authorsOf: (slug) => runtime.apps?.authorSeats(slug) ?? null },
+          review: {
+            requirement: async () => writeReviewRequirementFromEnv(process.env),
+            authorsOf: (slug) => runtime.apps?.authorSeats(slug) ?? null,
+            // The review packet's allow-list: the person's own request behind this version, and what the named action is.
+            originOf: async (slug, version, action) => {
+              const origin = runtime.apps?.turnOriginOf(slug, version) ?? null;
+              let actionFacts: StageReviewInput['actionFacts'] = null;
+              try {
+                const files = await runtime.apps?.acceptedFiles(slug, version ?? 0);
+                const a = files?.files.spec.actions.find((x) => x.id === action);
+                if (a !== undefined) actionFacts = actionFactsOf(a);
+              } catch {
+                actionFacts = null;
+              }
+              return { request: origin === null ? null : origin.message, actionFacts };
+            },
+            // The real reviewer: a read-only run on a verified seat that did not build the app. It exists only on an engine that can
+            // launch, register and read runs; otherwise a required review reports itself unavailable with the way out.
+            ...(typeof adapter.registerWorkflow === 'function' && typeof adapter.launchRun === 'function' && typeof adapter.runView === 'function' && typeof adapter.cancelRun === 'function'
+              ? {
+                  reviewer: new RunStageReviewer({
+                    engine: adapter as unknown as ReviewEngine,
+                    roster: async () => {
+                      await rosterWithStanding.ready?.();
+                      const json = benchUnverifiedForApps(JSON.stringify(launchRosterNaming(rosterWithStanding({ launch: true }), undefined)), APPS_PUBLISH_MIN_OTHERS);
+                      const parsed: unknown = JSON.parse(json);
+                      return Array.isArray(parsed) ? parsed : [];
+                    },
+                  }),
+                  receiptOf: async (runId: string) => receiptFromView(await adapter.runView(runId)),
+                }
+              : {}),
+          },
           ...(runtime.apps !== undefined && runtime.appsActions !== undefined
             ? { apply: stageApplyOver({ writePath: appsWritePath, actions: runtime.appsActions, store: runtime.apps, ...(appsExecutor !== undefined ? { executor: appsExecutor } : {}) }) }
             : {}),
@@ -2433,6 +2473,8 @@ export function registerRoutes(
       ...(appsExecutor !== undefined ? { executor: appsExecutor } : {}),
       ...(appsWritePath !== undefined ? { writePath: appsWritePath } : {}),
       ...(appsStages !== undefined ? { stages: appsStages } : {}),
+      ...(runtime.appsLineage !== undefined ? { lineage: runtime.appsLineage } : {}),
+      ...(runtime.appsConversationApps !== undefined ? { conversationApps: runtime.appsConversationApps } : {}),
       ...(runtime.appsVerifyUnitToken !== undefined ? { verifyUnitToken: runtime.appsVerifyUnitToken } : {}),
       ...(typeof adapter.projectsSupported === 'function' && adapter.projectsSupported()
         ? { projectExists: async (id: string) => (await adapter.projectGet(id)) !== null }
@@ -6254,6 +6296,9 @@ export function registerRoutes(
         try {
           chatHistory?.opened(chatId, {
             startedOn: b.startedOn,
+            resume: chatResumes.has(chatId) && req.headers['x-crew-internal-resume'] === resumeSecret,
+            // What this chat was opened with (ids only, bounded): a closed chat is resumed from it.
+            opening: { ...(chatResumes.has(chatId) && req.headers['x-crew-internal-resume'] === resumeSecret && legacyResumes.has(chatId) ? { legacy: true as const } : {}), ...(scopeKind !== undefined ? { scopeKind } : {}), ...(b.projectId !== undefined ? { projectId: b.projectId } : {}), repoRefs: [...new Set(requestedRefs)], ...((b.primary ?? clis[0]) !== undefined ? { primary: (b.primary ?? clis[0])! } : {}), clis: [...clis] },
             cli: b.primary ?? clis[0] ?? null,
             actorId: security.authMode === 'required' ? actorOf(req).id : null,
             // A2: an ended chat's proposal frames still name its project.
@@ -6608,6 +6653,99 @@ export function registerRoutes(
   // is the record: 409 `turn_in_flight` names the turn and the busy seats — a send that targets
   // only IDLE seats passes (a stalled seat never blocks a follow-up to the one that answered) —
   // and the 202 returns the `turnId` the reply frames are stamped with (`turn_id`) on `/ws`.
+  // POST /chats/:id/resume: a closed chat (the daemon restarted) comes back under its own id, history and lead seat.
+  const chatResumes = new Map<string, symbol>();
+  // Chats whose in-flight resume came from a legacy entry: the open route writes the flag in the SAME write as the reopen.
+  const legacyResumes = new Set<string>();
+  const resumeSecret = randomUUID();
+  app.post(`${V}/chats/:id/resume`, { config: { manifest: { responseType: 'ChatResumeResponse', statusCodes: [200, 400, 403, 404, 409, 501] } } }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const actor = actorOf(req);
+    if (!isHumanOperator(actor)) return reply.code(403).send({ code: 'human_only', error: `only a person resumes a chat (you are ${actor.kind}/${actor.trust}). Nothing was opened.` });
+    if (chatHistory === null) return reply.code(501).send({ error: 'this daemon keeps no chat history, so a closed chat cannot be resumed' });
+    if (refuseHiddenChat(req, reply, id)) return reply;
+    if (!chatHistory.has(id)) return reply.code(404).send({ error: `no chat ${id} on this daemon` });
+    if (askPaths.get(id) !== undefined || chatScopes.get(id) !== undefined) return reply.code(409).send({ code: 'already_open', error: `chat ${id} is already open: send to it as usual`, chatId: id });
+    // ONE resume of a chat at a time: the loser is told the chat is being resumed; only the owner of the flag ever clears it.
+    if (chatResumes.has(id)) return reply.code(409).send({ code: 'already_open', error: `chat ${id} is being resumed right now: wait for it, then send to it as usual`, chatId: id });
+    const token = Symbol(id);
+    chatResumes.set(id, token);
+    try {
+    // An entry still stored open that this daemon does not hold belongs to a previous process: fold it closed (its transcript kept) first.
+    if (chatHistory.stateOf(id)?.status === 'open') chatHistory.closed(id, 'restart_orphan');
+    const info = chatHistory.resumeInfoOf(id)!;
+    if (chatHistory.stateOf(id)?.status !== 'closed') return reply.code(409).send({ code: 'not_closed', error: `chat ${id} is not a closed chat`, chatId: id });
+    // The CURRENT lead (the entry's answering CLI, kept up to date) wins over the one the chat was first opened with.
+    const lead = info.cli ?? info.opening?.primary;
+    if (lead === null || lead === undefined) return reply.code(409).send({ code: 'lead_seat_unknown', error: `chat ${id} was opened without a recorded lead seat, so crew cannot resume it on the same one; open a new chat`, chatId: id });
+    // A resume is never BROADER than the chat was. With the stored opening, that is its scope. A legacy entry (no opening) stored only
+    // its project: that project's read scope is the original exactly when the project holds no repositories (nothing narrower could
+    // have been named); a project with repositories, an unreadable project, or no project at all cannot be proven: refused.
+    const o = info.opening;
+    let scopeFields: Record<string, unknown>;
+    // A chat resumed once from a legacy entry stays legacy: its scope is proven again at EVERY resume (a project that has gained
+    // repositories since would otherwise broaden the chat).
+    const legacy = o === null || o.legacy === true;
+    if (!legacy && o !== null) {
+      scopeFields = { ...(o.scopeKind !== undefined ? { scopeKind: o.scopeKind } : {}), ...(o.projectId !== undefined ? { projectId: o.projectId } : {}), ...(o.repoRefs !== undefined && o.repoRefs.length > 0 ? { repoRefs: o.repoRefs } : {}) };
+    } else {
+      const unrecoverable = (why: string) => reply.code(409).send({ code: 'opening_unrecoverable', error: `chat ${id} was opened before crew recorded its scope, and ${why}, so crew will not guess a scope (it would be broader than the chat was): open a new chat; nothing was opened`, chatId: id });
+      if (info.projectId === null) return unrecoverable('it names no project');
+      let repoMembers: number;
+      try {
+        repoMembers = (await adapter.projectMembers(info.projectId)).filter((m) => m.member_kind === 'crew.repo').length;
+      } catch {
+        return unrecoverable(`project ${info.projectId} cannot be read now`);
+      }
+      if (repoMembers > 0) return unrecoverable(`project ${info.projectId} holds ${repoMembers} repositor${repoMembers === 1 ? 'y' : 'ies'} and the chat's own selection of them was not recorded`);
+      scopeFields = { scopeKind: 'project', projectId: info.projectId };
+    }
+    const body = { chatId: id, primary: lead, clis: [lead], ...scopeFields };
+    const carry: Record<string, string> = {};
+    for (const h of ['authorization', 'cookie', 'origin', 'host']) {
+      const v = req.headers[h];
+      if (typeof v === 'string') carry[h] = v;
+    }
+    // The internal marker (a per-process secret no client has) is what tells the open route this call is OUR resume, not another
+    // client's open of the same id.
+    if (legacy) legacyResumes.add(id);
+    const res = await app.inject({ method: 'POST', url: `${V}/chats`, headers: { ...carry, 'x-crew-internal-resume': resumeSecret }, payload: body });
+    if (res.statusCode !== 201 && res.statusCode !== 200) {
+      let reason: { error?: string; refused?: unknown } = {};
+      try {
+        reason = JSON.parse(res.body) as typeof reason;
+      } catch {
+        /* the body is not JSON: the status speaks */
+      }
+      // A refusal that is about the SEATS (none can take a turn, or the lead is not eligible) is the lead seat being unavailable; any
+      // other refusal (an archived project, a scope that no longer resolves) is said as it is, never relabelled.
+      const seatless = Array.isArray(reason.refused) || (res.statusCode === 400 && /primary names a seat/.test(res.body));
+      if (seatless) return reply.code(409).send({ code: 'lead_seat_unavailable', seat: lead, error: `${lead} is not available now (signed out, disabled or benched): sign it in and resume again. Crew will not switch the seat or model for you; nothing was opened.`, chatId: id });
+      return reply.code(res.statusCode === 400 || res.statusCode === 404 || res.statusCode === 409 ? 409 : res.statusCode).send({ code: 'resume_refused', error: `chat ${id} could not be reopened: ${reason.error ?? `the open answered ${res.statusCode}`}. Nothing was opened.`, chatId: id });
+    }
+    const at = Date.now();
+    const receipt = { by: actor.id, from: { status: 'closed' as const, closedAt: info.closedAt }, to: { status: 'open' as const, lead } };
+    try {
+      chatTranscripts?.appendTransportResumed(id, receipt);
+    } catch (err) {
+      req.log.warn({ chatId: id }, `the resume receipt was not written: ${message(err)}`);
+    }
+    audit.record('chat.resumed', actor, { detail: { chat: id, lead } });
+    let scope: unknown = null;
+    try {
+      scope = (JSON.parse(res.body) as { scope?: unknown }).scope ?? null;
+    } catch {
+      scope = null;
+    }
+    return { chatId: id, lead, scope, resumed: { at, ...receipt } };
+    } finally {
+      if (chatResumes.get(id) === token) {
+        chatResumes.delete(id);
+        legacyResumes.delete(id);
+      }
+    }
+  });
+
   app.post(`${V}/chats/:id/messages`, async (req, reply) => {
     const { id } = req.params as { id: string };
     if (refuseHiddenChat(req, reply, id)) return reply;
@@ -6623,7 +6761,7 @@ export function registerRoutes(
     // voice, helpers talk to the PA, the reviewer raises quiet findings — all on the bus.
     const openedPath = askPaths.get(id);
     if (openedPath === undefined) {
-      return reply.code(409).send({ error: `chat '${id}' is not open on this daemon — open it first (POST /chats)` });
+      return reply.code(409).send({ code: 'chat_not_open', error: `chat '${id}' is not open on this daemon — ${chatHistory?.has(id) === true ? `it was closed (a daemon restart ends a chat's transport, not its history): resume it with POST /chats/${id}/resume` : 'open it first (POST /chats)'}` });
     }
     const path = openedPath;
     if (path.eligible.length === 0) {
@@ -7503,7 +7641,8 @@ export function registerRoutes(
       }
       // The close fold archives it; closing here too (before the id is free) covers a route set
       // without the fold, and is a no-op after it.
-      const ended = await endChat(id, () => chatHistory.closed(id));
+      chatHistory.intendClose(id, 'closed_by_person');
+      const ended = await endChat(id, () => chatHistory.closed(id, 'closed_by_person'));
       if (!ended.ok) return ended.code !== undefined ? reply.code(409).send({ code: ended.code, error: ended.error }) : reply.code(400).send({ error: ended.error });
       const chat = chatHistory.entry(id);
       if (chat === null) return reply.code(404).send({ error: `chat ${id} has no history on this daemon` });

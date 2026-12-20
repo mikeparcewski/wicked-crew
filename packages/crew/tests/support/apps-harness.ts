@@ -13,6 +13,8 @@ import { AuditLog } from '../../src/api/audit.js';
 import { LOCAL_ACTOR, registerAuthHooks } from '../../src/api/auth.js';
 import { registerMcpRoutes } from '../../src/api/mcp.js';
 import { AppActionStore } from '../../src/apps/actions/store.js';
+import { ConversationLineage } from '../../src/apps/actions/lineage.js';
+import { ConversationApps } from '../../src/apps/actions/conversation-apps.js';
 import { AppStageService, AppStageStore, stageApplyOver } from '../../src/apps/actions/stages.js';
 import type { WriteHooks } from '../../src/apps/actions/pg-write.js';
 import { AppWritePath } from '../../src/apps/actions/write-path.js';
@@ -51,6 +53,10 @@ export interface Harness {
   stages: AppStageStore;
   stageFile: string;
   stageService: AppStageService;
+  lineage: ConversationLineage;
+  lineageFile: string;
+  conversationApps: ConversationApps;
+  conversationAppsFile: string;
   /** The write path's environment (`APPS_READ_ONLY`). */
   writeEnv: Record<string, string>;
   /** TESTS: the race seams inside a row write's transaction. */
@@ -118,8 +124,12 @@ export async function appsHarness(opts: { stageReview?: ConstructorParameters<ty
   registerSourceRoutes(app, { registry, audit, actorOf, rowWriteGrants: writePath });
   const stageFile = join(dir, 'daemon-apps-stages.json');
   const stages = new AppStageStore(stageFile, opts.now);
-  const stageService = new AppStageService({ ...(opts.stageReview !== undefined ? { review: opts.stageReview } : {}), stages, basis: (slug, action, version) => writePath.stageBasis(slug, action, version), headVersion: async (slug) => (await store.detail(slug)).head.version, audit, apply: stageApplyOver({ writePath, actions, store, executor }), ...(opts.now !== undefined ? { now: opts.now } : {}) });
-  registerAppRoutes(app, { store, audit, executor, writePath, stages: stageService, ...opts.routes });
+  const lineageFile = join(dir, 'daemon-conversation-lineage.json');
+  const lineage = new ConversationLineage(lineageFile);
+  const conversationAppsFile = join(dir, 'daemon-conversation-apps.json');
+  const conversationApps = new ConversationApps(conversationAppsFile, opts.now);
+  const stageService = new AppStageService({ lineage, ...(opts.stageReview !== undefined ? { review: opts.stageReview } : {}), stages, basis: (slug, action, version) => writePath.stageBasis(slug, action, version), headVersion: async (slug) => (await store.detail(slug)).head.version, audit, apply: stageApplyOver({ writePath, actions, store, executor }), ...(opts.now !== undefined ? { now: opts.now } : {}) });
+  registerAppRoutes(app, { store, audit, executor, writePath, stages: stageService, lineage, conversationApps, ...opts.routes });
   await opts.extra?.(app, { registry, store, audit, executor });
   await app.ready();
   const call: Harness['call'] = async (method, url, payload, as = 'priya') => {
@@ -144,6 +154,10 @@ export async function appsHarness(opts: { stageReview?: ConstructorParameters<ty
     stages,
     stageFile,
     stageService,
+    lineage,
+    lineageFile,
+    conversationApps,
+    conversationAppsFile,
     writeEnv,
     hooks,
     viewers,
