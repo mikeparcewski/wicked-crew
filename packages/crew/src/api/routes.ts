@@ -437,6 +437,7 @@ import { createGovernanceAutoDrain } from './governance-autodrain.js';
 import { DEFAULT_DAEMON_PORT } from '../cli/port.js';
 import type { ServicePlatform } from '../cli/service.js';
 import { ClusterInstaller, detectSupervisor, manualRestartHelp, restartHook, validContext, type SupervisorKind } from './system-actions.js';
+import { scratchInstallDockerHost } from './scratch-daemon.js';
 import { startOnLoginStatus } from './start-on-login.js';
 import { foldDeadletters } from './governance-health.js';
 import { RetryIndex } from './retry-index.js';
@@ -1637,6 +1638,8 @@ interface RuntimeServices {
   runClockStart?: (runId: string) => number | undefined;
   /** crew#2007: the watchdog's reading that a run's seat prints only reconnect lines; absent ⇒ never said. */
   runReconnecting?: (runId: string) => { since: number; line: string } | undefined;
+  /** wicked-crew#2293: the run's worker returned and its checks floor / validator / judge is running: not a seat's turn. */
+  runEvaluating?: (runId: string) => boolean;
   /** DES-SYSTEM-VIEW: the system snapshot's command runner (the gateway inspect, estate stats, the
    *  vault record/verify). Injectable for tests; production uses `execCapped`. */
   systemExec?: SystemExecLike;
@@ -13228,7 +13231,9 @@ export function registerRoutes(
       const db = typeof adapter.dbPath === 'string' && adapter.dbPath !== '' && adapter.dbPath !== ':memory:' ? adapter.dbPath : null;
       if (restarting) return reply.code(409).send({ started: false, reason: RESTARTING, install: clusterInstaller.current() } satisfies ClusterInstallResponse);
       if (seatImageRebuilder.current()?.running === true) return reply.code(409).send({ started: false, reason: 'a seat image rebuild is running; install when it has finished', install: clusterInstaller.current() } satisfies ClusterInstallResponse);
-      const r = await clusterInstaller.start(coreExe(), db !== null ? stateHomeOfDb(db) : null, context);
+      // A throwaway recording daemon reaches the container runtime only for this one install, never for its other children (crew#2276).
+      const installDocker = scratchInstallDockerHost();
+      const r = await clusterInstaller.start(coreExe(), db !== null ? stateHomeOfDb(db) : null, context, installDocker !== null ? { DOCKER_HOST: installDocker } : undefined);
       if (r.started) {
         audit.record('system.cluster.install', actor, { detail: { context } });
         const out: ClusterInstallResponse = { started: true, install: r.state };
@@ -13402,6 +13407,9 @@ export function registerRoutes(
       }
       const now = Date.now();
       const live = unfinished(allViews);
+      // The model gateway reads down on the container floor: every seat step in flight is held by it (needs.ts says the same).
+      const gatewayRow = infraProbed.find((r) => r.key === 'gateway');
+      const gatewayDown = containerFloor && gatewayRow?.state === 'down' ? gatewayRow.reason : null;
       const evidenceOf = async (id: string): Promise<RunEvidence | null> => {
         let best: RunEvidence | null = null;
         const relay = runtime.runEvidence?.(id);
@@ -13424,7 +13432,7 @@ export function registerRoutes(
             (view.session.status === 'awaiting_human' && cached !== undefined
               ? { interactionId: null, ord: cached.ord, kind: (cached as { gateKind?: string }).gateKind ?? null, prompt: cached.prompt.slice(0, 280), receivedAt: cached.receivedAt }
               : null);
-          const run = runLiveness({ view, now, evidence: await evidenceOf(view.session.id), gate: view.session.status === 'awaiting_human' ? gate : null, quietAfterMs, stallAfterMs, reconnecting: runtime.runReconnecting?.(view.session.id) ?? null });
+          const run = runLiveness({ view, now, evidence: await evidenceOf(view.session.id), gate: view.session.status === 'awaiting_human' ? gate : null, quietAfterMs, stallAfterMs, reconnecting: runtime.runReconnecting?.(view.session.id) ?? null, gatewayDown: runtime.runEvaluating?.(view.session.id) === true ? null : gatewayDown });
           return { view, run };
         }),
       );
