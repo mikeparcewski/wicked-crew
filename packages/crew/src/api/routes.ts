@@ -435,6 +435,7 @@ import { createGovernanceAutoDrain } from './governance-autodrain.js';
 import { DEFAULT_DAEMON_PORT } from '../cli/port.js';
 import type { ServicePlatform } from '../cli/service.js';
 import { ClusterInstaller, detectSupervisor, manualRestartHelp, restartHook, validContext, type SupervisorKind } from './system-actions.js';
+import { scratchInstallDockerHost } from './scratch-daemon.js';
 import { startOnLoginStatus } from './start-on-login.js';
 import { foldDeadletters } from './governance-health.js';
 import { RetryIndex } from './retry-index.js';
@@ -13220,7 +13221,9 @@ export function registerRoutes(
       const db = typeof adapter.dbPath === 'string' && adapter.dbPath !== '' && adapter.dbPath !== ':memory:' ? adapter.dbPath : null;
       if (restarting) return reply.code(409).send({ started: false, reason: RESTARTING, install: clusterInstaller.current() } satisfies ClusterInstallResponse);
       if (seatImageRebuilder.current()?.running === true) return reply.code(409).send({ started: false, reason: 'a seat image rebuild is running; install when it has finished', install: clusterInstaller.current() } satisfies ClusterInstallResponse);
-      const r = await clusterInstaller.start(coreExe(), db !== null ? stateHomeOfDb(db) : null, context);
+      // A throwaway recording daemon reaches the container runtime only for this one install, never for its other children (crew#2276).
+      const installDocker = scratchInstallDockerHost();
+      const r = await clusterInstaller.start(coreExe(), db !== null ? stateHomeOfDb(db) : null, context, installDocker !== null ? { DOCKER_HOST: installDocker } : undefined);
       if (r.started) {
         audit.record('system.cluster.install', actor, { detail: { context } });
         const out: ClusterInstallResponse = { started: true, install: r.state };
