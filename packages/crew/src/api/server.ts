@@ -15,12 +15,13 @@ import { conformanceRuntimeRoot, exportEngineConformanceEnv, exportManagedChrome
 import { launchRosterNaming, registerRoutes } from './routes.js';
 import { sweepStagedDocuments } from './run-documents.js';
 import { APPS_ACTIONS_STATE_FILENAME, AppActionStore } from '../apps/actions/store.js';
+import { APPS_STAGES_STATE_FILENAME, AppStageStore } from '../apps/actions/stages.js';
 import { AppsRedescriber } from '../apps/exec/redescribe.js';
 import { AppsSourceStage } from '../apps/exec/source-stage.js';
 import { APPS_STATE_FILENAME, AppStore, defaultAppsRoot } from '../apps/store.js';
 import { agentMay } from '../knowledge/gate/access.js';
 import { AppsSelfCheck } from '../apps/self-check.js';
-import { AppTurnService, PackageKnowledge, appsUnitResolver } from '../apps/turns.js';
+import { AppTurnService, PackageKnowledge, appsUnitResolver, reviewRequirementFromEnv } from '../apps/turns.js';
 import { freshenCheckout } from './chat-freshness.js';
 import { ErrorRing, teeStreamWithErrorRing } from './diagnostics.js';
 import { GateCache } from './gate-cache.js';
@@ -95,6 +96,8 @@ import { TerminalHub, registerTerminalWs } from '../events/terminals.js';
 import { startInteractiveDraftSubscriber, isAnotherProjectsDraftKey } from '../interactive/draft-events.js';
 import { startInteractiveEditSubscriber } from '../interactive/edit-events.js';
 import { putLearnedThemeViaBridge, startInteractiveThemeSubscriber } from '../interactive/theme-events.js';
+import { DiscoveredModelCatalog } from '../interactive/model-catalog.js';
+import { AuthorModelStore } from '../interactive/review-models.js';
 import { authoringRunsFromLedgers, isAnotherProjectsReviewKey, readDocVersionViaBridge, startInteractiveReviewSubscriber } from '../interactive/review-events.js';
 import { REVIEWS_DIRNAME, removeDocReviews } from '../interactive/review-ledger.js';
 import { InteractiveBridgePool, boundOrigin, type BridgePoolIo } from '../interactive/bridge-pool.js';
@@ -1989,6 +1992,8 @@ export async function createServer(
   if (options?.interactiveReviewEvents?.enabled === true && !refuseStubSeam('interactive-review')) {
     const o = options.interactiveReviewEvents;
     const resolveDocsRoot = o.resolveDocsRoot ?? interactiveDocsRoot;
+    const discoveredModels = new DiscoveredModelCatalog();
+    const authorModelStore = new AuthorModelStore(join(crewStateHome(), 'interactive-edits', '_author-models', 'models.json'));
     reviewSub = await startInteractiveReviewSubscriber(adapter, {
       isWorkingDoc: (projectId, documentId) => isWorkingDocAt(resolveDocsRoot(projectId), documentId),
       ...busOf(o.dbPath),
@@ -2001,6 +2006,12 @@ export async function createServer(
       roster: rosterWithStanding,
       readDocVersion: readDocVersionViaBridge(interactiveBridges, resolveDocsRoot),
       authoringRuns: (documentId, version) => authoringRunsFromLedgers(docLedgerSources(), documentId, version),
+      authorModels: (runIds, seat) => authorModelStore.modelsOf(runIds, seat),
+      modelCatalog: discoveredModels,
+      standInConsent: async (explicit) => {
+        const saved = await Promise.resolve().then(() => adapter.getSettings()).catch(() => undefined);
+        return consentFor(explicit, saved?.standInReview, 'the document review', Date.now(), saved?.standInConsent);
+      },
       skillHeld,
       ...armAfter,
       onRunFiled: fileRun,
@@ -2921,6 +2932,7 @@ export async function createServer(
   // DES-APPS-001 (K2a): an unreadable store file leaves Apps off (said once) rather than failing the boot.
   let appStore: AppStore | null = null;
   let appActions: AppActionStore | null = null;
+  let appStages: AppStageStore | null = null;
   try {
     appStore = new AppStore({
       stateFile: join(crewStateHome(), APPS_STATE_FILENAME),
@@ -2964,6 +2976,10 @@ export async function createServer(
         const consent = consentFor(false, saved?.standInReview, 'apps turn', Date.now(), saved?.standInConsent);
         return consent === null ? {} : { consent };
       },
+      // The one-seat turn never waives a configured independent requirement. The requirement class of the runtime contract
+      // is not in the engine yet, so until it is the operator declares it for this daemon; anything but `floor` is read as
+      // `independent` (the stricter reading); unset reads as independent, so the one-seat turn is off until `floor` is set.
+      reviewRequirement: async () => reviewRequirementFromEnv(process.env),
       log: (m) => app.log.info(m),
     });
     if (typeof (adapter as { cancelRun?: unknown }).cancelRun === 'function' && typeof (adapter as { onEvent?: unknown }).onEvent === 'function') {
@@ -2980,6 +2996,12 @@ export async function createServer(
     void appStore.reconcile();
     // (K2b) Grants and action records; every `running` record of an earlier process becomes `unknown` here.
     appActions = new AppActionStore(join(crewStateHome(), APPS_ACTIONS_STATE_FILENAME));
+    try {
+      appStages = new AppStageStore(join(crewStateHome(), APPS_STAGES_STATE_FILENAME));
+    } catch (err) {
+      // A damaged stage file turns staged writes off, not Apps: the real cause is logged.
+      app.log.error(`[apps] ${err instanceof Error ? err.message : String(err)}`);
+    }
   } catch (err) {
     app.log.error(`[apps] the app store cannot be read, so Apps is off: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -3129,6 +3151,7 @@ export async function createServer(
       // (DES-APPS-001 K5) `POST /apps/check`: the engine resolves the unit's token; crew reads which step it is.
       ...(appsVerifyUnitToken !== undefined ? { appsVerifyUnitToken } : {}),
       ...(appStore !== null && appActions !== null ? { appsActions: appActions } : {}),
+      ...(appStore !== null && appStages !== null ? { appsStages: appStages } : {}),
       // DES-MCP-TOOLS-001 S3: the broker's call path over that registry.
       mcpBroker,
       // DES-KNOWLEDGE-DATA-001 §7: the data gate, its registry store and its read record.

@@ -1529,6 +1529,9 @@ export function readLaunchBench(
   return out;
 }
 
+/** The engine's one-seat Apps turn preset (no review step). */
+export const ONE_SEAT_PRESET = 'apps-turn-solo';
+
 export class CoreAdapter {
   private readonly core: CoreHandleFull;
   private readonly subscription: Subscription;
@@ -2397,6 +2400,11 @@ export class CoreAdapter {
 
   /** Launch an interactive, resumable run → the run id. */
   async launchRun(input: LaunchRunInput): Promise<string> {
+    // The one-seat Apps turn drops the review step, so only the Apps turn launcher (after the person's choice and the requirement
+    // check) may start it. Every crew launcher reaches this method, so this is the one place that closes the generic paths.
+    if (input.workflow === ONE_SEAT_PRESET && input.appsOneSeat !== true) {
+      throw new Error(`the \`${ONE_SEAT_PRESET}\` preset is started only by an app's one-seat turn, which the person chooses in the Apps builder; this launch was refused and nothing ran`);
+    }
     // (crew#549, crew#737) Read the configured deliver identity BEFORE anything composes the deliver
     // phase: the compose paths below are synchronous and bake it into the script. Launch-local.
     const deliverIdentity = await this.resolveDeliverIdentity(input.repoRef);

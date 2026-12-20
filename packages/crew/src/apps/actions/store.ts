@@ -51,6 +51,11 @@ export interface ActionRecord {
   /** A row write: the granted fingerprint the run's check under the lock must equal. */
   fingerprint?: string;
   paramHash: string;
+  /** A caller-owned Idempotency-Key and what it is bound to (sha256 of app, action and bound params): one key, one write. */
+  idempotencyKey?: string;
+  keyBinding?: string;
+  /** Prepared by a stage's preview: it runs only through that stage's approve (set at prepare, never after). */
+  stageOwned?: true;
   /** The actor id that prepared it; only they may run or read it. */
   viewer: string;
   state: AppActionState;
@@ -73,6 +78,37 @@ interface StateFile {
 
 const KEEP_ENDED_MS = 24 * 60 * 60 * 1000;
 const MAX_RECORDS = 2_000;
+
+/**
+ * Write `value` as the file's whole content, durable before it returns (temp file flushed, renamed over the
+ * target, the directory flushed). Shared by the action store and the stage store.
+ */
+export function writeJsonDurable(file: string, value: unknown): void {
+  const dir = dirname(file);
+  mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+  const fd = openSync(tmp, 'w', 0o600);
+  try {
+    writeFileSync(fd, `${JSON.stringify(value)}\n`, 'utf8'); // every byte (writeSync may write fewer)
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmp, file);
+  // The directory too. Only a platform that cannot flush a directory (Windows; EINVAL/ENOTSUP where a file
+  // system has no directory fsync) is let through: a real failure (EIO) is not durable, so the step that
+  // waits on it does not happen (codex r2).
+  let d: number | null = null;
+  try {
+    d = openSync(dir, 'r');
+    fsyncSync(d);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (!(process.platform === 'win32' || code === 'EINVAL' || code === 'ENOTSUP')) throw err;
+  } finally {
+    if (d !== null) closeSync(d);
+  }
+}
 
 const grantKey = (app: string, action: string): string => `${app}\u0000${action}`;
 
@@ -115,30 +151,7 @@ export class AppActionStore {
    * directory flushed too, so the `running` step a call waits on survives a host crash.
    */
   private persist(): void {
-    const dir = dirname(this.stateFile);
-    mkdirSync(dir, { recursive: true });
-    const tmp = `${this.stateFile}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
-    const fd = openSync(tmp, 'w', 0o600);
-    try {
-      writeFileSync(fd, `${JSON.stringify(this.state)}\n`, 'utf8'); // every byte (writeSync may write fewer)
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmp, this.stateFile);
-    // The directory too. Only a platform that cannot flush a directory (Windows; EINVAL/ENOTSUP where a file
-    // system has no directory fsync) is let through: a real failure (EIO) is not durable, so the step that
-    // waits on it does not happen (codex r2).
-    let d: number | null = null;
-    try {
-      d = openSync(dir, 'r');
-      fsyncSync(d);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (!(process.platform === 'win32' || code === 'EINVAL' || code === 'ENOTSUP')) throw err;
-    } finally {
-      if (d !== null) closeSync(d);
-    }
+    writeJsonDurable(this.stateFile, this.state);
   }
 
   /** Run `fn` under the store's one lock; a mutation it makes is persisted, or undone when the write fails. */
@@ -160,6 +173,14 @@ export class AppActionStore {
     });
     this.chain = run.catch(() => undefined);
     return run;
+  }
+
+  /** End a PREPARED record's two minutes now (a newer preview replaced it): it can no longer be run. Any other state is left alone. */
+  async expire(id: string): Promise<void> {
+    await this.locked((tx) => {
+      const r = tx.record(id);
+      if (r !== null && r.state === 'prepared') tx.update(r, { expiresAt: this.now() });
+    });
   }
 
   /** A read outside the lock (a snapshot). */
@@ -218,6 +239,11 @@ export class ActionTx {
     }
     if (gone.length > 0) this.dirty = true;
     return gone;
+  }
+
+  /** Every record that carries `key` (a caller-owned idempotency key). */
+  recordsWithKey(key: string): ActionRecord[] {
+    return Object.values(this.state.records).filter((r) => r.idempotencyKey === key);
   }
 
   record(id: string): ActionRecord | null {
