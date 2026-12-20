@@ -429,13 +429,13 @@ export async function probeSeatImages(input: SeatImagesProbeInput): Promise<Syst
 export type SpawnLines = (
   file: string,
   args: string[],
-  opts: { timeout: number; onLine: (line: string) => void; killAfterMs?: number },
+  opts: { timeout: number; onLine: (line: string) => void; killAfterMs?: number; env?: Record<string, string> },
 ) => { started: Promise<void>; done: Promise<number> };
 
 /** The real runner: `spawn`, lines as they come (stdout and stderr), killed at `timeout`. */
 export const spawnLines: SpawnLines = (file, args, opts) => {
   // The daemon's boot governance store, never one a caller exported (crew#495).
-  const child = spawn(file, args, { stdio: ['ignore', 'pipe', 'pipe'], env: childEnvWithBootEstateDb(process.env) });
+  const child = spawn(file, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...childEnvWithBootEstateDb(process.env), ...(opts.env ?? {}) } });
   const started = new Promise<void>((resolve, reject) => {
     child.once('spawn', () => resolve());
     child.once('error', reject);

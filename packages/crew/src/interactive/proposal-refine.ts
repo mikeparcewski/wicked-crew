@@ -14,7 +14,7 @@
  *     CAS decide whether anything lands.
  */
 
-import type { ChatTranscriptRecord, ProposalIdentity } from '../core/types.js';
+import type { ArtifactProposal, ChatTranscriptRecord, ProposalIdentity } from '../core/types.js';
 import { parseArtifactRef, UNFILED_MOUNT } from '../api/chat-context.js';
 import { foldProposals, type ProposalDispatch, type ProposalDispatcher } from '../api/chat-proposals.js';
 import { readDocHead, type BoundRefine } from './chat-events.js';
@@ -34,7 +34,9 @@ export interface RefineLauncherDeps {
   chatIdOf(chatId: string, instance: string | null): string | null;
   packetDeps: PacketDeps;
   /** The launch roster of two seats, as `clisJson`; `null` when either can no longer work. */
-  clisJsonFor(seats: readonly string[]): string | null;
+  clisJsonFor(seats: readonly string[], check?: NonNullable<ArtifactProposal['helpers']>['check']): string | null;
+  /** A ONE-seat card pins its writer to a model: crew records it so the later review can show both ids. */
+  recordAuthorModel?(runId: string, seat: string, model: string): void;
   /** The draft seam's fence: earlier attempts' draft folders go before this one starts, so an announce of an earlier
    *  create still on the bus can no longer land over the refine (codex A5 r2). */
   fence?: (documentId: string, runIds: readonly string[], mount: string) => void;
@@ -76,8 +78,9 @@ export class RefineLauncher implements ProposalDispatcher {
     const shown = new Set((d.resolution.protected ?? []).map((e) => e.id));
     const allow = [...new Set((accepted?.allow ?? []).filter((id) => shown.has(id)))];
     const helpers = d.resolution.helpers;
-    const clisJson = helpers !== null ? this.deps.clisJsonFor(helpers.seats) : null;
+    const clisJson = helpers !== null ? this.deps.clisJsonFor(helpers.seats, helpers.check) : null;
     if (clisJson === null) throw new Error('a helper on the card can no longer work; choose two helpers and Go again');
+    if (helpers?.check !== undefined && helpers.seats[0] !== undefined) this.deps.recordAuthorModel?.(d.identity.runId, helpers.seats[0], helpers.check.writerModel);
     const projectId = ref.mount === UNFILED_MOUNT ? null : ref.mount;
     const instance = this.deps.instanceOf(d.chatId);
     const chatNow = this.deps.chatIdOf(d.chatId, instance);
