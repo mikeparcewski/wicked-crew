@@ -13314,6 +13314,10 @@ export interface SystemRun {
    *  (it cannot reach its model): those lines are not output, so `lastEventAt` and the verdict ignore them and
    *  `reason` quotes the line. ABSENT otherwise, and on a held or waiting run. */
   reconnecting?: true;
+  /** (api-types 0.245.0, wicked-crew#2293) `'gateway'` while the run's seat step is held by a model gateway that reads
+   *  `down` on the container floor (never while the worker has returned and its checks floor, validator or judge runs): the verdict is `stalled` at once (not after the quiet clock) and `reason` says why.
+   *  The same gateway is the run's `infra:gateway` attention item (`blockedRunIds`). ABSENT otherwise. */
+  blockedBy?: 'gateway';
 }
 
 // ── infra[] ──
