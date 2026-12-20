@@ -345,6 +345,8 @@ const BRIEF_COPY_MAX = 512 * 1024;
 import { registerInteractiveDocDelete } from '../interactive/doc-delete-routes.js';
 import { registerInteractiveDocChecks } from '../interactive/doc-checks-routes.js';
 import { crewStateHome, stateHomeOfDb, wickedWorkRoot } from '../projects/state-home.js';
+import { DiscoveredModelCatalog } from '../interactive/model-catalog.js';
+import { AuthorModelStore, oneSeatClisJson, planSameSeatCheck, type SeatRecord } from '../interactive/review-models.js';
 import { chatStartStandIns, demoShowOf, factsOf, inputLines, jobInputsOfProposal, jobLaunchCommon, jobLaunchRoster, jobRevisionLaunch, personPid, requestDigest, SELF_SEATED, type JobFacts } from './chat-jobs.js';
 import { DocumentsRefused, documentsClause, RUN_DOCS_TOKENS_MAX, removeStagedDocuments, stagedDocumentsRemoved, stagedDocumentsOf, stageRunDocuments, type StagedDocuments } from './run-documents.js';
 import { checkSourcePick, projectSources, RUN_SOURCES_MAX, runSourcesDeps, type RunSourcePicks, webScopeReason } from './run-sources.js';
@@ -435,6 +437,7 @@ import { createGovernanceAutoDrain } from './governance-autodrain.js';
 import { DEFAULT_DAEMON_PORT } from '../cli/port.js';
 import type { ServicePlatform } from '../cli/service.js';
 import { ClusterInstaller, detectSupervisor, manualRestartHelp, restartHook, validContext, type SupervisorKind } from './system-actions.js';
+import { scratchInstallDockerHost } from './scratch-daemon.js';
 import { startOnLoginStatus } from './start-on-login.js';
 import { foldDeadletters } from './governance-health.js';
 import { RetryIndex } from './retry-index.js';
@@ -1638,6 +1641,8 @@ interface RuntimeServices {
   runClockStart?: (runId: string) => number | undefined;
   /** crew#2007: the watchdog's reading that a run's seat prints only reconnect lines; absent ⇒ never said. */
   runReconnecting?: (runId: string) => { since: number; line: string } | undefined;
+  /** wicked-crew#2293: the run's worker returned and its checks floor / validator / judge is running: not a seat's turn. */
+  runEvaluating?: (runId: string) => boolean;
   /** DES-SYSTEM-VIEW: the system snapshot's command runner (the gateway inspect, estate stats, the
    *  vault record/verify). Injectable for tests; production uses `execCapped`. */
   systemExec?: SystemExecLike;
@@ -2155,6 +2160,8 @@ export function registerRoutes(
     ? { context: true, instructions: true, proposals: true, create: true, refine: true, theme: true, demo: true, stub: true, stubOps, onboard: true, cutInView: true, cut: true }
     : { context: true, instructions: true, proposals: true, create: realCreate, refine: realRefine, theme: true, demo: false, onboard: true, cutInView: true, cut: true };
   const proposalLaunchers = new LaunchOnceRegistry();
+  const discoveredModels = new DiscoveredModelCatalog();
+  const authorModelsOnDisk = new AuthorModelStore(join(crewStateHome(), 'interactive-edits', '_author-models', 'models.json'));
   proposalLaunchers.register('theme', new ThemeLauncher());
   // studio#1140 (a): Go on a cut card posts its frozen ops to the video tool's recut (real in the test configuration
   // too: it starts no run, and the video tool is the authority on every change).
@@ -6484,6 +6491,12 @@ export function registerRoutes(
       return { ok: true, name: scope.repos[0]!.name };
     },
     rosterEligible: () => proposalRoster(rosterWithStanding()),
+    sameSeatCheck: async (seat) => {
+      const record = (rosterWithStanding() as SeatRecord[]).find((s) => s.key === seat);
+      if (record === undefined) return { ok: false, blocker: `${seat} is not on the roster` };
+      await discoveredModels.ensure(seat);
+      return planSameSeatCheck(record, discoveredModels, typeof record['display_name'] === 'string' ? record['display_name'] : seat);
+    },
     coverage: (keys, bound, relaunch) => {
       const p = { seats: { keys: [...keys], lead: keys[0] ?? null, label: '' }, ...(relaunch !== undefined ? { relaunch } : {}) };
       const { roster } = jobLaunchRoster(launchRosterNaming(rosterWithStanding({ launch: true }), p.seats.lead ?? undefined, keys), p);
@@ -13341,7 +13354,9 @@ export function registerRoutes(
       const db = typeof adapter.dbPath === 'string' && adapter.dbPath !== '' && adapter.dbPath !== ':memory:' ? adapter.dbPath : null;
       if (restarting) return reply.code(409).send({ started: false, reason: RESTARTING, install: clusterInstaller.current() } satisfies ClusterInstallResponse);
       if (seatImageRebuilder.current()?.running === true) return reply.code(409).send({ started: false, reason: 'a seat image rebuild is running; install when it has finished', install: clusterInstaller.current() } satisfies ClusterInstallResponse);
-      const r = await clusterInstaller.start(coreExe(), db !== null ? stateHomeOfDb(db) : null, context);
+      // A throwaway recording daemon reaches the container runtime only for this one install, never for its other children (crew#2276).
+      const installDocker = scratchInstallDockerHost();
+      const r = await clusterInstaller.start(coreExe(), db !== null ? stateHomeOfDb(db) : null, context, installDocker !== null ? { DOCKER_HOST: installDocker } : undefined);
       if (r.started) {
         audit.record('system.cluster.install', actor, { detail: { context } });
         const out: ClusterInstallResponse = { started: true, install: r.state };
@@ -13515,6 +13530,9 @@ export function registerRoutes(
       }
       const now = Date.now();
       const live = unfinished(allViews);
+      // The model gateway reads down on the container floor: every seat step in flight is held by it (needs.ts says the same).
+      const gatewayRow = infraProbed.find((r) => r.key === 'gateway');
+      const gatewayDown = containerFloor && gatewayRow?.state === 'down' ? gatewayRow.reason : null;
       const evidenceOf = async (id: string): Promise<RunEvidence | null> => {
         let best: RunEvidence | null = null;
         const relay = runtime.runEvidence?.(id);
@@ -13537,7 +13555,7 @@ export function registerRoutes(
             (view.session.status === 'awaiting_human' && cached !== undefined
               ? { interactionId: null, ord: cached.ord, kind: (cached as { gateKind?: string }).gateKind ?? null, prompt: cached.prompt.slice(0, 280), receivedAt: cached.receivedAt }
               : null);
-          const run = runLiveness({ view, now, evidence: await evidenceOf(view.session.id), gate: view.session.status === 'awaiting_human' ? gate : null, quietAfterMs, stallAfterMs, reconnecting: runtime.runReconnecting?.(view.session.id) ?? null });
+          const run = runLiveness({ view, now, evidence: await evidenceOf(view.session.id), gate: view.session.status === 'awaiting_human' ? gate : null, quietAfterMs, stallAfterMs, reconnecting: runtime.runReconnecting?.(view.session.id) ?? null, gatewayDown: runtime.runEvaluating?.(view.session.id) === true ? null : gatewayDown });
           return { view, run };
         }),
       );
@@ -13757,11 +13775,8 @@ export function registerRoutes(
       ...(runtime.fenceBoundDraft !== undefined ? { fence: runtime.fenceBoundDraft } : {}),
       records: (chatId) => chatHistory?.messages(chatId) ?? chatTranscripts?.read(chatId) ?? [],
       instanceOf: (chatId) => chatHistory?.stateOf(chatId)?.instance ?? null,
-      clisJsonFor: (seats) => {
-        const roster = rosterWithStanding() as Array<{ key?: unknown }>;
-        const picked = seats.map((k) => roster.find((s) => s.key === k));
-        return picked.some((s) => s === undefined) ? null : JSON.stringify(picked);
-      },
+      clisJsonFor: (seats, check) => oneSeatClisJson(rosterWithStanding() as SeatRecord[], seats, check),
+      recordAuthorModel: (runId, seat, model) => authorModelsOnDisk.record(runId, seat, model),
       log: (m) => app.log.warn(m),
     }));
   }
@@ -13791,11 +13806,8 @@ export function registerRoutes(
         const decision = await resolveProjectGraphBinding(adapter, projectId, undefined).catch(() => ({ binding: null }));
         return decision.binding?.dbPath ?? null;
       },
-      clisJsonFor: (seats) => {
-        const roster = rosterWithStanding() as Array<{ key?: unknown }>;
-        const picked = seats.map((k) => roster.find((s) => s.key === k));
-        return picked.some((s) => s === undefined) ? null : JSON.stringify(picked);
-      },
+      clisJsonFor: (seats, check) => oneSeatClisJson(rosterWithStanding() as SeatRecord[], seats, check),
+      recordAuthorModel: (runId, seat, model) => authorModelsOnDisk.record(runId, seat, model),
       styleOf: (entry) => {
         const seed = CATALOG_SEEDS.find((c) => c.id === entry);
         return seed !== undefined && seed.launch.kind === 'document' ? seed.launch.style : 'web';

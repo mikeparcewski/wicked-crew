@@ -53,6 +53,8 @@ import {
   type SeamStatusPayload,
 } from './draft-events.js';
 import { InteractiveHandoffLedger } from './ledger.js';
+import type { ModelCatalog } from './model-catalog.js';
+import { pickReviewModel, pinSeatRecord, type SeatRecord } from './review-models.js';
 import {
   REVIEWS_DIRNAME,
   REVIEW_RUNS_DIRNAME,
@@ -157,6 +159,8 @@ export interface ReviewRequest {
   /** Deduped, in {@link REVIEWER_IDS} order. */
   reviewers: ReviewerId[];
   projectId?: string;
+  /** The person asked, in this request, for a check by the same helper on a different model (their consent for this job). */
+  standIn?: true;
 }
 
 /**
@@ -184,7 +188,7 @@ export function parseReviewRequested(eventType: string, payload: unknown): Revie
     return null;
   }
   const projectId = typeof p['project_id'] === 'string' && p['project_id'] !== '' ? p['project_id'] : undefined;
-  return { documentId, version, reviewers, ...(projectId !== undefined ? { projectId } : {}) };
+  return { documentId, version, reviewers, ...(projectId !== undefined ? { projectId } : {}), ...(p['stand_in'] === true ? { standIn: true as const } : {}) };
 }
 
 /**
@@ -490,6 +494,20 @@ export interface InteractiveReviewOptions {
   readDocVersion: ReadDocVersion;
   /** The runs that wrote this document up to `version` (default: the edit ledger's rows below it). */
   authoringRuns?: (documentId: string, version: number) => string[];
+  /**
+   * The models `seat` wrote the runs on, or `null` when any is unrecorded. With it a one-seat roster whose only seat
+   * wrote the document is checked by that seat on a DIFFERENT model (a labelled stand-in, never independent); absent =
+   * the review is refused as before.
+   */
+  authorModels?: (runIds: string[], seat: string) => string[] | null;
+  /**
+   * The consent a check by the same helper needs: `explicit` is the request's own `stand_in: true`; otherwise the saved
+   * `standInReview: always` setting. `null` (or no function) = no consent, and the review is refused: a configured
+   * independent-review requirement (the default `ask`) is never met by a stand-in nobody agreed to.
+   */
+  standInConsent?: (explicit: boolean) => Promise<{ via: string } | null>;
+  /** The discovered per-seat model catalog (aliases -> canonical ids). Absent = only a record's own `review_models`. */
+  modelCatalog?: ModelCatalog;
   /** Does the published skills snapshot hold (and enable) this skill? Absent = none are held. */
   skillHeld?: (name: string) => boolean;
   /** crew#1145: the daemon's background skills ladder — a review waits for it before it reads the held skills. Absent = read now. */
@@ -516,6 +534,8 @@ interface InFlight {
   request: ReviewRequest;
   excluded: string[];
   authorKnown: boolean;
+  /** Set when the seat that wrote the document checked it on a different model (a stand-in, not independent). */
+  standIn?: { authorModel: string; reviewerModel: string; authorSource: string; reviewerSource: string; consentVia: string } | undefined;
   skills: Partial<Record<ReviewerId, string>>;
   narration: string;
   runId: string;
@@ -658,6 +678,7 @@ export async function startInteractiveReviewSubscriber(
         passed: row.reviewVerdict === 'pass',
         findings: row.findings,
         run_id: row.runId,
+        ...(row.reviewKind !== null ? { reviewKind: row.reviewKind, standIn: true, independent: false, standInConsentVia: row.standInConsentVia, authorModel: row.authorModel, reviewerModel: row.reviewerModel, authorModelSource: row.authorModelSource, reviewerModelSource: row.reviewerModelSource } : {}),
       });
       if (ok) sent += 1;
     }
@@ -681,6 +702,7 @@ export async function startInteractiveReviewSubscriber(
       authorKnown: flight.authorKnown,
       skill: flight.skills[r.reviewer] ?? null,
       projectId: request.projectId,
+      ...(flight.standIn !== undefined ? { standIn: flight.standIn } : {}),
     }));
     try {
       writeReviewVerdicts(root, writes);
@@ -831,8 +853,9 @@ export async function startInteractiveReviewSubscriber(
     // Who wrote what is under review — they neither review it nor judge the review.
     let excluded: string[] = [];
     let authorKnown = false;
+    let runIds: string[] = [];
     try {
-      const runIds = authoringRuns(request.documentId, request.version);
+      runIds = authoringRuns(request.documentId, request.version);
       if (runIds.length > 0) {
         excluded = authorSeatsOf(await sessions(), runIds);
         authorKnown = excluded.length > 0;
@@ -842,7 +865,42 @@ export async function startInteractiveReviewSubscriber(
       return;
     }
     const fullRoster = opts.clisJson !== undefined ? (JSON.parse(opts.clisJson) as unknown[]) : rosterOf(adapter, opts.roster);
-    const roster = rosterWithout(fullRoster, excluded);
+    let roster = rosterWithout(fullRoster, excluded);
+    let standIn: InFlight['standIn'];
+    let standInVia = '';
+    let reviewExcluded = excluded;
+    if (roster.length === 0 && opts.authorModels !== undefined && new Set(excluded.map(seatKey)).size === 1) {
+      // One seat wrote it and it is the only seat: it checks on a different model, labelled, or the review is refused.
+      const author = seatKey(excluded[0]!);
+      const record = fullRoster.find((s): s is SeatRecord => typeof s === 'object' && s !== null && seatKey((s as SeatRecord).key) === author);
+      if (record !== undefined) {
+        const name = typeof record['display_name'] === 'string' ? record['display_name'] : author;
+        const consent = opts.standInConsent === undefined ? null : await opts.standInConsent(request.standIn === true).catch(() => null);
+        if (consent === null) {
+          const message = `${name} wrote this, and a check by the same helper on a different model is a stand-in, not an independent review. Ask for the stand-in check, or sign in a second helper for an independent one.`;
+          await emitStatus({ ...scope, state: 'error', message });
+          log(`[interactive-review] ${key}: same-seat different-model review refused: no stand-in consent`);
+          return;
+        }
+        standInVia = consent.via;
+        let pick: ReturnType<typeof pickReviewModel>;
+        try {
+          await opts.modelCatalog?.ensure?.(author);
+          const authorModels = opts.authorModels(runIds, author);
+          pick = pickReviewModel(record, authorModels, typeof record['display_name'] === 'string' ? record['display_name'] : author, opts.modelCatalog);
+          if (pick.ok) roster = [pinSeatRecord(record, pick.reviewerModel)];
+        } catch (err) {
+          pick = { ok: false, blocker: `${typeof record['display_name'] === 'string' ? record['display_name'] : author} cannot check this on a different model: ${oneLine(err instanceof Error ? err.message : String(err), 200)}. Sign in a second helper.` };
+        }
+        if (!pick.ok) {
+          await emitStatus({ ...scope, state: 'error', message: pick.blocker });
+          log(`[interactive-review] ${key}: same-seat different-model review refused — ${pick.blocker}`);
+          return;
+        }
+        reviewExcluded = [];
+        standIn = { authorModel: pick.authorModels.join(', '), reviewerModel: pick.reviewerModel, authorSource: pick.authorSource, reviewerSource: pick.reviewerSource, consentVia: standInVia };
+      }
+    }
     if (roster.length === 0) {
       await emitStatus({
         ...scope,
@@ -923,6 +981,7 @@ export async function startInteractiveReviewSubscriber(
       request,
       excluded,
       authorKnown,
+      standIn,
       skills,
       narration: 'Reading the page…',
       runId,
@@ -944,7 +1003,7 @@ export async function startInteractiveReviewSubscriber(
         ...(projectGraphBinding !== null ? { projectGraph: projectGraphBinding } : {}),
         // The unit's boundary: where the handoff and the saved version are READ. The phase has no write tools.
         extraWriteRoots: [runDir],
-        ...(excluded.length > 0 ? { excludeSeats: excluded } : {}),
+        ...(reviewExcluded.length > 0 ? { excludeSeats: reviewExcluded } : {}),
       };
       await adapter.launchRun(input);
     } catch (err) {

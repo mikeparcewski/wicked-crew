@@ -1456,6 +1456,9 @@ export function runLiveness(input: {
   stallAfterMs: number;
   /** crew#2007: the watchdog's reading that the seat prints only reconnect lines (`reconnecting(runId)`). */
   reconnecting?: { since: number; line: string } | null;
+  /** The model gateway row's reason when it reads `down` on the container floor (every seat's route to its model),
+   *  else absent. A seat running on it cannot make progress, whatever its last event was. */
+  gatewayDown?: string | null;
 }): SystemRun {
   const { view, now, evidence, gate } = input;
   const s = view.session as SessionView['session'] & { title?: string; created_at?: number };
@@ -1502,6 +1505,14 @@ export function runLiveness(input: {
     liveness = 'working';
     reason = evidence.source === 'process' ? 'working: its processes are busy' : `working: last event ${minutesWord(quietForMs as number)} ago`;
   }
+  // A seat step that runs while the model gateway is down cannot reach its model: said now, not after the quiet clock.
+  // The run's own attention item (`infra:gateway`, needs.ts) already says the gateway holds it; this is the run's own row.
+  const gatewayHeld = input.gatewayDown != null && s.status === 'executing' && powerWait === null && (liveness === 'working' || liveness === 'quiet' || liveness === 'stalled') && seatStepRunning(cursor);
+  if (gatewayHeld) {
+    // Already stalled by the clock: its own reason stands and the cause is added to it.
+    reason = liveness === 'stalled' ? `${reason}; the model gateway is down (${input.gatewayDown})` : `stalled: the model gateway is down, so its helper cannot reach its model (${input.gatewayDown})`;
+    liveness = 'stalled';
+  }
   // crew#2007: a seat printing only "Reconnecting..." cannot reach its model; its lines moved no clock above.
   const seatLine = input.reconnecting?.line;
   const reconnecting = seatLine !== undefined && (liveness === 'stalled' || liveness === 'quiet' || liveness === 'working');
@@ -1526,7 +1537,14 @@ export function runLiveness(input: {
     ...(gate !== null ? { gate } : {}),
     createdAt: createdMs !== null ? iso(createdMs) : null,
     ...(reconnecting ? { reconnecting: true as const } : {}),
+    ...(gatewayHeld ? { blockedBy: 'gateway' as const } : {}),
   };
+}
+
+/** A seat's turn is the step in flight: the cursor unit is handed out and has no `tool_cmd` (a Tool step is the
+ *  engine's own command: the model gateway is not on its path). */
+function seatStepRunning(cursor: SessionView['units'][number] | undefined): boolean {
+  return cursor !== undefined && cursor.status === 'distributed' && !(Array.isArray(cursor.tool_cmd) && cursor.tool_cmd.length > 0);
 }
 
 export function unfinished(views: readonly SessionView[]): SessionView[] {

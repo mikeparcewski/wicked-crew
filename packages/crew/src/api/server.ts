@@ -98,6 +98,8 @@ import { TerminalHub, registerTerminalWs } from '../events/terminals.js';
 import { startInteractiveDraftSubscriber, isAnotherProjectsDraftKey } from '../interactive/draft-events.js';
 import { startInteractiveEditSubscriber } from '../interactive/edit-events.js';
 import { putLearnedThemeViaBridge, startInteractiveThemeSubscriber } from '../interactive/theme-events.js';
+import { DiscoveredModelCatalog } from '../interactive/model-catalog.js';
+import { AuthorModelStore } from '../interactive/review-models.js';
 import { authoringRunsFromLedgers, isAnotherProjectsReviewKey, readDocVersionViaBridge, startInteractiveReviewSubscriber } from '../interactive/review-events.js';
 import { REVIEWS_DIRNAME, removeDocReviews } from '../interactive/review-ledger.js';
 import { InteractiveBridgePool, boundOrigin, type BridgePoolIo } from '../interactive/bridge-pool.js';
@@ -1992,6 +1994,8 @@ export async function createServer(
   if (options?.interactiveReviewEvents?.enabled === true && !refuseStubSeam('interactive-review')) {
     const o = options.interactiveReviewEvents;
     const resolveDocsRoot = o.resolveDocsRoot ?? interactiveDocsRoot;
+    const discoveredModels = new DiscoveredModelCatalog();
+    const authorModelStore = new AuthorModelStore(join(crewStateHome(), 'interactive-edits', '_author-models', 'models.json'));
     reviewSub = await startInteractiveReviewSubscriber(adapter, {
       isWorkingDoc: (projectId, documentId) => isWorkingDocAt(resolveDocsRoot(projectId), documentId),
       ...busOf(o.dbPath),
@@ -2004,6 +2008,12 @@ export async function createServer(
       roster: rosterWithStanding,
       readDocVersion: readDocVersionViaBridge(interactiveBridges, resolveDocsRoot),
       authoringRuns: (documentId, version) => authoringRunsFromLedgers(docLedgerSources(), documentId, version),
+      authorModels: (runIds, seat) => authorModelStore.modelsOf(runIds, seat),
+      modelCatalog: discoveredModels,
+      standInConsent: async (explicit) => {
+        const saved = await Promise.resolve().then(() => adapter.getSettings()).catch(() => undefined);
+        return consentFor(explicit, saved?.standInReview, 'the document review', Date.now(), saved?.standInConsent);
+      },
       skillHeld,
       ...armAfter,
       onRunFiled: fileRun,
@@ -3092,6 +3102,7 @@ export async function createServer(
       runEvidence: (runId) => stallWatchdog.evidence(runId),
       runClockStart: (runId) => stallWatchdog.clockStart(runId),
     runReconnecting: (runId) => stallWatchdog.reconnecting(runId),
+    runEvaluating: (runId) => stallWatchdog.isEvaluating(runId),
       personaVoice: (projectId) => {
         const p = personas.effective(projectId);
         return p === null ? null : voiceBlock(p.persona);
