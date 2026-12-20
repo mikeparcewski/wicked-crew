@@ -18,7 +18,7 @@
  */
 
 import { ENGINE_LAUNCH_REFUSED } from '../core/engine-roster.js';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -67,6 +67,11 @@ export const APPS_STATE_FILENAME = 'daemon-apps.json';
  */
 export const APP_SLUG_RE = /^(?=.{1,48}$)[a-z][a-z0-9]*(?:-[a-z0-9]+){0,3}$/;
 export const RESERVED_APP_SLUGS: ReadonlySet<string> = new Set(['check', 'produce', 'uploads']);
+
+/** What the person is shown and accepts: sha256 of the checked tree, spec and query texts. The preview returns it; accept must echo it. */
+export function candidateDigest(tree: string, spec: AppSpec, queryText: Record<string, string>): string {
+  return createHash('sha256').update(JSON.stringify({ tree, spec, queryText })).digest('hex');
+}
 
 /** The receipts that make a tree part of an app's accepted history (DES §6.4). */
 const ACCEPTED: ReadonlySet<AppReceiptKind> = new Set(['you', 'reviewed', 'accepted', 'restored']);
@@ -204,7 +209,12 @@ export interface AppRepoRegistry {
   idTaken(id: string): Promise<boolean>;
 }
 
+/** The most query text a turn preview shows in full (UTF-8 bytes of all the candidate's query files together). */
+export const PREVIEW_TEXT_MAX = 512 * 1024;
+
 export interface AppStoreOptions {
+  /** TESTS: a smaller {@link PREVIEW_TEXT_MAX}. */
+  previewTextMax?: number;
   /** `<state home>/daemon-apps.json`. */
   stateFile: string;
   /** Where app repos are made (`~/.wicked/apps`). */
@@ -241,6 +251,8 @@ export class AppStore {
   publisher: AppPublisher | null = null;
   private readonly registry: AppRepoRegistry;
 
+  private readonly previewTextMax: number;
+
   constructor(opts: AppStoreOptions) {
     this.stateFile = opts.stateFile;
     this.appsRoot = opts.appsRoot;
@@ -248,6 +260,7 @@ export class AppStore {
     this.now = opts.now ?? Date.now;
     this.log = opts.log ?? (() => undefined);
     this.sourceStage = opts.sourceStage ?? null;
+    this.previewTextMax = opts.previewTextMax ?? PREVIEW_TEXT_MAX;
     this.turns = opts.turns ?? null;
     this.state = this.read();
   }
@@ -584,6 +597,24 @@ export class AppStore {
   }
 
   /**
+   * The person's own request behind `version` (the message of the turn that made it): an ALLOW-LIST fact for a review packet. Only the
+   * words the person sent, never the builder's lines or a verdict. `null` when the version came from an edit, has no turn on record
+   * any more (the turn log is capped), or is unknown: the review then cannot judge the write against a request.
+   */
+  turnOriginOf(slug: string, version: number | null): { runId: string; message: string } | null {
+    if (version === null || !this.has(slug)) return null;
+    const a = this.app(slug);
+    const v = a.versions[version - 1];
+    if (v === undefined) return null;
+    // The NEWEST such receipt for the tree: after a revert an earlier turn's tree comes back, and the latest turn that produced it is the origin.
+    const receipt = [...(a.receipts[v.tree] ?? [])].reverse().find((r) => r.kind === 'reviewed' || r.kind === 'accepted');
+    const runId = receipt?.review?.runId ?? receipt?.acceptance?.runId;
+    if (runId === undefined) return null;
+    const rec = (a.turnLog ?? []).find((r) => r.runId === runId);
+    return rec === undefined ? null : { runId, message: rec.message };
+  }
+
+  /**
    * The seats that built any version of this app (a one-seat turn's builder or a reviewed turn's): parties to it, never its
    * independent reviewer. `null` = the receipts do not establish who built it (none at all, or an agent-built version whose
    * builder is not recorded): unknown, so a reviewer cannot be shown to be independent. An app only people edited is `[]`.
@@ -604,6 +635,16 @@ export class AppStore {
       }
     }
     return [...seats];
+  }
+
+  /** Whether `runId` is a turn of `slug` on record (running, landed, refused...). */
+  hasTurn(slug: string, runId: string): boolean {
+    return this.has(slug) && (this.app(slug).turnLog ?? []).some((r) => r.runId === runId);
+  }
+
+  /** Every receipt of the app, flat (the assignments read model). */
+  receiptList(slug: string): AppReceipt[] {
+    return Object.values(this.app(slug).receipts).flat().map((r) => structuredClone(r));
   }
 
   /** The first accepted receipt `tree` holds in this app, or `null`. */
@@ -859,7 +900,7 @@ export class AppStore {
    * as accepted by the person with no independent review. Only on the tree crew's check offered, only for a turn launched
    * as one-seat, and never twice (the turn is cleared when it lands).
    */
-  async acceptTurn(slug: string, runId: string, actor: Actor): Promise<AppVersion> {
+  async acceptTurn(slug: string, runId: string, actor: Actor, expectedDigest?: string): Promise<AppVersion> {
     return this.withApp(slug, async () => {
       const a = this.app(slug);
       const t = a.turn;
@@ -870,6 +911,13 @@ export class AppStore {
       // The requirement is read again HERE, at the point of use: one that became independent since the launch stops the landing.
       const refusal = this.turns?.oneSeatRefusal === undefined ? 'the one-seat requirement cannot be read, so it reads as independent' : await this.turns.oneSeatRefusal();
       if (refusal !== null) throw new AppStoreError(409, 'independent_required', refusal);
+      // The person accepts exactly what the preview showed: the digest of the candidate as it is NOW is checked inside the app's
+      // lock, before anything lands. A missing digest, or one that is not this candidate's, lands nothing and the turn stays held.
+      if (expectedDigest === undefined) throw new AppStoreError(409, 'digest_required', 'accept names the preview you were shown (expectedDigest, from GET .../turns/:runId/preview); nothing landed');
+      const shown = t.checkedTree === null || t.checkedTree === undefined ? null : await this.files(a, t.checkedTree);
+      if (shown === null || candidateDigest(t.checkedTree!, shown.spec, shown.queryText) !== expectedDigest) throw new AppStoreError(409, 'preview_stale', 'what you were shown is not what would land (the candidate is not the one you previewed); open the preview again; nothing landed');
+      // A candidate whose query texts were too large to be SHOWN in full cannot be accepted by its digest: no one saw all of it.
+      if (Object.values(shown.queryText).reduce((n, x) => n + Buffer.byteLength(x, 'utf8'), 0) > this.previewTextMax) throw new AppStoreError(409, 'preview_truncated', 'this change is too large to be shown in full, so it cannot be accepted from a preview; discard it and ask for a smaller change; nothing landed');
       return this.landTurnLocked(a, { runId, commit: t.checked ?? '', builder: rec.builder ?? '', reviewer: '', summary: rec.summary ?? '', ...(rec.change !== null ? { change: rec.change } : {}), acceptedBy: actor.id });
     });
   }
@@ -890,6 +938,26 @@ export class AppStore {
       });
       await this.git(a).dropRef(['wicked', 'apps-checked', runId]);
     });
+  }
+
+  /**
+   * What a one-seat turn waiting for the person's acceptance would land: its CHECKED files and lock (read from crew's verified
+   * objects, never the head), the version it started on and the head now. Read-only: nothing is written. Anything but a one-seat
+   * turn in `awaiting_acceptance` is `409 not_awaiting_acceptance`.
+   */
+  async turnCandidate(slug: string, runId: string): Promise<{ truncated: boolean; files: AppFiles; tree: string; commit: string; base: number; head: number; builder: string; summary: string | null; change: string | null; check: AppCheckSummary | null }> {
+    const a = this.app(slug);
+    const rec = (a.turnLog ?? []).find((r) => r.runId === runId);
+    if (rec === undefined) throw new AppStoreError(404, 'unknown_turn', `${slug} has no turn ${runId}`);
+    const t = a.turn;
+    if (t === null || t.runId !== runId || t.solo !== true || rec.state !== 'awaiting_acceptance' || t.checked === null || (t.checkedTree ?? null) === null) {
+      throw new AppStoreError(409, 'not_awaiting_acceptance', `turn ${runId} is not a one-seat turn waiting for your acceptance (it is ${rec.state})`);
+    }
+    await this.requireGit();
+    const tree = t.checkedTree!;
+    const files = await this.files(a, tree);
+    const truncated = Object.values(files.queryText).reduce((n, x) => n + Buffer.byteLength(x, 'utf8'), 0) > this.previewTextMax;
+    return { truncated, files, tree, commit: t.checked, base: t.base, head: this.head(a).version, builder: rec.builder ?? '', summary: rec.summary, change: rec.change, check: t.checkedSummary };
   }
 
   /** The turn's run ended (any outcome): the app is editable again. Idempotent; another run's end is ignored. */
@@ -925,6 +993,9 @@ export class AppStore {
     return this.withApp(slug, async () => {
       const a = this.app(slug);
       if (a.turn?.runId !== runId) throw new AppStoreError(409, 'not_this_turn', `run ${runId} is not ${slug}'s turn in flight`);
+      // The candidate of a turn waiting for the person's acceptance is IMMUTABLE: a later check (a late or replayed call of the
+      // check step) cannot change the tree the person was shown. A new edit is a new turn, a new digest.
+      if ((a.turnLog ?? []).find((r) => r.runId === runId)?.state === 'awaiting_acceptance') throw new AppStoreError(409, 'candidate_locked', `turn ${runId} is waiting for your acceptance: its checked candidate no longer changes; discard it and make a new change instead`);
       const git = this.git(a);
       let candidate: string;
       let tree: string | null;

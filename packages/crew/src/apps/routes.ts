@@ -35,10 +35,13 @@ import { LOCAL_ACTOR, trustAtLeast, viewOf } from '../api/auth.js';
 import type { AuditLog } from '../api/audit.js';
 import type { Actor, AppEditOp, AppErrorBody, AppPublishBody } from '../core/types.js';
 import { APP_NAMED_ID_RE, parseSpec } from './spec.js';
-import { APP_SLUG_RE, AppStore, AppStoreError, type AppListKey } from './store.js';
+import { APP_SLUG_RE, AppStore, AppStoreError, candidateDigest, type AppListKey } from './store.js';
 import { QUERY_TEXT_MAX_BYTES } from './check.js';
 import { AppWriteError, type AppWritePath } from './actions/write-path.js';
 import type { AppStageService, StageRecord } from './actions/stages.js';
+import { type ConversationLineage, CONVERSATION_ID_RE } from './actions/lineage.js';
+import type { ConversationApps } from './actions/conversation-apps.js';
+import { assignmentsOf } from './assignments.js';
 import { AppExecError, type AppExecutor } from './exec/executor.js';
 import { AppGitError } from './git.js';
 import { appDetailFor, appRefusalFor, appVersionReadFor, type AppRefusal } from './views.js';
@@ -69,6 +72,10 @@ export interface AppRoutesDeps {
   writePath?: AppWritePath;
   /** (weekly review) Staged writes; absent = the stage routes are not served. */
   stages?: AppStageService;
+  /** (weekly review) Which chat continues which; absent = no lineage routes and every chat is its own root. */
+  lineage?: ConversationLineage;
+  /** (weekly review) Which apps a conversation built; absent = no association routes and a turn's `conversation` is ignored. */
+  conversationApps?: ConversationApps;
   publish?: PublishDeps;
 }
 
@@ -159,7 +166,8 @@ function appsCursorKey(cursor: string, filter: AppsListFilter): AppListKey | und
 const version = z.union([z.int().min(1), z.string().regex(/^[0-9a-fA-F]{40}$/)]);
 export const AppRestoreSchema = z.strictObject({ base, version });
 export const AppQuerySchema = z.strictObject({ version, query: z.string().regex(APP_NAMED_ID_RE), params: record(z.string(), z.unknown()).optional() });
-export const AppTurnSchema = z.strictObject({ base, message: z.string().min(1).max(8000), about: z.array(z.string().min(1).max(64)).max(20).optional(), oneSeat: z.boolean().optional() });
+export const AppTurnSchema = z.strictObject({ base, message: z.string().min(1).max(8000), about: z.array(z.string().min(1).max(64)).max(20).optional(), oneSeat: z.boolean().optional(), conversation: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/, 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -').optional() });
+export const ConversationAppSchema = z.strictObject({ app: z.string().regex(APP_SLUG_RE), run: z.string().min(1).max(128).optional() });
 const audienceValues = z.array(z.string().min(1).max(256)).min(1).max(100);
 export const AppPublishSchema = z.strictObject({
   base,
@@ -181,7 +189,10 @@ export const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
 /** `commit`: the builder's candidate COMMIT in the app repo (crew reads its tree and writes the lock on it). */
 export const AppActionPrepareSchema = z.strictObject({ version, params: record(z.string(), z.unknown()).optional(), idempotencyKey: z.string().regex(IDEMPOTENCY_KEY_RE, 'an idempotency key is 8-64 of A-Z a-z 0-9 _ -').optional() });
 // `z.guid()`: any 8-4-4-4-12 hex id, as zod 3's `.uuid()` accepted (zod 4's `z.uuid()` also checks the RFC variant).
+export const AppTurnAcceptSchema = z.strictObject({ expectedDigest: z.string().regex(/^[0-9a-f]{64}$/).optional() });
+export const AppTurnPreviewQuerySchema = z.strictObject({ query: z.string().regex(APP_NAMED_ID_RE), params: record(z.string(), z.unknown()).optional() });
 export const AppStageSchema = z.strictObject({ version, params: record(z.string(), z.unknown()).optional(), conversation: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/, 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -').optional() });
+export const ConversationLineageSchema = z.strictObject({ parent: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/, 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -') });
 export const AppStageApproveSchema = z.strictObject({ preview: z.string().regex(/^[0-9a-f]{64}$/).optional() });
 export const AppStageReconcileSchema = z.strictObject({ person: z.enum(['applied', 'not_applied']).optional() });
 export const AppActionRunSchema = z.strictObject({ record: z.guid() });
@@ -459,7 +470,11 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
     });
     const stages = deps.stages;
     if (stages !== undefined) {
-      const view = (s: StageRecord) => ({ id: s.id, app: s.app, action: s.action, version: s.version, tree: s.tree, conversation: s.conversation, state: s.state, key: s.key, attempt: s.attempt, digest: s.digest, params: s.params, ...(s.reason !== undefined ? { reason: s.reason } : {}), ...(s.record !== undefined ? { record: s.record } : {}), ...(s.result !== undefined ? { result: s.result } : {}), ...(s.preview !== undefined ? { preview: s.preview } : {}), ...(s.review !== undefined ? { review: s.review } : {}), createdAt: s.createdAt, updatedAt: s.updatedAt });
+      const view = (s: StageRecord) => ({ id: s.id, app: s.app, action: s.action, version: s.version, tree: s.tree, conversation: s.conversation, ...(s.lineageRoot !== undefined ? { conversationId: s.lineageRoot } : {}), state: s.state, key: s.key, attempt: s.attempt, digest: s.digest, params: s.params, ...(s.reason !== undefined ? { reason: s.reason } : {}), ...(s.record !== undefined ? { record: s.record } : {}), ...(s.result !== undefined ? { result: s.result } : {}), ...(s.preview !== undefined ? { preview: s.preview } : {}), ...(s.review !== undefined ? { review: s.review } : {}), createdAt: s.createdAt, updatedAt: s.updatedAt });
+      // The effective pre-write review requirement the SAME server policy enforces on approve (read-only; unknown or unreadable = independent).
+      // staleReview (always present): a passed review that attested another preview than the one held (or no recorded basis). Added here, not in `view`, so it never competes with the other view fields.
+      const staleReview = (s: StageRecord): boolean => s.review?.state === 'passed' && (s.review.basisDigest === undefined || (s.preview !== undefined && s.review.basisDigest !== s.preview.digest));
+      const viewR = async (s: StageRecord) => ({ ...view(s), staleReview: staleReview(s), reviewRequirement: await stages.effectiveReviewRequirement() });
       const sid = (req: FastifyRequest): string => String((req.params as { sid?: string }).sid ?? '');
       app.post(`${V}/apps/:app/actions/:id/stage`, { config: { manifest: { requestType: 'AppStageBody', responseType: 'AppStageResponse', statusCodes: [200, 400, 403, 404, 409] } } }, async (req, reply) => {
         if (!humanOnly(req, reply, 'stage a write')) return reply;
@@ -471,7 +486,7 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         if (!parsed.success) return badRequest(reply, parsed.error);
         try {
           const out = await stages.stage(slug, id, { version: parsed.data.version, ...(parsed.data.params !== undefined ? { params: parsed.data.params } : {}), ...(parsed.data.conversation !== undefined ? { conversation: parsed.data.conversation } : {}), actor: actorOf(req) });
-          return { stage: view(out.stage), created: out.created };
+          return { stage: await viewR(out.stage), created: out.created };
         } catch (err) {
           return fail(reply, err);
         }
@@ -480,20 +495,20 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         if (!humanOnly(req, reply, 'read staged writes')) return reply;
         const slug = slugOf(req, reply);
         if (slug === null) return reply;
-        return { stages: stages.list(slug, actorOf(req)).map(view) };
+        return { stages: await Promise.all(stages.list(slug, actorOf(req)).map(viewR)) };
       });
       app.get(`${V}/apps/:app/stages/:sid`, { config: { manifest: { responseType: 'AppStageView', statusCodes: [200, 403, 404] } } }, async (req, reply) => {
         if (!humanOnly(req, reply, 'read a staged write')) return reply;
         const slug = slugOf(req, reply);
         if (slug === null) return reply;
         try {
-          return view(stages.view(slug, sid(req), actorOf(req)));
+          return await viewR(stages.view(slug, sid(req), actorOf(req)));
         } catch (err) {
           return fail(reply, err);
         }
       });
-      const outcomeReply = (reply: FastifyReply, out: { stage: StageRecord; outcome: string; reason?: string; result?: unknown }) => {
-        const body = { stage: view(out.stage), outcome: out.outcome, ...(out.reason !== undefined ? { reason: out.reason } : {}), ...(out.result !== undefined ? { result: out.result } : {}) };
+      const outcomeReply = async (reply: FastifyReply, out: { stage: StageRecord; outcome: string; reason?: string; result?: unknown }) => {
+        const body = { stage: await viewR(out.stage), outcome: out.outcome, ...(out.reason !== undefined ? { reason: out.reason } : {}), ...(out.result !== undefined ? { result: out.result } : {}) };
         return out.outcome === 'unknown' ? reply.code(409).send({ code: 'outcome_unknown', error: 'whether it happened is not known; nothing was sent again: reconcile it', ...body }) : body;
       };
       app.post(`${V}/apps/:app/stages/:sid/preview`, { config: { manifest: { responseType: 'AppStageView', statusCodes: [200, 403, 404, 409, 501] } } }, async (req, reply) => {
@@ -501,7 +516,7 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         const slug = slugOf(req, reply);
         if (slug === null) return reply;
         try {
-          return view(await stages.preview(slug, sid(req), actorOf(req)));
+          return await viewR(await stages.preview(slug, sid(req), actorOf(req)));
         } catch (err) {
           return fail(reply, err);
         }
@@ -513,7 +528,7 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         const parsed = AppStageApproveSchema.safeParse(req.body ?? {});
         if (!parsed.success) return badRequest(reply, parsed.error);
         try {
-          return outcomeReply(reply, await stages.approve(slug, sid(req), actorOf(req), parsed.data.preview));
+          return await outcomeReply(reply, await stages.approve(slug, sid(req), actorOf(req), parsed.data.preview));
         } catch (err) {
           return fail(reply, err);
         }
@@ -525,7 +540,7 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         const parsed = AppStageReconcileSchema.safeParse(req.body ?? {});
         if (!parsed.success) return badRequest(reply, parsed.error);
         try {
-          return outcomeReply(reply, await stages.reconcile(slug, sid(req), actorOf(req), parsed.data.person));
+          return await outcomeReply(reply, await stages.reconcile(slug, sid(req), actorOf(req), parsed.data.person));
         } catch (err) {
           return fail(reply, err);
         }
@@ -535,17 +550,24 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
         const slug = slugOf(req, reply);
         if (slug === null) return reply;
         try {
-          return view(await stages.requestReview(slug, sid(req), actorOf(req)));
+          return await viewR(await stages.requestReview(slug, sid(req), actorOf(req)));
         } catch (err) {
           return fail(reply, err);
         }
+      });
+      app.get(`${V}/apps/:app/assignments`, { config: { manifest: { responseType: 'AppAssignmentsResponse', statusCodes: [200, 403, 404] } } }, async (req, reply) => {
+        if (!humanOnly(req, reply, 'read the assignments of an app')) return reply;
+        const slug = slugOf(req, reply);
+        if (slug === null) return reply;
+        const actor = actorOf(req);
+        return { assignments: assignmentsOf({ app: slug, receipts: store.receiptList(slug), stages: stages.list(slug, actor), rootOf: (chat) => deps.lineage?.rootOf(actor.id, chat) ?? chat, actor, ...(deps.conversationApps !== undefined ? { chatOfRun: (runId: string) => deps.conversationApps!.chatOfRun(actor.id, runId) } : {}) }) };
       });
       app.post(`${V}/apps/:app/stages/:sid/decline`, { config: { manifest: { responseType: 'AppStageView', statusCodes: [200, 403, 404, 409] } } }, async (req, reply) => {
         if (!humanOnly(req, reply, 'decline a staged write')) return reply;
         const slug = slugOf(req, reply);
         if (slug === null) return reply;
         try {
-          return view(await stages.decline(slug, sid(req), actorOf(req)));
+          return await viewR(await stages.decline(slug, sid(req), actorOf(req)));
         } catch (err) {
           return fail(reply, err);
         }
@@ -638,6 +660,14 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
       try {
         const turn = await store.beginTurn(slug, { base: parsed.data.base, message: parsed.data.message, about: parsed.data.about ?? [], actor: actorOf(req), ...(parsed.data.oneSeat === true ? { oneSeat: true } : {}) });
         deps.audit.record('apps.turn.launched', actorOf(req), { runId: turn.runId, detail: { app: slug, base: turn.base } });
+        // A Build App turn started from a conversation remembers it: History can reopen the app from that conversation.
+        if (parsed.data.conversation !== undefined && deps.conversationApps !== undefined) {
+          try {
+            deps.conversationApps.record(actorOf(req).id, parsed.data.conversation, slug, turn.runId);
+          } catch (err) {
+            req.log.warn({ err }, 'apps: the conversation association could not be saved (the turn runs)');
+          }
+        }
         return reply.code(202).send({ runId: turn.runId, turn });
       } catch (err) {
         return fail(reply, err);
@@ -645,15 +675,55 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
     },
   );
 
+  // What the person is asked to accept (read-only, HUMAN only): the CANDIDATE's checked spec and queries, and reads pinned to it.
+  const turnOf = (req: FastifyRequest): string => String((req.params as { runId?: string }).runId ?? '');
+  app.get(`${V}/apps/:app/turns/:runId/preview`, { config: { manifest: { responseType: 'AppTurnPreview', statusCodes: [200, 403, 404, 409] } } }, async (req, reply) => {
+    if (!humanOnly(req, reply, 'preview a turn waiting for acceptance')) return reply;
+    const slug = slugOf(req, reply);
+    if (slug === null) return reply;
+    try {
+      const c = await store.turnCandidate(slug, turnOf(req));
+      const texts = c.files.queryText;
+      const truncated = c.truncated;
+      const digest = candidateDigest(c.tree, c.files.spec, texts);
+      return {
+        runId: turnOf(req), app: slug, state: 'awaiting_acceptance', base: c.base, head: c.head, headMoved: c.head !== c.base, acceptable: c.head === c.base && !c.truncated,
+        candidate: { tree: c.tree, commit: c.commit, digest, spec: c.files.spec, queries: c.files.spec.queries.map((q) => ({ id: q.id, kind: q.kind, source: q.source, ...(q.description !== undefined ? { description: q.description } : {}) })), queryText: truncated ? {} : texts, check: c.check, truncated },
+        lands: { receipt: 'accepted', reviewer: null, label: 'accepted by the person, no independent review' },
+        builder: c.builder, summary: c.summary, change: c.change,
+      };
+    } catch (err) {
+      return fail(reply, err);
+    }
+  });
+  app.post(`${V}/apps/:app/turns/:runId/preview/query`, { config: { manifest: { requestType: 'AppTurnPreviewQueryBody', responseType: 'AppQueryResponse', statusCodes: [200, 400, 403, 404, 409, 429, 502, 503] } } }, async (req, reply) => {
+    if (!humanOnly(req, reply, 'read through a turn preview')) return reply;
+    const slug = slugOf(req, reply);
+    if (slug === null) return reply;
+    const parsed = AppTurnPreviewQuerySchema.safeParse(req.body);
+    if (!parsed.success) return badRequest(reply, parsed.error);
+    if (deps.executor === undefined) return refuse(reply, 501, { code: 'not_implemented', error: 'queries do not run on this daemon yet; nothing was sent to a source' });
+    const actor = actorOf(req);
+    try {
+      const c = await store.turnCandidate(slug, turnOf(req));
+      const auth = req.headers.authorization;
+      return await deps.executor.runQuery({ app: slug, version: c.base, query: parsed.data.query, ...(parsed.data.params !== undefined ? { params: parsed.data.params } : {}), actor, candidate: { files: c.files, tree: c.tree }, ...(typeof auth === 'string' ? { authorization: auth } : {}) });
+    } catch (err) {
+      return fail(reply, err, actor);
+    }
+  });
+
   // A one-seat turn waits for the person: accept it (it lands as `accepted`) or discard it. HUMAN only; an agent seat can do
   // neither, so no seat can land its own work.
-  app.post(`${V}/apps/:app/turns/:runId/accept`, { config: { manifest: { statusCodes: [200, 403, 404, 409] } } }, async (req, reply) => {
+  app.post(`${V}/apps/:app/turns/:runId/accept`, { config: { manifest: { requestType: 'AppTurnAcceptBody', statusCodes: [200, 400, 403, 404, 409] } } }, async (req, reply) => {
     if (!humanOnly(req, reply, 'accept a turn')) return reply;
     const slug = slugOf(req, reply);
     if (slug === null) return reply;
     const runId = String((req.params as { runId?: string }).runId ?? '');
     try {
-      const v = await store.acceptTurn(slug, runId, actorOf(req));
+      const body = AppTurnAcceptSchema.safeParse(req.body ?? {});
+      if (!body.success) return badRequest(reply, body.error);
+      const v = await store.acceptTurn(slug, runId, actorOf(req), body.data.expectedDigest);
       deps.audit.record('apps.turn.accepted', actorOf(req), { runId, detail: { app: slug, version: v.version, receipt: 'accepted' } });
       return await landed(slug, v);
     } catch (err) {
@@ -673,6 +743,56 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
       return fail(reply, err);
     }
   });
+
+  // Which chat continues which (a model switch that opened a new chat). HUMAN only; kept per person.
+  if (deps.lineage !== undefined) {
+    const lineage = deps.lineage;
+    const chatOf = (req: FastifyRequest): string => String((req.params as { chat?: string }).chat ?? '');
+    const answer = (actor: Actor, chat: string) => ({ conversationId: lineage.rootOf(actor.id, chat), chain: lineage.chain(actor.id, chat) });
+    app.get(`${V}/conversations/:chat/lineage`, { config: { manifest: { responseType: 'ConversationLineageResponse', statusCodes: [200, 400, 403] } } }, async (req, reply) => {
+      if (!humanOnly(req, reply, 'read a conversation lineage')) return reply;
+      if (!CONVERSATION_ID_RE.test(chatOf(req))) return refuse(reply, 400, { code: 'bad_request', error: 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -' });
+      return answer(actorOf(req), chatOf(req));
+    });
+    app.post(`${V}/conversations/:chat/lineage`, { config: { manifest: { requestType: 'ConversationLineageBody', responseType: 'ConversationLineageResponse', statusCodes: [200, 400, 403, 409] } } }, async (req, reply) => {
+      if (!humanOnly(req, reply, 'link a conversation to the one it continues')) return reply;
+      const parsed = ConversationLineageSchema.safeParse(req.body);
+      if (!parsed.success) return badRequest(reply, parsed.error);
+      try {
+        lineage.link(actorOf(req).id, chatOf(req), parsed.data.parent, { ownsStages: (c) => deps.stages?.ownsScope(actorOf(req), c) === true });
+        return answer(actorOf(req), chatOf(req));
+      } catch (err) {
+        return fail(reply, err);
+      }
+    });
+  }
+
+  // Which apps a conversation built (HUMAN only, per person). Independent of the lineage routes: with no lineage a chat is its own
+  // whole lineage.
+  const chatOf2 = (req: FastifyRequest): string => String((req.params as { chat?: string }).chat ?? '');
+  if (deps.conversationApps !== undefined) {
+      const assoc = deps.conversationApps;
+      const rows = (actor: Actor, chat: string) => ({ conversationId: (deps.lineage?.rootOf(actor.id, chat) ?? chat), apps: assoc.list(actor.id, (deps.lineage?.membersOf(actor.id, chat) ?? new Set([chat]))).filter((a) => store.has(a.app)) });
+      app.get(`${V}/conversations/:chat/apps`, { config: { manifest: { responseType: 'ConversationAppsResponse', statusCodes: [200, 400, 403] } } }, async (req, reply) => {
+        if (!humanOnly(req, reply, 'list the apps a conversation built')) return reply;
+        if (!CONVERSATION_ID_RE.test(chatOf2(req))) return refuse(reply, 400, { code: 'bad_request', error: 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -' });
+        return rows(actorOf(req), chatOf2(req));
+      });
+      app.post(`${V}/conversations/:chat/apps`, { config: { manifest: { requestType: 'ConversationAppBody', responseType: 'ConversationAppsResponse', statusCodes: [200, 400, 403, 404, 409] } } }, async (req, reply) => {
+        if (!humanOnly(req, reply, 'say a conversation built an app')) return reply;
+        if (!CONVERSATION_ID_RE.test(chatOf2(req))) return refuse(reply, 400, { code: 'bad_request', error: 'a conversation id is 1-128 of A-Z a-z 0-9 _ . : -' });
+        const parsed = ConversationAppSchema.safeParse(req.body);
+        if (!parsed.success) return badRequest(reply, parsed.error);
+        // One answer for an app that does not exist and a turn that is not on record: the reply never says which.
+        if (!store.has(parsed.data.app) || (parsed.data.run !== undefined && !store.hasTurn(parsed.data.app, parsed.data.run))) return refuse(reply, 404, { code: 'unknown_app', error: 'no such app or turn' });
+        try {
+          assoc.record(actorOf(req).id, chatOf2(req), parsed.data.app, parsed.data.run);
+          return rows(actorOf(req), chatOf2(req));
+        } catch (err) {
+          return fail(reply, err);
+        }
+      });
+    }
 
   // WORKER-FACING (bearer-exempt, `isUnitTokenRoute`): the capability token in the body is the credential,
   // verified on every call. Nothing here reads `req.actor`.

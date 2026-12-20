@@ -27,6 +27,7 @@
  * the worker Read fence — landed with core-ts 0.7.26), and named in `state-home-registry.ts`.
  */
 
+import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -203,6 +204,11 @@ export class ChatTranscriptStore {
    */
   appendContext(chatId: string, turnId: string, binding: ChatContextBinding): void {
     this.append(chatId, { at: this.now(), turnId, kind: 'context', ...binding });
+  }
+
+  /** The receipt of a RESUME: a closed chat was reopened (when, by whom, from which state to which, with which lead seat). */
+  appendTransportResumed(chatId: string, receipt: { by: string; from: { status: 'closed'; closedAt: number | null }; to: { status: 'open'; lead: string } }): void {
+    this.append(chatId, { at: this.now(), turnId: randomUUID(), kind: 'transport_resumed', ...receipt });
   }
 
   /** DC-S7: a crew-authored preface the seats received with that turn's message — disclosed, verbatim. */
