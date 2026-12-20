@@ -5,13 +5,13 @@ import { generateKeyPairSync, createPublicKey, verify } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { childEnvWithBootEstateDb } from '../src/core/governance-store.js';
 import { ADVANCED_ENV_KEYS } from '../src/core/env-settings.js';
-import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, campaignNodes, registerScratchMode, scratchEnv, scratchInstallDockerHost, validDockerSocket, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest, restPreviewAllowed, restSaveAllowed, SCRATCH_REST_FIXTURE_PATH, REST_FIXTURE_ROWS } from '../src/api/scratch-daemon.js';
+import { clusterCleanup, clusterCleanupWanted, dropBootEstateStore, SCRATCH_DENY, ScratchCapError, assertScratchBoot, clusterNamesOf, campaignNodes, scratchNestedDemoRefusal, scratchSpendRun, scratchCanonicalDemoUrl, chmodRw, editorInstallAllowed, stageEditorPack, SCRATCH_EXPORT_CAP, restPreviewAllowed, restSaveAllowed, SCRATCH_REST_FIXTURE_PATH, REST_FIXTURE_ROWS, registerScratchMode, scratchEnv, scratchIdentityFromEnv, scratchPortRange, startScratchDaemon, sweepScratch, verifyAttest, scratchInstallDockerHost, validDockerSocket } from '../src/api/scratch-daemon.js';
 import { SCRATCH_WRITES } from '../src/api/scratch-routes.js';
 import { escapingLinks, prepareScratchRepos, repoAllowed, repoSourceProblem } from '../src/api/scratch-repos.js';
 
@@ -24,7 +24,7 @@ const envFor = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({ WICKED_S
 
 const apps: FastifyInstance[] = [];
 const tmp: string[] = [];
-afterEach(async () => { while (apps.length) await apps.pop()!.close(); while (tmp.length) rmSync(tmp.pop()!, { recursive: true, force: true }); });
+afterEach(async () => { while (apps.length) await apps.pop()!.close(); while (tmp.length) { const d = tmp.pop()!; chmodRw(d); rmSync(d, { recursive: true, force: true }); } });
 const mk = (): string => { const d = mkdtempSync(join(tmpdir(), 'scratch-t-')); tmp.push(d); return d; };
 
 const WRITE_PATHS = ['/api/v1/repos', '/api/v1/chats', '/api/v1/terminals', '/api/v1/auth/tokens', '/api/v1/open', '/api/v1/scripts', '/api/v1/skills', '/api/v1/runs/r1/deliver', '/api/v1/brand-new-thing', '/api/v1/runs', '/api/v1/chats/c1/messages', '/api/v1/system/cluster/install', '/api/v1/schedules', '/api/v1/sources/s/describe', '/api/v1/mcp-inspect/sessions', '/api/v1/memory/retire'];
@@ -232,6 +232,181 @@ describe('scratch daemon: the REST fixture source (flow d, integration 2)', () =
     for (const [m, p] of [['PATCH', '/api/v1/mcp/servers/x'], ['DELETE', '/api/v1/mcp/servers/x'], ['PUT', '/api/v1/mcp/servers/x/secret'], ['POST', '/api/v1/mcp/servers/x/oauth'], ['POST', '/api/v1/mcp/servers/x/test'], ['POST', '/api/v1/mcp/call']]) {
       expect((await send(m!, p!, {})).status, `${m} ${p}`).toBe(403);
     }
+  });
+});
+
+describe('scratch daemon: review and export of a demo run the copy holds (flow d, integration 3)', () => {
+  it('keeps temporary files inside the throwaway home (an export stages a copy of the video)', () => {
+    const env = scratchEnv({ PATH: '/usr/bin', TMPDIR: '/host/tmp' }, '/scratch/run1', { id: ID, jwk }, 4242, 1000, CONTROL);
+    expect(env['TMPDIR']).toBe('/scratch/run1/tmp');
+  });
+  it('takes demo export (capped) and script edits; a new demo run, a document import and the walkthrough stay denied', async () => {
+    const app = Fastify({ logger: false });
+    registerScratchMode(app, envFor());
+    app.post('/api/v1/runs/r1/demo/export', async () => ({ ok: true }));
+    app.put('/api/v1/runs/r1/demo/script', async () => ({ ok: true }));
+    for (const p of ['/api/v1/projects/p1/demo', '/api/v1/runs/r1/demo/document', '/api/v1/runs/r1/demo', '/api/v1/runs/r1/demo/export/x', '/api/v1/runs/r1/walkthrough/storyline']) app.post(p, async () => ({ ok: true }));
+    app.put('/api/v1/runs/r1/walkthrough/storyline', async () => ({ ok: true }));
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    apps.push(app);
+    const origin = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
+    const send = (m: string, p: string): Promise<Response> => fetch(origin + p, { method: m, headers: { 'content-type': 'application/json' }, body: '{}' });
+    expect((await send('PUT', '/api/v1/runs/r1/demo/script')).status).toBe(200);
+    for (let i = 0; i < SCRATCH_EXPORT_CAP; i++) expect((await send('POST', '/api/v1/runs/r1/demo/export')).status, `export ${i}`).toBe(200);
+    const over = await send('POST', '/api/v1/runs/r1/demo/export');
+    expect(over.status).toBe(403);
+    expect(((await over.json()) as { code: string }).code).toBe('scratch_cap');
+    // Wrong method and trailing slash are not the taken routes (the daemon answers neither with the route's own 200).
+    for (const [m, p] of [['POST', '/api/v1/runs/r1/demo/script'], ['PUT', '/api/v1/runs/r1/demo/export'], ['DELETE', '/api/v1/runs/r1/demo/export'], ['POST', '/api/v1/runs/r1/demo/export/'], ['PUT', '/api/v1/runs/r1/demo/script/']]) {
+      expect((await send(m!, p!)).status, `${m} ${p}`).not.toBe(200);
+    }
+    for (const [m, p] of [['POST', '/api/v1/projects/p1/demo'], ['POST', '/api/v1/runs/r1/demo/document'], ['POST', '/api/v1/runs/r1/demo'], ['POST', '/api/v1/runs/r1/demo/export/x'], ['PUT', '/api/v1/runs/r1/walkthrough/storyline']]) {
+      expect((await send(m!, p!)).status, `${m} ${p}`).toBe(403);
+    }
+  });
+});
+
+describe('scratch daemon: editor pack install (flow d, integration 4)', () => {
+  const good = (): { base: string; packs: string; pack: string } => {
+    const base = mk();
+    const packs = join(base, 'editor-packs'); mkdirSync(packs);
+    const pack = join(packs, 'demo-pack'); mkdirSync(pack);
+    writeFileSync(join(pack, 'wicked-pack.json'), JSON.stringify({ spec: 2, name: 'demo-pack', editors: [{ id: 'demo-ed', version: '1.0.0' }] }));
+    mkdirSync(join(pack, 'editors')); writeFileSync(join(pack, 'editors', 'index.html'), '<p>hi</p>');
+    return { base, packs, pack };
+  };
+  it('the path guard: only {packRoot, enabled?} for a real directory strictly inside editor-packs (no approvals)', () => {
+    const { base, packs, pack } = good();
+    const outside = join(base, 'elsewhere'); mkdirSync(outside);
+    const viaLink = join(packs, 'link-to-outside'); symlinkSync(outside, viaLink);
+    expect(editorInstallAllowed({ packRoot: pack }, packs)).toBe(true);
+    expect(editorInstallAllowed({ packRoot: pack, enabled: false }, packs)).toBe(true);
+    const bad: Array<[string, unknown, string]> = [
+      ['a pack outside the directory', { packRoot: outside }, packs], ['the directory itself', { packRoot: packs }, packs], ['a link to a directory outside', { packRoot: viaLink }, packs],
+      ['a relative path', { packRoot: 'editor-packs/demo-pack' }, packs], ['an approval smuggled in', { packRoot: pack, approve: { skills: ['x'], blocks: [], digest: 'd' } }, packs],
+      ['another key', { packRoot: pack, force: true }, packs], ['a non-boolean enabled', { packRoot: pack, enabled: 'yes' }, packs], ['no directory configured', { packRoot: pack }, ''],
+      ['a missing pack', { packRoot: join(packs, 'nope') }, packs], ['not an object', 'x', packs],
+    ];
+    for (const [why, body, dir] of bad) expect(editorInstallAllowed(body, dir), why).toBe(false);
+  });
+  it('stages a read-only copy, hashes the COPY, and the install gets the copy (a later change to the original changes nothing)', () => {
+    const { base, pack } = good();
+    const staging = join(base, 'editor-staging'); mkdirSync(staging);
+    const r = stageEditorPack(pack, staging);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.root.startsWith(staging)).toBe(true);
+    expect(r.sha256).toMatch(/^[0-9a-f]{64}$/);
+    writeFileSync(join(pack, 'editors', 'index.html'), '<p>changed after the check</p>');
+    expect(readFileSync(join(r.root, 'editors', 'index.html'), 'utf8')).toBe('<p>hi</p>');
+    expect(() => writeFileSync(join(r.root, 'editors', 'index.html'), 'x')).toThrow(); // read-only
+    const again = stageEditorPack(pack, staging);
+    expect(again.ok && again.sha256 !== r.sha256).toBe(true); // a different content hashes differently
+  });
+  it.skipIf(process.platform === 'win32')('refuses every kind of non-plain content, .git included, and any pack whose install would write a grant', () => {
+    const staging = (): string => { const d = mk(); mkdirSync(join(d, 's')); return join(d, 's'); };
+    const cases: Array<[string, (pack: string) => void, RegExp]> = [
+      ['a symlink', (p) => symlinkSync('/etc', join(p, 'out')), /is a link/],
+      ['a symlink inside .git', (p) => { mkdirSync(join(p, '.git')); symlinkSync('/etc', join(p, '.git', 'hook')); }, /is a link/],
+      ['a hardlink', (p) => linkSync(join(p, 'wicked-pack.json'), join(p, 'alias.json')), /hardlink/],
+      ['a fifo', (p) => { spawnSync('mkfifo', [join(p, 'pipe')]); }, /not a plain file/],
+      ['an editor that declares a permission', (p) => writeFileSync(join(p, 'wicked-pack.json'), JSON.stringify({ spec: 2, editors: [{ id: 'e', permissions: [{ id: 'mcp.session' }] }] })), /permission/],
+      ['a run plugin', (p) => writeFileSync(join(p, 'wicked-pack.json'), JSON.stringify({ spec: 2, editors: [{ id: 'e' }], plugins: [{ id: 'p', observe: [{ topic: 't' }] }] })), /plugin/],
+      ['blocks', (p) => writeFileSync(join(p, 'wicked-pack.json'), JSON.stringify({ spec: 2, editors: [{ id: 'e' }], blocks: [{ id: 'b' }] })), /blocks/],
+      ['skills', (p) => { mkdirSync(join(p, 'skills')); writeFileSync(join(p, 'skills', 's.md'), 'x'); }, /skills/],
+      ['no manifest', (p) => rmSync(join(p, 'wicked-pack.json')), /wicked-pack\.json/],
+    ];
+    for (const [why, mutate, re] of cases) {
+      const { pack } = good();
+      mutate(pack);
+      const r = stageEditorPack(pack, staging());
+      expect(r.ok, why).toBe(false);
+      if (!r.ok) expect(r.why, why).toMatch(re);
+    }
+  });
+  it('through the daemon: the handler receives the staged copy; refused packs, grants and entry grants answer 403', async () => {
+    const { base, packs, pack } = good();
+    mkdirSync(join(base, 'editor-staging'));
+    const app = Fastify({ logger: false });
+    registerScratchMode(app, envFor({ WICKED_SCRATCH_EDITOR_PACKS: packs }));
+    let seen = '';
+    app.post('/api/v1/editors', async (req) => { seen = (req.body as { packRoot: string }).packRoot; return { ok: true }; });
+    app.post('/api/v1/editors/e1/enabled', async () => ({ ok: true }));
+    app.delete('/api/v1/editors/e1', async () => ({ ok: true }));
+    app.post('/api/v1/editors/e1/grants', async () => ({ ok: true }));
+    app.post('/api/v1/editors/e1/1.0.0/entry-grant', async () => ({ ok: true }));
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    apps.push(app);
+    const origin = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
+    const send = (m: string, p: string, body: unknown = {}): Promise<Response> => fetch(origin + p, { method: m, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    expect((await send('POST', '/api/v1/editors', { packRoot: pack })).status).toBe(200);
+    expect(seen.startsWith(join(base, 'editor-staging'))).toBe(true);
+    expect(seen).not.toBe(pack);
+    const outside = await send('POST', '/api/v1/editors', { packRoot: base });
+    expect(outside.status).toBe(403);
+    expect(((await outside.json()) as { code: string }).code).toBe('scratch_editor_refused');
+    writeFileSync(join(pack, 'wicked-pack.json'), JSON.stringify({ spec: 2, editors: [{ id: 'e', permissions: [{ id: 'mcp.session' }] }] }));
+    expect((await send('POST', '/api/v1/editors', { packRoot: pack })).status).toBe(403);
+    expect((await send('POST', '/api/v1/editors/e1/enabled', { enabled: true })).status).toBe(200);
+    expect((await send('DELETE', '/api/v1/editors/e1')).status).toBe(200);
+    expect((await send('POST', '/api/v1/editors/e1/grants')).status).toBe(403);
+    expect((await send('POST', '/api/v1/editors/e1/1.0.0/entry-grant')).status).toBe(403);
+  });
+});
+
+describe('scratch daemon: a bounded, read-only demo of its own origin (flow d, C10 / crew#2292)', () => {
+  const own = 'http://127.0.0.1:9501';
+  const ok = { url: own + '/apps', audience: 'a', show: 'b' };
+  it('refuses, in a throwaway daemon, a scratch body, any other port or host, userinfo, a non-http scheme; takes only its own origin', () => {
+    registerScratchMode(Fastify({ logger: false }), envFor(), () => {});
+    try {
+      expect(scratchNestedDemoRefusal(ok, 9501)).toBeNull();
+      const bad: Array<[string, unknown]> = [
+        ['a scratch body (a recorder in a recorder)', { ...ok, scratch: { consent: true } }],
+        ['another port (e.g. the launching daemon)', { ...ok, url: 'http://127.0.0.1:7701/apps' }],
+        ['localhost', { ...ok, url: 'http://localhost:9501/apps' }],
+        ['another host', { ...ok, url: 'http://example.com:9501/apps' }],
+        ['https', { ...ok, url: 'https://127.0.0.1:9501/apps' }],
+        ['userinfo', { ...ok, url: 'http://u:p@127.0.0.1:9501/apps' }],
+        ['no url', { audience: 'a', show: 'b' }],
+        ['not a url', { ...ok, url: 'not a url' }],
+      ];
+      for (const [why, body] of bad) expect(scratchNestedDemoRefusal(body, 9501), why).not.toBeNull();
+      expect(scratchNestedDemoRefusal(ok, null)).not.toBeNull(); // port unknown: refuse
+    } finally {
+      registerScratchMode(Fastify({ logger: false }), {});
+    }
+    expect(scratchNestedDemoRefusal({ ...ok, url: 'http://127.0.0.1:7701/' }, 9501)).toBeNull(); // an ordinary daemon is never refused here
+  });
+  it('through the daemon: the route is taken for its own origin; sub-paths, a foreign origin and a scratch body are 403 (the run cap is spent in demoLaunch)', async () => {
+    const app = Fastify({ logger: false });
+    registerScratchMode(app, envFor(), () => {});
+    app.post('/api/v1/projects/p1/demo', async () => ({ ok: true }));
+    app.post('/api/v1/projects/p1/demo/file', async () => ({ ok: true }));
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    apps.push(app);
+    const port = (app.server.address() as { port: number }).port;
+    const origin = `http://127.0.0.1:${port}`;
+    const send = (p: string, body: unknown): Promise<Response> => fetch(origin + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const mine = { url: origin + '/apps', audience: 'a', show: 'b' };
+    expect((await send('/api/v1/projects/p1/demo', mine)).status).toBe(200);
+    const foreign = await send('/api/v1/projects/p1/demo', { ...mine, url: 'http://127.0.0.1:7701/apps' });
+    expect(foreign.status).toBe(403);
+    expect(((await foreign.json()) as { code: string }).code).toBe('scratch_demo_refused');
+    expect((await send('/api/v1/projects/p1/demo', { ...mine, scratch: { consent: true } })).status).toBe(403);
+    expect((await send('/api/v1/projects/p1/demo/file', mine)).status).toBe(403);
+    registerScratchMode(Fastify({ logger: false }), {});
+  });
+  it('spends one run of the cap per demo (route and chat job share demoLaunch) and hands the recorder a canonical own-origin URL', () => {
+    registerScratchMode(Fastify({ logger: false }), envFor({ WICKED_SCRATCH_CAPS: JSON.stringify({ messages: 5, runs: 2 }) }), () => {});
+    try {
+      expect([scratchSpendRun(), scratchSpendRun(), scratchSpendRun()]).toEqual([true, true, false]);
+      expect(scratchCanonicalDemoUrl('http://127.0.0.1:9501/apps?x=1#frag', 9501)).toBe('http://127.0.0.1:9501/apps?x=1');
+      expect(scratchCanonicalDemoUrl('http://127.0.0.1:9501', 9501)).toBe('http://127.0.0.1:9501/');
+    } finally {
+      registerScratchMode(Fastify({ logger: false }), {});
+    }
+    expect(scratchSpendRun()).toBe(true); // an ordinary daemon has no cap here
   });
 });
 
@@ -460,8 +635,8 @@ describe('scratch daemon: environment and boot', () => {
 describe('scratch write list: one list in two repositories', () => {
   it('is the list the recorder guard holds (the digest is pinned in both repositories tests)', () => {
     const digest = createHash('sha256').update(SCRATCH_WRITES.map(([m, re]) => `${m} ${re.source.replace(/\\\//g, '/')}`).join('\n')).digest('hex');
-    expect(digest).toBe('cc8ad8ee1e2ca1a488727ef44a8c82228c4189a33efe402597e7acfb99a5611d');
-    expect(readFileSync(new URL('../src/api/scratch-routes.ts', import.meta.url), 'utf8').split('\n')[0]).toBe('// ROUTES-SHA256 cc8ad8ee1e2ca1a488727ef44a8c82228c4189a33efe402597e7acfb99a5611d');
+    expect(digest).toBe('70b8da1a1ed7b70440ef9e9acb554667f8a69f2b2742f6bf095ddc9ab845bab6');
+    expect(readFileSync(new URL('../src/api/scratch-routes.ts', import.meta.url), 'utf8').split('\n')[0]).toBe('// ROUTES-SHA256 70b8da1a1ed7b70440ef9e9acb554667f8a69f2b2742f6bf095ddc9ab845bab6');
   });
 });
 
@@ -554,12 +729,11 @@ describe('scratch write list against the real route manifest', () => {
   const taken = (m: string, p: string): boolean => !SCRATCH_DENY.some((re) => re.test(p)) && SCRATCH_WRITES.some(([wm, re]) => wm === m && re.test(p));
   const MUST_REFUSE: Array<[string, string]> = [
     ['POST', '/api/v1/open'], ['POST', '/api/v1/scripts'], ['PUT', '/api/v1/presets/x'], ['POST', '/api/v1/skills'], ['POST', '/api/v1/skills/publish'], ['PUT', '/api/v1/skills/x/files/x'],
-    ['POST', '/api/v1/editors'], ['POST', '/api/v1/editors/x/enabled'], ['POST', '/api/v1/editors/x/grants'], ['POST', '/api/v1/terminals'], ['POST', '/api/v1/auth/tokens'],
+    ['POST', '/api/v1/editors/x/grants'], ['POST', '/api/v1/editors/x/x/entry-grant'], ['POST', '/api/v1/terminals'], ['POST', '/api/v1/auth/tokens'],
     ['POST', '/api/v1/seats/x/container-login'], ['POST', '/api/v1/seats/x/login-callback'], ['POST', '/api/v1/seats/x/logout'], ['PUT', '/api/v1/local-models/x/secret'], ['PUT', '/api/v1/local-models'], ['POST', '/api/v1/local-models/test'],
     ['POST', '/api/v1/mcp/call'], ['POST', '/api/v1/mcp/oauth/signins'], ['POST', '/api/v1/mcp-inspect/sessions'], ['POST', '/api/v1/mcp-inspect/sessions/x/rpc'], ['PUT', '/api/v1/mcp/servers/x/secret'],
     ['POST', '/api/v1/system/restart'], ['POST', '/api/v1/system/cluster/install'], ['POST', '/api/v1/system/seat-images/rebuild'], ['POST', '/api/v1/sources/web/install'], ['POST', '/api/v1/sources/x/describe'], ['PUT', '/api/v1/sources/x/allow-writes'],
-    ['POST', '/api/v1/runs/x/deliver'], ['POST', '/api/v1/runs/x/redeliver'], ['POST', '/api/v1/runs/x/tracker-actions'], ['POST', '/api/v1/deliver/text'], ['POST', '/api/v1/projects/x/product/publish'], ['POST', '/api/v1/projects/x/demo'],
-    ['POST', '/api/v1/runs/x/demo/export'], ['PUT', '/api/v1/runs/x/demo/script'], ['PUT', '/api/v1/runs/x/walkthrough/storyline'],
+    ['POST', '/api/v1/runs/x/deliver'], ['POST', '/api/v1/runs/x/redeliver'], ['POST', '/api/v1/runs/x/tracker-actions'], ['POST', '/api/v1/deliver/text'], ['POST', '/api/v1/projects/x/product/publish'], ['POST', '/api/v1/runs/x/demo/document'], ['PUT', '/api/v1/runs/x/walkthrough/storyline'],
     ['POST', '/api/v1/voice/model'], ['POST', '/api/v1/voice/tts'], ['POST', '/api/v1/voice/transcribe'], ['POST', '/api/v1/maintenance'], ['POST', '/api/v1/team/outbox/replay'],
     ['POST', '/api/v1/standing-orders'], ['POST', '/api/v1/tracker-links'], ['POST', '/api/v1/linked-issues/preview'],
     ['PUT', '/api/v1/repos/x/seat-base'], ['PUT', '/api/v1/repos/x/watch'], ['PUT', '/api/v1/deliveries/freeze'], ['POST', '/api/v1/apps/x/actions/x/run'], ['POST', '/api/v1/apps/produce'], ['POST', '/api/v1/governance/steering/import'], ['POST', '/api/v1/testing/corpora/import'], ['POST', '/api/v1/skills/analyze'],

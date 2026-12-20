@@ -10,11 +10,11 @@
 // The recorder (wicked-garden `scripts/demo/readonly.mjs`) verifies the signature before it lets a write through.
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, timingSafeEqual, verify, type JsonWebKey } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, timingSafeEqual, verify, type JsonWebKey } from 'node:crypto';
 import { createServer as netServer } from 'node:net';
-import { mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance } from 'fastify';
 import { resolveAuthMode } from './auth.js';
@@ -40,6 +40,8 @@ export const SCRATCH_ENV_REPO_DIR = 'WICKED_SCRATCH_REPO_DIR';
 export const SCRATCH_ENV_CONTROL = 'WICKED_SCRATCH_CONTROL';
 /** JSON `{messages, runs}`: how many chat turns and runs one recording may start (a typed loop must not spend the person's seat quota). */
 export const SCRATCH_ENV_CAPS = 'WICKED_SCRATCH_CAPS';
+/** Demo exports (an ffmpeg encode each) one recording may start. */
+export const SCRATCH_EXPORT_CAP = 4;
 export const SCRATCH_DEFAULT_CAPS = { messages: 30, runs: 5 };
 export const SCRATCH_DEFAULT_TTL_MS = 2 * 60 * 60 * 1000;
 /** Routes only crew may call on a scratch daemon (with the control header): seeding a seat's cluster. */
@@ -55,10 +57,14 @@ export const SCRATCH_DENY: ReadonlyArray<RegExp> = [
   /^\/api\/v1\/mcp\/(servers\/(?!preview$).+|oauth|call|registry|ask)(\/|$)/,
   /^\/api\/v1\/terminals(\/|$)/,
   /^\/api\/v1\/system\/(restart|cluster|seat-images)(\/|$)/,
-  /^\/api\/v1\/editors(\/|$)/,
+  // Editors: install (guarded to the daemon's own editor-packs directory), enable and remove are taken; per-editor grants and
+  // entry grants stay denied (an install is consent to nothing a recording could grant itself).
+  /^\/api\/v1\/editors\/[^/]+\/(grants|[^/]+\/entry-grant)$/,
   /^\/api\/v1\/sources\/web\/install$/,
   /^\/api\/v1\/skills\/(publish|[^/]+\/(files|replace)|support)(\/|$)/,
-  /^\/api\/v1\/(projects\/[^/]+\/demo|runs\/[^/]+\/(demo|walkthrough))(\/|$)/,
+  // `POST projects/:id/demo` itself is taken (a bounded, read-only demo of this daemon's OWN origin, see demoLaunch's scratch check);
+  // its subpaths, a run's demo files/document and the walkthrough routes stay denied.
+  /^\/api\/v1\/(projects\/[^/]+\/demo\/|runs\/[^/]+\/(demo(?!\/(export|script)$)|walkthrough))/,
   /^\/oauth(\/|$)/,
   /^\/api\/v1\/runs\/[^/]+\/(deliver|redeliver|tracker-actions)$/,
   /^\/api\/v1\/projects\/[^/]+\/product\/publish$/,
@@ -157,6 +163,119 @@ export function restFixtureSpec(origin: string): Record<string, unknown> {
 }
 export const REST_FIXTURE_ROWS = [{ id: 1, title: 'Printer offline', status: 'open' }, { id: 2, title: 'Reset a password', status: 'closed' }, { id: 3, title: 'Slow VPN', status: 'open' }];
 
+/** Where a recording's editor pack fixtures live: a directory inside the throwaway home that only crew fills (never a path the page names). */
+export const SCRATCH_ENV_EDITOR_PACKS = 'WICKED_SCRATCH_EDITOR_PACKS';
+/**
+ * An editor install in a recording: only `{packRoot, enabled?}`, no `approve` (a recording approves no skill or block), and
+ * `packRoot` a real directory strictly inside the editor-packs directory. This checks WHERE the pack is; {@link stageEditorPack}
+ * checks WHAT it is and gives the handler a copy nothing else can change.
+ */
+export function editorInstallAllowed(body: unknown, packsDir: string): boolean {
+  if (packsDir === '' || body === null || typeof body !== 'object' || Array.isArray(body)) return false;
+  const b = body as Record<string, unknown>;
+  if (!Object.keys(b).every((k) => k === 'packRoot' || k === 'enabled')) return false;
+  if (typeof b['packRoot'] !== 'string' || !isAbsolute(b['packRoot'])) return false;
+  if (b['enabled'] !== undefined && typeof b['enabled'] !== 'boolean') return false;
+  try {
+    const root = realpathSync(packsDir);
+    const pack = realpathSync(b['packRoot']);
+    return pack !== root && pack.startsWith(root + sep);
+  } catch { return false; }
+}
+
+/**
+ * The pack the recorder installs is a daemon-owned, read-only COPY of the fixture, validated as copied (crew#2314 review): a
+ * check on the original would be a check of a directory the handler re-resolves later. Refuses any link, hardlink or special
+ * file anywhere in the pack (`.git` included), and any pack that would make the install write a grant: an editor that declares a
+ * permission (the install consent writes `mcp.session` for it), a run plugin (its observe topics are granted), blocks, or
+ * skills. Returns the staged root and the sha256 over every path and byte of the copy (logged, not re-checked at install).
+ * Known limits: `copyFileSync` follows a symlink swapped in after the `lstat`; the number and size of staged installs is not capped;
+ * the skills check does not normalise `./skills`, `Skills` or `../x` (the install handler still refuses all of these with a 409).
+ */
+export function stageEditorPack(packRoot: string, stagingDir: string): { ok: true; root: string; sha256: string } | { ok: false; why: string } {
+  const files: string[] = [];
+  const walk = (dir: string, rel: string): string | null => {
+    for (const name of readdirSync(dir).sort()) {
+      const p = join(dir, name); const r = rel === '' ? name : `${rel}/${name}`;
+      const st = lstatSync(p);
+      if (st.isSymbolicLink()) return `${r} is a link`;
+      if (st.isDirectory()) { const why = walk(p, r); if (why !== null) return why; continue; }
+      if (!st.isFile()) return `${r} is not a plain file`;
+      if (st.nlink > 1) return `${r} is a hardlink`;
+      files.push(r);
+    }
+    return null;
+  };
+  let root: string;
+  try { root = realpathSync(packRoot); } catch { return { ok: false, why: 'the pack is not readable' }; }
+  const refused = walk(root, '');
+  if (refused !== null) return { ok: false, why: refused };
+  const staged = join(stagingDir, `pack-${randomBytes(8).toString('hex')}`);
+  try {
+    mkdirSync(staged, { recursive: true, mode: 0o700 });
+    const hash = createHash('sha256');
+    for (const r of files) {
+      const to = join(staged, r);
+      mkdirSync(dirname(to), { recursive: true, mode: 0o700 });
+      copyFileSync(join(root, r), to);
+      const bytes = readFileSync(to); // hashed from the COPY
+      hash.update(`${r}\0${bytes.length}\0`).update(bytes);
+    }
+    const sha256 = hash.digest('hex');
+    // Policy on the copy's own manifest.
+    let manifest: { spec?: unknown; editors?: unknown; plugins?: unknown; blocks?: unknown; skills_dir?: unknown };
+    try { manifest = JSON.parse(readFileSync(join(staged, 'wicked-pack.json'), 'utf8')); } catch { throw new Error('the pack has no readable wicked-pack.json'); }
+    const eds = Array.isArray(manifest.editors) ? manifest.editors as Array<{ permissions?: unknown }> : [];
+    if (Array.isArray(manifest.plugins) && manifest.plugins.length > 0) throw new Error('a run plugin would be granted its observe topics');
+    if (Array.isArray(manifest.blocks) && manifest.blocks.length > 0) throw new Error('blocks need an approval a recording does not give');
+    if (eds.some((e) => Array.isArray(e.permissions) && e.permissions.length > 0)) throw new Error('an editor that declares a permission would be granted it by the install');
+    const skillsDir = typeof manifest.skills_dir === 'string' ? manifest.skills_dir : 'skills';
+    if (files.some((f) => f.startsWith(skillsDir.replace(/\/+$/, '') + '/'))) throw new Error('skills need an approval a recording does not give');
+    // Read-only (0500/0400) makes an accidental or different-user write fail; it does NOT stop a process running as this same user
+    // (it can chmod). The sha256 of the copy is logged at staging and is NOT re-checked when the handler reads the copy.
+    for (const r of [...files].reverse()) chmodSync(join(staged, r), 0o400);
+    const dirs = new Set<string>(); for (const r of files) { let d = dirname(r); while (d !== '.') { dirs.add(d); d = dirname(d); } }
+    for (const d of [...dirs].sort((x, y) => y.length - x.length)) chmodSync(join(staged, d), 0o500);
+    chmodSync(staged, 0o500);
+    return { ok: true, root: staged, sha256 };
+  } catch (e) {
+    try { chmodRw(staged); rmSync(staged, { recursive: true, force: true }); } catch { /* best effort */ }
+    return { ok: false, why: e instanceof Error ? e.message : String(e) };
+  }
+}
+/** Make a staged (read-only) tree removable again. */
+export function chmodRw(dir: string): void {
+  try { chmodSync(dir, 0o700); for (const n of readdirSync(dir)) { const p = join(dir, n); const st = lstatSync(p); if (st.isDirectory()) chmodRw(p); else chmodSync(p, 0o600); } } catch { /* gone */ }
+}
+
+let scratchActive = false;
+let ownPort: number | null = null;
+/** Spends one run of the recording's cap; set by registerScratchMode (null on an ordinary daemon). Returns false when the cap is used up. */
+let runSpender: (() => boolean) | null = null;
+export function scratchSpendRun(): boolean { return runSpender === null ? true : runSpender(); }
+/** The URL handed to the nested recorder: this daemon's own origin with the path and query only (no userinfo, no fragment, no odd spelling). */
+export function scratchCanonicalDemoUrl(url: string, port: number): string { const u = new URL(url); return `http://127.0.0.1:${port}${u.pathname}${u.search}`; }
+/** Whether this process is a throwaway recording daemon, and the port it listens on (read when it starts listening). */
+export function scratchModeActive(): boolean { return scratchActive; }
+export function scratchOwnPort(): number | null { return ownPort; }
+/**
+ * Why a demo launch is refused inside a throwaway recording daemon, or null when it is the one thing allowed: a plain (not
+ * scratch) demo whose URL is THIS daemon's own origin, 127.0.0.1 and its own port. A scratch body would start a throwaway
+ * Studio inside a throwaway Studio; another port could aim the nested (read-only) recorder at someone else's daemon.
+ * An ordinary daemon is never refused here.
+ */
+export function scratchNestedDemoRefusal(body: unknown, port: number | null = ownPort): string | null {
+  if (!scratchActive) return null;
+  const b = (body ?? {}) as Record<string, unknown>;
+  if (b['scratch'] !== undefined) return 'a throwaway Studio does not start another throwaway Studio';
+  let u: URL;
+  try { u = new URL(String(b['url'] ?? '')); } catch { return 'the demo url is not a URL'; }
+  if (u.protocol !== 'http:' || u.hostname !== '127.0.0.1' || port === null || u.port !== String(port) || u.username !== '' || u.password !== '') {
+    return 'a demo inside a throwaway Studio records only that Studio itself (http://127.0.0.1:<its own port>/…)';
+  }
+  return null;
+}
+
 export interface ScratchIdentity { id: string; privateJwk: JsonWebKey; pub: string }
 
 /** Secrets are read once and removed from this process's environment, so nothing B spawns (a seat, a tool executor, git) inherits them. */
@@ -192,8 +311,13 @@ export function assertScratchBoot(host: string, env: NodeJS.ProcessEnv = process
  */
 export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv = process.env, exit: () => void = () => process.kill(process.pid, 'SIGTERM')): void {
   const ident = scratchIdentityFromEnv(env);
+  scratchActive = false;
+  ownPort = null;
+  runSpender = null;
   installDockerHost = null;
   if (ident === null) return;
+  scratchActive = true;
+  app.addHook('onListen', async () => { const a = app.server.address(); ownPort = a !== null && typeof a === 'object' ? a.port : null; });
   armScratchSources();
   const key = createPrivateKey({ key: ident.privateJwk, format: 'jwk' });
   const dockerHost = env[SCRATCH_INSTALL_DOCKER_HOST_ENV];
@@ -203,7 +327,8 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
   const repoDir = env[SCRATCH_ENV_REPO_DIR] ?? '';
   let caps = SCRATCH_DEFAULT_CAPS;
   try { const c = JSON.parse(env[SCRATCH_ENV_CAPS] ?? 'null') as { messages?: unknown; runs?: unknown } | null; if (c && Number.isInteger(c.messages) && Number.isInteger(c.runs)) caps = { messages: c.messages as number, runs: c.runs as number }; } catch { /* the default caps */ }
-  const used = { messages: 0, runs: 0 };
+  const used = { messages: 0, runs: 0, exports: 0 };
+  runSpender = () => ++used.runs <= caps.runs;
   const hasControl = (h: unknown): boolean => {
     if (control === undefined || typeof h !== 'string' || h.length !== control.length) return false;
     return timingSafeEqual(Buffer.from(h), Buffer.from(control));
@@ -283,6 +408,25 @@ export function registerScratchMode(app: FastifyInstance, env: NodeJS.ProcessEnv
     }
     if (m === 'POST' && p === '/api/v1/mcp/servers' && !restSaveAllowed(req.body, `http://127.0.0.1:${req.socket.localPort}`)) {
       return refuse(reply, 'a recording saves only the previewed REST fixture source, with no write tool granted', 'scratch_source_refused');
+    }
+    // Review and export of a demo run the copy already holds (never a new demo run: POST projects/:id/demo stays denied, so
+    // no recorder can be started inside a recording). An export spawns ffmpeg, so it spends its own small cap.
+    if (m === 'POST' && p !== null && /^\/api\/v1\/runs\/[^/]+\/demo\/export$/.test(p) && ++used.exports > SCRATCH_EXPORT_CAP) return refuse(reply, 'this recording has used its demo exports', 'scratch_cap');
+    // An editor pack install: only a fixture crew placed in this daemon's own editor-packs directory.
+    if (m === 'POST' && p === '/api/v1/editors') {
+      const packs = env[SCRATCH_ENV_EDITOR_PACKS] ?? '';
+      if (!editorInstallAllowed(req.body, packs)) return refuse(reply, 'a recording installs only an editor pack crew placed for it', 'scratch_editor_refused');
+      const staged = stageEditorPack((req.body as { packRoot: string }).packRoot, join(dirname(packs), 'editor-staging'));
+      if (!staged.ok) return refuse(reply, `this editor pack is not one a recording installs (${staged.why})`, 'scratch_editor_refused');
+      // The handler installs the validated, hashed copy, never the directory that was checked.
+      (req.body as { packRoot: string }).packRoot = staged.root;
+      req.log.info({ staged: staged.sha256 }, 'editor pack staged');
+    }
+    // A demo inside a recording: the daemon's own origin only, read-only, one run of the cap (the same check guards a chat job, in demoLaunch).
+    if (m === 'POST' && p !== null && /^\/api\/v1\/projects\/[^/]+\/demo$/.test(p)) {
+      const why = scratchNestedDemoRefusal(req.body, req.socket.localPort ?? null);
+      if (why !== null) return refuse(reply, why, 'scratch_demo_refused');
+      // The run cap is spent in demoLaunch (the one function the route and a chat job share), not here.
     }
     // Schedules, learn schedules, campaigns: on demand only, agent scenarios only, and every run they start spends the run cap.
     if (m === 'PUT' && p !== null && /^\/api\/v1\/(learn\/)?schedules\/[^/]+$/.test(p) && !scheduleAllowed(req.body)) {
@@ -382,13 +526,15 @@ export function scratchEnv(base: NodeJS.ProcessEnv, dir: string, ident: { id: st
     if (validDockerSocket(base['WICKED_SCRATCH_DOCKER_HOST'])) env[SCRATCH_INSTALL_DOCKER_HOST_ENV] = base['WICKED_SCRATCH_DOCKER_HOST'];
   }
   Object.assign(env, {
+    // Temporary files (an export's ffmpeg staging copy, a clone's scratch space) stay inside the throwaway home, never the host's TMPDIR.
+    TMPDIR: join(dir, 'tmp'),
     HOME: join(dir, 'home'), WICKED_HOME: join(dir, 'whome'), WICKED_WORKER_HOME: join(dir, 'worker'),
     WICKED_BUS_DATA_DIR: join(dir, 'bus'), WICKED_BUS_DB: join(dir, 'bus', 'bus.db'),
     WICKED_DEMO_DIR: join(dir, 'demos'), WICKED_RUN_DOCS_DIR: join(dir, 'run-documents'),
     // git and gh find no system or user configuration, no credential helper (the macOS keychain is not tied to HOME), no ssh agent.
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(dir, 'gitconfig'), GIT_TERMINAL_PROMPT: '0', GH_CONFIG_DIR: join(dir, 'home', 'gh'), GIT_SSH_COMMAND: '/bin/false',
     [SCRATCH_ENV_KEY]: JSON.stringify(ident.jwk), [SCRATCH_ENV_ID]: ident.id, [SCRATCH_ENV_PARENT]: String(parentPid), [SCRATCH_ENV_TTL]: String(ttlMs),
-    [SCRATCH_ENV_REPO_DIR]: join(dir, 'repos'), [SCRATCH_ENV_CONTROL]: control, [SCRATCH_ENV_CAPS]: JSON.stringify(caps),
+    [SCRATCH_ENV_REPO_DIR]: join(dir, 'repos'), [SCRATCH_ENV_EDITOR_PACKS]: join(dir, 'editor-packs'), [SCRATCH_ENV_CONTROL]: control, [SCRATCH_ENV_CAPS]: JSON.stringify(caps),
   });
   return env;
 }
@@ -420,12 +566,13 @@ async function freePort(range: [number, number] | null): Promise<number> {
 }
 
 /** Directories a scratch daemon owns; removed (with everything in them) when it stops. `logs` and `scratch.json` stay: the receipt's companions. */
-const SCRATCH_DIRS = ['home', 'whome', 'worker', 'bus', 'state', 'state-demos', 'demos', 'run-documents', 'repos'];
+const SCRATCH_DIRS = ['editor-packs', 'editor-staging', 'tmp', 'home', 'whome', 'worker', 'bus', 'state', 'state-demos', 'demos', 'run-documents', 'repos'];
 const KEEP = new Set(['logs', 'scratch.json']);
 /** Remove everything a scratch daemon made, whatever it named it (the daemon adds siblings of its state home), except the receipt's companions. */
 async function wipeScratchDir(dir: string): Promise<void> {
   let names: string[] = [];
   try { names = readdirSync(dir); } catch { return; }
+  chmodRw(join(dir, 'editor-staging')); // staged packs are read-only; make them removable first
   for (const n of names) if (!KEEP.has(n)) await rm(join(dir, n), { recursive: true, force: true }).catch(() => {});
 }
 const MAX_LIVE_SCRATCH = 2;

@@ -198,3 +198,64 @@ describe('a scratch launch with fixtures (R-B F5)', () => {
     expect(existsSync(join(r.root!, 'fixtures'))).toBe(false);
   });
 });
+
+
+describe('a demo launched INSIDE a throwaway recording daemon (route and chat job go through demoLaunch)', () => {
+  it('starts only a plain demo of the daemon\'s own origin; a scratch body or another port is 403 and launches nothing', async () => {
+    const { default: Fastify } = await import('fastify');
+    const { generateKeyPairSync } = await import('node:crypto');
+    const { registerScratchMode } = await import('../src/api/scratch-daemon.js');
+    const app = Fastify({ logger: false });
+    registerScratchMode(app, { WICKED_SCRATCH_KEY: JSON.stringify(generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' })), WICKED_SCRATCH_ID: 'launch-0001-abcd', WICKED_SCRATCH_CONTROL: 'c'.repeat(48) }, () => {});
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    try {
+      const port = (app.server.address() as { port: number }).port;
+      const own = await go({ url: `http://127.0.0.1:${port}/apps`, audience: 'a', show: 'b' });
+      expect(own.out.code).toBe(201);
+      expect(own.launched).toBe(1);
+      for (const body of [{ url: 'http://127.0.0.1:7701/apps', audience: 'a', show: 'b' }, scratchBody, { url: `http://127.0.0.1:${port}/apps`, audience: 'a', show: 'b', scratch: { consent: true } }]) {
+        const r = await go(body);
+        // a scratch body with a full url is refused as malformed (400) before the nested check; the others by the nested check (403)
+        expect([400, 403], JSON.stringify(body).slice(0, 60)).toContain(r.out.code);
+        if (r.out.code === 403) expect((r.out.body as { code: string }).code).toBe('scratch_demo_refused');
+        expect(r.launched).toBe(0);
+      }
+      // a chat job's launch (extra.common) is held to the same rule
+      const chat = await go({ url: 'http://127.0.0.1:7701/apps', audience: 'a', show: 'b' }, {}, { common: { sessionId: 'chat-run-1' } });
+      expect(chat.out.code).toBe(403);
+      // ...and to the same run cap, and the recorder is handed the canonical URL (review P2/P3)
+      const chatOwn = await go({ url: `http://127.0.0.1:${port}/apps?x=1#frag`, audience: 'a', show: 'b' }, {}, { common: { sessionId: 'chat-run-2' } });
+      expect(chatOwn.out.code).toBe(201);
+      expect(chatOwn.launched).toBe(1);
+    } finally {
+      await app.close();
+      registerScratchMode(Fastify({ logger: false }), {});
+    }
+    // an ordinary daemon: not refused (the existing launch tests above run on it)
+    expect((await go({ url: 'http://127.0.0.1:7701/apps', audience: 'a', show: 'b' })).out.code).toBe(201);
+  });
+});
+
+describe('the run cap of a throwaway daemon covers a demo whichever way it starts (route or chat job)', () => {
+  it('the third demo of a two-run cap is refused with scratch_cap, from a chat job too', async () => {
+    const { default: Fastify } = await import('fastify');
+    const { generateKeyPairSync } = await import('node:crypto');
+    const { registerScratchMode } = await import('../src/api/scratch-daemon.js');
+    const app = Fastify({ logger: false });
+    registerScratchMode(app, { WICKED_SCRATCH_KEY: JSON.stringify(generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' })), WICKED_SCRATCH_ID: 'launch-0001-abcd', WICKED_SCRATCH_CONTROL: 'c'.repeat(48), WICKED_SCRATCH_CAPS: JSON.stringify({ messages: 5, runs: 2 }) }, () => {});
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    try {
+      const port = (app.server.address() as { port: number }).port;
+      const body = { url: `http://127.0.0.1:${port}/apps`, audience: 'a', show: 'b' };
+      expect((await go(body)).out.code).toBe(201); // the route
+      expect((await go(body, {}, { common: { sessionId: 'chat-run-3' } })).out.code).toBe(201); // a chat job
+      const over = await go(body, {}, { common: { sessionId: 'chat-run-4' } });
+      expect(over.out.code).toBe(403);
+      expect((over.out.body as { code: string }).code).toBe('scratch_cap');
+      expect(over.launched).toBe(0);
+    } finally {
+      await app.close();
+      registerScratchMode(Fastify({ logger: false }), {});
+    }
+  });
+});
