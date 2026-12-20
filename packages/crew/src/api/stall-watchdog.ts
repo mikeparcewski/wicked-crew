@@ -469,6 +469,12 @@ export class WorkerStallWatchdog {
     return this.evidenceAt.get(runId);
   }
 
+  /** wicked-crew#2293: the run's worker returned and its gate evaluation (the checks floor, the validator, the judge) is in
+   *  flight: the step in flight is the engine's check, not a seat's turn. Cleared when the next unit is dispatched. */
+  isEvaluating(runId: string): boolean {
+    return this.evaluating.has(runId);
+  }
+
   /** crew#2007: since when the run's seat has printed nothing but reconnect lines, and the newest line (CLI
    *  text, unescaped); `undefined` when it is not reconnecting. */
   reconnecting(runId: string): { since: number; line: string } | undefined {
