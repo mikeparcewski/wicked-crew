@@ -10,6 +10,9 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Fixed
+
+- Reading a reply aloud no longer fails under a long state home: espeak-ng keeps its data path in a fixed buffer, so a speech engine installed past about 85 characters of path installed fine but answered every read-aloud with an empty file. Crew now reaches the engine's data through a short temp-dir link in that case (crew#2296).
 ### Added
 
 - A demo recording on a machine whose container runtime is not at the default socket (Rancher Desktop, colima) can set up its throwaway Studio's cluster: name the runtime's unix socket in `WICKED_SCRATCH_DOCKER_HOST` on the daemon that launches recordings (off by default; only a local unix socket path is taken). The throwaway Studio hands it to its own cluster install only, never to its other child processes (crew#2276). This stops inheritance by children, not inspection by the same user: a seat with a shell on the host can still find the operator's own runtime socket, as it can today.
