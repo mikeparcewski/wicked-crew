@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+## [0.28.6] — 2026-12-20
+
+Patch release on 0.28.5. Requires wicked-core-ts 0.19.2 exactly and bundles wicked-studio 0.24.3 exactly; wicked-crew-api-types moves to 0.246.0 (adds the Apps weekly-review surfaces: staged writes, review, lineage and assignments, one-seat turn preview, chat resume; it adds fields and widens a few unions, so a consumer with an exhaustive switch on those unions must handle the new members). What changed: the weekly-review Apps path (stage, approve, reconcile, separate-seat review, conversation lineage, one-seat turn and its preview), chat resume, the shared per-seat model catalog and review models, and the recorder's REST fixture source and bounded demo.
+
 ### Changed
 
 - wicked-crew now pins wicked-core-ts 0.19.2 exactly (was 0.19.1): it carries the demo plan's `take_minutes`, stand-ins on a seat that declares `review_models`, and the `apps-turn-solo` preset (defaults unchanged). Needed so crew's declared engine range admits the engine its CI is built against.
