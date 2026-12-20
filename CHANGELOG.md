@@ -14,6 +14,10 @@ mentioned only where a daemon release depends on them.
 
 Patch release on 0.28.4. Requires wicked-core-ts 0.19.1 exactly and bundles wicked-studio 0.24.3 exactly; wicked-crew-api-types moves to 0.245.0 (an optional `blockedBy` field on `/system` runs, no breaking change). What changed: a run held by a down model gateway reads stalled at once, a recording can film an interactive document's restore and export, and a recording's scratch daemon takes on-demand schedules, campaigns and default evals.
 
+### Added
+
+- A demo recording on a machine whose container runtime is not at the default socket (Rancher Desktop, colima) can set up its throwaway Studio's cluster: name the runtime's unix socket in `WICKED_SCRATCH_DOCKER_HOST` on the daemon that launches recordings (off by default; only a local unix socket path is taken). The throwaway Studio hands it to its own cluster install only, never to its other child processes (crew#2276). This stops inheritance by children, not inspection by the same user: a seat with a shell on the host can still find the operator's own runtime socket, as it can today.
+
 ### Changed
 
 - A demo recording's throwaway daemon now takes on-demand schedules (saved with `enabled: false`), one run of a schedule or learn schedule at a time, a campaign of at most four agent scenarios on named repository copies (a `tool.cmd` scenario, a seat list or a project fan-out is refused), and the default evals run. Each run they start spends the recording's run cap; every other schedule, campaign and eval route stays refused.
