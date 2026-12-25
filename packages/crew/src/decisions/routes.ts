@@ -47,8 +47,9 @@ export function registerDecisionRoutes(app: FastifyInstance, service: DecisionSe
   // (The role check of the auth hook ran first: an observer's write is still its 403.)
   if (visible !== undefined) {
     app.addHook('preHandler', async (req, reply) => {
-      if (req.method === 'GET' || req.method === 'HEAD' || !req.url.startsWith(`${V}/decisions/`)) return;
-      const id = decodeURIComponent(req.url.slice(`${V}/decisions/`.length).split(/[/?#]/u)[0] ?? '').trim();
+      // The matched route, never the raw URL: the router also takes an encoded path or a full-URL request target.
+      if (req.method === 'GET' || req.method === 'HEAD' || req.routeOptions.url?.startsWith(`${V}/decisions/:id/`) !== true) return;
+      const id = idOf(req);
       const record = id === '' ? null : service.deps.ledger.record(id);
       // In team mode an id the ledger does not hold answers the same 404 as a foreign one, before the body is read: an invalid
       // body cannot tell the two apart.

@@ -2819,10 +2819,11 @@ export function registerRoutes(
   app.addHook('preHandler', async (req, reply) => {
     // Every method: a hidden run is not cancelled, steered or gated by a reader who cannot see it (and the answer does not
     // confirm it exists). Role checks ran first (the auth hook): an observer's write is still the same 403.
-    if (!req.url.startsWith(`${V}/runs/`)) return;
-    let id: string;
-    try { id = decodeURIComponent(req.url.slice(`${V}/runs/`.length).split(/[/?#]/u)[0] as string); } catch { return; }
-    if (runHiddenFrom(req, id)) return reply.code(404).send({ error: 'Run not found' });
+    // Decided from the MATCHED route, never the raw URL: the router decodes the path (`/api/v1/%72uns/<id>`) and takes a
+    // full-URL request target, so the text of the request need not start with the route's own prefix.
+    const route = req.routeOptions.url;
+    if (route !== `${V}/runs/:id` && route?.startsWith(`${V}/runs/:id/`) !== true) return;
+    if (runHiddenFrom(req, (req.params as { id: string }).id)) return reply.code(404).send({ error: 'Run not found' });
   });
   function clientDetail(req: FastifyRequest): { client?: { userAgent: string } } {
     const userAgent = req.headers['user-agent'];
