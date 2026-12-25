@@ -1512,6 +1512,7 @@ export async function createServer(
     adapter,
     audit,
     runTimingIndex,
+    newWorkSeats: readNewWorkSeats,
     fileRun: (runId, projectId) => {
       membershipIndex.set(runId, projectId);
       projectBus?.emit(
@@ -1584,6 +1585,7 @@ export async function createServer(
       },
     },
     submit: submitLearning,
+    newWorkSeats: readNewWorkSeats,
     // (crew#1408) The person's Goal, Approach and Constraints from the run's context document, once it is made (further
     // down: the start-up recovery may ask first, and waits).
     personContext: async (runId) => (await workingDocsMade).personContextOf(runId),
@@ -2851,6 +2853,7 @@ export async function createServer(
     store: mcpRegistryStore,
     catalogs: mcpRegistry.catalogs,
     secret: (ref) => resolveSecret(ref, mcpSecrets),
+    hasSavedSecret: (ref) => mcpRegistry.hasSavedSecret(ref),
     // (DES-MCP-OAUTH) The registry's sign-ins: one token cache and one write-back lock for every caller.
     signedIn: (config, stored) => mcpRegistry.sentValue(config, stored, true),
     record: sourceReads,

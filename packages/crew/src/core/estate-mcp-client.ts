@@ -89,6 +89,9 @@ export class EstateMcpError extends Error {
   }
 }
 
+/** The server failed to become ready. No store details or stderr are suitable here. */
+export class EstateStartupTimeout extends EstateMcpError {}
+
 /** Injectable IO — tests substitute a fake MCP (a spawned node script) for the real `wicked-estate-mcp`. */
 export interface EstateMcpIo {
   /** Trusted registry entry for the default spawn only; a custom spawn owns its context.
@@ -101,6 +104,8 @@ export interface EstateMcpIo {
   spawn?: () => ChildProcess;
   /** Overall deadline for the handshake + call round-trip. Defaults to {@link DEFAULT_ESTATE_MCP_TIMEOUT_MS}. */
   timeoutMs?: number;
+  /** Optional cap on waiting for initialize. Never shortens a running tool call. */
+  startupTimeoutMs?: number;
 }
 
 /** `wicked-estate-mcp`, overridable via `WICKED_ESTATE_MCP_EXE` (mirrors `WICKED_ESTATE_BIN` in
@@ -413,11 +418,13 @@ export async function callEstateToolRaw(
     let stdoutBuf = '';
     let stderrBuf = '';
     let inputError: string | undefined;
+    let startup: ReturnType<typeof setTimeout> | undefined;
 
     const finish = (fn: () => void): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(startup);
       try {
         child.kill('SIGKILL');
       } catch {
@@ -431,6 +438,12 @@ export async function callEstateToolRaw(
         rejectPromise(new EstateMcpError(`wicked-estate-mcp did not answer ${tool} within ${timeoutMs}ms${stderrBuf.trim() || inputError ? `: ${estateErrorSummary(stderrBuf.trim() || inputError!)}` : ''}`)),
       );
     }, timeoutMs);
+
+    if (io.startupTimeoutMs !== undefined && io.startupTimeoutMs < timeoutMs) {
+      startup = setTimeout(() => {
+        finish(() => rejectPromise(new EstateStartupTimeout('The Estate server did not finish starting.')));
+      }, io.startupTimeoutMs);
+    }
 
     if (child.stdout === null || child.stdin === null) {
       finish(() => rejectPromise(new EstateMcpError('wicked-estate-mcp spawned without stdio pipes')));
@@ -455,6 +468,7 @@ export async function callEstateToolRaw(
         }
         if (!isRecord(msg)) continue;
         const id = msg['id'];
+        if (id === INITIALIZE_ID && isRecord(msg['result'])) clearTimeout(startup);
         if (id === TOOLS_CALL_ID) {
           finish(() => resolvePromise(msg));
           return;

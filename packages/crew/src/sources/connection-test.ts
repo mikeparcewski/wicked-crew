@@ -80,7 +80,13 @@ export async function testConnection(deps: ConnectionTestDeps, name: string, hum
   let secrets: string[] = [];
   try {
     const { secret, missing } = await r.callSecret(config);
-    if (missing) throw new McpRegistryError(409, 'secret_missing', `${config.auth?.ref ?? 'the secret'} resolves to no secret: save the source again with its password`);
+    if (missing) {
+      const ref = config.auth?.ref;
+      if (ref !== undefined && await r.hasSavedSecret(ref)) {
+        throw new McpRegistryError(409, 'secret_unavailable', 'Crew could not read the saved credential. Check that the system credential store is unlocked and Crew has access, then test the connection again.');
+      }
+      throw new McpRegistryError(409, 'secret_missing', 'Save the source with its password, then test the connection again.');
+    }
     secrets = secret === null ? [] : [secret];
     const d = scrubSecrets(await describeSource(config, secret, deps.dial, deps.snapshotDir), secrets);
     const ms = Date.now() - started;

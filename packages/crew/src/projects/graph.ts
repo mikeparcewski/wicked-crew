@@ -1684,21 +1684,26 @@ function attributeFreshness(raw: BlastRadiusFreshness, labels: Map<string, strin
  */
 export async function readBlastRadiusPages(
   exe: string,
-  name: string,
+  target: string | { id: string },
   dbPath: string,
   opts: { timeout: number; cwd?: string },
   /** Applied to each page's freshness before the pages merge (the project route scopes it to members). */
   pageFreshness?: (freshness: BlastRadiusFreshness, page: Record<string, unknown>) => BlastRadiusFreshness,
 ): Promise<Record<string, unknown>> {
+  // A name searches all matching declarations. A selected symbol must stay exact across cursors.
+  const selector = typeof target === 'string' ? [target] : ['--id', target.id];
   const dependents: unknown[] = [];
   const freshnessPages: BlastRadiusFreshness[] = [];
   let first: Record<string, unknown> | null = null;
   let last: Record<string, unknown> = {};
   let cursor: string | null = null;
   for (let pages = 0; pages < MAX_BLAST_PAGES; pages += 1) {
-    const args = ['blast-radius', name, '--db', dbPath, '--json', ...(cursor === null ? [] : ['--cursor', cursor])];
+    const args = ['blast-radius', ...selector, '--db', dbPath, '--json', ...(cursor === null ? [] : ['--cursor', cursor])];
     const { stdout } = await execCapped(exe, args, opts);
     last = JSON.parse(stdout) as Record<string, unknown>;
+    if (typeof target !== 'string' && last['target'] !== target.id) {
+      throw new Error('Estate did not return the requested symbol id');
+    }
     first ??= last;
     if (last['freshness'] !== null && typeof last['freshness'] === 'object') {
       if (pageFreshness !== undefined) last['freshness'] = pageFreshness(last['freshness'] as BlastRadiusFreshness, last);

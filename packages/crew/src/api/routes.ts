@@ -31,7 +31,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { fileURLToPath } from 'node:url';
 import { videoPalette } from '../appearance/video-palette.js';
 import { CampaignsUnsupportedError, ChatUnsupportedError, CoreAdapter, DomainRulingUnsupportedError, MaintenanceDrainError, RepoSeatBaseUnsupportedError, RepoUnregisterUnsupportedError, TERMINAL_RUN_STATUSES, ElicitationUnsupportedError, GovernanceReplayUnsupportedError, PlanGateNoteUnsupportedError, PlanLaunchUnsupportedError, SteeringUnsupportedError, addonSupportsDomainScope, addonSupportsQeOverride, addonSupportsReducedAssurance, humanGatePhaseIds, readNewWorkSeats, settingsFilePath, type RunViewsSnapshot } from '../core/adapter.js';
-import { codeGraphBuilt, codeGraphDb, codeGraphErrorStatus, repoFolderMissing, repoFolderMissingBody, TeamGraphUnsupportedError, type TeamGraphProbe } from '../core/repoPaths.js';
+import { codeGraphBuilt, codeGraphDb, confirmedMissingGraph, codeGraphErrorStatus, repoFolderMissing, repoFolderMissingBody, TeamGraphUnsupportedError, type TeamGraphProbe } from '../core/repoPaths.js';
 import type {
   ConformanceRule,
   CodeGraphData,
@@ -119,7 +119,7 @@ import type {
   WorkUnit,
 } from '../core/types.js';
 import { execCapped, ExecOutputTooLarge } from '../core/exec.js';
-import { callEstateTool, EstateMcpError, ESTATE_INSTALL_HINT, memoryStoreInfo, resolveMemoryDbPath } from '../core/estate-mcp-client.js';
+import { callEstateTool, EstateMcpError, EstateStartupTimeout, ESTATE_INSTALL_HINT, memoryStoreInfo, resolveMemoryDbPath } from '../core/estate-mcp-client.js';
 import { NO_LEARNINGS_WORKFLOWS, type RunLearningsService } from '../learnings/service.js';
 import { APPROVED_MEMORY_PREFIX } from '../learnings/recall.js';
 import { REPLACES_KEY, refuseStaleReplacement, replacesOf } from '../learnings/replacement-lineage.js';
@@ -428,7 +428,7 @@ import { CLUSTER_TIMEOUT_MS, RANCHER_CONTEXT, ClusterStatusReader, clusterDiagno
 import { deliveryRow, readDeliveryReadiness } from '../setup/delivery-readiness.js';
 import { idleClis, probeSeatImages, SeatImageRebuilder, seatImageStatusVia, type SeatImageStatus } from './seat-images.js';
 import { RunCostCache } from './needs.js';
-import { auditTeamDbSpec, governanceStoreFix, isPostgresStore, isUrlSpec, legacyHomeOutboxPath } from '../core/governance-store.js';
+import { auditTeamDbSpec, classifyEstateStore, governanceStoreFix, isUrlSpec, legacyHomeOutboxPath } from '../core/governance-store.js';
 import { UsageError, replayOutboxInto } from '../cli/governance.js';
 import { TEAM_KIND_BY_NAME, type TeamKindName } from '../team/shipper.js';
 import { classifyTeamAuditError } from './team-audit-errors.js';
@@ -578,6 +578,34 @@ export interface RepoGraphReply {
 // a circular import (routes.ts → chat-scope.ts). Re-exported here for backward compat
 // (tests import it from routes.js; see top-of-file import for local use).
 export { parseEstateTotals };
+
+/** Estate may briefly lock its database on open, even for graph-view and
+ * stats. Start both reads together. Only the affected command may retry
+ * a SQLite lock, and both share the existing 30 second request budget. */
+async function readRepositoryGraph(exe: string, cwd: string, dbPath: string, args: string[]) {
+  const deadline = Date.now() + 30_000;
+  async function read(argv: string[]): Promise<string> {
+    const delays = [40, 100, 250];
+    for (let attempt = 0; ; attempt++) {
+      const timeout = deadline - Date.now();
+      if (timeout <= 0) throw new Error('The code map read timed out.');
+      try {
+        return (await execCapped(exe, argv, { timeout, cwd })).stdout;
+      } catch (err) {
+        const stderr = (err as { stderr?: unknown } | null)?.stderr;
+        const delay = delays[attempt];
+        if (typeof stderr !== 'string' || !/\bdatabase(?: table| schema)? is locked\b|\bSQLITE_(?:BUSY|LOCKED)\b/i.test(stderr)
+          || delay === undefined || Date.now() + delay >= deadline) throw err;
+        await new Promise<void>(resolve => setTimeout(resolve, delay));
+      }
+    }
+  }
+  const [stdout, statsOut] = await Promise.all([
+    read(args),
+    read(['stats', '--db', dbPath]).catch(() => null),
+  ]);
+  return { stdout, statsOut };
+}
 
 /**
  * (core#2173) Whether the repo's graph at `dbPath` is built ({@link codeGraphBuilt}: a file on disk, a team graph by
@@ -10405,15 +10433,9 @@ export function registerRoutes(
   const repoNotIndexed = async (repo: string, msg: string): Promise<boolean> => {
     try {
       const entry = (await adapter.listRepos()).find((r) => r.id === repo || r.name === repo);
-      const db = entry?.code_graph_db;
-      if (entry === undefined || typeof db !== 'string' || db === '') return false;
-      if (isPostgresStore(db)) return !(await codeGraphBuilt(entry, db, adapter));
-      if (!/unable to open database file/i.test(msg)) return false;
-      // (xreview r2) Only ENOENT means "absent": existsSync is also false when a parent cannot be searched (EACCES).
-      await fsp.stat(db);
+      return entry !== undefined && await confirmedMissingGraph(entry, msg, adapter);
+    } catch {
       return false;
-    } catch (err) {
-      return (err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
     }
   };
   const NOT_INDEXED = { error: 'this repository has no code graph yet: index it first', code: 'not_indexed' } as const;
@@ -11112,6 +11134,7 @@ export function registerRoutes(
     return { retired: decodedKey };
   });
 
+  const repoGraphReads = new Map<string, ReturnType<typeof readRepositoryGraph>>();
   app.get(
     `${V}/repos/:id/graph`,
     { config: { manifest: { responseType: 'RepoGraphResponse', statusCodes: [200, 404, 409, 500, 503] } } },
@@ -11160,26 +11183,33 @@ export function registerRoutes(
       }
       // Whole-graph `totals` beside the served slice (crew#505 / F-RC1-100; api-types 0.38.0):
       // `graph-view --limit` emits only the slice, so `stats` alone read "my repo has 150 symbols".
-      // `wicked-estate stats --db` prints `nodes=N edges=M files=F …`; both spawns run under
-      // `Promise.all` (one round trip, not two), the SAME daemon-side CLI posture as `graph-view`.
-      // A stats spawn that fails or prints something else leaves `totals` ABSENT and the slice
-      // still 200 — the tile then knows only the slice, never a substituted count.
+      // Share identical overlapping reads only after repository access and
+      // graph checks. A later visit reads the current map, even after failure.
       const exe = estateExe();
-      const [{ stdout }, statsOut] = await Promise.all([
-        execCapped(exe, args, { timeout: 30_000, cwd: repo.root_path }),
-        execCapped(exe, ['stats', '--db', dbPath], { timeout: 30_000, cwd: repo.root_path })
-          .then((r) => r.stdout)
-          .catch(() => null),
-      ]);
+      const key = JSON.stringify([repo.id, repo.root_path, exe, args]);
+      let pending = repoGraphReads.get(key);
+      if (!pending) {
+        pending = readRepositoryGraph(exe, repo.root_path, dbPath, args)
+          .finally(() => { repoGraphReads.delete(key); });
+        repoGraphReads.set(key, pending);
+      }
+      const { stdout, statsOut } = await pending;
       const raw = JSON.parse(stdout) as {
-        nodes: Array<{ id: string; name: string; kind: string; file: string; lang: string; score: number; inDeg: number; outDeg: number }>;
+        nodes: Array<Omit<CodeGraphData['nodes'][number], 'kind'> & { kind: unknown; score: number }>;
         edges: Array<{ src: string; tgt: string }>;
       };
+      const nodes = raw.nodes.map(({ kind, ...node }) => ({
+        ...node,
+        // Estate serializes custom symbol kinds as Rust's externally tagged Other variant.
+        kind: typeof kind === 'string' ? kind
+          : kind !== null && typeof kind === 'object' && 'other' in kind && typeof kind.other === 'string'
+            ? kind.other : 'other',
+      }));
       const fileCount = new Set(raw.nodes.map((n) => n.file)).size;
       const totals = statsOut === null ? undefined : parseEstateTotals(statsOut);
       const built: RepoGraphReply = {
         graph: {
-          nodes: raw.nodes,
+          nodes,
           edges: raw.edges,
           stats: { nodeCount: raw.nodes.length, edgeCount: raw.edges.length, fileCount },
           ...(totals !== undefined ? { totals } : {}),
@@ -11201,10 +11231,17 @@ export function registerRoutes(
   //    When non-zero, an empty dependents list must never read as "safe to change".
   app.get(`${V}/repos/:id/graph/blast-radius`, async (req, reply) => {
     const { id } = req.params as { id: string };
-    const q = req.query as { name?: string };
-    if (q.name === undefined || q.name.trim() === '') {
+    const q = req.query as { name?: unknown; id?: unknown };
+    if (typeof q.name !== 'string' || q.name.trim() === '') {
       return reply.code(400).send({ error: 'name query parameter required' });
     }
+    // SymbolIds are opaque and can contain spaces. Never turn a malformed id into a name-wide query.
+    if (q.id !== undefined && (
+      typeof q.id !== 'string' || !q.id || q.id !== q.id.trim() || q.id.startsWith('-') || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(q.id)
+    )) {
+      return reply.code(400).send({ error: 'expected a single nonempty symbol id' });
+    }
+    const target = q.id === undefined ? q.name.trim() : { id: q.id };
     const repos = await adapter.listRepos();
     const repo = repos.find((r) => r.id === id);
     if (!repo) return reply.code(404).send({ error: `Repo ${id} not found` });
@@ -11219,7 +11256,7 @@ export function registerRoutes(
     try {
       // crew#1556: join every page's dependents and freshness; other fields are the last page's.
       return reply.send(
-        await readBlastRadiusPages('wicked-estate', q.name.trim(), dbPath, { timeout: 30_000, cwd: repo.root_path }),
+        await readBlastRadiusPages('wicked-estate', target, dbPath, { timeout: 30_000, cwd: repo.root_path }),
       );
     } catch (err) {
       return reply.code(500).send({ error: message(err) });
@@ -12385,7 +12422,11 @@ export function registerRoutes(
       // — a management search that finds faceted memories too (unlike relevance recall).
       const query = (firstQueryValue(q.query) ?? '').trim().toLowerCase();
       try {
-        const raw = await estateTool('memory.list', args);
+        // A disconnected team store can block Estate before initialize. Fail
+        // the browse promptly without switching stores or shortening a large read.
+        const raw = classifyEstateStore(resolveMemoryDbPath()).postgres
+          ? await estateTool('memory.list', args, { startupTimeoutMs: 5000 })
+          : await estateTool('memory.list', args);
         const items =
           typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>)['items'] : undefined;
         if (!Array.isArray(items)) {
@@ -12413,6 +12454,9 @@ export function registerRoutes(
         const body: ListMemoriesResponse = { memories, store: memoryStoreInfo() };
         return body;
       } catch (err) {
+        if (err instanceof EstateStartupTimeout) {
+          return reply.code(502).send({ error: 'Shared memory took too long to connect. Check the PostgreSQL connection and try again.' });
+        }
         if (retired && estateLacksTool(err)) {
           return reply.code(501).send(estateUpgrade('cannot list retired memories', '#552', 'nothing was changed'));
         }

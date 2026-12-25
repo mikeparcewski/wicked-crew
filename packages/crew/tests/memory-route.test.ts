@@ -20,7 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vite
 import { registerRoutes } from '../src/api/routes.js';
 import { GateCache } from '../src/api/gate-cache.js';
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
-import { EstateMcpError } from '../src/core/estate-mcp-client.js';
+import { EstateMcpError, EstateStartupTimeout } from '../src/core/estate-mcp-client.js';
 import { AuditLog } from '../src/api/audit.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import { memoryRows, withRunLearnings } from '../src/learnings/recall.js';
@@ -102,6 +102,24 @@ describe('memory-management routes (DES-MEM-FACETED-001)', () => {
     });
     // memory.list takes only scope_prefix (absent here) — no query, no token_budget, no intent.
     expect(estateTool).toHaveBeenCalledWith('memory.list', {});
+  });
+
+  it('bounds a shared store startup and offers a retry without disclosing the store or using local memory', async () => {
+    vi.stubEnv('WICKED_MEMORY_DB', 'postgres://example:placeholder@127.0.0.1/team?schema=team_memory');
+    try {
+      estateTool.mockRejectedValueOnce(new EstateStartupTimeout('private test detail'));
+      const res = await app.inject({ method: 'GET', url: '/api/v1/memory' });
+      expect(res.statusCode).toBe(502);
+      expect(res.json()).toEqual({ error: 'Shared memory took too long to connect. Check the PostgreSQL connection and try again.' });
+      expect(estateTool).toHaveBeenCalledTimes(1);
+      expect(estateTool).toHaveBeenCalledWith('memory.list', {}, { startupTimeoutMs: 5000 });
+      estateTool.mockResolvedValueOnce({ items: [] });
+      const retry = await app.inject({ method: 'GET', url: '/api/v1/memory' });
+      expect(retry.statusCode).toBe(200);
+      expect(retry.json().store.path).toBe('Postgres (WICKED_MEMORY_DB)');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('forwards scope_prefix to memory.list but NOT query/facets/limit (those are post-filters)', async () => {
