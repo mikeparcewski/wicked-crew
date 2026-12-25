@@ -1300,6 +1300,31 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/insights/usage",
+      "requestType": null,
+      "responseType": "StudioUsageResponse",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        503
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/insights/usage",
+      "requestType": "StudioUsageBatch",
+      "responseType": "StudioUsageReceipt",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        413,
+        503
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/interactive/docs",
       "requestType": null,
       "responseType": "InteractiveDocsListing",

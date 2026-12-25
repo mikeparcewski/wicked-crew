@@ -59,6 +59,7 @@ import { registerSetupRoutes } from '../setup/routes.js';
 import { voiceBlock } from '../persona/voice.js';
 import { VoiceInjectInputs } from '../voice/inject-input.js';
 import { factsUnitResolver, registerInsightsRoutes } from '../insights/routes.js';
+import { registerStudioUsage, StudioUsage, studioUsageCatalog } from '../insights/studio-usage.js';
 import { RepoOrigins } from './repo-origins.js';
 import { migrateInertPolicyRules } from './policy-landing.js';
 import { ReviewService } from '../insights/review-service.js';
@@ -1779,6 +1780,7 @@ export async function createServer(
     },
     audit,
   });
+  registerStudioUsage(app, studioUsageCatalog(options?.studioRoot ?? defaultStudioRoot()), new StudioUsage(crewStateDir));
   registerInsightsRoutes(app, {
     store: insightsStore,
     service: reviewService,

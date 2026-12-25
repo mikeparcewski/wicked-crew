@@ -2925,6 +2925,7 @@ export function registerRoutes(
       // daemon serves, so a route set booted without one says false rather than an invented true.
       defaultEvals: app.hasRoute({ method: 'GET', url: `${V}/testing/default-evals/suites` }),
       insights: app.hasRoute({ method: 'GET', url: `${V}/insights` }),
+      studioUsage: app.hasDecorator('studioUsageEnabled'),
       schedules: app.hasRoute({ method: 'GET', url: `${V}/schedules` }),
       // api-types 0.148.0 (power mode spike 3): a run's working document and steering from it.
       workingDoc: app.hasRoute({ method: 'GET', url: `${V}/runs/:id/working-doc` }),
