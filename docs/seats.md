@@ -4,6 +4,11 @@ A **seat** is one coding-agent CLI (claude, codex, pi, copilot, opencode, agy) t
 as a worker. This page covers two questions the daemon answers before it routes any work to a seat:
 whether the seat can authenticate, and whether it enforces governance on its tool calls.
 
+Builds that set `WICKED_AGY_PAUSED=1` at startup omit Antigravity
+from CLI connections, sign-in checks and new work. This leaves stored credentials and earlier
+run records intact. Remove the temporary pause once a managed sign-in and the first chat
+response have been verified together. Other builds keep their existing roster by default.
+
 ## Where a seat's login lives
 
 **Default (container floor, `WICKED_SEAT_FLOOR=container`):** sign each agent in once from studio →
@@ -53,11 +58,11 @@ benched and routes nothing to it; the sign-in below works either way.
 - **Container floor (default):** sign in from studio, Agents, **Sign in** on Antigravity. The login
   container has no network and asks you to paste a Gemini API key from Google AI Studio; agy itself
   never runs there. The key goes to the broker and a governed agy seat gets only a placeholder, sent
-  through the gateway's Gemini route. The seat image pins agy 1.4.2 (`wicked-core seat-image build agy`).
+  through the gateway's Gemini route. The seat image pins agy 1.6.1 (`wicked-core seat-image build agy`).
 - **Interim host floor:** the daemon runs whatever `agy` is on `PATH` under `HOME=<worker home>/agy`.
-  agy has no status command, so a `.json` file under `~/.gemini/` only upgrades the roster's reading
-  to `signed_in` with `login_check: unverified`; the seat's own refusal is what catches a login that
-  no longer works. The host floor does not pin a version; the carrier flags were checked against agy 1.5.30 (the image pins 1.4.2).
+  Copy the **Sign in** command from Studio to run `agy login --no-browser` under that worker home.
+  Open the Google authorization URL it prints and enter the one-time code in the same terminal.
+  Crew checks that profile with `agy login --status`. The host floor uses the installed version of agy.
 - Once admitted, a signed-out or unproven agy is never seated, and a failover never moves work onto an agy seat.
 
 ### Claude: the keychain entry is keyed by the config dir
@@ -107,8 +112,10 @@ No daemon restart is needed. The seat's next check picks up the new entry.
    `codex exec --ephemeral --sandbox read-only`, asking for the single word "OK". If the seat
    refuses it for want of a credential, it reads `signed_out` and its words become the
    `auth_evidence`. If the request times out or fails for another reason, the status answer stands.
+   Antigravity uses `agy login --status` in the worker's home. A recognized response reports the
+   worker's saved sign-in status. A model turn is checked separately.
 3. **The credential file** (no `auth_source`). For seats with no status command (pi, copilot,
-   opencode, agy), the daemon checks that a credential-shaped file exists. A file can prove that a
+   opencode), the daemon checks that a credential-shaped file exists. A file can prove that a
    login happened, not that it still works; the seat's own refusal (1) is what catches that.
 
 `login_check` says how far the reading was verified. `live` means the seat answered (or refused) an

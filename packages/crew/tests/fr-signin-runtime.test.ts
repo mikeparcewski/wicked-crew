@@ -61,9 +61,9 @@ describe('runtime-aware roster', () => {
   });
   it('refreshes each container seat once per transition without a roster read', () => {
     const { runtime, refresh } = rosterFixture();
-    runtime.set('down'); expect(refresh.mock.calls.map(([key]) => key)).toEqual(['codex', 'claude']);
-    refresh.mockClear(); runtime.set('up'); expect(refresh.mock.calls.map(([key]) => key)).toEqual(['codex', 'claude']);
-    runtime.set('up'); expect(refresh).toHaveBeenCalledTimes(2);
+    runtime.set('down'); expect(refresh.mock.calls.map(([key]) => key)).toEqual(['codex', 'claude', 'agy']);
+    refresh.mockClear(); runtime.set('up'); expect(refresh.mock.calls.map(([key]) => key)).toEqual(['codex', 'claude', 'agy']);
+    runtime.set('up'); expect(refresh).toHaveBeenCalledTimes(3);
   });
   it('leaves host-floor standing and probes unaffected', () => {
     const { roster, runtime, refresh } = rosterFixture('host'); runtime.set('down');

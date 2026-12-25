@@ -275,7 +275,7 @@ describe('container roster standing', () => {
     const exec = vi.fn<ExecLike>(async () => ({ stdout: '{"status":"signed_in","detail":{"expires_at":null}}', stderr: '' }));
     const containerStatus = new SeatContainerStatus({ exec, gatewayDir: '/fixture/gateway' });
     const roster = rosterWithStandingFactory({
-      seatHealth: new SeatHealthTracker(), registry: () => [{ key: 'agy', display_name: 'Antigravity', enabled_for_council: true }],
+      seatHealth: new SeatHealthTracker(), registry: () => [{ key: 'custom', display_name: 'Custom helper', enabled_for_council: true }],
       env: { WICKED_SEAT_FLOOR: 'container' }, signedIn: () => true, probe: null, containerStatus,
     });
     const seat = roster()[0] as Record<string, unknown>;
@@ -508,6 +508,6 @@ describe('container floor live check: the seat\'s own last step', () => {
 
   it('never lets a step outrank a broker that says signed out', () => {
     expect(containerLoginReading({ signed_in: false, state: 'signed_out', probedAt: 'x' }, { at: 'y', answered: true }))
-      .toEqual({ signedIn: false, check: 'status', probedAt: 'x', detail: 'broker credential signed_out' });
+      .toEqual({ signedIn: false, check: 'status', probedAt: 'x', detail: 'broker credential signed_out', via: 'broker' });
   });
 });

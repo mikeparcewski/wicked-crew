@@ -30,9 +30,11 @@
  */
 
 import type { CampaignDef } from './types.js';
+import { managedSeatProvider } from './managed-seat-key.js';
 
 /** The crew-only readings `GET /roster` adds to a registry seat — never handed to the engine. */
 export const CREW_ONLY_SEAT_FIELDS: ReadonlySet<string> = new Set([
+  'seat_defaults',
   // F-W1-005: the daemon's chat admission verdict — the studio picker's source of truth, not an
   // engine field.
   'chat_admission',
@@ -59,6 +61,7 @@ export const CREW_ONLY_SEAT_FIELDS: ReadonlySet<string> = new Set([
   // DES-seats-page A1–A6 (api-types 0.115.0): the Agents page's readings — crew's, never the
   // engine's (`version` and `account` would otherwise look like record fields a future engine owns).
   'version',
+  'compatibility',
   'account',
   'recent_bench',
   'work_admission',
@@ -206,7 +209,8 @@ export function benchUnverifiedSeats(clisJson: string, keep?: string): string {
 const BUILTIN_SIGNIN_SEATS: ReadonlySet<string> = new Set(['claude', 'codex', 'copilot', 'opencode', 'pi', 'agy']);
 
 function isUnverifiedBuiltin(s: Record<string, unknown>): boolean {
-  return s['auth'] === 'unknown' && typeof s['key'] === 'string' && BUILTIN_SIGNIN_SEATS.has(s['key']);
+  return s['auth'] === 'unknown' && typeof s['key'] === 'string'
+    && BUILTIN_SIGNIN_SEATS.has(managedSeatProvider(s['key']) ?? s['key']);
 }
 
 /** (crew#2237, crew#2283) How the engine words its own up-front launch refusal ("the `apps-turn` launch is refused: ..."); the

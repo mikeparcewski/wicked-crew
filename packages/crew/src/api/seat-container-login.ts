@@ -56,15 +56,19 @@ export function defaultSeatFloor(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /** The seats whose sign-in the engine's `seat-login` runs. */
-export const CONTAINER_LOGIN_CLIS: readonly string[] = ['claude', 'codex', 'pi', 'opencode', 'copilot'];
+export const CONTAINER_LOGIN_CLIS: readonly string[] = ['claude', 'codex', 'pi', 'opencode', 'copilot', 'agy'];
 
 export function isContainerLoginCli(cli: string): boolean {
   return CONTAINER_LOGIN_CLIS.includes(cli);
 }
 
+export function isNativeAgyHostLogin(cli: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return cli === 'agy' && isHostSeatFloor(env);
+}
+
 /** Where a container seat's one-time sign-in runs (the engine's `seat_login::host_login`): codex, pi and
  *  opencode run THIS host's own CLI (their browser logins call back on a host loopback port), so they need
- *  it installed here; claude and copilot sign in inside a login container and need nothing on the host. */
+ *  it installed here. Claude, Copilot and Antigravity sign in inside a login container. */
 export function containerSignInOn(cli: string): 'host' | 'container' {
   return ['codex', 'pi', 'opencode'].includes(cli) ? 'host' : 'container';
 }
@@ -252,6 +256,7 @@ export async function runSeatLogin(
 
 export interface BrokerStatus {
   signed_in: boolean | null;
+  google_profile?: true;
   /** `refresh_failing`: still signed in, but the broker's last refresh failed (DES §6). */
   state: 'signed_in' | 'signed_out' | 'expired' | 'refresh_failing' | 'unknown';
   expires_at?: number;
@@ -261,6 +266,9 @@ export interface BrokerStatus {
 export function parseBrokerStatus(stdout: string): BrokerStatus {
   try {
     const value = JSON.parse(stdout) as { status?: unknown; detail?: unknown } | null;
+    if (value?.status === 'google_profile') {
+      return { signed_in: true, state: 'signed_in', google_profile: true };
+    }
     if (value?.status === 'signed_in') {
       const detail = value.detail as { expires_at?: unknown } | null;
       if (detail !== null && typeof detail === 'object' &&

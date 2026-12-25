@@ -62,7 +62,28 @@ describe('probeCommand / classifyProbe (crew#630)', () => {
     // The operator's inherit hatch: the seat runs on the operator's own homes, so no override.
     expect(probeCommand('claude', '/w', { WICKED_WORKER_INHERIT_OPERATOR_CONFIG: '1' }, '/h')!.env['CLAUDE_CONFIG_DIR']).toBeUndefined();
     // No status command → no probe (the file heuristic + the seat's own refusal stand).
-    for (const k of ['pi', 'copilot', 'opencode', 'agy', 'custom']) expect(probeCommand(k, '/w', {}, '/h')).toBeNull();
+    for (const k of ['pi', 'copilot', 'opencode', 'custom']) expect(probeCommand(k, '/w', {}, '/h')).toBeNull();
+  });
+
+  it('checks the Antigravity worker login and withholds the account identifier', async () => {
+    const { run, calls } = fakeRunner(() => ({ code: 0, stdout: 'Signed in as private@example.com (Google OAuth).', stderr: '' }));
+    const probe = new SeatProbe({ run, env: { HOME: '/operator' }, home: '/operator' });
+    const reading = await probe.refresh('agy', '/workers');
+    expect(reading).toMatchObject({ signedIn: true, check: 'status', detail: 'Antigravity reports a saved sign-in' });
+    expect(calls).toEqual([{ cmd: 'agy', args: ['login', '--status'], env: { HOME: '/workers/agy' } }]);
+    expect(probeCommand('agy', undefined, { HOME: '/operator', WICKED_WORKER_INHERIT_OPERATOR_CONFIG: '1' }, '/operator')?.env['HOME']).toBe('/operator');
+    expect(classifyProbe('agy', { code: 1, stdout: '', stderr: "Error: not signed in; run 'antigravity login' to sign in" })).toBe(false);
+    expect(classifyProbe('agy', { code: 1, stdout: '', stderr: 'unknown flag: --status' })).toBeNull();
+    expect(classifyProbe('agy', { code: 0, stdout: 'Usage: antigravity', stderr: '' })).toBeNull();
+    const roster = rosterWithStandingFactory({
+      seatHealth: new SeatHealthTracker(),
+      registry: () => [{ key: 'agy', display_name: 'Antigravity', seat_eligible_for_work: true }],
+      signedIn: () => false,
+      env: { WICKED_SEAT_FLOOR: 'host', WICKED_WORKER_HOME: '/workers' },
+      probe,
+    });
+    expect(roster()[0]).toMatchObject({ auth: 'signed_in', login_check: 'status' });
+    expect(roster()[0]?.['issues']).not.toEqual(expect.arrayContaining([expect.objectContaining({ code: 'live_check_failed' })]));
   });
 
   it('reads loggedIn, the exit code, and "could not tell"', () => {

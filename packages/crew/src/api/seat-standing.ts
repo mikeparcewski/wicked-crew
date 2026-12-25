@@ -125,6 +125,7 @@ export function seatAuth(seat: StandingSeat, signedIn: boolean | null): { auth: 
 /** The roster fields standing reads. Structural, so both the wire seat and a test stub satisfy it. */
 export interface StandingSeat {
   key: string;
+  managed_google_text_only?: true;
   /** wicked-core#572: may cast a council ballot — and nothing more. */
   enabled_for_council?: boolean;
   /** wicked-core#572: may be seated for work (routing, failover, reassign, the lead pick, the
@@ -431,6 +432,10 @@ export function chatSeatAdmission(
   if (hostBenched || hostUnknown) {
     reasons.push(hostBenched ? hostFloorBenchCopy(seat.host_floor_bench as string) : (seat.host_floor_unknown as string));
     return { ok: false, reason: reasons.join('; '), source: source === 'auth' ? 'auth' : 'engine' };
+  }
+  if (seat.managed_google_text_only === true && (scoped || kind !== 'path')) {
+    reasons.push('the managed Google profile can answer a text-only chat without workspace access');
+    return { ok: false, reason: reasons.join('; '), source: source === 'auth' ? 'auth' : 'scope' };
   }
   if (kind === 'path-bound' || (kind === 'path' && !scoped)) {
     return reasons.length === 0 ? { ok: true } : { ok: false, reason: reasons.join('; '), source };

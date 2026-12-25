@@ -141,6 +141,13 @@ describe('chatSeatAdmission — the default seats of a chat, and WHY a seat is n
   const ungoverned = { key: 'pi', acp: { acp_input_governance: false, os_sandbox: false } };
   const sandboxed = { key: 'codex', acp: { acp_input_governance: false, os_sandbox: true } };
   const noAcp = { key: 'copilot' };
+  it('admits a managed Google profile only to a signed-in text chat without workspace access', () => {
+    const seat = { key: 'agy', managed_google_text_only: true as const };
+    expect(chatSeatAdmission(seat, 'signed_in', false, 'path')).toEqual({ ok: true });
+    expect(chatSeatAdmission(seat, 'signed_out', false, 'path')).toMatchObject({ ok: false, source: 'auth' });
+    expect(chatSeatAdmission(seat, 'signed_in', true, 'path')).toMatchObject({ ok: false, source: 'scope' });
+    expect(chatSeatAdmission(seat, 'signed_in', true, 'path-bound')).toMatchObject({ ok: false, source: 'scope' });
+  });
   it('an UNSCOPED chat admits every ACP seat that can take a turn — governed or not (chat is not a council; #533 review, F-4)', () => {
     for (const seat of [governed, ungoverned, sandboxed]) {
       expect(chatSeatAdmission(seat, 'signed_in', false)).toEqual({ ok: true });

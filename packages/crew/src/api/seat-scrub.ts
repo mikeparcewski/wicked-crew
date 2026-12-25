@@ -139,6 +139,14 @@ export interface ProbeOutputLike {
   error?: string;
 }
 
+export function agySignInFromStatus(out: ProbeOutputLike): boolean | null {
+  if (out.error !== undefined) return null;
+  const said = `${out.stdout}\n${out.stderr}`;
+  if (out.code === 0 && /^Signed in\b/im.test(said)) return true;
+  if (out.code === 1 && /\bnot signed in\b/i.test(said)) return false;
+  return null;
+}
+
 /** Why a probe process did not answer, in crew's words. */
 function processFailure(error: string): string {
   if (/ENOENT/.test(error)) return 'the CLI is not installed (ENOENT)';
@@ -163,6 +171,12 @@ const CODEX_STATUS_PHRASES: readonly RegExp[] = [
  */
 export function statusSummary(seatKey: string, out: ProbeOutputLike): string {
   if (out.error !== undefined || out.code === null) return processFailure(out.error ?? '');
+  if (seatKey === 'agy') {
+    const signedIn = agySignInFromStatus(out);
+    if (signedIn === true) return 'Antigravity reports a saved sign-in';
+    if (signedIn === false) return 'Antigravity says it is not signed in';
+    return 'Antigravity could not report its sign-in';
+  }
   let main: string;
   if (seatKey === 'claude') {
     const stdout = out.stdout.trim();

@@ -143,6 +143,7 @@ import {
   SeatContainerStatus, isContainerLoginCli, isContainerSeatFloor, isHostSeatFloor, registerSeatContainerLoginRoutes, seatLoginDepsFor, type ExecLike, type SeatLoginDeps,
 } from './seat-container-login.js';
 import { ChatTurnIndex, chatTurnBudgetSecs } from './chat-turns.js';
+import { registerManagedSeatRoutes, type ManagedSeats } from './managed-seats.js';
 import type { ChatRepoRoot, ChatTranscriptStore } from './chat-transcripts.js';
 import {
   CHAT_ID,
@@ -1778,6 +1779,7 @@ interface RuntimeServices {
    *  same seats (F-RECON-002/003); a directly-driven route set builds one over `seatHealth` +
    *  `signedIn` above. */
   rosterWithStanding?: RosterWithStanding;
+  managedSeats?: ManagedSeats;
   judgeCoverage?: typeof CoreAdapter.judgeCoverage;
   /** Injectable so container-login route tests never spawn the engine or a login container. */
   seatLoginExec?: ExecLike;
@@ -3262,6 +3264,7 @@ export function registerRoutes(
   const containerStatus = runtime.rosterWithStanding?.containerStatus ?? new SeatContainerStatus(seatLoginDeps);
   const rosterWithStanding: RosterWithStanding =
     runtime.rosterWithStanding ?? rosterWithStandingFactory({ seatHealth, signedIn, containerStatus });
+  if (runtime.managedSeats !== undefined) registerManagedSeatRoutes(app, `${V}/seat-defaults`, runtime.managedSeats, rosterWithStanding, actorOf);
   // A3b (DES-seats-page): `?refresh=<key>` re-runs that seat's sign-in check now and waits for it,
   // bounded, so the Agents page's "I've signed in: check again" reads the seat's fresh answer, not
   // the probe cache's 30-second-old one. A read with no parameter never waits.
