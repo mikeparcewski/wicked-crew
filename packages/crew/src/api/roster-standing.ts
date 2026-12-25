@@ -39,7 +39,7 @@ import {
 import { SEAT_ANSWER_WINDOW_MS, type SeatHealthTracker, type SeatLastAnswer } from './seat-health.js';
 import { signedInHeuristic } from './seat-signin.js';
 import { SeatProbe, type SeatProbeReading } from './seat-probe.js';
-import { SeatContainerStatus, containerSignInOn, isContainerLoginCli, isContainerSeatFloor, isHostSeatFloor, type BrokerReading } from './seat-container-login.js';
+import { SeatContainerStatus, containerSignInOn, isContainerLoginCli, isContainerSeatFloor, isHostSeatFloor, isNativeAgyHostLogin, type BrokerReading } from './seat-container-login.js';
 import { seatGovernanceModes, type GovernanceScopeKind, type SeatGovernanceMode } from './seat-governance.js';
 import { LOCAL_MODEL_SEATS, localModelsServing } from '../local-models/store.js';
 import { HOST_FLOOR_UNKNOWN_COPY, recentBenchReason, seatStanding, chatSeatAdmission, type StandingSeat, type SeatStanding } from './seat-standing.js';
@@ -540,7 +540,8 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
         ...seat,
         health,
         signed_in: signed,
-        ...(containerSeat ? { sign_in: 'container' as const, sign_in_on: containerSignInOn(key) } : {}),
+        ...(isNativeAgyHostLogin(key, env) ? { sign_in: 'container' as const, sign_in_on: 'host' as const }
+          : containerSeat ? { sign_in: 'container' as const, sign_in_on: containerSignInOn(key) } : {}),
         ...(key === 'agy' && containerSeat && env['WICKED_AGY_MANAGED_GOOGLE_LOGIN'] === '1'
           ? { sign_in_method: 'google_oauth' as const } : {}),
         ...(googleTextOnly ? { managed_google_text_only: true as const } : {}),
