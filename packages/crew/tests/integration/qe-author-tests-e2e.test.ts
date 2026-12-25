@@ -114,7 +114,7 @@ const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
 /**
  * The shipped def with the AUTHOR phase's hands replaced by a deterministic Tool that writes the
  * produced files (`spec` is the spec body; the PLAN always rides along) — everything else (recon,
- * the SHIPPED verify script, review, and the engine-appended deliver phase) is the real thing.
+ * the SHIPPED verify script, review, explicit acceptance and the engine-appended deliver phase) is the real thing.
  * `role: 'neutral'` on the stand-in keeps the engine's creator-floor machinery out of a Tool unit
  * (the deliver-e2e idiom); `executes_code: true` keeps it a CODE-WORK def so the crew#393 default
  * delivers it. The evidence-floor pin stays: the floor re-derives that the tree changed.
@@ -148,13 +148,32 @@ function standInDef(id: string, spec: string): WorkflowDef {
         validator_pin: EVIDENCE_FLOOR_PIN,
       };
     }
+    // An offline seat cannot create the multi-artifact evidence that a real acceptance judge
+    // requires. Give this fixture an independent executable acceptance check over its actual
+    // requested plan row and spec. The shipped acceptance evaluator and pin stay intact.
+    if (p.id === 'acceptance') {
+      const check = [
+        'set -euo pipefail',
+        'test -s e2e/launch.spec.mjs',
+        'grep -Fq "| LC-1 | e2e/launch.spec.mjs | node_modules/.bin/playwright test e2e/launch.spec.mjs |" tests/PLAN-launch.md',
+        'node_modules/.bin/playwright test e2e/launch.spec.mjs',
+        'echo "QE-E2E-ACCEPTED LC-1"',
+      ].join('\n');
+      return {
+        ...p,
+        executor: { type: 'tool', cmd: ['bash', '-lc', check] },
+        role: 'neutral',
+        skill_ref: null,
+        validator_pin: EVIDENCE_FLOOR_PIN,
+      };
+    }
     if (p.id === 'review') return { ...p, skill_ref: null, validator_pin: null };
     return { ...p, skill_ref: null };
   });
   // `instructions` ride only on agent phases; a Tool phase carries none.
   const withoutInstructions = (p: PhaseDef): PhaseDef =>
     Object.fromEntries(Object.entries(p).filter(([k]) => k !== 'instructions')) as unknown as PhaseDef;
-  return { id, phases: phases.map((p) => (p.id === 'author' ? withoutInstructions(p) : p)) };
+  return { id, phases: phases.map((p) => (p.id === 'author' || p.id === 'acceptance' ? withoutInstructions(p) : p)) };
 }
 
 let app: Awaited<ReturnType<typeof createServer>>;
@@ -464,7 +483,8 @@ describe('wave 6 end to end — the governed test-authoring journey', () => {
     expect(run.session['status']).toBe('completed');
     expect(run.session['deliverUrl']).toBe('https://github.com/o/r/pull/601');
     const unitIds = run.units.sort((a, b) => a.ord - b.ord).map((u) => u.id.slice(u.id.indexOf(':') + 1));
-    expect(unitIds).toEqual(['recon', 'author', QE_VERIFY_PHASE_ID, 'review', 'deliver']);
+    const withAcceptance = shippedQeDef().phases.some((p) => p.id === 'acceptance');
+    expect(unitIds).toEqual(['recon', 'author', QE_VERIFY_PHASE_ID, 'review', ...(withAcceptance ? ['acceptance'] : []), 'deliver']);
     expect(run.units.every((u) => u.status === 'done')).toBe(true);
 
     // (0) L1 mirror-first for core #513 (FIX-IT-ALL L8-0b; DES-L1 PR-1A, api-types 0.38.0
@@ -502,6 +522,13 @@ describe('wave 6 end to end — the governed test-authoring journey', () => {
     expect(verifyOut).toContain('launch spec ok');
     expect(verifyOut).toContain(`${QE_VERIFY_SUMMARY_MARKER} produced=1 executed=1 passed=1 failed=0 not_executed=0 plan=tests/PLAN-launch.md`);
     expect(verifyOut).toContain('qe-verify: PASS');
+    if (withAcceptance) {
+      const acceptance = run.units.find((u) => u.id.endsWith(':acceptance'))!;
+      const evidence = await unitOutput(runId, acceptance.ord);
+      expect(evidence).toContain('QE-E2E-RAN e2e/launch.spec.mjs');
+      expect(evidence).toContain('launch spec ok');
+      expect(evidence).toContain('QE-E2E-ACCEPTED LC-1');
+    }
 
     // (2) The DELIVER phase — not the worker — opened the PR: the author unit is a file-writing tool
     //     with no gh in its command, the deliver unit's transcript ends in the PR URL, and the
@@ -700,6 +727,7 @@ describe('wave 6 end to end — the governed test-authoring journey', () => {
     // The preset's plan (wicked-core#843) leads with the PA's `pa-scope` and the floor may add steps;
     // the def's own chain is still there, in order.
     const chain = ['recon', 'author', QE_VERIFY_PHASE_ID, 'review'];
+    if (shippedQeDef().phases.some((p) => p.id === 'acceptance')) chain.push('acceptance');
     expect(planned.filter((p) => chain.includes(p))).toEqual(chain);
     expect(run.units.some((u) => u.status === 'rejected')).toBe(true);
     expect(run.units.find((u) => u.id.endsWith(':deliver'))?.status).not.toBe('done');

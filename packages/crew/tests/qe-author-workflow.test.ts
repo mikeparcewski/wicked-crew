@@ -72,8 +72,14 @@ describe('qe-author-tests — the def as data', () => {
     expect(def.is_system ?? false).toBe(false);
   });
 
-  it('runs recon → author → verify → review as a dependent chain, and NEVER carries a deliver phase of its own', () => {
-    expect(def.phases.map((p) => p.id)).toEqual(['recon', 'author', QE_VERIFY_PHASE_ID, 'review']);
+  it('runs the installed four or five step chain and leaves delivery to the engine', () => {
+    const acceptance = def.phases.some((p) => p.id === 'acceptance');
+    expect(def.phases.map((p) => p.id)).toEqual(['recon', 'author', QE_VERIFY_PHASE_ID, 'review', ...(acceptance ? ['acceptance'] : [])]);
+    expect(def.required_instruments?.includes('qe_acceptance') ?? false).toBe(acceptance);
+    if (acceptance) {
+      expect(phase('acceptance').depends_on).toEqual([QE_VERIFY_PHASE_ID, 'review']);
+      expect(phase('acceptance')).toMatchObject({ kind: 'test', role: 'evaluator', verified_evidence: true });
+    }
     expect(phase('recon').depends_on).toEqual([]);
     expect(phase('author').depends_on).toEqual(['recon']);
     expect(phase(QE_VERIFY_PHASE_ID).depends_on).toEqual(['author']);
@@ -641,11 +647,11 @@ describe('the intake plan + the registered test set', () => {
     const plan = qeAuthorPlan(def, ['claude', 'codex'], true);
     expect(plan.workflow).toBe(QE_AUTHOR_TESTS_WORKFLOW);
     expect(plan.seats).toEqual(['claude', 'codex']);
-    expect(plan.phases.map((p) => p.id)).toEqual(['recon', 'author', 'verify', 'review', 'deliver']);
+    expect(plan.phases.map((p) => p.id)).toEqual([...def.phases.map((p) => p.id), 'deliver']);
     expect(plan.phases[1]).toEqual({ id: 'author', kind: 'build', role: 'creator', executor: 'agent', skillRef: QE_SKILL, gate: 'auto', executesCode: true });
     expect(plan.phases[2]).toMatchObject({ executor: 'tool', skillRef: null });
     expect(plan.phases[3]).toMatchObject({ role: 'evaluator', gate: 'human_if_not_pass' });
-    expect(plan.phases[4]).toMatchObject({ id: 'deliver', executor: 'tool', engine: true });
+    expect(plan.phases.at(-1)).toMatchObject({ id: 'deliver', executor: 'tool', engine: true });
     expect(qeAuthorPlan(def, [], false).phases.map((p) => p.id)).not.toContain('deliver');
   });
 
