@@ -151,6 +151,8 @@ const EDITED = "this plan was changed in a way publishing doesn't support (a ste
 /** (crew#1902, coord ruling Q1) A gate edit that carried a note: the engine appends the note to the step's description
  *  (` (operator amendment: …)`), never to its instructions, so it is refused in its own words (crew#1983). */
 const EDITED_WITH_NOTE = "this plan was edited at its gate with a note; publishing an edited plan with a note isn't supported yet: edit it without a note, or compose again to publish";
+/** (crew#1985) The same note on a plan approved as launched: its steps ran with words the launched plan does not hold. */
+const APPROVED_WITH_NOTE = "this plan was approved with a note at one of its gates; publishing a plan with a note isn't supported yet: compose again and approve it without a note to publish";
 
 /** wicked-core's `mint_proposal_id`: `"p-" + deterministic_key([run, by, source])` (team/events.rs), where
  *  `deterministic_key` is the first 16 bytes of sha256 over each part followed by a NUL, in hex (bus.rs). */
@@ -180,7 +182,7 @@ const GATE_SEQ_MAX = 1_000;
  *    (`mint_proposal_id(run, "human", Gate{gate_id})`, gate ids `g-<run>-<n>` for each gate the run opened). A plan a
  *    person changed through the mid-run edit route (`Edit{request_id}`) or a seat's plan never has that id;
  *  - that revision's step with the unit's id is the unit: the same catalog and the same instructions.
- * The note a gate edit may carry is checked on every step once any step is edited ({@link composedPlan}).
+ * The note a gate answer may carry is checked on both steps, edited or not ({@link composedPlan}).
  */
 function gateEditOf(view: SessionView, runId: string, id: string, u: SessionView['units'][number]): { ok: true; rev: number } | { ok: false; detail: string } {
   const session = view.session as unknown as { team_plan?: { accepted?: unknown } | null; team?: { gate_seq?: unknown } | null };
@@ -362,9 +364,11 @@ export async function composedPlan(deps: Pick<ProductPublishDeps, 'composeOf' | 
     }
     if ((u.amendments ?? []).length > 0) return unverified(`the ${id} step was amended`, true);
   }
-  // (crew#1902, coord Q1) A gate edit's note lands on the description of the step the plan releases next (` (operator
-  // amendment: …)`), which need not be the step the person edited (codex on #1988: an edit of the review alone put its
-  // note on the unchanged draft). So once any step is a gate edit, NEITHER step may carry text after its instructions.
+  // (crew#1902, coord Q1; crew#1985) A gate answer's note lands on the description of the step the plan releases next
+  // (` (operator amendment: …)`), never in `amendments` or the instructions, and that need not be the step the person
+  // edited (codex on #1988: an edit of the review alone put its note on the unchanged draft). A plain approval may carry
+  // one too. So NEITHER step may carry text after its `<step> ||| <instructions>` (codex r2, agy: an exact split, never a
+  // suffix match), whether or not a step was edited.
   // The published plan is the accepted revision as a whole (agy on #1988): a step left as launched must still be that
   // revision's step too, so a revision that changed a step which had already run never stands behind the card.
   if (edited !== null) {
@@ -373,9 +377,10 @@ export async function composedPlan(deps: Pick<ProductPublishDeps, 'composeOf' | 
         const detail = `the ${id} step is not the one plan revision ${edited} accepted`;
         return refuse(409, 'compose_unverified', `crew cannot confirm this plan's change was a person's edit at its gate (${detail}); compose again to publish`, { detail });
       }
-      // The note comes after `<step> ||| <instructions>` (codex r2, agy: an exact split, never a suffix match).
-      if (!noNoteOn(u)) return refuse(409, 'compose_unverified', EDITED_WITH_NOTE, { detail: `the ${id} step carries a note from its gate` });
     }
+  }
+  for (const [u, id] of [[d, 'draft'], [r, 'review']] as const) {
+    if (!noNoteOn(u)) return refuse(409, 'compose_unverified', edited !== null ? EDITED_WITH_NOTE : APPROVED_WITH_NOTE, { detail: `the ${id} step carries a note from its gate` });
   }
   if (r.role !== 'evaluator' || !sameGate(r.gate)) return unverified("the review step is not the evaluator behind a person's confirmation", true);
   if (d.status !== 'done' || r.status !== 'done') return unverified('the draft or its review did not finish');
