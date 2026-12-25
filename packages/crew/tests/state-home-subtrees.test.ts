@@ -19,6 +19,8 @@
 process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 
 import { DEMO_DOCS_FILE } from '../src/api/recording.js';
+import { CHAT_ADVISORIES_FILENAME } from '../src/api/chat-advisories.js';
+import { CHAT_LEAD_CHANGES_FILENAME } from '../src/api/chat-lead-changes.js';
 import { INSIGHTS_FILENAME } from '../src/insights/store.js';
 import { SKILL_USAGE_FILENAME } from '../src/skills/usage.js';
 import { SCHEDULES_FILENAME } from '../src/schedules/store.js';
@@ -117,7 +119,7 @@ const STATE_HOME_JOIN_RE =
   /join\(\s*(?:crewStateHome\(\)|defaultStateDir\(\)|crewStateDir|stateHome\(\)|stateHomeOfDb\([^)]*\))\s*,\s*(?:'([^']+)'|"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))/g;
 
 /** Identifiers a state-home join may name instead of a literal — resolved here so the audit stays exact. */
-const KNOWN_CONSTANTS: Record<string, string> = { SKILLS_DIRNAME, REPO_GRAPHS_DIRNAME, DEMO_DOCS_FILE, INSIGHTS_FILENAME, SCHEDULES_FILENAME, APPS_STATE_FILENAME, APPS_ACTIONS_STATE_FILENAME, APPS_STAGES_STATE_FILENAME, CONVERSATION_LINEAGE_FILENAME, CONVERSATION_APPS_FILENAME, SKILL_USAGE_FILENAME, STEERING_LANDED_FILENAME };
+const KNOWN_CONSTANTS: Record<string, string> = { SKILLS_DIRNAME, REPO_GRAPHS_DIRNAME, DEMO_DOCS_FILE, INSIGHTS_FILENAME, SCHEDULES_FILENAME, APPS_STATE_FILENAME, APPS_ACTIONS_STATE_FILENAME, APPS_STAGES_STATE_FILENAME, CONVERSATION_LINEAGE_FILENAME, CONVERSATION_APPS_FILENAME, SKILL_USAGE_FILENAME, STEERING_LANDED_FILENAME, CHAT_ADVISORIES_FILENAME, CHAT_LEAD_CHANGES_FILENAME };
 
 /**
  * Crew-owned entries whose writer crew deleted, kept in the registry so a host that already has them

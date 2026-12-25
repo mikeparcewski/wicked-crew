@@ -233,6 +233,27 @@
       "worker_read": "none"
     },
     {
+      "name": "daemon-chat-advisories.json",
+      "kind": "file",
+      "owner": "crew",
+      "source": "src/api/routes.ts uses src/api/chat-advisories.ts for chat state",
+      "worker_read": "none"
+    },
+    {
+      "name": "daemon-chat-lead-changes.json",
+      "kind": "file",
+      "owner": "crew",
+      "source": "src/api/routes.ts uses src/api/chat-lead-changes.ts for chat state",
+      "worker_read": "none"
+    },
+    {
+      "prefix": "daemon-studio-usage-",
+      "kind": "file",
+      "owner": "crew",
+      "source": "src/insights/studio-usage.ts — per-day aggregate counts and their temporary files, under the existing daemon file fence",
+      "worker_read": "none"
+    },
+    {
       "prefix": "daemon-",
       "kind": "file",
       "owner": "operator",

@@ -42,6 +42,8 @@ export const STATE_HOME_ENTRY_NAMES: ReadonlyArray<string> = [
   'project-settings.json',
   // DES-learn-workflow §5: the learn schedules — `src/learn/schedule-store.ts`.
   'learn-schedules.json',
+  'daemon-chat-advisories.json',
+  'daemon-chat-lead-changes.json',
   'interactive-chat-ledger.json',
   'interactive-chats',
   'interactive-demo-ledger.json',
@@ -69,6 +71,7 @@ export const STATE_HOME_ENTRY_NAMES: ReadonlyArray<string> = [
 export const STATE_HOME_ENTRY_PREFIXES: ReadonlyArray<string> = [
   'bus.db',
   'core.db',
+  'daemon-studio-usage-',
   'daemon-',
   // DES-TEAMING-002 §4.1: the engine's team outbox (and its transient `.compact` sidecar).
   'team-outbox.ndjson',
