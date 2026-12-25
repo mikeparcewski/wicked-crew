@@ -49,6 +49,7 @@ describe('redactLogLine', () => {
     expect(redactLogLine(`url=/ws?access%5Ftoken=${TOKEN} next=/x?token=${TOKEN}`)).toBe('url=/ws?access%5Ftoken=%5Bredacted%5D next=/x?token=%5Bredacted%5D');
     expect(redactLogLine(`%zz=1&%zztoken=${TOKEN}`)).not.toContain('%zz=%5B');
     expect(redactLogLine('token= token')).toBe('token= token');
+    expect(redactLogLine(`%C3%access_token=${TOKEN}`)).toBe('%C3%access_token=%5Bredacted%5D');
   });
 
   it('leaves an ordinary line and a lookalike word alone', () => {

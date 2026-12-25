@@ -89,7 +89,8 @@ function isCredentialWord(raw: string): boolean {
   } catch {
     /* a malformed name is compared as written */
   }
-  return isCredentialParam(name) || isCredentialParam(/\w*$/.exec(name)![0]);
+  // As written too: decoding can swallow a name's first letters (`%C3%access_token` holds the escape `%C3%ac`).
+  return isCredentialParam(name) || [name, raw].some((n) => isCredentialParam(/\w*$/.exec(n)![0]));
 }
 
 /** The daemon's log destination with {@link redactLogLine} applied to every chunk before it reaches `inner`. */
