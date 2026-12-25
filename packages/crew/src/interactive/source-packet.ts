@@ -88,6 +88,22 @@ export interface SourcePacket {
   manifest: { run: string; chat: string; proposal: string; files: PacketManifestEntry[]; struck: Array<{ token: string; reason: string }> };
 }
 
+/** A held launch needs its staging order, which can differ from the order of names on a token.
+ * Keep only the disclosures that cannot be recovered by rereading canonical bytes. */
+export interface PacketLayout {
+  order: string[];
+  notes: Array<[string, string]>;
+  chatOmissions: string[];
+}
+
+export function packetLayout(packet: SourcePacket): PacketLayout {
+  return {
+    order: packet.canonical.map((f) => f.name),
+    notes: packet.manifest.files.flatMap((f): Array<[string, string]> => f.note === undefined ? [] : [[f.token, f.note]]),
+    chatOmissions: packet.struck.filter((s) => s.token === 'chat').map((s) => s.reason),
+  };
+}
+
 export interface PacketInput {
   runId: string;
   chatId: string;
@@ -103,7 +119,7 @@ export interface PacketInput {
    *  `undefined` = no re-check (the chat's own scope already held). */
   recheckProject?: string | null;
   /** Files the document's canonical packet already holds, by token (reused, never rebuilt). */
-  held?: { tokens: Record<string, string[]>; bytes: (name: string) => Buffer };
+  held?: { tokens: Record<string, string[]>; bytes: (name: string) => Buffer; layout?: PacketLayout };
   /** A retry's unlanded draft, kept under its original attempt token before that attempt is fenced. */
   priorDraftToken?: string;
   /** (crew#1726) A refine's `chat` is read again up to {@link cutoffTurnId} rather than reused; the records the held
@@ -662,7 +678,10 @@ export async function buildSourcePacket(input: PacketInput, deps: PacketDeps): P
 
   // Recovery compares the original file order and manifest hash. Keep the retry draft's position
   // after the declared documents, but give the person's sources first claim on the budget.
-  const retry = input.priorDraftToken === undefined ? undefined
+  // A retained retry file may have been left out (budget or changed base). Do not read it on restart.
+  const layout = input.held?.layout;
+  const retry = input.priorDraftToken === undefined
+    || (layout !== undefined && !input.held?.tokens[input.priorDraftToken]?.some((name) => layout.order.includes(name))) ? undefined
     : { token: input.priorDraftToken, fileIndex: out.size, tokenIndex: Object.keys(tokens).length };
 
   for (const src of resolution.sources) {
@@ -689,6 +708,9 @@ export async function buildSourcePacket(input: PacketInput, deps: PacketDeps): P
         for (const n of keep) stage.add(n, input.held!.bytes(n));
         stage.commit(token);
         tokens[token] = [...keep];
+        if (token === 'chat') {
+          for (const reason of input.held?.layout?.chatOmissions ?? []) struck.push({ token, reason });
+        }
         continue;
       }
       let names: string[];
@@ -887,6 +909,14 @@ export async function buildSourcePacket(input: PacketInput, deps: PacketDeps): P
       if (!(err instanceof Refused)) throw err;
     }
   }
+  // A chat stages attachments and run briefs before its conversation, but lists the conversation first.
+  // Only the launch that is being restored supplies a layout. It cannot add, hide or replace any file.
+  if (layout !== undefined) {
+    if (layout.order.length !== canonical.length || new Set(layout.order).size !== canonical.length
+      || !layout.order.every((name) => out.has(name))) throw new Error('the held packet does not match its launch');
+    for (const [i, name] of layout.order.entries()) canonical[i] = out.get(name)!;
+  }
+  const notes = new Map(layout?.notes);
   const brief = [
     '# What the person asked for (scope and structure only)',
     '',
@@ -906,7 +936,7 @@ export async function buildSourcePacket(input: PacketInput, deps: PacketDeps): P
     ...orderedTokens.map(([token, names]) => {
       // Attachments can ride a chat/message token rather than their own source token. Disclose their limitations on
       // that manifest entry too, so a scan is never silently presented as a citable text record.
-      const note = [...new Set([documentNotes.get(token), ...names.map((name) => attachmentNotes.get(name))])].filter(Boolean).join('; ');
+      const note = notes.get(token) ?? [...new Set([documentNotes.get(token), ...names.map((name) => attachmentNotes.get(name))])].filter(Boolean).join('; ');
       return {
         token,
         ...(note !== '' ? { note } : {}),
@@ -965,12 +995,9 @@ export function packetClause(inboxDir: string, packet: SourcePacket, notesWhere:
       : `(records/ is one of the self-check's --repo folders; sources/ is not, so nothing there can be cited). `) +
     `Keep internal record filenames and IDs out of reader-facing text, captions, notes and source lists. Cite them only ` +
     `in data-source. If readers need a label, describe the source in plain language. ` +
-    `For a calculated whole count, show the equation and result together in a visible paragraph with data-calculation="count" and one ` +
-    `data-source naming the exact record line or range containing every input. Write a label sharing a relevant word with the ` +
-    `record, a colon, then just the equation and optional count noun, for example Books left: (5 - 1) × 4 = 16 books. Use ` +
-    `digits, parentheses, +, − or × only. Inputs can be written as zero through nineteen in the record. Explain the inputs in ` +
-    `words outside the equation. A summary may repeat the result when it agrees with the equation and has its own line citation confirming the same count. ` +
-    `Check the inputs and recompute the result, never take a seat's answer as evidence. ` +
+    `Cite a line that states the total each time you give one, including in a summary. If the source gives only the ` +
+    `inputs, cite those figures and leave the total out. Check a stated total against its inputs when available. ` +
+    `Never take a seat's answer as evidence. ` +
     `The packet's source tokens are ${given}: notes.json's "sources" lists each of them by that exact token with "used" true ` +
     `or false (a file name is not a token)${struckWhole ? ', and each token the manifest lists as struck that is not named here, with "used" false' : ''}. ` +
     (chatHasRequest

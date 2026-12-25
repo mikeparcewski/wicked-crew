@@ -85,7 +85,7 @@ import { emitOnBus, requireEngineBus, tapBus, type BusEvent } from '../core/bus.
 import type { DocBindingStore } from './doc-binding.js';
 import { recordLanding, type LandingRecordStore } from './landing-record.js';
 import { chatMount, parseArtifactRef, UNFILED_MOUNT } from '../api/chat-context.js';
-import { buildSourcePacket, PACKET_FILE_MAX_BYTES, packetClause, packetDirOf, type SourcePacket } from './source-packet.js';
+import { buildSourcePacket, PACKET_FILE_MAX_BYTES, packetClause, packetDirOf, packetLayout, type SourcePacket } from './source-packet.js';
 
 // ── Vocabulary constants (interactive's, verbatim — src/service/events.js is the truth) ──────
 
@@ -395,7 +395,9 @@ export function proposeClause(): string {
  * graph binding resolves it is passed on the launch and the tools span the project's indexed repos —
  * but for an UNFILED doc, or when `resolveProjectGraphBinding` returns null, the worker instead gets
  * whatever graph the run binds. A draft with a resolved subject researches it through the index
- * or its snapshot. A draft without a subject uses the brief and explicitly supplied sources.
+ * or its snapshot. A draft in a project with repositories but no resolved subject researches the
+ * project's repositories. Only an unfiled draft, or one in a project without repositories, uses the
+ * brief and explicitly supplied sources alone.
  *
  * FALLBACK — the file snapshot: when a launch-scoped repo snapshot was cloned into the inbox
  * (CREW-UX-8 v4), its path is named ONLY as a secondary/offline backup the worker uses if the
@@ -449,10 +451,10 @@ export function draftProblem(
         : `If the estate tools are unavailable, fall back to the offline repository snapshots at ` +
           `${snapshots.map((s) => `${s.dir} (${s.name})`).join(' and ')} instead. `;
   const hasSubject = subjects.length > 0 || snapshots.length > 0;
-  const groundingClause = hasSubject
+  const groundingClause = hasSubject || (grounding?.projectRepos ?? 0) > 0
     ? `Ground every claim in the indexed repositories via the wicked-estate MCP tools: ` +
       `SearchEntity to find relevant code and docs, FetchContent to read them, ContextBundle to gather ` +
-      `related material, and RetrieveEntity/TraverseGraph to follow references. Research the subject repositories ` +
+      `related material, and RetrieveEntity/TraverseGraph to follow references. Research ${hasSubject ? 'the subject repositories' : 'across all bound repositories'} ` +
       `and use what those tools return, never placeholders. ` +
       fallback
     : 'Use the brief and supplied source materials as the sources. Repository research is out of scope because no subject repository was resolved. Review against the brief and supplied materials. Omit unsupported claims and report any missing evidence in the process notes. ';
@@ -475,6 +477,8 @@ export function draftProblem(
 export interface DraftGrounding {
   subjects: Array<{ name: string; snapshotDir?: string | undefined }>;
   unnamedAmong?: number | undefined;
+  /** How many repositories the project has. With no subject, the worker researches these through the project graph. */
+  projectRepos?: number | undefined;
 }
 
 /**
@@ -1086,8 +1090,9 @@ export async function startInteractiveDraftSubscriber(
         // A refine's attempt is the chat seam's (it holds that flight, and settles its own orphan the same way).
         if (hit !== null && hit.attempt.op !== 'refine' && hit.attempt.outcome === undefined && hit.attempt.emittedAt === undefined) {
           const terminal = event.type === 'sessionFailed' ? 'The run failed. ' : event.type === 'runCancelled' ? 'The run was stopped. ' : '';
+          // The retry card says what to do next: a chat the restart ended offers no Try again.
           const reason = unverifiedHolds.delete(runId)
-            ? terminal + 'The original draft could not be verified after restart. Use Try again to create a new draft.'
+            ? terminal + 'The original draft could not be verified after restart'
             : 'interrupted by a restart';
           const outcome: BoundOutcome = { kind: 'failed', reason };
           if (opts.bindings.setOutcome(hit.binding.ref, runId, outcome)) {
@@ -1295,11 +1300,11 @@ export async function startInteractiveDraftSubscriber(
     if (flight.bound !== undefined) {
       const proof = flight.restoredRepos;
       if (proof && await snapshotDigest(draftDir, runId, proof.refs, flight.snapshotDirs, opts.repoSnapshotMaxBytes) !== proof.hash) {
-        const reason = 'The repository snapshot changed after restart. Use Try again to create a new draft.';
+        const reason = 'The repository snapshot changed after restart';
         removeSnapshots(flight);
         removePacketCopy(flight.bound.runDir, flight.bound.attempt);
         ledger.recordFailure(flight.ledgerKey ?? draftHandoffKey(documentId, projectId));
-        emitStatus({ ...docScope(documentId, projectId), state: 'error', message: reason });
+        emitStatus({ ...docScope(documentId, projectId), state: 'error', message: `${reason}.` });
         reportBound(flight, runId, { kind: 'failed', reason });
         return;
       }
@@ -1759,7 +1764,7 @@ export async function startInteractiveDraftSubscriber(
     }
     // A6: an earlier run's notes beside this deliverable never stand in for this run's (the floor requires this run's).
     rmSync(notesPathOf(outPath), { force: true });
-    if (bound !== undefined) opts.bindings?.markLaunching(bound.artifactRef, runId, snapshotHash);
+    if (bound !== undefined) opts.bindings?.markLaunching(bound.artifactRef, runId, snapshotHash, packetLayout(bound.packet));
     try {
       unitsByRun.set(runId, new RunUnits()); // before the launch: its first plan is announced during it
       await adapter.launchRun({
@@ -1776,6 +1781,7 @@ export async function startInteractiveDraftSubscriber(
             decision !== undefined
               ? {
                   subjects,
+                  projectRepos: decision.memberCount,
                   ...(decision.source === 'none' ? { unnamedAmong: decision.memberCount } : {}),
                 }
               : undefined,
@@ -1786,7 +1792,7 @@ export async function startInteractiveDraftSubscriber(
             outPath,
             pageBudgetFor(doc.brief, doc.style),
             [...subjects.flatMap((s) => (s.snapshotDir !== undefined ? [s.snapshotDir] : [])), ...(bound !== undefined ? [join(attemptDir, 'records')] : [])],
-            { style: doc.style, notes: notesPathOf(outPath), runId, repoGrounded: subjects.length > 0 },
+            { style: doc.style, notes: notesPathOf(outPath), runId, repoGrounded: subjects.length > 0 || (decision?.memberCount ?? 0) > 0 },
           ) +
           packetLine,
         sessionId: runId,
@@ -1984,7 +1990,7 @@ export async function startInteractiveDraftSubscriber(
     const prior = `retry-draft:${resolution.sourceRunId}`;
     const packet = await buildSourcePacket({
       runId, chatId: b.chatId, pid: a.pid, cutoffTurnId: b.cutoffTurnId, resolution, records: [],
-      held: { tokens: b.tokens, bytes: (name) => bindings.packetBytes(b.ref, name) },
+      held: { tokens: b.tokens, bytes: (name) => bindings.packetBytes(b.ref, name), ...(a.packetLayout ? { layout: a.packetLayout } : {}) },
       ...(resolution.sourceRunId && b.tokens[prior]?.length === 1 ? { priorDraftToken: prior } : {}),
     }, { runs: unavailable, brief: unavailable, docsRoot: unavailable, attachment: unavailable });
     const seed = CATALOG_SEEDS.find((c) => c.id === resolution.what.entry);

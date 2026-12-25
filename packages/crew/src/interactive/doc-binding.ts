@@ -25,6 +25,7 @@ import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readd
 import { join } from 'node:path';
 
 import { ARTIFACT_REF } from '../api/chat-context.js';
+import type { PacketLayout } from './source-packet.js';
 
 /** One attempt at the document: a run, its starting head, and how it ended. */
 export interface DocBindingAttempt {
@@ -49,6 +50,8 @@ export interface DocBindingAttempt {
   launchingAt?: number;
   /** Digest of the complete repository input before this worker got access. Never reconstructed from the inbox. */
   snapshotHash?: string;
+  /** Launch-specific ordering and disclosures for restart, without source content. */
+  packetLayout?: PacketLayout;
   /** The run was handed to the engine (unix millis). */
   launchedAt?: number;
   /** Crew announced the draft (`draft.completed`) at this time: from here, only a landing or a refusal ends it. */
@@ -217,11 +220,13 @@ export class DocBindingStore {
     return true;
   }
 
-  markLaunching(ref: string, runId: string, snapshotHash?: string): void {
+  markLaunching(ref: string, runId: string, snapshotHash?: string, layout?: PacketLayout): void {
     this.update(ref, runId, (a) => {
       a.launchingAt = this.now();
       if (snapshotHash === undefined) delete a.snapshotHash;
       else a.snapshotHash = snapshotHash;
+      if (layout === undefined) delete a.packetLayout;
+      else a.packetLayout = structuredClone(layout);
       return true;
     });
   }
@@ -231,6 +236,7 @@ export class DocBindingStore {
       if (a.launchingAt === undefined) return false;
       delete a.launchingAt;
       delete a.snapshotHash;
+      delete a.packetLayout;
       return true;
     });
   }

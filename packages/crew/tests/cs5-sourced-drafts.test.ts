@@ -54,7 +54,7 @@ async function waitFor(check: () => boolean): Promise<void> {
 const SOURCED_STEPS = [{ catalog: 'produce', id: 'draft' }, { catalog: 'critique', id: 'check', rubric: 'fidelity-to-source' }];
 const SOURCED_BUILTIN = { name: 'interactive-draft-sourced', created_by: 'builtin', scope: 'global', steps: SOURCED_STEPS };
 
-async function world(presets: 'sourced' | 'missing' | 'unreadable' | 'saved-only' = 'sourced', grounded: boolean | 'partial' = false) {
+async function world(presets: 'sourced' | 'missing' | 'unreadable' | 'saved-only' = 'sourced', grounded: boolean | 'partial' = false, attached = false) {
   const dir = mkdtempSync(join(tmpdir(), 'crew-cs5-'));
   scratch.push(dir);
   const repo = { id: 'r1', name: 'Synthetic', rootPath: join(dir, 'fixture') };
@@ -99,6 +99,12 @@ async function world(presets: 'sourced' | 'missing' | 'unreadable' | 'saved-only
   expect(sub).not.toBeNull();
   subscriptions.push(sub!);
   const transcript: ChatTranscriptRecord[] = [];
+  const report = join(dir, 'report.txt');
+  if (attached) {
+    writeFileSync(report, 'measured: 3476 of 4333');
+    transcript.push({ at: 0, turnId: 't1', kind: 'user', text: 'Use the attached report.', owner: true, seats: ['claude'],
+      attachments: [{ id: 'rep1', chatId: 'c1', name: 'report.txt', mediaType: 'text/plain', kind: 'text', bytes: 22, sha256: 'x', createdAt: '' }] });
+  }
   const launcher = new CreateLauncher({
     bindings, runExists: async () => false, docsRoot: async () => docs,
     createDoc: async (_projectId, body) => {
@@ -111,7 +117,8 @@ async function world(presets: 'sourced' | 'missing' | 'unreadable' | 'saved-only
     records: () => transcript, instanceOf: () => 'i1', chatIdOf: (id) => id,
     repos: async () => repos, graphFor: async () => null,
     clisJsonFor: () => '[{"key":"claude"},{"key":"codex"}]', styleOf: () => 'doc',
-    packetDeps: { runs: async () => [], brief: async () => { throw new Error('no run source'); }, docsRoot: async () => null, attachment: () => null },
+    packetDeps: { runs: async () => [], brief: async () => { throw new Error('no run source'); }, docsRoot: async () => null,
+      attachment: (chat, id) => attached && chat === 'c1' && id === 'rep1' ? { name: 'report.txt', path: report } : null },
   });
   const go = async (card: string | undefined, option: string | null = null, chat = false, projectId: string | null = null) => {
     const resolution: ArtifactProposal = {
@@ -188,10 +195,14 @@ describe('CS5 proposal Go through the draft seam', () => {
 
 describe('a human-held sourced create across a restart', () => {
   async function restart(problem?: 'packet' | 'proposal' | 'run' | 'project' | 'repo' | 'workflow' | 'chat' | 'scope' | 'source' | 'link' | 'ledger' | 'stub' | 'manifest' | 'wrong-who' | 'wrong-doc' | 'missing-source' | 'extra' | 'attemptlink' | 'old-budget' | 'chat-deleted' | 'owner-denied', projectId: string | null = null, duringRead = false,
-    repoCase?: 'held' | 'tamper' | 'legacy' | 'partial' | 'missing' | 'symlink' | 'hardlink' | 'extra' | 'scope' | 'replaced-parent') {
-    const w = await world('sourced', repoCase === 'partial' ? 'partial' : repoCase !== undefined);
+    repoCase?: 'held' | 'tamper' | 'legacy' | 'partial' | 'missing' | 'symlink' | 'hardlink' | 'extra' | 'scope' | 'replaced-parent', attached = false) {
+    const w = await world('sourced', repoCase === 'partial' ? 'partial' : repoCase !== undefined, attached);
     const resolution = await w.go('respond', 'rfp', true, projectId);
     expect(w.launches[0]!.problem).toContain('records/person-request-');
+    if (attached) {
+      expect(w.launches[0]!.problem).toContain('records/attachment-rep1-report.txt');
+      renameSync(join(w.dir, 'report.txt'), join(w.dir, 'removed-report.txt'));
+    }
     const mount = projectId ?? '_unfiled';
     const outPath = join(w.dir, 'drafts', `${mount}__response`, 'attempt-run-response', 'response-v1.html');
     const runId = 'run-response';
@@ -347,7 +358,7 @@ describe('a human-held sourced create across a restart', () => {
     const w = await restart(undefined, null, false, why);
     w.fire({ type: 'sessionCompleted', session: w.runId });
     await waitFor(() => w.outcomes.length > 0 || w.events().some((e) => e.type === DRAFT_COMPLETED));
-    expect(w.outcomes).toEqual([expect.stringContaining('Try again')]);
+    expect(w.outcomes).toEqual(['The original draft could not be verified after restart']);
     expect(w.events().filter((e) => e.type === DRAFT_COMPLETED)).toEqual([]);
     expect(existsSync(w.snapshots)).toBe(false);
     if (why === 'replaced-parent') expect(readFileSync(join(w.dir, 'outside', 'r1', 'README'), 'utf8')).toBe('original evidence');
@@ -359,7 +370,8 @@ describe('a human-held sourced create across a restart', () => {
     writeFileSync(w.snapshot, 'late modification');
     w.fire({ type: 'sessionCompleted', session: w.runId });
     await waitFor(() => w.outcomes.length > 0 || w.events().some((e) => e.type === DRAFT_COMPLETED));
-    expect(w.outcomes).toEqual([expect.stringContaining('Try again')]);
+    // The retry card adds the next step, so the reason never promises a Try again.
+    expect(w.outcomes).toEqual(['The repository snapshot changed after restart']);
     expect(w.events().filter((e) => e.type === DRAFT_COMPLETED)).toEqual([]);
     expect(existsSync(w.snapshots)).toBe(false);
   });
@@ -416,8 +428,8 @@ describe('a human-held sourced create across a restart', () => {
     expect(existsSync(snapshots)).toBe(false);
   });
 
-  it('waits for the decision and real completion, announces once, and settles only on a matching landing', async () => {
-    const w = await restart();
+  it.each([false, true])('waits for the decision and real completion, announces once, and settles only on a matching landing (chat attachment %s)', async (attached) => {
+    const w = await restart(undefined, null, false, undefined, attached);
     w.fire({ type: 'gateDecided', session: w.runId, ord: 4, allow: true });
     expect(w.events().filter((e) => e.type === DRAFT_COMPLETED)).toEqual([]);
     w.fire({ type: 'sessionCompleted', session: w.runId });
@@ -477,7 +489,7 @@ describe('a human-held sourced create across a restart', () => {
     const w = await restart(why);
     w.fire({ type: 'sessionCompleted', session: w.runId });
     await waitFor(() => w.outcomes.length > 0);
-    expect(w.outcomes).toEqual([expect.stringContaining('Try again')]);
+    expect(w.outcomes).toEqual(['The original draft could not be verified after restart']);
     expect(w.events().filter((e) => e.type === DRAFT_COMPLETED)).toEqual([]);
     expect(w.launches).toHaveLength(1);
   });
@@ -502,7 +514,7 @@ describe('a human-held sourced create across a restart', () => {
   it('the unavailable original evidence never masks the actual failure or a stop', async () => {
     const w = await restart(undefined, null, false, 'legacy');
     w.fire({ type: 'runCancelled', session: w.runId });
-    expect(w.outcomes).toEqual([expect.stringMatching(/stopped.*Try again/)]);
+    expect(w.outcomes).toEqual(['The run was stopped. The original draft could not be verified after restart']);
     expect(existsSync(w.snapshots)).toBe(false);
     expect(w.events().filter((e) => e.type === DRAFT_COMPLETED)).toEqual([]);
   });

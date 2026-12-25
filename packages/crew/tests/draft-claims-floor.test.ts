@@ -55,12 +55,14 @@ it.skipIf(!REQUIRED && !garden)('the real Crew claims floor accepts a packet cit
   }
 });
 
-it.skipIf(!REQUIRED && !garden)('checks meeting numbers against the actual direct command, including a calculated count', async () => {
+it.skipIf(!REQUIRED && !garden)('requires a cited line stating a total even when the direct command gives the inputs', async () => {
   if (!garden) throw new Error('Set WICKED_GARDEN_ROOT to the Garden checkout.');
   const dir = mkdtempSync(join(tmpdir(), 'direct-claims-floor-'));
   try {
     const pid = 'chat:p:1234567890abcdef0123';
-    const words = 'The workshop has 12 places and 9 signups.';
+    const inputs = 'The workshop has 12 places and 9 signups.';
+    const total = 'The afternoon session has 6 places left.';
+    const words = `${inputs}\n${total}`;
     const resolution: ArtifactProposal = {
       chatId: 'chat', turnId: null, pid, kind: 'create', seat: 'claude', words,
       shape: { card: 'communicate', option: 'meeting-prep', depth: null, by: 'person', source: 'command' },
@@ -78,20 +80,25 @@ it.skipIf(!REQUIRED && !garden)('checks meeting numbers against the actual direc
       docsRoot: async () => null, attachment: () => null,
     });
     const record = packet.canonical.find((f) => f.name.startsWith('person-request-'))!;
-    const line = record.bytes.toString().split('\n').findIndex((l) => l === words) + 1;
+    const lines = record.bytes.toString().split('\n');
+    const line = lines.indexOf(inputs) + 1;
     expect(line).toBeGreaterThan(0);
+    expect(lines[line]).toBe(total);
     const records = join(dir, 'records');
     mkdirSync(records);
     writeFileSync(join(records, record.name), record.bytes);
     const html = join(dir, 'meeting.html');
-    for (const [claim, expected] of [
-      ['The workshop has 12 places and 9 signups.', 'pass'],
-      ['The workshop has 15 places and 9 signups.', 'fail'],
-      ['Places left: 12 - 9 = 3 places', 'pass'],
-      ['Places left: 12 - 9 = 4 places', 'fail'],
+    for (const [claim, citedLine, expected] of [
+      [inputs, line, 'pass'],
+      ['The workshop has 15 places and 9 signups.', line, 'fail'],
+      ['Places left: 12 - 9 = 3 places', line, 'fail'],
+      ['Places left: 12 - 9 = 4 places', line, 'fail'],
+      ['The workshop has 3 places left.', line, 'fail'],
+      [total, line + 1, 'pass'],
+      [total, line, 'fail'],
+      ['The afternoon session has 7 places left.', line + 1, 'fail'],
     ] as const) {
-      const calc = claim.includes('=') ? ' data-calculation="count"' : '';
-      writeFileSync(html, `<html><body><p data-source="${record.name}:${line}"${calc}>${claim}</p></body></html>`);
+      writeFileSync(html, `<html><body><p data-source="${record.name}:${citedLine}">${claim}</p></body></html>`);
       const result = await runDraftFloor(html, { pages: null, exact: false, source: 'unknown' }, [records], {}, { gardenRoot: () => garden });
       expect(result.verdict, result.summary).toBe(expected);
     }

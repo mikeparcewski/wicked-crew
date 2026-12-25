@@ -16,7 +16,7 @@ import { CHAT_ENDED, ChatProposals, foldProposals, LaunchOnceRegistry, proposalR
 import { DocBindingError, DocBindingStore } from '../src/interactive/doc-binding.js';
 import { readBeneath } from '../src/api/beneath.js';
 import { RefineLauncher } from '../src/interactive/proposal-refine.js';
-import { buildSourcePacket, packetClause, packetDirOf, PACKET_FILE_MAX_BYTES, PACKET_MAX_BYTES, type PacketDeps } from '../src/interactive/source-packet.js';
+import { buildSourcePacket, packetClause, packetDirOf, packetLayout, PACKET_FILE_MAX_BYTES, PACKET_MAX_BYTES, type PacketDeps } from '../src/interactive/source-packet.js';
 import { boundAttemptKey, isAnotherProjectsDraftKey, packetChanged, removeAttemptDirs, removePacketCopy, writePacketCopy, type BoundDraft } from '../src/interactive/draft-events.js';
 import { CreateLauncher, reconcileBoundAttempts, recoveredChatId, recoveredLaunchDetail, type CreateLauncherDeps } from '../src/interactive/proposal-create.js';
 import { prepareDocCreate } from '../src/interactive/proxy-routes.js';
@@ -242,6 +242,16 @@ describe('the source packet (A3, §5.2-§5.3)', () => {
       },
     }, deps);
     expect(retry.files.find((file) => file.name === saved.name)?.sha256).toBe(saved.sha256);
+
+    // The budget disclosure is a property of this launch, not of the current ledger.
+    lookup.set(noted.id, ledgerDecision(noted.id, 't1', 'x'.repeat(PACKET_FILE_MAX_BYTES)));
+    const q = { ...input, resolution: proposal('c1:t2', { sources: [{ token: 'chat', status: 'ok', label: 'this chat' }] }) };
+    const limited = await buildSourcePacket(q, deps);
+    expect(limited.struck).toEqual([{ token: 'chat', reason: 'the linked decision ledger records would exceed the source packet budget' }]);
+    const replay = await buildSourcePacket({ ...q, records: [], held: {
+      tokens: limited.tokens, layout: packetLayout(limited), bytes: (n) => limited.canonical.find((f) => f.name === n)!.bytes,
+    } }, packetDeps([]));
+    expect(replay.manifest).toEqual(limited.manifest);
   });
 
   it('the release-note task: every run brief rides by content, the manifest lists the three runs and what was struck, and the task carries the hashes', async () => {
@@ -271,13 +281,11 @@ describe('the source packet (A3, §5.2-§5.3)', () => {
     for (const f of p.files) expect(clause).toContain(`${packetDirOf(f.name)}/${f.name}=${f.sha256}`);
     expect(clause).toContain('data-source="<file>:<line>"');
     expect(clause).toContain('sources/ is not, so nothing there can be cited');
-    expect(clause).toContain('data-calculation="count"');
-    // A faithful summary and the underlying equation can both be useful on a handout.
-    expect(clause).toContain('A summary may repeat the result');
-    expect(clause).toContain('its own line citation confirming the same count');
-    expect(clause).not.toMatch(/(?:result|count) (?:only )?once/i);
+    expect(clause).not.toContain('data-calculation');
+    expect(clause).toContain('Cite a line that states the total each time you give one, including in a summary');
+    expect(clause).toContain('cite those figures and leave the total out');
+    expect(clause).toContain('Check a stated total against its inputs when available');
     expect(clause).toContain('Keep internal record filenames and IDs out of reader-facing text');
-    expect(clause).toContain('the inputs and recompute the result');
     expect(clause).toContain('Studio opens the editor only after the draft passes');
     expect(clause).toContain('Do not claim that it opened');
     expect(clause).toContain('A missing file or a different hash fails the review');
@@ -301,6 +309,9 @@ describe('the source packet (A3, §5.2-§5.3)', () => {
     const packet = await buildSourcePacket({ runId: 'pdf-run', chatId: 'c1', pid: res.pid, cutoffTurnId: 't2', resolution: res, records }, packetDeps([], () => null, { pdf: { name: 'evidence.pdf', path: file } }));
     expect(packet.files.find((f) => f.name.endsWith('.pdf.txt'))?.bytes.toString()).toContain('Coverage 80 percent');
     expect(packet.struck).toEqual([]);
+    const replay = await buildSourcePacket({ runId: 'pdf-run', chatId: 'c1', pid: res.pid, cutoffTurnId: 't2', resolution: res, records: [],
+      held: { tokens: packet.tokens, layout: packetLayout(packet), bytes: (n) => packet.canonical.find((f) => f.name === n)!.bytes } }, packetDeps([]));
+    expect(packetClause('/inbox', replay, 'notes')).toBe(packetClause('/inbox', packet, 'notes'));
   });
 
   it('a `message:` source grounds the run-only figures its answer used, without the run being named again', async () => {
@@ -798,6 +809,15 @@ describe('Go creates one grounded document and one run, exactly once (A3, §4.3)
     expect(packet.struck).toEqual([]);
     expect(packet.files.map((f) => f.name)).toEqual([real, 'brief-retry.md', 'MANIFEST-retry.json']);
     expect(packetClause('/inbox', packet, 'here')).not.toContain('Revise the earlier draft');
+    const restored = await buildSourcePacket({
+      runId: 'retry', chatId: 'c1', pid: resolution.pid, cutoffTurnId: 't2', resolution, records: [],
+      priorDraftToken: 'retry-draft:old',
+      held: { tokens: { 'retry-draft:old': [name], [token]: [real] }, layout: packetLayout(packet), bytes: (file) => {
+        if (file !== real) throw new Error('must not read the omitted prior draft');
+        return Buffer.alloc(PACKET_FILE_MAX_BYTES);
+      } },
+    }, packetDeps([]));
+    expect(packetClause('/inbox', restored, 'here')).toBe(packetClause('/inbox', packet, 'here'));
   });
 
   it('leaves out the earlier unlanded draft if the retry removes some of its sources', async () => {
@@ -1458,6 +1478,11 @@ describe('xreview r5 folds (A3)', () => {
     expect(p.tokens['chat']!.filter((n) => n === 'attachment-rep1-report.txt')).toHaveLength(1);
     const convo = p.files.find((f) => f.name.startsWith('conversation-'))!.bytes.toString();
     expect(convo).toContain('Files attached to this turn: `attachment-rep1-report.txt`');
+    const held = { tokens: p.tokens, layout: packetLayout(p), bytes: (n: string) => p.canonical.find((f) => f.name === n)!.bytes };
+    const again = () => buildSourcePacket({ runId: 'run-c5', chatId: 'c1', pid: 'c1:t2', cutoffTurnId: 't2', resolution: res, records: [], held }, packetDeps([]));
+    expect(packetClause('/inbox', await again(), 'notes')).toBe(packetClause('/inbox', p, 'notes'));
+    held.layout.order[0] = held.layout.order[1]!;
+    await expect(again()).rejects.toThrow('the held packet does not match its launch');
   });
 
   it('a file of the conversation that cannot join is named in the snapshot, not dropped silently', async () => {

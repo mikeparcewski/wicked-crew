@@ -246,9 +246,16 @@ describe('draftProblem (the worker prompt seed)', () => {
   });
 
   it('reviews a brief-only draft against the brief and supplied materials', () => {
-    const problem = draftProblem(doc, '/tmp/out.html', undefined, undefined, { subjects: [], unnamedAmong: 2 });
+    const problem = draftProblem(doc, '/tmp/out.html', undefined, undefined, { subjects: [], projectRepos: 0 });
     expect(problem).toContain('Review against the brief and supplied materials.');
     expect(problem).not.toContain('SearchEntity');
+  });
+
+  it('researches the project repositories when several exist and none was named', () => {
+    const problem = draftProblem(doc, '/tmp/out.html', undefined, undefined, { subjects: [], projectRepos: 2, unnamedAmong: 2 });
+    expect(problem).toContain('SearchEntity');
+    expect(problem).toContain('Research across all bound repositories');
+    expect(problem).not.toContain('Repository research is out of scope');
     expect(problem).toContain('do not present details from an arbitrary one');
   });
 });
@@ -1914,9 +1921,13 @@ describe('startInteractiveDraftSubscriber (real bus, fake engine)', () => {
         messageOf(e).includes('This project has 2 repositories and none was named for this draft'),
       ),
     );
-    // The project files the draft; its unrelated repositories are not its sources.
+    // The thread says the project's code graph is used, so the task must allow that research.
+    expect(statusFor('anon-doc').some((e) => messageOf(e).includes("the brief and the project's code graph only"))).toBe(true);
     expect(launch.projectId).toBe('proj-multi');
-    expect(launch.problem).toContain('Review against the brief and supplied materials.');
+    expect(launch.problem).toContain('Research across all bound repositories');
+    expect(launch.problem).toContain('cite the estate tool results');
+    expect(launch.problem).not.toContain('Repository research is out of scope');
+    expect(launch.problem).not.toContain('brief and supplied materials are the sources');
   });
 
   it('F-046: the BRIEF naming a member repo ("the wicked-studio repo in this project") grounds on it', async () => {
@@ -1975,6 +1986,7 @@ describe('startInteractiveDraftSubscriber (real bus, fake engine)', () => {
     await waitFor(() => engine.launches.length === 1);
     expect(existsSync(join(draftDir, 'proj-multi__ghost-doc', 'repos'))).toBe(false);
     expect(engine.launches[0]!.problem).not.toContain('is ABOUT');
+    expect(engine.launches[0]!.problem).toContain('Research across all bound repositories');
     await waitFor(() =>
       statusFor('ghost-doc').some((e) =>
         messageOf(e).includes('Requested repository "repo-gone" is not a member of this project — skipped.'),
