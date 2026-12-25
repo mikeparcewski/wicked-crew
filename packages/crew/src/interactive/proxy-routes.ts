@@ -225,7 +225,7 @@ export type DocCreateBody = InteractiveDocCreateRequest;
  *  wire: crew-api-types `InteractiveDocCreateRefusal`. */
 export interface DocCreateRefusal {
   error: string;
-  code: 'repo_not_in_project' | 'unfiled_doc_repo' | 'invalid_repo_ref' | 'ambiguous_repo_ref' | 'project_mismatch' | 'proposal_grant_refused';
+  code: 'repo_not_in_project' | 'unfiled_doc_repo' | 'invalid_repo_ref' | 'ambiguous_repo_ref' | 'project_mismatch' | 'proposal_grant_refused' | 'invalid_artifact_kind';
   requested: string[];
   missing?: string[];
   /** `ambiguous_repo_ref`: the refs that name several repos, each with its candidates. */
@@ -434,6 +434,13 @@ export async function prepareDocCreate(
   // UNBOUND, so a `project` there is a mismatch too.
   // Every refusal carries the refs AS SPELLED — the project mismatches too (Copilot on crew#506).
   const requested = spelledRefs(body);
+  const artifactKind = body['artifact_kind'];
+  if (artifactKind !== undefined && (typeof artifactKind !== 'string' || !/^[a-z][a-z0-9-]{1,40}$/u.test(artifactKind) || body['kind'] === 'demo')) {
+    return {
+      ...passthrough,
+      refusal: { error: 'artifact_kind must be a lowercase editor kind on a source document', code: 'invalid_artifact_kind', requested },
+    };
+  }
   // A non-string `project` is a mismatch too — never coerced, never forwarded.
   if (body['project'] !== undefined && body['project'] !== null && typeof body['project'] !== 'string') {
     return {
@@ -607,6 +614,7 @@ function finishPrepare(
   const html = str('html');
   const url = str('url');
   const sourceMessageId = str('source_message_id');
+  const artifactKind = str('artifact_kind');
   const kind = body['kind'] === 'source' || body['kind'] === 'demo' ? body['kind'] : undefined;
   const sourcePaths = Array.isArray(body['source_paths'])
     ? body['source_paths'].filter((p): p is string => typeof p === 'string')
@@ -632,6 +640,7 @@ function finishPrepare(
     ...(style !== undefined ? { style } : {}),
     ...(project !== undefined ? { project } : {}),
     ...(sourceMessageId !== undefined ? { source_message_id: sourceMessageId } : {}),
+    ...(artifactKind !== undefined ? { artifact_kind: artifactKind } : {}),
   };
 
   return {

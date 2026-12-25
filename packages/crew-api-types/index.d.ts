@@ -367,6 +367,8 @@ export interface HealthCapabilities {
    * `false`: hide the Insights link.
    */
   insights?: boolean;
+  /** (api-types next) This daemon serves a build with a usage catalog and has local counts enabled. */
+  studioUsage?: boolean;
   /**
    * (api-types 0.145.0) The workflow schedules are served: `GET /schedules`,
    * `PUT|DELETE /schedules/:id` and `POST /schedules/:id/run`. ABSENT on an older daemon — read as
@@ -423,6 +425,8 @@ export interface HealthCapabilities {
    * older daemon: today's flow; send no `accepts`, `planRev` or person proposals.
    */
   chatJobProposals?: boolean;
+  /** (api-types next) Retained, read-only answers can be quoted as removable context in a later job. */
+  chatAnswerContext?: boolean;
   /**
    * (crew#1697) The Memory page's soft retire and restore are served: `POST /memory/retire-item` retires (hides, keeps)
    * instead of erasing, `GET /memory?retired=1` lists the retired ones, `POST /memory/unretire` restores one and
@@ -437,6 +441,9 @@ export interface HealthCapabilities {
    * older daemon: send no `power` (the strict body refuses it); a chat job then always stops at its first plan.
    */
   chatJobPower?: boolean;
+  /** (api-types next) Optional daemon signal for helper gates. If absent, support is unconfirmed. Also check
+   *  `helperGateChoice` on each proposal, which says whether the workflow allows them. */
+  chatHelperGates?: boolean;
   /**
    * (api-types 0.169.0, DES-CHAT-ARTIFACTS-001 §14) What a chat can do with artifacts, one flag per operation, each
    * true only once its slice ships. `context`: `ChatMessageBody.context` is accepted ({@link ChatMessageContext}),
@@ -1597,6 +1604,8 @@ export interface WorkUnit {
   skill_ref?: string | null;
   /** The command this unit runs directly (Tool-executor phases). `null`/absent for Agent units. */
   tool_cmd?: string[] | null;
+  /** (api-types next) Named CLI required by a Helpers as gates review. */
+  reviewer_seat?: string | null;
   /** (api-types 0.102.0; wicked-core#850, core-ts ≥ 0.7.46) The receipt of this unit's LAST gate,
    *  as `gateEvaluated.assurance` carried it. ABSENT until a gate ran, and on an older engine. */
   assurance?: AssuranceReceipt;
@@ -1811,6 +1820,8 @@ export interface CaptureReport {
 export interface SessionView {
   session: AgentSession;
   units: WorkUnit[];
+  /** (api-types next) Seats Core would refuse when reassigning the executing cursor’s distinct review. */
+  cursor_review_excluded_seats?: string[] | null;
 }
 
 /**
@@ -1960,12 +1971,33 @@ export interface SeatHealth {
   lastErrorAt?: string;
 }
 
+/** (api-types next) Name, CLI, model and effort saved for one managed seat. */
+export interface SeatDefaults {
+  name: string;
+  provider: { kind: 'cli'; key: string };
+  model: string | null;
+  effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | null;
+}
+
+/** (api-types next) A CLI a managed seat can use: whether it is ready, whether it lists its models, and its effort
+ *  levels. From GET /seat-defaults on daemons with managed seats. `ready` means signed in or local. It does not say
+ *  that the seat can take work: read `work_eligible` on the roster for that. */
+export interface SeatProvider {
+  key: string;
+  name: string;
+  ready: boolean;
+  modelCatalog: boolean;
+  efforts: Array<NonNullable<SeatDefaults['effort']>>;
+}
+
 /**
- * A council seat (`AgenticCli`) as returned by `GET /roster`. Only the fields
- * the launch form uses are named; the index signature keeps the (large) rest of
- * the seat intact so it round-trips verbatim into `clisJson` on launch.
+ * A council seat (`AgenticCli`) returned by `GET /roster`. The named fields
+ * support the launch form. The index signature preserves the other fields
+ * when the form passes the seat back in `clisJson`.
  */
 export interface RosterSeat {
+  /** (api-types next) Settings saved for this managed seat. A job chooses its lead separately. */
+  seat_defaults?: SeatDefaults;
   /** (api-types 0.110.0, operator ruling 2026-10-11) An OPT-IN seat (opencode): never in a default
    *  launch roster — a launch surface shows it unticked with `optInNote` ("opt-in: known to stall")
    *  and includes it only when the operator ticks it. ABSENT for every other seat. */
@@ -2110,6 +2142,8 @@ export interface RosterSeat {
    * fails the seat's ACP governance closed at every spawn.
    */
   version_pin?: SeatVersionPin;
+  /** (api-types next) Last behavior check for the active container. All seats using this CLI share this reading. */
+  compatibility?: SeatCompatibility;
   /**
    * (IG1-core-3, wicked-core-ts 0.7.41) The engine's governance class for the seat, derived from
    * its record — passed through verbatim. `null`/absent on an engine before the field.
@@ -2187,6 +2221,27 @@ export interface RosterSeat {
    */
   issues?: SeatIssue[];
   [k: string]: unknown;
+}
+
+/** (api-types next) Proof from the executable inside the active container. Sign-in is independent.
+ * An update can fail while the previous worker still passes its checks. */
+export interface SeatCompatibility {
+  status: 'checking' | 'supported' | 'unchecked' | 'failed' | 'missing';
+  busy: boolean;
+  checked_at: string | null;
+  version: string | null;
+  checks: string[];
+  reason: string | null;
+  update: 'unknown' | 'current' | 'failed' | 'operator' | 'offline';
+  latest: string | null;
+  update_at: string | null;
+  update_error: string | null;
+}
+
+/** (api-types next) POST /system/seat-images/check. Follow progress on GET /roster. */
+export interface CheckSeatImagesResponse {
+  started: boolean;
+  reason?: string;
 }
 
 /** Why a pinned seat reads `unproven` (api-types 0.131.0, crew#1004): `no_answer` — the pin's own
@@ -3382,9 +3437,9 @@ export type WorkerStallEscalatedFrame = {
    *  is the failover TARGET — a different seat from the run's pool when one exists, else the
    *  stalled seat recycled in place. */
   cli?: string;
-  /** action `reassign` (perf#4, additive): the seat that was stalled and reassigned AWAY from,
-   *  when the watchdog knew it. Equal to `cli` on a single-seat in-place recycle. Absent on
-   *  frames from daemons predating the field. */
+  /** The seat that stalled, when known. Equal to `cli` for an in-place recycle.
+   *  Older daemons can omit this field. For `selected_reviewer` (api-types next),
+   *  this identifies the CLI the gate still requires. */
   previousCli?: string;
   /** action `reassign`: automatic reassigns consumed for this run, this one included. */
   escalations?: number;
@@ -3400,8 +3455,9 @@ export type WorkerStallEscalatedFrame = {
    * — every other seat is one this run BENCHED (see `benched`: quota exhausted, signed out — a seat
    * the engine already failed over away from) or one evaluator ≠ creator forbids (see `avoided`),
    * so the unit was left for a human rather than dispatched to a seat known to fail.
+   * `selected_reviewer` (api-types next) — the unit requires the CLI chosen as its gate reviewer.
    */
-  reason?: 'tool_unit' | 'evaluating' | 'evaluator_distinct' | 'no_output' | 'no_eligible_seat';
+  reason?: 'tool_unit' | 'evaluating' | 'evaluator_distinct' | 'no_output' | 'no_eligible_seat' | 'selected_reviewer';
   /**
    * (api-types 0.147.0, crew#972; additive) `true` when the SILENT-TURN rung acted: the cursor
    * unit's seat had streamed no output at all since its dispatch for `workerSilentTurnMinutes`
@@ -3492,6 +3548,15 @@ export type InsightEvent =
   | CliUsageEvent
   | DataUsedEvent
   | GateEvaluatedEvent;
+
+/** (api-types next) The executor returned and the engine is starting isolated QE for this attempt. */
+export type UnitReviewStartedEvent = {
+  type: 'unitReviewStarted';
+  session: string;
+  ord: number;
+  attempt: number;
+  reviewer: string;
+};
 
 /** §3 B2 — a unit was dispatched (initial + each re-dispatch); `attempt>0` = rework. */
 export interface UnitDispatchedEvent {
@@ -8653,7 +8718,10 @@ export interface BlastRadiusFreshness {
 }
 
 export interface BlastRadius {
+  /** (api-types next) The searched name, or the exact SymbolId when the daemon supports lookups by id and uses the supplied id. */
   target: string;
+  /** (api-types next) Estate's scored edges. With no scores the mean and minimum are null, even if dependents exist. */
+  confidence?: { avg: number | null; min: number | null; edge_count: number };
   /** crew#1555: estate's depth and drift; studio can delete its hand-declared subset. */
   dependents: Array<{
     id: string; name: string; kind: string; file: string; line: number;
@@ -9603,6 +9671,8 @@ export interface InteractiveDemoStepDraft {
  *    bridge's `web` default.
  */
 export interface InteractiveDocCreateRequest {
+  /** (api-types next) Installed editor kind for explicit custom document routing. */
+  artifact_kind?: string;
   /** The doc name; the bridge slugifies it (409 when taken or retired). */
   name?: string;
   /**
@@ -9655,6 +9725,8 @@ export interface InteractiveDocCreateRequest {
  * `project_id` echoed for a project-bound doc.
  */
 export interface InteractiveDocCreateResult {
+  /** (api-types next) Editor kind, when the document service saves and returns it. */
+  artifact_kind?: string;
   name: string;
   head: number;
   kind?: 'doc' | 'demo';
@@ -9664,8 +9736,8 @@ export interface InteractiveDocCreateResult {
 }
 
 /**
- * Crew's 400 on `POST /projects/:projectId/interactive/api/docs` when the request names a
- * repository the document cannot be grounded on (F-046; api-types 0.30.0). Nothing was created
+ * Crew's 400 on `POST /projects/:projectId/interactive/api/docs` for a repository, project, proposal
+ * or editor-kind refusal (F-046; api-types 0.30.0; editor kinds: api-types next). Nothing was created
  * on the bridge.
  */
 export interface InteractiveDocCreateRefusal {
@@ -9679,8 +9751,9 @@ export interface InteractiveDocCreateRefusal {
    * canonicalizes an OMITTED `project` from the route. `proposal_grant_refused` (api-types 0.171.0) — `chat_id`
    * without `proposal_id` (or the reverse), or no `proposal_accepting` record of the caller's in that chat that names
    * this document, this mount and every requested repository.
+   * `invalid_artifact_kind` (api-types next) — a malformed editor kind or an editor kind on a demo.
    */
-  code: 'repo_not_in_project' | 'unfiled_doc_repo' | 'invalid_repo_ref' | 'ambiguous_repo_ref' | 'project_mismatch' | 'proposal_grant_refused';
+  code: 'repo_not_in_project' | 'unfiled_doc_repo' | 'invalid_repo_ref' | 'ambiguous_repo_ref' | 'project_mismatch' | 'proposal_grant_refused' | 'invalid_artifact_kind';
   /** The refs the request named, as spelled (best-effort stringified when malformed). */
   requested: string[];
   /** The subset of `requested` that matched no member repo (`repo_not_in_project` only). */
@@ -9891,6 +9964,8 @@ export interface DocFloorCheck {
  * docs from several projects at once cannot otherwise recover.
  */
 export interface InteractiveDocSummary {
+  /** (api-types next) Editor kind, when the document service returns it. Export style is independent. */
+  artifact_kind?: string;
   /** The doc name (slug). */
   name: string;
   /** Manifest `kind`; a manifest without one lists as `doc`. */
@@ -9946,6 +10021,8 @@ export type InteractiveSeamKind = 'draft' | 'edit' | 'chat' | 'demo' | 'theme' |
 
 /** One document on the daemon-wide listing (api-types 0.36.0). */
 export interface InteractiveDocIndexRow {
+  /** (api-types next) Editor kind, when the index includes it. An older index can omit it even for a saved custom editor. */
+  artifact_kind?: string;
   /** The project whose docs root holds the document. A root SHARED by several projects (the same
    *  explicit `interactiveRoot` binding on each) lists once,
    *  under the first project in listing order (the synthesized `default` first). */
@@ -10470,6 +10547,15 @@ export type ChatTranscriptRecord =
       text: string;
       seats: string[];
       attachments?: ChatAttachment[];
+      /** (api-types next) The accepted ask's 202 identities. Absent on older messages. Step numbers restart when a
+       *  change of lead or a resumed conversation starts a fresh run in the same chat. */
+      answer?: {
+        runId: string;
+        stepId: string;
+        /** (api-types next) Exact published guide used on this accepted turn. The transcript omits the guide's text;
+         *  that text is part of the answer step's instructions. */
+        guide?: Pick<CapabilityGuide, 'name' | 'label' | 'provider' | 'generation' | 'sha256'>;
+      };
       /** (api-types 0.170.0) Sent by the chat's owner, a person (the message route's own check). Only these words count
        *  as the person's for a proposal (a demo address, a document they named). ABSENT for any other sender. */
       owner?: true;
@@ -10787,6 +10873,11 @@ export interface PersonProposalBody {
   /** The person's words after the command, the job's intent. */
   words?: string;
   source: 'pick' | 'command' | 'question' | 'suggestion' | 'swap';
+  /** (api-types next) One line of a completed answer in this chat, for `source` `pick` or `command`. Send only when the
+   *  daemon advertises chatAnswerContext. For `quote`, use a complete trimmed line after removing enclosing `**` and a
+   *  leading answer label: `**Answer: 45 folders remain.**` is quoted as `45 folders remain.`. A length outside 1 to
+   *  150 UTF-16 code units returns 400. Failed verification returns 409 `answer_unavailable`. */
+  priorAnswer?: { runId: string; quote: string };
   requestId: string;
 }
 
@@ -10929,10 +11020,20 @@ export interface ProposalTime {
   label: string;
 }
 
+/** (api-types next) Rigor requested for a job proposed in chat. */
+export type RigorProfile = 'auto' | 'low' | 'medium' | 'high';
+
 /** A proposal as crew resolved it. Every line is crew's: the seat chose only the block's words. */
 export interface ArtifactProposal {
   /** `<chatId>:<turnId>` for a turn's proposal (later slices add `<chatId>:redo:<runId>` / `:retry:`). */
   pid: string;
+  /** (api-types next) Helpers selected for review at Start. */
+  helperGateSeats?: string[];
+  /** (api-types next) Rigor selected at Start. */
+  rigorProfile?: RigorProfile;
+  /** (api-types next) The workflow allows choosing helper reviewers at Start. The installed engine must support them
+   *  too; otherwise the choice is refused with 409 `proposal_blocked`. */
+  helperGateChoice?: true;
   chatId: string;
   /** The turn whose reply carried the block; `null` for a crew-made proposal (`sourceRunId`). */
   turnId: string | null;
@@ -11019,6 +11120,8 @@ export interface ArtifactProposal {
   /** The person's first words (the job's intent) and the details carried from corrections, in order. */
   words?: string;
   details?: string[];
+  /** (api-types next) Server-verified source of a removable input. The check covers only the original answer. */
+  priorInput?: { runId: string; quote: string; evidence: 'saved' | 'reviewed' };
   /** The values given for the job's other inputs (a demo's address, the requirements picked), as Go launches them. */
   inputs?: Record<string, ProposalInputValue>;
   /** A QE skip the person gave (shown in the sentence, carried in the launch). */
@@ -11169,6 +11272,14 @@ export interface ChatProposalView {
 export interface ChatProposalDecisionBody {
   decision: 'go' | 'not_now';
   edits?: ProposalEdits;
+  /** (api-types next) Reviewer CLIs for the Go of a governed job whose proposal has helperGateChoice. Choose 1 to 8
+   *  available reviewers whose CLI families and binaries are independent of the lead and of each other. Omit in power
+   *  mode, with reduced assurance, for workflow gates and on older daemons. Retrying Go keeps the accepted reviewers. */
+  helperGateSeats?: string[];
+  /** (api-types next) Requested rigor for the Go of a governed job whose workflow supports it. When available,
+   *  `GET /rigor` lists the `jobProfiles` the engine supports. Omit with reduced assurance and when the daemon does not
+   *  accept rigor profiles. Retrying Go keeps the starting profile. */
+  rigorProfile?: RigorProfile;
   /** Accept reduced assurance on a job's Go. Else 400 `reduced_assurance_not_applicable`.
    * A refused launch's `retryWith: { reducedAssurance: true }` can be sent with Go again. */
   reducedAssurance?: boolean;
@@ -11265,8 +11376,9 @@ export interface ChatStartedOn {
 export interface ChatHistoryEntry {
   /** The chat id: `GET /chats/:id/messages` reopens it, `POST /chats/:id/close` ends it. */
   id: string;
-  /** The first operator message, whitespace-collapsed and cut at 80 characters (an ellipsis
-   *  included); "New chat" before the first message. */
+  /** The first operator message, with whitespace collapsed and up to 80 characters including an ellipsis.
+   *  A workflow-only chat can use the opening command and words (api-types next).
+   *  Older daemons and chats without an opening title can return "New chat". */
   title: string;
   /** Where the chat was started, when the opener said (`ChatOpenBody.startedOn`); else `null`. */
   startedOn: ChatStartedOn | null;
@@ -12979,6 +13091,91 @@ export interface SystemRestartResponse {
   supervisor: 'launchd' | 'systemd' | 'declared' | null;
 }
 
+/** (api-types next) Published guidance module. The daemon retains the body. */
+export interface CapabilityGuide {
+  provider: string;
+  label: string;
+  reference: string;
+  name: string;
+  generation: number;
+  sha256: string;
+}
+
+/** (api-types next) Create a runtime or connect to an existing one. */
+export type ClusterSetupMode = 'new' | 'existing';
+/** (api-types next) Input for POST /system/cluster/inspect on daemons with runtime setup. */
+export interface ClusterInspectionRequest {
+  context: string;
+  /** Use only with the explicit desktop account choice offered in options. */
+  useDesktopConfig?: true;
+  /** Echo the one-use code issued by this daemon for this check. It must be entered separately on the Mac. */
+  confirmationCode?: string;
+}
+
+/** (api-types next) Review of one cluster and profile from POST /system/cluster/inspect. No admin credentials pass over HTTP. */
+export interface ClusterInspection {
+  schema: 'wicked.cluster.inspect/1';
+  ok: true;
+  context: string;
+  host: string;
+  target: string;
+  controller: {
+    state: 'ready' | 'absent' | 'incompatible' | 'unknown';
+    pinned: string;
+    found: string | null;
+  };
+  namespace: { name: string; state: 'absent' | 'owned' | 'foreign' | 'unknown' };
+  singleNode: boolean | null;
+  scopedCredential: { present: boolean; sameCluster: boolean | null };
+  admission: { policy: 'present' | 'absent' | 'unknown' };
+  allowedModes: ClusterSetupMode[];
+  reasons: string[];
+  /** Short-lived proof of this person's preview. Redeemed once. */
+  review: string;
+}
+
+/** (api-types next) Reviewed target and options for POST /system/cluster/setup. */
+export interface ClusterSetupRequest {
+  context: string;
+  mode: ClusterSetupMode;
+  target: string;
+  review: string;
+  /** Permit downloading dependencies and building a missing worker image. */
+  prepareImage?: true;
+}
+
+/** (api-types next) Progress and outcome of a runtime setup attempt. */
+export interface ClusterSetupStatus {
+  mode: ClusterSetupMode;
+  context: string;
+  target: string;
+  startedAt: string;
+  finishedAt: string | null;
+  state: 'running' | 'succeeded' | 'refused' | 'failed';
+  reason?: string;
+  /** Resources a successful setup created. Empty after a failure: read `left`. */
+  created: string[];
+  /** Resources a successful setup found in place and left alone. */
+  skipped: string[];
+  /** Resources reported as left behind after a failed setup, including deliberately retained resources. */
+  left: string[];
+}
+
+/** (api-types next) Setup choices and current status from GET /system/cluster/options. */
+export interface ClusterSetupOptions {
+  /** An administrator must explicitly choose the desktop account configuration at inspection. */
+  desktopConfig?: true;
+  /** When set, macOS asks for separate confirmation before inspection and again before setup. */
+  macConfirmation?: true;
+  guides: CapabilityGuide[];
+  /** Loading is temporary. Local inspection and setup status are available immediately. */
+  guidance: 'loading' | 'available' | 'unavailable' | 'ambiguous';
+  /** Inspecting or applying setup requires a human administrator. Others receive `admin` here and a null `status`, and
+   *  can still read the setup guidance. */
+  access: 'ready' | 'admin' | 'host' | 'unavailable' | 'profile' | 'scratch' | 'configuration';
+  status: ClusterSetupStatus | null;
+}
+
 /** `POST /api/v1/system/cluster/install` body: the kube context (default `rancher-desktop`). */
 export interface ClusterInstallRequest {
   context?: string;
@@ -13992,6 +14189,8 @@ export interface RunAcceptanceWalkthrough {
  * ("Checked by a walkthrough: 3 of 3 steps at a1b2c3d."); it cites counts and the tree, never a path.
  */
 export interface RunAcceptanceSummary {
+  /** (api-types next) The completed job did not require a separate QE verdict. The ledger read remains unsatisfied. */
+  separateQeLedger?: true;
   /** The run had something to prove (`gate.required`). */
   required: boolean;
   /** Deny-dominates across the repo ledger and every walkthrough (`gate.satisfied`). */
@@ -14357,6 +14556,10 @@ export interface TeamPlanStep {
   /** (crew#1311) The step's output is an answer its caller reads: the substance floor asks only
    *  that an answer exists. */
   answer_only?: boolean;
+  /** (api-types next) The evaluator can return explicit failures for bounded automatic rework. */
+  auto_rework_on_fail?: boolean;
+  /** (api-types next) The selected reviewer CLI for this step. */
+  reviewer_seat?: string;
   /** The deliverables the step must produce. */
   required_deliverables?: string[];
 }
@@ -15276,6 +15479,7 @@ export interface CatalogEntry {
   executes_code: boolean;
   /** `"tool"`: a step of this entry supplies its own command (`deliver`); else `"agent"`. */
   executor: 'agent' | 'tool';
+  /** Validator specified by this catalog entry, or null when unspecified. */
   validator_pin: string | null;
   /** The entry carries a validator pin (a step may not remove or swap it). */
   pinned: boolean;
@@ -18756,6 +18960,27 @@ export interface InsightsReview {
   recommendations: InsightsRecommendation[];
   watching: Array<{ id: string; title: string; line: string }>;
   error: string | null;
+}
+
+/** (api-types next) Usage event from the served build’s catalog. */
+export type StudioUsageEvent =
+  | { kind: 'view'; view: string; entry: 'direct' | 'sidebar' | 'recents' | 'search' | 'history' | 'internal' | 'redirect'; previous?: string }
+  | { kind: 'redirect'; view: string }
+  | { kind: 'shown' | 'used'; view: string; component: string }
+  | { kind: 'accepted' | 'failed'; view: string; action: string };
+/** (api-types next) Traffic category for a usage batch. */
+export type StudioTraffic = 'browser' | 'automated';
+/** (api-types next) Request body for POST /insights/usage on daemons with Studio usage reporting. */
+export interface StudioUsageBatch { traffic: StudioTraffic; events: StudioUsageEvent[] }
+/** (api-types next) Receipt returned by POST /insights/usage. */
+export interface StudioUsageReceipt { received: number }
+/** (api-types next) Daily counts returned by GET /insights/usage. */
+export interface StudioUsageResponse {
+  today: string;
+  retentionDays: number;
+  dropped: number;
+  traffic: StudioTraffic;
+  rows: (StudioUsageEvent & { date: string; count: number })[];
 }
 
 /** `GET /insights`: the review history, newest first. */
