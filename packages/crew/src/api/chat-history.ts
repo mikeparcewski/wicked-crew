@@ -14,7 +14,7 @@
  * the old entry to `<id>--<closedAt ms>` first, so a reuse never overwrites a past conversation.
  */
 
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, writeSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
@@ -424,9 +424,169 @@ export class ChatHistoryStore {
   /** Whether `actorId` may see the entry: entries are per opener under `auth: required`
    *  (`actorId` null = local mode, everyone). An unknown id is nobody's. */
   visibleTo(id: string, actorId: string | null): boolean {
+    // A chat created before authentication has no team owner, even if its direct link is known.
+    return actorId === null ? this.read(id) !== null : this.ownedBy(id, actorId);
+  }
+
+  // ── Durable private-run marks ─────────────────────────────────────────────────────────────────────────────────────────
+  // A chat's own run (the ask-path run) is private to the chat's opener. The mark that says so lives HERE, with the chat's
+  // ownership data, one small file per session id under `<dir>/private-runs/`, written and fsynced BEFORE the run launches:
+  // it does not depend on the audit trail (rotation, truncation, a failed boot read) or on a flag in a launch entry.
+  private readonly markCache = new Map<string, { chatId: string; instance?: string } | null>();
+
+  /** Backfill pre-mark team conversations before serving reads or running Learn. Only a server-authored
+   *  answer.runId belongs to the chat. Proposal, artifact and quoted job references are never adopted. */
+  recoverPrivateRuns(index: Pick<import('./run-timing-index.js').RunTimingIndex,
+    'privateLaunchCandidates' | 'principalFor' | 'createdAtFor' | 'chatIdFor' | 'markLaunchHistoryUnreadable'>): void {
+    const recover = (run: string, chat: string): void => {
+      if (this.markPath(run) === null || this.privateRunMark(run) !== 'none') return;
+      try {
+        this.markPrivateRun(run, chat);
+      } catch {
+        // Read-only store: keep the run hidden for this boot and retry on the next.
+        this.markCache.set(run, { chatId: '' });
+        index.markLaunchHistoryUnreadable();
+      }
+    };
+    // The transcript preserves the original chat instance after reuse of the id or rotation of the audit.
+    if (existsSync(this.dir)) {
+      try {
+        for (const file of readdirSync(this.dir)) {
+          if (!file.endsWith('.json')) continue;
+          const id = file.slice(0, -5);
+          for (const m of this.messages(id) ?? []) {
+            if (m?.kind === 'user' && typeof m.answer?.runId === 'string') recover(m.answer.runId, id);
+          }
+        }
+      } catch {
+        index.markLaunchHistoryUnreadable();
+      }
+    }
+    // A deleted or newer chat is never enough to claim an older run.
+    for (const run of index.privateLaunchCandidates()) {
+      if (this.privateRunMark(run) !== 'none') continue;
+      const id = index.chatIdFor(run);
+      const entry = id === undefined ? null : this.read(id);
+      const matches = entry !== null && entry.actorId === index.principalFor(run)
+        && entry.createdAt <= (index.createdAtFor(run) ?? 0);
+      recover(run, matches ? entry.id : '');
+    }
+  }
+
+  private markPath(sessionId: string): string | null {
+    return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(sessionId) ? join(this.dir, 'private-runs', `${sessionId}.json`) : null;
+  }
+
+  /** The original recovery pass wrote an empty mark for daemon-launched document drafts.
+   *  Only that exact file is repairable. The read path deliberately also returns an empty
+   *  chat id for corrupt marks, which must stay closed. */
+  hasEmptyRecoveryMark(sessionId: string): boolean {
+    const path = this.markPath(sessionId);
+    if (path === null) return false;
+    try {
+      if (!lstatSync(path).isFile()) return false;
+      const raw = readFileSync(path, 'utf8');
+      const { at } = JSON.parse(raw) as { at?: number };
+      return typeof at === 'number' && Number.isSafeInteger(at) && at > 0 && raw === JSON.stringify({ sessionId, chatId: '', at });
+    } catch {
+      return false;
+    }
+  }
+
+  /** Retain a deny-all result for this boot even if an unresolved legacy binding
+   *  has lost its launch record and the mark store is unavailable. */
+  private readonly temporaryHold = { chatId: '' };
+
+  withholdUnmarkedRun(sessionId: string): void {
+    const prior = this.privateRunMark(sessionId);
+    if (prior === 'none') this.markCache.set(sessionId, this.temporaryHold);
+    if (prior === 'unreadable') this.markCache.set(sessionId, { chatId: '' });
+  }
+
+  /** Never mistake a durable mark (even a broken one) for a provisional boot hold. */
+  hasOnlyTemporaryHold(sessionId: string): boolean {
+    const path = this.markPath(sessionId);
+    return path !== null && this.markCache.get(sessionId) === this.temporaryHold &&
+      lstatSync(path, { throwIfNoEntry: false }) === undefined;
+  }
+
+  /** Write (atomic: temp file, fsync, rename, fsync of the directory) the private mark for a run about to launch. Throws when it
+   *  cannot be made durable: the caller must then NOT launch the run. */
+  markPrivateRun(sessionId: string, chatId: string): void {
+    const path = this.markPath(sessionId);
+    if (path === null) throw new Error(`session id ${JSON.stringify(sessionId)} cannot carry a private mark`);
+    const dir = join(this.dir, 'private-runs');
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // Bind to the chat instance. A reusable route id alone does not establish ownership.
+    const instance = this.stateOf(chatId)?.instance;
+    const mark = { chatId, ...(instance !== undefined ? { instance } : {}) };
+    const tmp = `${path}.${randomUUID()}.tmp`;
+    const fd = openSync(tmp, 'w', 0o600);
+    try {
+      writeSync(fd, JSON.stringify({ sessionId, ...mark, at: this.now() }));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, path);
+    try {
+      const dfd = openSync(dir, 'r');
+      try { fsyncSync(dfd); } finally { closeSync(dfd); }
+    } catch { /* a directory fsync is not available on every platform: the file itself is synced */ }
+    this.markCache.set(sessionId, mark);
+  }
+
+  /** The private mark of a run: `{chatId}` (marked), `'none'` (the store answers: no mark) or `'unreadable'` (a mark may exist
+   *  but cannot be read: callers fail closed). */
+  privateRunMark(sessionId: string): { chatId: string; instance?: string } | 'none' | 'unreadable' {
+    const cached = this.markCache.get(sessionId);
+    if (cached !== undefined) return cached ?? 'none';
+    const path = this.markPath(sessionId);
+    if (path === null) return 'none';
+    try {
+      const m = JSON.parse(readFileSync(path, 'utf8')) as { sessionId?: unknown; chatId?: unknown; instance?: unknown };
+      const found = {
+        chatId: m.sessionId === sessionId && typeof m.chatId === 'string' ? m.chatId : '',
+        ...(typeof m.instance === 'string' ? { instance: m.instance } : {}),
+      };
+      this.markCache.set(sessionId, found);
+      return found;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        this.markCache.set(sessionId, null);
+        return 'none';
+      }
+      // Present but unreadable or torn: the run IS marked as far as anyone can tell (never cached as "none").
+      return code === undefined && existsSync(path) ? { chatId: '' } : 'unreadable';
+    }
+  }
+
+  /** Strict owner check for private-by-owner reads (a chat-path run, a live chat's frames and search hits): true only when
+   *  the entry exists, records an opener, and that opener is `actorId`. A missing entry or an old entry with no recorded
+   *  opener is nobody's in team mode. */
+  ownedBy(id: string, actorId: string | null): boolean {
     const e = this.read(id);
-    if (e === null) return false;
-    return actorId === null || e.actorId === null || e.actorId === actorId;
+    return e !== null && e.actorId !== null && actorId !== null && e.actorId === actorId;
+  }
+
+  /** Earlier records have a time instead of an instance. Only the person who owned the chat at
+   *  that time may see them. A later opener cannot inherit a prior decision by choosing the same id. */
+  ownedAt(id: string, actorId: string, at: number): boolean {
+    if (!this.valid(id) || !actorId || !Number.isFinite(at)) return false;
+    const current = this.read(id);
+    if (current !== null && current.createdAt <= at) return current.actorId === actorId;
+    if (!existsSync(this.dir)) return false;
+    const prefix = id + '--';
+    for (const file of readdirSync(this.dir)) {
+      if (!file.startsWith(prefix) || !file.endsWith('.json')) continue;
+      const prior = this.read(file.slice(0, -5));
+      if (prior === null || prior.actorId !== actorId || prior.closedAt === undefined) continue;
+      const suffix = file.slice(prefix.length, -5);
+      if (suffix !== String(prior.closedAt) && !suffix.startsWith(String(prior.closedAt) + '-')) continue;
+      if (prior.createdAt <= at && at <= prior.closedAt) return true;
+    }
+    return false;
   }
 
   /** One entry, or null. `liveCli`: the answering CLI the live path knows now. */

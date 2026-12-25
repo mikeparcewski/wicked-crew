@@ -36,7 +36,7 @@
 
 import { judgeFallbackLabel } from '../core/deliver-text.js';
 import { resolveProjectGraphBinding, type ProjectGraphBinding } from '../projects/graph.js';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createBeneath, listBeneath, mkdirBeneath, readBeneath, statBeneath } from '../api/beneath.js';
 import { basename, dirname, join } from 'node:path';
@@ -56,7 +56,7 @@ import {
 } from './draft-skill.js';
 import { crewStateHome } from '../projects/state-home.js';
 import { DEFAULT_PROJECT_ID } from '../projects/default-project.js';
-import { runDirInsideRepo, snapshotRepo, type SnapshotFailureReason } from './repo-snapshot.js';
+import { runDirInsideRepo, snapshotDigest, snapshotRepo, type SnapshotFailureReason } from './repo-snapshot.js';
 import { resolveInteractiveRoot } from './bridge-root.js';
 import {
   groundingNarration,
@@ -71,8 +71,9 @@ import {
 } from './doc-grounding.js';
 import type { CoreAdapter } from '../core/adapter.js';
 import { draftPresetFor, sourcedDraftRefusal } from '../workflow-catalog/build-v2.js';
-import type { CoreEvent, ProposalShape } from '../core/types.js';
-import { awaitingHumanLine, describeStep, resyncRunUnits, ResyncGate, RunUnits } from './run-units.js';
+import { CATALOG_SEEDS } from '../workflow-catalog/catalog-data.js';
+import type { ArtifactProposal, CoreEvent, ProposalShape, SessionView } from '../core/types.js';
+import { awaitingHumanLine, describeStep, plannedUnitsOfRun, resyncRunUnits, ResyncGate, RunUnits } from './run-units.js';
 import {
   acpFallbackLine,
   ungatedGateNote,
@@ -84,7 +85,7 @@ import { emitOnBus, requireEngineBus, tapBus, type BusEvent } from '../core/bus.
 import type { DocBindingStore } from './doc-binding.js';
 import { recordLanding, type LandingRecordStore } from './landing-record.js';
 import { chatMount, parseArtifactRef, UNFILED_MOUNT } from '../api/chat-context.js';
-import { packetClause, packetDirOf, type SourcePacket } from './source-packet.js';
+import { buildSourcePacket, PACKET_FILE_MAX_BYTES, packetClause, packetDirOf, type SourcePacket } from './source-packet.js';
 
 // ── Vocabulary constants (interactive's, verbatim — src/service/events.js is the truth) ──────
 
@@ -355,10 +356,15 @@ export function recallIntentObject(intent?: RecallIntent): Record<string, string
 export function recallClause(intent?: RecallIntent): string {
   const intentObj = recallIntentObject(intent);
   if (intentObj === undefined) return '';
+  // Governed seats use Garden's read-only estate client, not a registered estate MCP
+  // server. Keep the example static: a project name is data, never shell source.
   return (
     `Before you start, recall relevant prior learnings and decisions for this work: call the ` +
     `wicked-estate MCP memory.recall tool with intent ${JSON.stringify(intentObj)} and a query ` +
-    `describing the task, then ground your work in what it returns (it may be empty — that is fine). `
+    `describing the task. On a governed seat, run the supplied client from your working directory. Do not change to the skills folder. Run ` +
+    `wicked-garden run scripts/_estate_client.py --readonly call '{"tool":"memory.recall","arguments":{"query":"task description","intent":{}}}' ` +
+    `using the query and intent above as JSON data. Keep the run's store and scope. Ground your work in the result. ` +
+    `An empty result is valid. If access is refused, report the refusal separately and stop that lookup. `
   );
 }
 
@@ -370,15 +376,12 @@ export function recallClause(intent?: RecallIntent): string {
  *  from the run env, so the worker supplies only content/facets. */
 export function proposeClause(): string {
   return (
-    `When you learn something reusable that would help a future run — a CLI quirk, a repo build ` +
-    `gotcha, a tool behavior, a project decision — record it: call the wicked-estate MCP ` +
-    `proposal.submit tool with kind_type "memory", payload {"content":"<the learning>","tier":"procedural"}, ` +
-    `and facets tagging ONLY the natural axis it is about (e.g. {"cli":"codex"} for a codex quirk, not ` +
-    `tied to this repo). NEVER include secrets, credentials, tokens, API keys, or personal data — a ` +
-    `promoted proposal becomes shared memory. proposal.submit is a PERMITTED safe write even though your ` +
-    `estate MCP is otherwise read-only (it refuses your other writes) — the proposal is inert (never ` +
-    `recalled or applied) until a human reviews it, so proposing costs nothing and pollutes nothing; ` +
-    `capturing nothing is fine; never fabricate. `
+    `For a reusable lesson, call wicked-estate MCP proposal.submit with kind_type "memory", ` +
+    `payload {"content":"<the learning>","tier":"procedural"} and only the relevant facets, ` +
+    `e.g. {"cli":"codex"} for a Codex quirk. NEVER include secrets, credentials, tokens, API keys, ` +
+    `or personal data. This is the only permitted write to the read-only estate MCP. The proposal ` +
+    `cannot be recalled, applied or shared as memory until a human approves it. Skip this if there ` +
+    `is no lesson. Never fabricate one. `
   );
 }
 
@@ -391,11 +394,8 @@ export function proposeClause(): string {
  * wicked-estate MCP tools pointed at a code graph. This draft run is repo-LESS; when the project's
  * graph binding resolves it is passed on the launch and the tools span the project's indexed repos —
  * but for an UNFILED doc, or when `resolveProjectGraphBinding` returns null, the worker instead gets
- * whatever graph the run binds (its repo's, or none). The clause below therefore instructs the
- * worker — UNCONDITIONALLY — to research through
- * those tools (SearchEntity to find, FetchContent to read, ContextBundle to gather related
- * material, RetrieveEntity/TraverseGraph to follow references) and to ground every claim in what
- * they return, never in placeholders. The index is the grounding path.
+ * whatever graph the run binds. A draft with a resolved subject researches it through the index
+ * or its snapshot. A draft without a subject uses the brief and explicitly supplied sources.
  *
  * FALLBACK — the file snapshot: when a launch-scoped repo snapshot was cloned into the inbox
  * (CREW-UX-8 v4), its path is named ONLY as a secondary/offline backup the worker uses if the
@@ -448,12 +448,14 @@ export function draftProblem(
           `${snapshots[0]!.name !== undefined ? ` (${snapshots[0]!.name})` : ''} instead. `
         : `If the estate tools are unavailable, fall back to the offline repository snapshots at ` +
           `${snapshots.map((s) => `${s.dir} (${s.name})`).join(' and ')} instead. `;
-  const groundingClause =
-    `Ground every claim in the indexed repositories via the wicked-estate MCP tools: ` +
-    `SearchEntity to find relevant code and docs, FetchContent to read them, ContextBundle to gather ` +
-    `related material, and RetrieveEntity/TraverseGraph to follow references — research across all ` +
-    `bound repos and use what those tools return, never placeholders. ` +
-    fallback;
+  const hasSubject = subjects.length > 0 || snapshots.length > 0;
+  const groundingClause = hasSubject
+    ? `Ground every claim in the indexed repositories via the wicked-estate MCP tools: ` +
+      `SearchEntity to find relevant code and docs, FetchContent to read them, ContextBundle to gather ` +
+      `related material, and RetrieveEntity/TraverseGraph to follow references. Research the subject repositories ` +
+      `and use what those tools return, never placeholders. ` +
+      fallback
+    : 'Use the brief and supplied source materials as the sources. Repository research is out of scope because no subject repository was resolved. Review against the brief and supplied materials. Omit unsupported claims and report any missing evidence in the process notes. ';
   // The recall clause (DES-MEM-FACETED-001 Phase 3) sits right beside grounding; `''` when the
   // intent carries no axis, so an unfiled draft reads exactly as it did before this phase.
   const recall = recallClause(intent);
@@ -462,6 +464,7 @@ export function draftProblem(
     `Produce the first draft of the wicked-interactive document "${doc.documentId}" ` +
     `(requested style: ${doc.style} — ${styleContract(doc.style)}). The user's brief: ${brief} ${sources} ` +
     `${subjectClause}${groundingClause}${recall}${propose}` +
+    `The skills folder is read-only. Use the Write tool or an absolute path in Bash for all output. Write the draft to the path below and read it back for the self-check from that same absolute path. ` +
     `The finished draft MUST be written to exactly this absolute file path: ${outPath}`
   );
 }
@@ -794,10 +797,16 @@ export interface InteractiveDraftSubscription {
   /** A3: launch a proposal-bound draft with its derived run id (the caller holds the run id's lock and has checked the
    *  engine). Resolves once the engine accepted the launch; throws when it did not (nothing launched). */
   launchBound(spec: BoundDraft): Promise<void>;
+  /** Restore only a terminal observer for an already launched, human-held create, with no dispatch or bus writes. */
+  watchHeld(view: SessionView, resolution: ArtifactProposal | null, adopt?: () => Promise<boolean>): Promise<boolean>;
+  /** Clean up a held create whose terminal outcome was discovered during boot, while no observer was attached. */
+  clearFinishedSnapshots(runId: string): void;
   /** A3: remove earlier attempts' folders of a bound document BEFORE a new attempt reads its base, so an announce of an
    *  earlier attempt still on the bus can no longer land (its file is gone). Throws when one could not be removed: the new
    *  attempt does not start. */
   fenceBound(documentId: string, runIds: readonly string[], mount: string): void;
+  /** Read an earlier bound attempt's output without following any path through a link. */
+  readBoundDraft(documentId: string, runId: string, mount: string): Buffer | null;
 }
 
 interface InFlight {
@@ -810,6 +819,8 @@ interface InFlight {
    *  half-made clone — Copilot round 2), dropped again when refused/degraded, and every one is
    *  removed on EVERY terminal path. */
   snapshotDirs: string[];
+  /** Only a restored flight relies on persisted repository inputs. Recheck them at the point of use. */
+  restoredRepos?: { refs: string[]; hash: string };
   /** The most recent real narration line (phase transitions overwrite it; the heartbeat repeats it). */
   narration: string;
   /** The governed run id (the in-flight map key), stamped on narration as `run_id` (F-4R2-005). */
@@ -913,6 +924,7 @@ export async function startInteractiveDraftSubscriber(
   const finalizing = new Map<string, string>();
   /** A3: runs whose finalize (floor, announce) is under way: a redelivered terminal frame is not an orphan's. */
   const finalizingRuns = new Set<string>();
+  const unverifiedHolds = new Set<string>();
   let closed = false; // set by stop(): a handler mid-snapshot must never launch after shutdown
 
   /** Emit onto interactive's vocabulary as the `wi-crew` producer. Never throws into the
@@ -967,12 +979,59 @@ export async function startInteractiveDraftSubscriber(
     return flight;
   }
 
+  // Retention is opt-in by proof. An older tree whose two ancestors are shared, writable by others
+  // or owned by someone else keeps its ordinary shutdown cleanup. Never change permissions in place.
+  function privateSnapshots(runDir: string): boolean {
+    try {
+      const base = realpathSync(draftDir);
+      const run = statBeneath(base, basename(runDir));
+      const repos = statBeneath(base, `${basename(runDir)}/repos`);
+      const uid = process.getuid?.();
+      return !!run?.isDirectory() && !!repos?.isDirectory() && run.uid === uid && repos.uid === uid
+        && ((run.mode | repos.mode) & 0o022) === 0 && ((run.mode & 0o077) === 0 || (repos.mode & 0o077) === 0);
+    } catch {
+      return false;
+    }
+  }
+
+  // Only this run's snapshots. Never recurse through a swapped repos/ link or delete other entries.
+  function clearRepos(ref: string, names: string[]): void {
+    const parsed = parseArtifactRef(ref);
+    if (!parsed) return;
+    const root = `${parsed.mount}__${parsed.doc}`;
+    try {
+      const base = realpathSync(draftDir);
+      if (!statBeneath(base, root)?.isDirectory()) return;
+      const repos = join(base, root, 'repos');
+      const st = lstatSync(repos);
+      if (st.isSymbolicLink()) { rmSync(repos); return; }
+      if (!st.isDirectory()) return;
+      for (const name of names) rmSync(join(repos, name), { recursive: true, force: true });
+      if ((st.mode & 0o077) === 0) rmdirSync(repos); // only if empty
+    } catch (err) {
+      if (!['ENOENT', 'ENOTEMPTY'].includes((err as NodeJS.ErrnoException).code ?? '')) log('[interactive-draft] could not clear the repository snapshots');
+    }
+  }
+
+  function clearFinishedSnapshots(runId: string): void {
+    const hit = opts.bindings?.attemptOf(runId);
+    if (!hit || hit.attempt.op === 'refine' || !hit.attempt.outcome || !hit.binding.repos.length
+      || hit.binding.attempts.at(-1)?.runId !== runId || opts.bindings?.busy(hit.binding.ref)
+      || [...inFlight.values()].some((f) => f.documentId === hit.binding.doc && f.projectId === (hit.binding.projectId ?? undefined))) return;
+    const taken = new Set<string>();
+    clearRepos(hit.binding.ref, hit.binding.repos.map((r) => snapshotDirName({ repoRef: r.id, name: r.name, rootPath: r.rootPath }, taken)));
+  }
+
   /** CREW-UX-8 v4: the repo snapshots are launch-scoped — remove them on EVERY terminal path
    *  (success, no-file, emit-failure, run failure/cancel) so the inbox never accretes dead
    *  clones. Best-effort: a leftover snapshot is a disk-space wart, never a correctness one. */
   function removeSnapshots(flight: InFlight): void {
     const dirs = flight.snapshotDirs;
     flight.snapshotDirs = [];
+    if (flight.bound && dirs.length) {
+      clearRepos(flight.bound.ref, dirs.map((dir) => basename(dir)));
+      return;
+    }
     const parents = new Set<string>();
     for (const dir of dirs) {
       try {
@@ -1026,8 +1085,13 @@ export async function startInteractiveDraftSubscriber(
         const hit = opts.bindings.attemptOf(runId);
         // A refine's attempt is the chat seam's (it holds that flight, and settles its own orphan the same way).
         if (hit !== null && hit.attempt.op !== 'refine' && hit.attempt.outcome === undefined && hit.attempt.emittedAt === undefined) {
-          const outcome: BoundOutcome = { kind: 'failed', reason: 'interrupted by a restart' };
+          const terminal = event.type === 'sessionFailed' ? 'The run failed. ' : event.type === 'runCancelled' ? 'The run was stopped. ' : '';
+          const reason = unverifiedHolds.delete(runId)
+            ? terminal + 'The original draft could not be verified after restart. Use Try again to create a new draft.'
+            : 'interrupted by a restart';
+          const outcome: BoundOutcome = { kind: 'failed', reason };
           if (opts.bindings.setOutcome(hit.binding.ref, runId, outcome)) {
+            clearFinishedSnapshots(runId);
             try {
               opts.onBoundOutcome?.(hit.binding.ref, runId, outcome);
             } catch (err) {
@@ -1229,6 +1293,16 @@ export async function startInteractiveDraftSubscriber(
     // A3 (§5.3): the source packet the run was given is checked against the hashes crew holds before anything lands —
     // a changed or missing file fails the landing (the reviewing step was told to check them too).
     if (flight.bound !== undefined) {
+      const proof = flight.restoredRepos;
+      if (proof && await snapshotDigest(draftDir, runId, proof.refs, flight.snapshotDirs, opts.repoSnapshotMaxBytes) !== proof.hash) {
+        const reason = 'The repository snapshot changed after restart. Use Try again to create a new draft.';
+        removeSnapshots(flight);
+        removePacketCopy(flight.bound.runDir, flight.bound.attempt);
+        ledger.recordFailure(flight.ledgerKey ?? draftHandoffKey(documentId, projectId));
+        emitStatus({ ...docScope(documentId, projectId), state: 'error', message: reason });
+        reportBound(flight, runId, { kind: 'failed', reason });
+        return;
+      }
       const changed = packetChanged(flight.bound.runDir, flight.bound.attempt, flight.bound.files);
       if (changed !== null) {
         removeSnapshots(flight);
@@ -1541,7 +1615,7 @@ export async function startInteractiveDraftSubscriber(
       // Track the dest BEFORE the await (Copilot round 2): stop() during the clone must be able
       // to sweep the half-made snapshot through the placeholder flight.
       flight.snapshotDirs.push(dest);
-      const snap = await snapshotRepo(repo.rootPath, dest, { maxBytes: opts.repoSnapshotMaxBytes, log });
+      const snap = await snapshotRepo(repo.rootPath, dest, { maxBytes: opts.repoSnapshotMaxBytes, log, privateDraft: bound !== undefined });
       if (snap.ok) {
         snapshotted.push(repo);
         subjects.push({ name: repo.name, snapshotDir: dest });
@@ -1613,6 +1687,11 @@ export async function startInteractiveDraftSubscriber(
       }
     }
 
+    // The existing private binding gets just the digest. No new snapshot, permission or worker-visible proof.
+    const snapshotHash = bound && bound.repos.length > 0
+      ? await snapshotDigest(draftDir, runId, bound.repos.map((r) => r.repoRef), flight.snapshotDirs, opts.repoSnapshotMaxBytes)
+      : undefined;
+
     // Shutdown gate (Copilot round 2): stop() may have run during the awaits above — its sweep
     // already dropped the placeholder, but a clone can re-materialize files after that rm, and
     // a launch must never start once the subscriber detached from the engine's events.
@@ -1680,7 +1759,7 @@ export async function startInteractiveDraftSubscriber(
     }
     // A6: an earlier run's notes beside this deliverable never stand in for this run's (the floor requires this run's).
     rmSync(notesPathOf(outPath), { force: true });
-    if (bound !== undefined) opts.bindings?.markLaunching(bound.artifactRef, runId);
+    if (bound !== undefined) opts.bindings?.markLaunching(bound.artifactRef, runId, snapshotHash);
     try {
       unitsByRun.set(runId, new RunUnits()); // before the launch: its first plan is announced during it
       await adapter.launchRun({
@@ -1707,7 +1786,7 @@ export async function startInteractiveDraftSubscriber(
             outPath,
             pageBudgetFor(doc.brief, doc.style),
             [...subjects.flatMap((s) => (s.snapshotDir !== undefined ? [s.snapshotDir] : [])), ...(bound !== undefined ? [join(attemptDir, 'records')] : [])],
-            { style: doc.style, notes: notesPathOf(outPath), runId },
+            { style: doc.style, notes: notesPathOf(outPath), runId, repoGrounded: subjects.length > 0 },
           ) +
           packetLine,
         sessionId: runId,
@@ -1875,8 +1954,91 @@ export async function startInteractiveDraftSubscriber(
         return null;
       });
 
+  // Recreate the exact launch inputs from Crew's durable records only. The worker's inbox (even its
+  // MANIFEST) is writable. Never trust it as a source of expected hashes, or refresh a source at boot.
+  async function restoreHeld(view: SessionView, resolution: ArtifactProposal | null): Promise<boolean> {
+    const { session } = view;
+    const runId = session.id;
+    const bindings = opts.bindings;
+    const hit = bindings?.attemptOf(runId);
+    if (closed || landingTap === null || bindings === undefined || !hit || !resolution || resolution.kind !== 'create'
+      || session.status !== 'awaiting_human' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId)) return false;
+    const { binding: b, attempt: a } = hit;
+    const projectId = b.projectId ?? undefined;
+    const key = boundAttemptKey(b.doc, projectId, runId);
+    const row = ledger.get(key);
+    // A repo snapshot is launch-scoped and may have been swept. Never silently discard it from the floor.
+    if (a.op === 'refine' || a.emittedAt !== undefined || a.outcome !== undefined || a.launchedAt === undefined
+      || row?.runId !== runId || row.emittedAt !== undefined || row.failedAt !== undefined
+      || session.repo_ref != null || session.workdir != null
+      || (session.project_id !== undefined && session.project_id !== b.projectId)
+      || (session.chat_id !== undefined && session.chat_id !== b.chatId)
+      || (session.proposal_id !== undefined && session.proposal_id !== a.pid)
+      || (session.artifact_ref !== undefined && session.artifact_ref !== b.ref)
+      || resolution.pid !== a.pid || resolution.chatId !== b.chatId || resolution.filedIn.projectId !== b.projectId
+      || session.workflow_id !== draftPresetFor(resolution.shape?.card, resolution.shape?.option)
+      || b.ref !== `${b.mount}/${b.doc}` || b.mount !== (chatMount(projectId) ?? UNFILED_MOUNT) || !parseArtifactRef(b.ref)
+      || b.attempts.filter((x) => x.outcome === undefined).length !== 1
+      || !Number.isSafeInteger(a.base) || a.base < 0) return false;
+    const unavailable = (): never => { throw new Error('a live source cannot be consulted on recovery'); };
+    const prior = `retry-draft:${resolution.sourceRunId}`;
+    const packet = await buildSourcePacket({
+      runId, chatId: b.chatId, pid: a.pid, cutoffTurnId: b.cutoffTurnId, resolution, records: [],
+      held: { tokens: b.tokens, bytes: (name) => bindings.packetBytes(b.ref, name) },
+      ...(resolution.sourceRunId && b.tokens[prior]?.length === 1 ? { priorDraftToken: prior } : {}),
+    }, { runs: unavailable, brief: unavailable, docsRoot: unavailable, attachment: unavailable });
+    const seed = CATALOG_SEEDS.find((c) => c.id === resolution.what.entry);
+    const style = seed?.launch.kind === 'document' ? seed.launch.style : 'web';
+    const budget = pageBudgetFor(resolution.brief ?? resolution.what.title, style);
+    const root = `${b.mount}__${b.doc}`;
+    const runDir = join(draftDir, root);
+    const attempt = attemptDirName(runId);
+    const attemptDir = join(runDir, attempt);
+    const outPath = join(attemptDir, `${b.doc}-v1.html`);
+    const files = packet.files.map((f) => ({ name: f.name, sha256: f.sha256, bytes: f.bytes.length }));
+    const refs = b.repos.map((r) => r.id);
+    if (JSON.stringify(refs) !== JSON.stringify(resolution.repoRefs ?? [])) return false;
+    const taken = new Set<string>();
+    const dirs = b.repos.map((r) => join(runDir, 'repos', snapshotDirName({ repoRef: r.id, name: r.name, rootPath: r.rootPath }, taken)));
+    if (dirs.length > 0) {
+      if (!a.snapshotHash || !privateSnapshots(runDir) || await snapshotDigest(draftDir, runId, refs, dirs, opts.repoSnapshotMaxBytes) !== a.snapshotHash) return false;
+    } else if (a.snapshotHash !== undefined) return false;
+    const floor = draftQualityClause(outPath, budget, [...dirs, join(attemptDir, 'records')], {
+      style, notes: notesPathOf(outPath), runId, repoGrounded: dirs.length > 0,
+    });
+    // Match the original engine task, including its floor, attempt path and every hash. Never infer weaker
+    // checks from a changed catalog. Reuse the normal finalizer to verify everything again at completion.
+    if (!session.problem.endsWith(` ${floor} ${packetClause(attemptDir, packet, PROCESS_NOTES_WHERE)}`)
+      || statBeneath(realpathSync(draftDir), `${root}/${attempt}`)?.isDirectory() !== true
+      || packetChanged(runDir, attempt, files) !== null || closed || finalizingRuns.has(runId)
+      || !bindings.live(runId) || [...inFlight.values()].some((f) => f.documentId === b.doc && f.projectId === projectId)) return false;
+    const units = new RunUnits();
+    units.replace(plannedUnitsOfRun(runId, view.units));
+    unitsByRun.set(runId, units);
+    inFlight.set(runId, {
+      runId, documentId: b.doc, projectId, outPath, snapshotDirs: dirs,
+      ...(a.snapshotHash ? { restoredRepos: { refs, hash: a.snapshotHash } } : {}),
+      ledgerKey: key, floor: { budget, style },
+      narration: 'Waiting for your decision.',
+      bound: { ref: b.ref, runDir, attempt, attemptDir, files, base: a.base, struck: packet.struck },
+    });
+    unverifiedHolds.delete(runId);
+    return true;
+  }
+
   return {
     ledger,
+    clearFinishedSnapshots,
+    watchHeld: (view, resolution, adopt) => {
+      const id = view.session.id;
+      if (inFlight.has(id)) return Promise.resolve(inFlight.get(id)?.bound !== undefined);
+      unverifiedHolds.add(id);
+      const watch = adopt === undefined ? restoreHeld(view, resolution)
+        : adopt().then((confirmed) => confirmed && restoreHeld(view, resolution));
+      // A decision may arrive while the canonical packet is being read. Preserve its exact event order.
+      resync.hold(id, watch.then(() => undefined));
+      return watch;
+    },
     inFlightDocs: () => [
       ...new Set([
         ...[...inFlight.values()].map((f) => f.documentId),
@@ -1886,6 +2048,18 @@ export async function startInteractiveDraftSubscriber(
         ...(opts.bindings?.all() ?? []).filter((b) => b.attempts.some((a) => a.outcome === undefined && (a.launchingAt !== undefined || a.launchedAt !== undefined || a.emittedAt !== undefined))).map((b) => b.doc),
       ]),
     ],
+    readBoundDraft: (documentId, runId, mount) => {
+      if (parseArtifactRef(`${mount}/${documentId}`) === null || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId)) {
+        throw new Error('the earlier draft has an invalid attempt identity');
+      }
+      const rel = `${mount}__${documentId}/${attemptDirName(runId)}/${documentId}-v1.html`;
+      try {
+        return readBeneath(realpathSync(draftDir), rel, PACKET_FILE_MAX_BYTES).data;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw err;
+      }
+    },
     fenceBound: (documentId: string, runIds: readonly string[], mount: string) => {
       // Fence pre-upgrade scratch too; no flight survives a restart.
       const left = [
@@ -1924,7 +2098,20 @@ export async function startInteractiveDraftSubscriber(
         // materializing is swept as well — and the handler's own closed-gate re-sweeps
         // whatever the in-flight clone re-materializes after this rm. The engine's workers
         // die with the daemon, so nothing is still reading the snapshot.
-        if (flight !== undefined) removeSnapshots(flight);
+        if (!flight) continue;
+        // Only a positively identified held job keeps its existing complete snapshot. Unknown, launching,
+        // running and terminal jobs keep the original cleanup behavior.
+        if (flight.bound && flight.snapshotDirs.length) {
+          const hit = opts.bindings?.attemptOf(runId);
+          if (hit?.binding.ref === flight.bound.ref && hit.attempt.launchedAt !== undefined && hit.attempt.snapshotHash
+            && !hit.attempt.outcome && hit.attempt.emittedAt === undefined) {
+            try {
+              const session = (await adapter.runView(runId))?.session;
+              if (session?.id === runId && session.status === 'awaiting_human' && privateSnapshots(flight.bound.runDir)) continue;
+            } catch { /* no confirmed hold */ }
+          }
+        }
+        removeSnapshots(flight);
       }
       finalizing.clear(); // nothing is finalizing after the subscriber detaches
       await landingTap?.stop();

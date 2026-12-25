@@ -18,8 +18,11 @@ it.skipIf(!REQUIRED && !garden)('the real Crew claims floor accepts a packet cit
   const spawn = vi.spyOn(childProcess, 'spawn');
   try {
     const packet = await buildSourcePacket({
-      runId: 'draft', chatId: 'chat', pid: 'chat:turn', cutoffTurnId: 'turn', records: [],
-      resolution: { what: { title: 'Coverage', label: 'Document' }, brief: 'coverage report', sources: [{ token: 'run:evidence', status: 'ok' }] } as ArtifactProposal,
+      runId: 'draft', chatId: 'chat', pid: 'chat:turn', cutoffTurnId: 'turn', records: [
+        { at: 1, kind: 'user', turnId: 'turn', owner: true, text: 'The rehearsal begins at 4:25 PM.', seats: [] },
+      ],
+      resolution: { what: { title: 'Coverage', label: 'Document' }, brief: 'coverage report',
+        sources: [{ token: 'chat', status: 'ok' }, { token: 'run:evidence', status: 'ok' }] } as ArtifactProposal,
     }, {
       runs: async () => [{ session: { id: 'evidence' } } as SessionView],
       brief: async () => ({ runId: 'evidence', title: 'Coverage', status: 'completed', markdown: 'Coverage reached 80%.\n', sha256: 'unused' }),
@@ -37,9 +40,62 @@ it.skipIf(!REQUIRED && !garden)('the real Crew claims floor accepts a packet cit
       if (cited) expect(result.breaches).toEqual([]);
       else expect(result.breaches).toContainEqual(expect.stringMatching(/^claims:/));
     }
+    const person = packet.canonical.find((f) => f.name.startsWith('person-'))!;
+    const line = person.bytes.toString().split('\n').findIndex((text) => text.includes('4:25 PM')) + 1;
+    expect(line).toBeGreaterThan(0);
+    for (const time of ['4:25', '5:29']) {
+      writeFileSync(html, `<html><body><p data-source="${person.name}:${line}">The rehearsal begins at ${time} PM.</p></body></html>`);
+      const result = await runDraftFloor(html, { pages: null, exact: false, source: 'unknown' }, [records], {}, { gardenRoot: () => garden });
+      expect(result.verdict, result.summary).toBe(time === '4:25' ? 'pass' : 'fail');
+    }
     expect(spawn).toHaveBeenCalledWith(process.execPath, expect.arrayContaining([join(garden, 'scripts', 'wicked-garden.mjs'), 'run', 'scripts/draft/self_check.py', '--repo', records]), expect.any(Object));
   } finally {
     spawn.mockRestore();
     rmSync(attempt, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(!REQUIRED && !garden)('checks meeting numbers against the actual direct command, including a calculated count', async () => {
+  if (!garden) throw new Error('Set WICKED_GARDEN_ROOT to the Garden checkout.');
+  const dir = mkdtempSync(join(tmpdir(), 'direct-claims-floor-'));
+  try {
+    const pid = 'chat:p:1234567890abcdef0123';
+    const words = 'The workshop has 12 places and 9 signups.';
+    const resolution: ArtifactProposal = {
+      chatId: 'chat', turnId: null, pid, kind: 'create', seat: 'claude', words,
+      shape: { card: 'communicate', option: 'meeting-prep', depth: null, by: 'person', source: 'command' },
+      what: { title: 'Workshop', label: 'Document', entry: 'document-static', outcome: null },
+      brief: 'The generated summary says 15 places.', reason: null,
+      sources: [{ token: 'chat', status: 'ok', label: 'this conversation' }],
+      repos: [], helpers: { seats: ['claude'], label: 'Claude' }, time: null, stops: null,
+      filedIn: { projectId: null, label: 'this conversation' }, blocked: null,
+    };
+    const packet = await buildSourcePacket({
+      runId: 'r-direct', chatId: 'chat', pid, cutoffTurnId: null, resolution,
+      records: [{ at: 1, turnId: 'person:1234567890abcdef0123', kind: 'proposal', proposal: resolution }],
+    }, {
+      runs: async () => [], brief: async () => { throw new Error('unexpected run'); },
+      docsRoot: async () => null, attachment: () => null,
+    });
+    const record = packet.canonical.find((f) => f.name.startsWith('person-request-'))!;
+    const line = record.bytes.toString().split('\n').findIndex((l) => l === words) + 1;
+    expect(line).toBeGreaterThan(0);
+    const records = join(dir, 'records');
+    mkdirSync(records);
+    writeFileSync(join(records, record.name), record.bytes);
+    const html = join(dir, 'meeting.html');
+    for (const [claim, expected] of [
+      ['The workshop has 12 places and 9 signups.', 'pass'],
+      ['The workshop has 15 places and 9 signups.', 'fail'],
+      ['Places left: 12 - 9 = 3 places', 'pass'],
+      ['Places left: 12 - 9 = 4 places', 'fail'],
+    ] as const) {
+      const calc = claim.includes('=') ? ' data-calculation="count"' : '';
+      writeFileSync(html, `<html><body><p data-source="${record.name}:${line}"${calc}>${claim}</p></body></html>`);
+      const result = await runDraftFloor(html, { pages: null, exact: false, source: 'unknown' }, [records], {}, { gardenRoot: () => garden });
+      expect(result.verdict, result.summary).toBe(expected);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -21,13 +21,14 @@
 import type { ArtifactProposal, ChatTranscriptRecord, ProposalIdentity, SessionView } from '../core/types.js';
 import { parseArtifactRef, UNFILED_MOUNT } from '../api/chat-context.js';
 import { LaunchRefusal, foldProposals, type ProposalDispatch, type ProposalDispatcher } from '../api/chat-proposals.js';
+import { draftPresetFor } from '../workflow-catalog/build-v2.js';
 import { DEFAULT_PROJECT_ID } from '../projects/default-project.js';
 import { realpathSync } from 'node:fs';
 
 import { readBeneath } from '../api/beneath.js';
-import { readDocHead } from './chat-events.js';
+import { INTERACTIVE_CHAT_WORKFLOW, readDocHead } from './chat-events.js';
 import type { BoundRepo, DocBinding, DocBindingAttempt, DocBindingStore } from './doc-binding.js';
-import type { BoundDraft, BoundOutcome } from './draft-events.js';
+import type { BoundDraft, BoundOutcome, InteractiveDraftSubscription } from './draft-events.js';
 import { buildSourcePacket, packetCutoff, type PacketDeps, type SourcePacket } from './source-packet.js';
 
 export interface CreateLauncherDeps {
@@ -42,6 +43,7 @@ export interface CreateLauncherDeps {
   launchBound: ((spec: BoundDraft) => Promise<void>) | null;
   /** Remove earlier attempts' folders of the document before this attempt reads its base (`fenceBound`). */
   fence?: (documentId: string, runIds: readonly string[], mount: string) => void;
+  readPriorDraft?: InteractiveDraftSubscription['readBoundDraft'];
   /** The chat's records (live transcript or kept history). */
   records(chatId: string): ChatTranscriptRecord[];
   /** The chat's instance now (its history nonce), or `null`. */
@@ -76,6 +78,14 @@ export function refuseLostSources(resolution: ArtifactProposal, packet: SourcePa
     code: overCap ? 'packet_over_cap' : 'source_gone',
     error: lost.map((s) => `${s.token} cannot be used (${s.reason})`).join('; '),
   });
+}
+
+function retryDraftScope(proposal: ArtifactProposal): string {
+  return JSON.stringify([
+    proposal.filedIn?.projectId ?? null,
+    [...(proposal.repoRefs ?? [])].sort(),
+    proposal.sources.filter((s) => s.status === 'ok').map((s) => s.token).sort(),
+  ]);
 }
 
 export class CreateLauncher implements ProposalDispatcher {
@@ -113,13 +123,15 @@ export class CreateLauncher implements ProposalDispatcher {
     const projectId = ref.mount === UNFILED_MOUNT ? null : ref.mount;
     const root = await this.deps.docsRoot(ref.projectId);
     if (root === null) throw new Error(`${projectId === null ? 'Unfiled' : `project ${projectId}`} is no longer on this daemon`);
-    // An earlier attempt's folder goes BEFORE the base is read: an announce of it still on the bus can no longer land.
-    this.deps.fence?.(ref.doc, (this.deps.bindings.get(ref.ref)?.attempts ?? []).map((a) => a.runId).filter((id) => id !== d.identity.runId), ref.mount);
+    const held = this.deps.bindings.get(ref.ref);
+    const beforeFence = res.sourceRunId === undefined ? undefined : readDocHead(root, ref.doc)?.head ?? 0;
+    const priorDraftToken = held === null || beforeFence === undefined ? undefined : this.keepRetryDraft(d, held, beforeFence);
+    // Fence the prior output before reading the launch base. Only its read-only source copy survives.
+    this.deps.fence?.(ref.doc, (held?.attempts ?? []).map((a) => a.runId).filter((id) => id !== d.identity.runId), ref.mount);
     const head = readDocHead(root, ref.doc);
 
     // 1. Recorded before anything is created or launched. A retry keeps the binding's repositories, graph, cutoff, chat
     //    instance and the project the chat itself was in (which says whether the packet is re-checked).
-    const held = this.deps.bindings.get(ref.ref);
     const repos = held?.repos ?? (await this.boundRepos(res));
     // The stored graph binding. A document moved out of the chat's own scope gets none: a project graph would reach
     // repositories the move cut (§4.2), and only the accepted ones are snapshotted.
@@ -196,6 +208,7 @@ export class CreateLauncher implements ProposalDispatcher {
         records: chatNow === null ? [] : this.deps.records(chatNow),
         ...(chatNow !== null ? { storageChatId: chatNow } : {}),
         held: { tokens: binding.tokens, bytes: (name) => this.deps.bindings.packetBytes(ref.ref, name) },
+        ...(priorDraftToken !== undefined && base === beforeFence ? { priorDraftToken } : {}),
         ...(binding.scopeProject !== binding.projectId ? { recheckProject: binding.projectId } : {}),
       },
       this.deps.packetDeps,
@@ -230,6 +243,21 @@ export class CreateLauncher implements ProposalDispatcher {
     });
   }
 
+  private keepRetryDraft(d: ProposalDispatch, binding: DocBinding, base: number): string | undefined {
+    const prior = binding.attempts.find((a) => a.runId === d.resolution.sourceRunId);
+    if (prior?.outcome?.kind !== 'failed' || prior.base !== base) return undefined;
+    if (this.deps.chatIdOf(binding.chatId, binding.chatInstance) !== d.chatId) return undefined;
+    const original = foldProposals(this.deps.records(d.chatId)).get(prior.pid)?.accepting?.resolution;
+    if (original === undefined || retryDraftScope(original) !== retryDraftScope(d.resolution)) return undefined;
+    const token = `retry-draft:${prior.runId}`;
+    if (binding.tokens[token]?.length === 1) return token;
+    const bytes = this.deps.readPriorDraft?.(binding.doc, prior.runId, binding.mount);
+    if (bytes === undefined || bytes === null || bytes.length === 0) return undefined;
+    const name = `prior-draft-${prior.runId}.html`;
+    this.deps.bindings.addPacket(binding.ref, [{ name, bytes }], { [token]: [name] });
+    return token;
+  }
+
   /** The resolution's repositories with their registered roots (a repository unregistered since is left out, said). */
   private async boundRepos(res: ArtifactProposal): Promise<BoundRepo[]> {
     const want = res.repoRefs ?? [];
@@ -261,6 +289,15 @@ export function routeProjectOf(mount: string): string {
 export interface ReconcileDeps {
   bindings: DocBindingStore;
   sessions(): Promise<SessionView[]>;
+  /** Recheck a previously running job before cancellation, since another job can take 30 s to drain. */
+  current?(runId: string): Promise<SessionView | undefined>;
+  /** At a human hold, recover only the original create's completion observer. Never launch or decide. */
+  watchHeld?: InteractiveDraftSubscription['watchHeld'];
+  /** Positive launch provenance. A binding or display actor alone never authorizes an adoption. */
+  canRecordHeld?(binding: DocBinding, attempt: DocBindingAttempt, actor: string): boolean;
+  records?(chatId: string): readonly ChatTranscriptRecord[];
+  /** Raw engine views do not include Crew's membership join. */
+  projectOf?(runId: string): string | undefined;
   cancelRun(runId: string): Promise<unknown>;
   /** The document's versions now: its head and, per version, the run that made it (the
    *  I1 contract: `run_id` on each new entry). `null` = not readable. */
@@ -288,8 +325,8 @@ export interface ReconcileDeps {
 const TERMINAL_STATUSES: ReadonlySet<string> = new Set(['completed', 'cancelled', 'failed']);
 
 /**
- * DES-CHAT-ARTIFACTS-001 §6.2 (A3): at daemon start, BEFORE the generic boot resume (which skips bound runs), every
- * proposal-bound attempt without a recorded outcome is settled. An `accepting` proposal whose run exists is decided, and
+ * DES-CHAT-ARTIFACTS-001 §6.2 (A3): at daemon start, BEFORE the generic boot resume (which skips bound runs),
+ * a human hold remains the person's to decide. For other attempts an `accepting` proposal whose run exists is decided, and
  * the run's launch facts are recorded again if a crash lost them. An attempt crew had announced landed when the
  * document's manifest names its run (the I1 contract). Every other attempt with a run lost its seam flight in the restart: its
  * engine run is cancelled to a CONFIRMED terminal state, then "interrupted by a restart" is recorded, and only then are
@@ -310,6 +347,50 @@ export async function reconcileBoundAttempts(deps: ReconcileDeps): Promise<void>
   if (pending.length === 0) return;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const views = new Map((await deps.sessions()).map((v) => [v.session.id, v] as const));
+  // Arm held creates before waiting for ANY other run to stop. The engine persists the decision, not our
+  // completion observer. Recover only a person's existing Go receipt, never decide the job's open gate.
+  async function preserve(b: DocBinding, a: DocBindingAttempt, view: SessionView): Promise<void> {
+    try {
+      if (a.emittedAt === undefined && deps.watchHeld !== undefined) {
+        const project = deps.projectOf === undefined ? view.session.project_id ?? null : deps.projectOf(a.runId) ?? null;
+        const refine = a.op === 'refine';
+        const id = refine ? a.chatId : b.chatId;
+        const instance = refine ? a.chatInstance : b.chatInstance;
+        const chat = id && instance ? deps.chatIdOf(id, instance) : null;
+        const read = () => chat === null ? undefined : foldProposals(deps.records?.(chat) ?? []).get(a.pid);
+        const card = read();
+        const go = card?.accepting;
+        const matched = project === b.projectId && go?.identity.runId === a.runId && go.identity.artifactRef === b.ref
+          && (refine || go.actor === b.owner) && go.resolution.pid === a.pid && go.resolution.chatId === id
+          && go.resolution.kind === (refine ? 'refine' : 'create');
+        const decided = (c: typeof card) => c?.state === 'decided' && c.decision === 'go'
+          && c.result?.stub === false && c.result.runId === a.runId && c.result.artifactRef === b.ref;
+        let adopt: (() => Promise<boolean>) | undefined;
+        // A Go records intent, not ownership. Conflicting or unavailable owner evidence must prevent
+        // observing the draft as well as adopting a launch, even when a decided receipt survived.
+        const eligible = matched && chat !== null && (card?.state === 'accepting' || decided(card))
+          && view.session.workflow_id === (refine ? INTERACTIVE_CHAT_WORKFLOW : draftPresetFor(go.resolution.shape?.card, go.resolution.shape?.option))
+          && deps.canRecordHeld?.(b, a, go.actor) === true;
+        if (eligible) {
+          // A refine's accepting actor may differ from the document's first author.
+          deps.ensureLaunchRecord({ ...b, owner: go.actor }, a);
+          if (card?.state === 'accepting') adopt = async () => {
+            await deps.settleAccepting(chat, a.pid);
+            return decided(read());
+          };
+        }
+        if (refine) await adopt?.();
+        else if (await deps.watchHeld(view, eligible && (decided(card) || adopt) ? go.resolution : null, adopt)) return;
+      }
+    } catch {
+      // A missing transcript, unreadable source or disabled seam must never turn into a cancellation.
+    }
+    deps.log(`[proposals] boot: run ${a.runId} is waiting for a human decision. Its draft could not be verified after restart. Review the job before deciding. If no draft lands, use Try again after the run ends. If the draft service is offline, restart with it enabled first.`);
+  }
+  await Promise.all(pending.map(({ b, a }) => {
+    const view = views.get(a.runId);
+    return view?.session.status === 'awaiting_human' ? preserve(b, a, view) : undefined;
+  }));
   for (const { b, a } of pending) {
     const view = views.get(a.runId);
     if (view === undefined) {
@@ -318,6 +399,7 @@ export async function reconcileBoundAttempts(deps: ReconcileDeps): Promise<void>
       if (a.launchingAt !== undefined) deps.bindings.clearLaunching(b.ref, a.runId);
       continue;
     }
+    if (view.session.status === 'awaiting_human') continue;
     deps.ensureLaunchRecord(b, a);
     // A5: a refine accepted in another chat is settled in that chat.
     const chatNow = a.chatId !== undefined ? deps.chatIdOf(a.chatId, a.chatInstance ?? null) : deps.chatIdOf(b.chatId, b.chatInstance);
@@ -332,6 +414,18 @@ export async function reconcileBoundAttempts(deps: ReconcileDeps): Promise<void>
       }
     }
     let status = String(view.session.status);
+    if (!TERMINAL_STATUSES.has(status) && deps.current !== undefined) {
+      const now = await deps.current(a.runId).catch(() => undefined);
+      if (now?.session.id !== a.runId) {
+        deps.log(`[proposals] boot: could not confirm the current state of ${a.runId}. Review the job before stopping it.`);
+        continue;
+      }
+      if (now.session.status === 'awaiting_human') {
+        await preserve(b, a, now);
+        continue;
+      }
+      status = String(now.session.status);
+    }
     if (!TERMINAL_STATUSES.has(status)) {
       try {
         await deps.cancelRun(a.runId);

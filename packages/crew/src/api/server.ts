@@ -165,6 +165,7 @@ import { installEndpointManifestHook } from './endpoint-manifest.js';
 import { WorkerStallWatchdog } from './stall-watchdog.js';
 import { ChatAttachmentStore } from './chat-attachments.js';
 import { ChatHistoryStore } from './chat-history.js';
+import { canRecordHeldLaunch, markDocumentRun } from './document-run-owner.js';
 import { RunLivenessSampler } from './run-liveness.js';
 import { resumeRunningCampaigns } from '../campaign/boot-resume.js';
 import { resumeOrphanedRuns } from '../core/run-boot-resume.js';
@@ -3156,10 +3157,21 @@ export async function createServer(
       // DES-CHAT-ARTIFACTS-001 §5.2 (A3): chat-made documents; `create` is real only when the draft seam is armed.
       docBindings,
       docLandings,
-      ...(draftSub !== null ? { launchBoundDraft: draftSub.launchBound, fenceBoundDraft: draftSub.fenceBound } : {}),
+      ...(draftSub !== null ? {
+        launchBoundDraft: (spec) => {
+          if (auth.mode === 'required') markDocumentRun(chatHistory, docBindings, spec, runTimingIndex);
+          return draftSub.launchBound(spec);
+        },
+        fenceBoundDraft: draftSub.fenceBound, readBoundDraft: draftSub.readBoundDraft,
+      } : {}),
       // A5: a refine is real only when the chat seam is armed AND the draft seam is (its landing watch settles every
       // proposal-bound attempt on `version.created` / `draft.conflict`; codex A5 r1).
-      ...(chatSub !== null && draftSub !== null ? { launchBoundRefine: chatSub.launchBound } : {}),
+      ...(chatSub !== null && draftSub !== null ? {
+        launchBoundRefine: (spec) => {
+          if (auth.mode === 'required') markDocumentRun(chatHistory, docBindings, spec, runTimingIndex);
+          return chatSub.launchBound(spec);
+        },
+      } : {}),
       // crew#899: a chat's checkouts are brought to their upstream (when clean) before it reads them.
       freshenCheckout: (root: string) => freshenCheckout(root),
       ...(skillsRuntime !== undefined ? { skills: skillsRuntime } : {}),
@@ -3423,8 +3435,8 @@ export async function createServer(
   // the engine at bootstrap (core#124) but never moved — resume every run whose trail ends on that
   // frame, once, and audit it as `run.resumed {via: 'boot'}`; a live run (trail continues) is untouched.
   //
-  // DES-CHAT-ARTIFACTS-001 §6.2 (A3): proposal-bound runs are reconciled FIRST and skipped by that sweep. An `accepting`
-  // proposal whose run exists is decided; every attempt without a recorded outcome either landed while the daemon was
+  // DES-CHAT-ARTIFACTS-001 §6.2 (A3): proposal-bound runs are reconciled FIRST and skipped by that sweep. A
+  // human hold stays open, with a verified draft observer if possible. Other attempts either landed while the daemon was
   // down (crew had announced it and the document's head moved past its base) or lost its seam flight in the restart:
   // its engine run is cancelled to a confirmed terminal state, `landing_failed` says "interrupted by a restart", and
   // only then are the chat and the document released and Try again offered. Never a redispatch.
@@ -3444,6 +3456,12 @@ export async function createServer(
     return reconcileBoundAttempts({
       bindings: docBindings,
       sessions: () => adapter.sessionsDetail(),
+      records: (chatId) => chatHistory.messages(chatId) ?? [],
+      current: (runId) => adapter.runView(runId),
+      projectOf: (runId) => membershipIndex.projectOf(runId),
+      ...(draftSub === null ? {} : { watchHeld: draftSub.watchHeld }),
+      canRecordHeld: (b, a, actor) => draftSub !== null && (a.op !== 'refine' || chatSub !== null)
+        && canRecordHeldLaunch(chatHistory, runTimingIndex, docBindings, auth.mode === 'required', b, a, actor),
       cancelRun: (runId) => adapter.cancelRun(runId),
       docVersions: (projectId, doc) => docVersionsOf(interactiveDocsRoot(projectId ?? undefined), doc),
       chatIdOf: (chatId, instance) => chatHistory.idOfInstance(chatId, instance),
@@ -3458,7 +3476,10 @@ export async function createServer(
       hasLandingFailed: (runId) => runTimingIndex.landingFailedOf(runId) !== undefined,
       // Every attempt's document link, every boot (the ledger row of a run a crash recovered may not exist).
       linkDocument: (runId, doc) => docRuns.set(runId, doc),
-      onOutcome: onBoundOutcome,
+      onOutcome: (ref, id, outcome) => {
+        draftSub?.clearFinishedSnapshots(id);
+        onBoundOutcome(ref, id, outcome);
+      },
       log: (m) => app.log.warn(m),
     });
   }
