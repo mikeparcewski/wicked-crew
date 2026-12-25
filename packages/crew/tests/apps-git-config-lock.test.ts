@@ -2,7 +2,7 @@
 // moment is never overwritten, and a key somebody set meanwhile is kept.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -46,10 +46,22 @@ it('a git config edit during the write is refused by git, never lost, and succee
   expect(git('config', '--local', '--get', 'user.name').stdout.trim()).toBe('wicked apps');
 });
 
-it('a config another command holds is left as it is, and its lock too', async () => {
+it('a lock another git command lets go of is waited for, and its edit is kept', async () => {
+  writeFileSync(lock(), `${readFileSync(join(root, '.git', 'config'), 'utf8')}[person]\n\tedit = kept\n`);
+  const theirs = setTimeout(() => renameSync(lock(), join(root, '.git', 'config')), 500); // how git publishes its edit
+  try {
+    expect(await new AppGit(root).setMissingConfig([['user.name', 'wicked apps']])).toEqual(['user.name']);
+  } finally {
+    clearTimeout(theirs);
+  }
+  expect(git('config', '--local', '--get', 'person.edit').stdout.trim()).toBe('kept');
+  expect(git('config', '--local', '--get', 'user.name').stdout.trim()).toBe('wicked apps');
+});
+
+it('a lock that stays is refused, naming the file and when to delete it; the config and the lock are left as they are', async () => {
   const before = readFileSync(join(root, '.git', 'config'), 'utf8');
   writeFileSync(lock(), 'theirs');
-  await expect(new AppGit(root).setMissingConfig([['user.name', 'wicked apps']])).rejects.toThrow(/config\.lock exists: another git command/);
+  await expect(new AppGit(root).setMissingConfig([['user.name', 'wicked apps']])).rejects.toThrow(/\.git\/config\.lock is still there .*once no git command is running in this repository it is safe to delete that file/);
   expect(readFileSync(join(root, '.git', 'config'), 'utf8')).toBe(before);
   expect(readFileSync(lock(), 'utf8')).toBe('theirs');
 });

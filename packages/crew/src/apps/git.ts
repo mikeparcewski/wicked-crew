@@ -30,6 +30,7 @@ import { constants as fsConstants } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { devNull, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { deflateSync } from 'node:zlib';
 
 import { gitChildEnv } from '../core/exec.js';
@@ -39,6 +40,8 @@ export const SHA_RE = /^[0-9a-f]{40}$/;
 
 const OUTPUT_CAP = 16 * 1024 * 1024;
 const TIMEOUT_MS = 30_000;
+const CONFIG_LOCK_TRIES = 10;
+const CONFIG_LOCK_WAIT_MS = 200;
 const IDENTITY = { name: 'wicked-crew', email: 'apps@wicked-crew.invalid' };
 
 export class AppGitError extends Error {
@@ -281,12 +284,16 @@ export class AppGit {
   async setMissingConfig(values: ReadonlyArray<readonly [string, string]>): Promise<string[]> {
     await this.ensureDirs([this.gitDir], { create: false });
     const lock = join(this.gitDir, 'config.lock');
-    let held: Awaited<ReturnType<typeof open>>;
-    try {
-      held = await open(lock, 'wx', 0o600);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      throw new AppGitError(`${lock} exists: another git command is changing this repository's config; try again, and delete that file if no git command is running`);
+    let held: Awaited<ReturnType<typeof open>> | undefined;
+    // Another git command holds the lock for a moment: wait for it, about two seconds in all.
+    for (let tries = 0; held === undefined; tries++) {
+      try {
+        held = await open(lock, 'wx', 0o600);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        if (tries === CONFIG_LOCK_TRIES) throw new AppGitError(`${lock} is still there after two seconds, so another git command is changing this repository's config or one stopped half-way; once no git command is running in this repository it is safe to delete that file, then try again`);
+        await sleep(CONFIG_LOCK_WAIT_MS);
+      }
     }
     let placed = false;
     try {
