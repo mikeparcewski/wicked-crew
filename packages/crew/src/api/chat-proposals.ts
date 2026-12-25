@@ -73,7 +73,7 @@ import type {
 } from '../core/types.js';
 import type { CatalogSeed } from '../workflow-catalog/catalog-data.js';
 import type { ServedState } from '../workflow-catalog/build-v2.js';
-import { parseCommand, resolveOption } from '../workflow-catalog/build-v2.js';
+import { jobCard, parseCommand, resolveOption } from '../workflow-catalog/build-v2.js';
 import { CATALOG_V2_CARDS } from '../workflow-catalog/catalog-data-v2.js';
 import { REVIEW_CHANGE_WORKFLOW, REVIEW_PROVENANCE_WINDOW_DAYS } from './review-change.js';
 
@@ -105,16 +105,19 @@ import {
   STAND_IN_PENDING_NOTE,
   seatsShortLine,
   briefOf,
+  earlierInputLabel,
   inputLines,
   repoNamedIn,
   SELF_SEATED,
   mentionsPullRequest,
+  lowersCheck,
   prNumberOfUrl,
   type DeliveredPr,
   type JobChat,
   type JobContext,
   type JobFacts,
 } from './chat-jobs.js';
+import { chatOutputs, selectedOutputs, type ChatOutput } from './chat-document-sources.js';
 import { artifactExists, artifactHead, artifactIsCut, chatMount, parseArtifactRef, UNFILED_MOUNT } from './chat-context.js';
 import { ATTACHMENT_MAX_FILE_BYTES } from './chat-attachments.js';
 import { documentPathPlan, type PacketDeps } from '../interactive/source-packet.js';
@@ -123,6 +126,7 @@ import type { JobTurnContext, MakeDigest } from './chat-scope.js';
 import { catalogDigest, detect, detectable } from '../workflow-catalog/detect.js';
 import { OnboardBlock, resolveOnboard, type OnboardBlockBody, type OnboardResolveDeps } from './proposal-onboard.js';
 import { CUT_BLOCKING, CutBlock, cutInterruptedWords, resolveCut, type CutBlockBody, type CutResolveDeps } from './proposal-cut.js';
+import { crewAppOf, demoAppTarget } from './recording.js';
 import { STAND_IN_CARD_ASK, STAND_IN_CHOICE_ASK } from '../core/stand-in.js';
 import { lostFrom } from '../core/run-history.js';
 import type { SameSeatPlan } from '../interactive/review-models.js';
@@ -687,12 +691,25 @@ export interface ProposalChat {
   analysis: boolean;
 }
 
+/** (B2) An action the chat offers the person for its current job; the person's click is the consent. */
+export interface FollowUpOffer {
+  kind: 'include-followups';
+  runId: string;
+  count: number;
+  label: string;
+}
+
 /** A chat job's run, as typed plan edits read it (DES-CATALOG-002 §2.4). */
 export type HeldPlan =
   | { state: 'held'; ord: number; planRev: number; reshapeable: boolean; lead: string | null }
-  | { state: 'running' | 'ended' };
+  | { state: 'running' }
+  /** `ended`: the run is terminal. `status` and the count of evaluator follow-ups let a chat turn say so (absent = unknown). */
+  | { state: 'ended'; status?: string; followUps?: number };
 
 export interface ChatProposalDeps {
+  /** Verify a selected line against the authorized job output. Never rely on the client's copy alone. */
+  verifyAnswer?: (chatId: string, projectId: string | null, records: readonly ChatTranscriptRecord[],
+    answer: { runId: string; quote: string }) => Promise<false | 'saved' | 'reviewed'>;
   /** Ask the engine about judges for these seats and binding, retaining a reshape's launch configuration. */
   coverage?: (keys: readonly string[], bound: boolean, relaunch?: ArtifactProposal['relaunch']) => import('../core/assurance.js').JudgeCoverage | null;
   /** The operations crew advertises (and `proposals`). */
@@ -833,6 +850,12 @@ function bindingOf(records: readonly ChatTranscriptRecord[], turnId: string): { 
     if (r.kind === 'context') latest = r;
   }
   return { binding: latest, turnHas: false };
+}
+
+/** Cut at the selecting turn, even when a retry can see later records. */
+function outputsBefore(records: readonly ChatTranscriptRecord[], turnId: string, chatId: string, mount: string | null): ChatOutput[] {
+  const at = records.findIndex((r) => r.turnId === turnId && r.kind === 'user');
+  return chatOutputs(chatId, mount, foldProposals(at < 0 ? records : records.slice(0, at)).values());
 }
 
 /** Hosts the demo recorder can reach (DES §10: a loopback-only jail). The seat's instructions name the same three
@@ -1506,6 +1529,8 @@ export class ChatProposals {
       jobDocuments?: boolean;
       /** Draft documents are sized by their shared packet plan after scope authorization. */
       packetDocuments?: boolean;
+      // Approval of a previous job is not permission to attach it to a different request.
+      carried?: ReadonlySet<string>;
     },
   ): Promise<ProposalSource[]> {
     const out: ProposalSource[] = [];
@@ -1513,6 +1538,9 @@ export class ChatProposals {
     const mine = chatMount(ctx.chat.projectId);
     let runs: SessionView[] | null = null;
     const allRuns = async (): Promise<SessionView[]> => (runs ??= await this.sourceRuns(ctx.chatId));
+    // Only document packets may use an accepted create as a source. This does
+    // not expand what an agent may name for edits or what another chat can read.
+    let previous: ChatOutput[] | undefined;
     const canonical = new Set<string>();
     const push = (src: ProposalSource): void => {
       // Two spellings of one source (a prefix and the full id) are one chip.
@@ -1524,7 +1552,10 @@ export class ChatProposals {
       push({ token, label, status: 'struck', reason, ...(projectId !== undefined ? { projectId } : {}) });
     };
     for (const raw of ctx.jobDocuments === true ? tokens : tokens.slice(0, PROPOSAL_SOURCES_MAX)) {
-      const token = raw.trim();
+      const trimmed = raw.trim();
+      // Some seats copy the active conversation's ID from their context instead of writing `chat`.
+      // Both identify the same source; an ID for any other conversation remains unauthorized.
+      const token = ctx.jobDocuments !== true && trimmed === ctx.chatId ? 'chat' : trimmed;
       if (seen.has(token)) continue;
       seen.add(token);
       if (ctx.jobDocuments === true && !token.startsWith('attachment:') && !token.startsWith('doc:')) {
@@ -1624,8 +1655,19 @@ export class ChatProposals {
         const projectId = projectOfMount(ref.mount);
         const open = ctx.binding?.artifact?.ref === ref.ref ? ctx.binding.artifact : undefined;
         const named = ctx.personNamed || open !== undefined || (ctx.binding?.named.docs ?? []).includes(ref.ref) || wordsNameRef(ctx.words, ref.ref);
-        const title = open?.title ?? titleSeen(ctx.records, ref.ref, ctx.turnId) ?? humanDoc(ref.doc);
-        if (!named) {
+        let output: ChatOutput | undefined;
+        if (!named && ctx.jobDocuments && ctx.packetDocuments && ctx.carried?.has(token)) {
+          previous ??= outputsBefore(ctx.records, ctx.turnId, ctx.chatId, mine);
+          const prior = previous.find((o) => o.ref === ref.ref);
+          if (prior !== undefined) {
+            const view = (await allRuns()).find((v) => v.session.id === prior.runId);
+            const session = view?.session as { chat_id?: string | null; artifact_ref?: string | null } | undefined;
+            if (view && view.session.status === 'completed' && runMount(view) === mine &&
+                session?.chat_id === ctx.chatId && session.artifact_ref === prior.ref) output = prior;
+          }
+        }
+        const title = open?.title ?? titleSeen(ctx.records, ref.ref, ctx.turnId) ?? output?.title ?? humanDoc(ref.doc);
+        if (!named && output === undefined) {
           strike(`doc:${ref.ref}`, title, 'not open or named in this chat', projectId);
           continue;
         }
@@ -1635,7 +1677,7 @@ export class ChatProposals {
         }
         const root = await this.deps.docsRoot(ref.projectId);
         const head = root === null ? null : artifactHead(root, ref.doc);
-        if (head === null) strike(`doc:${ref.ref}`, title, 'no such document', projectId);
+        if (head === null || (output !== undefined && head < 1)) strike(`doc:${ref.ref}`, title, 'no such document', projectId);
         else push({ token: `doc:${ref.ref}`, label: `${title} v${head}`, status: 'ok', projectId });
         continue;
       }
@@ -1650,11 +1692,11 @@ export class ChatProposals {
     return this.authorizeDocumentsAt(chatId, tokens, this.deps.records(chatId), '\u0000');
   }
 
-  private async authorizeDocumentsAt(chatId: string, tokens: readonly string[], records: readonly ChatTranscriptRecord[], turnId: string, packetDocuments = false, cache = false): Promise<ProposalSource[]> {
+  private async authorizeDocumentsAt(chatId: string, tokens: readonly string[], records: readonly ChatTranscriptRecord[], turnId: string, packetDocuments = false, cache = false, carried: readonly string[] = []): Promise<ProposalSource[]> {
     tokens = tokens.slice(0, 20);
     const chat = this.deps.chat(chatId);
     if (chat === null) return [...new Set(tokens.map((t) => t.trim()))].map((token) => ({ token, label: token.slice(0, 40), status: 'struck', reason: 'the chat has ended' }));
-    const scoped = await this.resolveSources(tokens, { chatId, turnId, records, ...bindingOf(records, turnId), chat, words: personWords(records, turnId), personNamed: false, jobDocuments: true, packetDocuments });
+    const scoped = await this.resolveSources(tokens, { chatId, turnId, records, ...bindingOf(records, turnId), chat, words: personWords(records, turnId), personNamed: false, jobDocuments: true, packetDocuments, carried: new Set(carried) });
     if (!packetDocuments) return scoped;
     const deps = this.deps.registry.documentPacketDeps();
     const planned = deps === null ? [] : await documentPathPlan(scoped.filter((s) => s.status === 'ok').map((s) => s.token), chatId, deps, { cache });
@@ -2116,7 +2158,8 @@ export class ChatProposals {
   private async firstGone(chatId: string, p: ArtifactProposal): Promise<string | null> {
     let runs: SessionView[] | null = null;
     const documents = p.sentence?.tokens.flatMap((t) => t.kind === 'documents' ? t.documents ?? [] : []) ?? [];
-    const checked = documents.length === 0 ? [] : await this.authorizeDocumentsAt(chatId, documents.filter((s) => s.status === 'ok').map((s) => s.token), this.deps.records(chatId), '\u0000', p.kind === 'create');
+    const approved = documents.filter((s) => s.status === 'ok').map((s) => s.token);
+    const checked = approved.length === 0 ? [] : await this.authorizeDocumentsAt(chatId, approved, this.deps.records(chatId), '\u0000', p.kind === 'create', false, approved);
     const struck = checked.find((s) => s.status === 'struck');
     if (struck !== undefined) return `${struck.label} cannot be used (${struck.reason})`;
     // A3: a repository the card names must still be registered (never silently dropped from the launch).
@@ -2611,7 +2654,7 @@ export class ChatProposals {
     let ctx = await this.jobContext(chatId, base.id, null, 'person', chat, { revises: held.pid, lineage: held.lineage ?? held.pid, notes: [] });
     if (this.concernsPr(held, edits, ctx)) ctx = await this.withDeliveredPrs(ctx);
     const merged = await this.mergeJobRevision(held, edits, ctx);
-    const card = CATALOG_V2_CARDS.find((c) => c.id === merged.facts.card);
+    const card = jobCard(merged.facts.card, ctx.served);
     if (card === undefined || (merged.facts.card === held.shape?.card && optionFor(card, merged.facts.option) === held.shape?.option && merged.facts.depth === held.shape?.depth)) return null;
     const option = optionFor(card, merged.facts.option);
     let needs: string[] = [];
@@ -2684,8 +2727,24 @@ export class ChatProposals {
       } else if (held?.state === 'running') {
         context.running = { runId: job.runId, label: job.proposal.what.label };
       }
+      // (B2) A finished job's follow-ups are NOT mentioned to the lead on their own: nothing about a job's outputs
+      // reaches it unless the person clicks the offered action ({@link followUpOffer}) or names the job.
     }
     return { mode, context };
+  }
+
+  /**
+   * (B2) The one-click action offered for this chat's CURRENT job (its newest launched one): include its review
+   * follow-ups in the composer. Offered only once that job has finished with at least one follow-up; it carries the run
+   * id (for the click), the count and the job's label, and goes to the person's client, never to the lead.
+   */
+  async followUpOffer(chatId: string): Promise<FollowUpOffer | null> {
+    const job = this.launchedJob(chatId);
+    if (job === null || this.deps.heldPlan === undefined) return null;
+    const held = await this.deps.heldPlan(job.runId).catch(() => null);
+    if (held?.state !== 'ended' || (held.followUps ?? 0) <= 0) return null;
+    const label = job.proposal.what.label;
+    return { kind: 'include-followups', runId: job.runId, count: held.followUps!, label: label.length > 60 ? `${label.slice(0, 59)}…` : label };
   }
 
   /** The chat as a job's resolution sees it, or `null` once it has ended. */
@@ -2826,7 +2885,13 @@ export class ChatProposals {
     const powerPresets = (await this.deps.powerPresets?.(chat.projectId).catch(() => null)) ?? null;
     const { eligible: roster, pool, refusal } = await this.seatPool();
     const standInsFor = this.deps.standInsFor;
-    return { chatId, pid, turnId, seat, chat, served, roster, pool, projectLabel, qeOff, powerPresets, ...(standInsFor !== undefined ? { standInsFor: (w: string | null) => standInsFor(w) } : {}), ...(this.deps.coverage !== undefined ? { coverage: (keys: readonly string[], bound: boolean) => this.deps.coverage!(keys, bound) } : {}), ...extra, ...(refusal !== undefined ? { seatsUnread: true } : {}) };
+    // Use the same origin and path checks as the recorder. Other loopback sites can also serve /apps/ paths.
+    const crewUrl = process.env['WICKED_CREW_URL'];
+    const appFrameOnly = (url: string): boolean => {
+      const target = demoAppTarget(url);
+      return target !== null && crewAppOf(target.appOrigin, target.launchPath, crewUrl) !== null;
+    };
+    return { chatId, pid, turnId, seat, chat, served, roster, pool, projectLabel, qeOff, powerPresets, appFrameOnly, ...(standInsFor !== undefined ? { standInsFor: (w: string | null) => standInsFor(w) } : {}), ...(this.deps.coverage !== undefined ? { coverage: (keys: readonly string[], bound: boolean) => this.deps.coverage!(keys, bound) } : {}), ...extra, ...(refusal !== undefined ? { seatsUnread: true } : {}) };
   }
 
   /** (crew#2001) {@link deliveredPrs} into a context, once per operation (every check in it reads the same list), with
@@ -2859,7 +2924,7 @@ export class ChatProposals {
 
   /** Source availability matters only to a card that shows this input. Keep a failed read a named refusal. */
   private async loadJobSources(facts: Pick<JobFacts, 'card' | 'option'>, ctx: JobContext): Promise<void> {
-    const card = CATALOG_V2_CARDS.find((c) => c.id === facts.card);
+    const card = jobCard(facts.card, ctx.served);
     const r = card === undefined ? null : resolveOption(card.id, optionFor(card, facts.option), ctx.served);
     if (!r?.resolved.inputs.some((i) => i.id === 'sources') || ctx.jobSources !== undefined) return;
     try {
@@ -2887,7 +2952,7 @@ export class ChatProposals {
    * primary, and a roster of authors only as `no_independent_reviewer`).
    */
   private async reviewRoster(facts: Pick<JobFacts, 'card' | 'option' | 'words' | 'details' | 'repoRef' | 'inputs'>, ctx: JobContext): Promise<JobContext> {
-    const card = CATALOG_V2_CARDS.find((c) => c.id === facts.card);
+    const card = jobCard(facts.card, ctx.served);
     const r = card === undefined ? null : resolveOption(card.id, optionFor(card, facts.option), ctx.served);
     const repo = repoOf(facts, ctx.chat);
     if (r?.workflow !== REVIEW_CHANGE_WORKFLOW || repo === null || this.deps.reviewAuthors === undefined) return ctx;
@@ -2918,7 +2983,7 @@ export class ChatProposals {
   private concernsPr(parent: ArtifactProposal, edits: ProposalRevisionEdits, ctx: JobContext): boolean {
     if (edits.revisesPr !== undefined || parent.prChoice !== undefined || parent.revisesPr !== undefined) return true;
     const makes = (cardId: string | undefined, option: string | null | undefined): boolean => {
-      const card = CATALOG_V2_CARDS.find((c) => c.id === cardId);
+      const card = jobCard(cardId, ctx.served);
       return card !== undefined && resolveOption(card.id, optionFor(card, option ?? undefined), ctx.served)?.resolved.delivers === 'pr';
     };
     return makes(parent.shape?.card, parent.shape?.option) || (edits.card !== undefined && makes(edits.card, edits.option));
@@ -2961,7 +3026,7 @@ export class ChatProposals {
    * resolution (sources, scope, helpers, its own identity), with the conversation's fields on it.
    */
   private async documentProposal(chatId: string, pid: string, facts: JobFacts, ctx: JobContext, records: readonly ChatTranscriptRecord[]): Promise<ArtifactProposal> {
-    const card = CATALOG_V2_CARDS.find((c) => c.id === facts.card)!;
+    const card = jobCard(facts.card, ctx.served)!;
     const r = resolveOption(card.id, optionFor(card, facts.option), ctx.served);
     const style = r?.style ?? null;
     const seed = this.deps.catalog.find((c) => c.launch.kind === 'document' && c.launch.style === style);
@@ -2981,15 +3046,17 @@ export class ChatProposals {
     const choices = (ctx.pool ?? ctx.roster).filter((s) => s.key !== made.helpers?.seats[0]).slice(0, 4).map((s) => ({ label: `${s.name} writes`, edit: { lead: s.key } }));
     const seatsTok: ProposalToken = {
       id: 'seats', kind: 'seats',
-      label: made.helpers === null ? 'two helpers needed' : made.helpers.seats.length === 1 ? `${nameOf(made.helpers.seats[0]!)} writes, then a different-model check of the page (not independent)` : `${nameOf(made.helpers.seats[0]!)} writes, ${nameOf(made.helpers.seats[1]!)} checks`,
+      label: made.helpers === null ? 'This draft needs two helpers' : made.helpers.seats.length === 1 ? `${nameOf(made.helpers.seats[0]!)} writes, then a different-model check of the page (not independent)` : `${nameOf(made.helpers.seats[0]!)} writes and ${nameOf(made.helpers.seats[1]!)} reviews`,
       swap: choices.length > 0 ? { choices } : null,
     };
     const kindTok = { id: 'kind', kind: (card.variant !== undefined ? 'option' : 'card') as 'option' | 'card', label: nounOf(card, shape.option), swap: null };
     const checksTok = { id: 'checks', kind: 'checks' as const, label: checksLabel(r.resolved.gate), swap: null };
-    const documentsInput = r.resolved.inputs.find((i) => i.id === 'documents');
+    const carried = card.id === 'document' || card.id === 'interactive-page';
+    const documentsInput = carried && !ctx.documents?.length
+      ? undefined : r.resolved.inputs.find((i) => i.id === 'documents');
     const documents = ctx.documents ?? [];
     const ok = documents.filter((s) => s.status === 'ok');
-    const label = `${ok.length} document${ok.length === 1 ? '' : 's'}`;
+    const label = carried && ok.length === 1 ? ok[0]!.label : `${ok.length} document${ok.length === 1 ? '' : 's'}`;
     const needs: ProposalNeed[] = documentsInput === undefined ? [] : [{ ...documentsInput, status: ok.length > 0 ? 'met' : 'missing', value: label }];
     const why = documents.find((s) => s.status === 'struck')?.reason;
     const question: ProposalQuestion | null = documentsInput?.required === true && ok.length === 0
@@ -3017,7 +3084,13 @@ export class ChatProposals {
       words: facts.words,
       ...(facts.title !== null ? { namedTitle: facts.title } : {}),
       details: [...facts.details],
-      sentence: { text: `I'll make {kind} from this conversation${documentsInput !== undefined ? ', reading {documents}' : ''}, filed in ${made.filedIn.label}, written by {seats}, checked by {checks}.`, tokens: [kindTok, ...documentsTok, seatsTok, checksTok], notes: [...ctx.notes, ...helperNotes], ask: offline !== null ? null : question?.text ?? (made.blocked === null ? 'Start?' : null) },
+      ...(facts.priorInput ? { priorInput: facts.priorInput } : {}),
+      sentence: {
+        text: `I'll make {kind} in ${made.filedIn.label} from this conversation${documentsInput !== undefined ? ', reading {documents}' : ''}. {seats}. Studio runs {checks}.`,
+        tokens: [kindTok, ...documentsTok, seatsTok, checksTok],
+        notes: [...ctx.notes, ...helperNotes],
+        ask: offline !== null ? null : question?.text ?? (made.blocked === null ? 'Start?' : null),
+      },
       suggestions: [],
       question,
       revises: ctx.revises,
@@ -3029,7 +3102,7 @@ export class ChatProposals {
 
   /** Resolve facts to their proposal. `previous` marks a rebuild; null is a held job without a stored parent. */
   private async proposalOf(chatId: string, pid: string, facts: JobFacts, ctx: JobContext, records: readonly ChatTranscriptRecord[], allowHidden = false, previous?: ArtifactProposal | null, relaunch = previous?.relaunch): Promise<ArtifactProposal> {
-    const card = CATALOG_V2_CARDS.find((c) => c.id === facts.card);
+    const card = jobCard(facts.card, ctx.served);
     const r = card === undefined ? null : resolveOption(card.id, optionFor(card, facts.option), ctx.served);
     await this.loadJobSources(facts, ctx);
     if (relaunch !== undefined && this.deps.coverage !== undefined) {
@@ -3043,22 +3116,33 @@ export class ChatProposals {
     if (relaunch !== undefined) ctx = { ...ctx, heldDelivery: true };
     if (r?.resolved.delivers === 'pr' || mentionsPullRequest(facts.words) || facts.prChoice !== undefined) ctx = await this.withDeliveredPrs(ctx);
     if (r?.resolved.inputs.some((i) => i.id === 'documents')) {
+      // A revision may retain what was visible and approved on the previous card.
+      // Other files still need to be open or explicitly named in the conversation.
+      let carried = previous?.sentence?.tokens.flatMap((t) => t.kind === 'documents'
+        ? (t.documents ?? []).filter((d) => d.status === 'ok').map((d) => d.token) : []) ?? [];
       if (facts.inputs['documents'] === undefined) {
         const { binding } = bindingOf(records, ctx.turnId ?? '\u0000');
         // A rebuild never discovers new files. Only a fresh card, or a switch of card or option from a shape that took no
         // documents, fills (a person's own empty or reduced selection means the parent already took documents).
         const reshaped = previous?.shape?.card !== facts.card || previous?.shape?.option !== (r.option?.id ?? null);
         const fill = previous === undefined || (previous !== null && reshaped && !previous.needs?.some((n) => n.id === 'documents'));
-        const tokens = fill ? [...new Set([
+        const conversational = (facts.card === 'document' || facts.card === 'interactive-page') && r !== null && proposalKindOf(r) === 'create';
+        // A new page, document or deck has no implicit attachments. Only a reference
+        // in this request selects a previous output. Rebuilds keep the person's list.
+        const tokens = !fill ? [] : conversational
+          ? selectedOutputs(facts.words, outputsBefore(records, ctx.turnId ?? '\u0000', chatId, chatMount(this.deps.chat(chatId)?.projectId)))
+          : [...new Set([
           ...this.deps.attachments(chatId).map((a) => `attachment:${a.id}`),
           ...(binding?.named.docs ?? []).map((ref) => `doc:${ref}`),
           ...(binding?.artifact !== undefined ? [`doc:${binding.artifact.ref}`] : []),
-        ])].slice(0, 20) : [];
-        // Persist even an empty fill, so factsOf cannot pick up files the person never saw.
-        facts = { ...facts, inputs: { ...facts.inputs, documents: { kind: 'documents', tokens } } };
+        ])].slice(0, 20);
+        if (conversational && fill) carried = tokens;
+        // Keep an ordinary fresh draft's original sentence. No rebuild discovers
+        // files, including when the person removed the last one.
+        if (!conversational || tokens.length > 0) facts = { ...facts, inputs: { ...facts.inputs, documents: { kind: 'documents', tokens } } };
       }
       const input = facts.inputs['documents'];
-      ctx = { ...ctx, documents: await this.authorizeDocumentsAt(chatId, input?.kind === 'documents' ? input.tokens : [], records, ctx.turnId ?? '\u0000', r !== null && proposalKindOf(r) === 'create', true) };
+      ctx = { ...ctx, documents: await this.authorizeDocumentsAt(chatId, input?.kind === 'documents' ? input.tokens : [], records, ctx.turnId ?? '\u0000', r !== null && proposalKindOf(r) === 'create', true, carried) };
     }
     // An unsure reading holds no Start wherever the proposal is rebuilt (a Go's edits, a refresh; codex r4).
     const proposal = r !== null && proposalKindOf(r) === 'create'
@@ -3121,13 +3205,31 @@ export class ChatProposals {
           card = hit.card;
           if (option === undefined && hit.option !== undefined) option = hit.option;
         }
+        const prior = body.priorAnswer;
+        const details: string[] = [];
+        let priorInput: ArtifactProposal['priorInput'];
+        if (prior !== undefined) {
+          const evidence = instance !== null && (body.source === 'command' || body.source === 'pick') &&
+            !lowersCheck(prior.quote) && !mentionsPullRequest(prior.quote) &&
+            await this.deps.verifyAnswer?.(chatId, chat.projectId, records, prior);
+          if (!evidence) {
+            return { code: 409, body: { code: 'answer_unavailable',
+              error: 'Could not verify the earlier answer. Remove it or choose a saved answer again.' } };
+          }
+          if (this.deps.instanceOf(chatId) !== instance || this.jobChat(chatId)?.projectId !== chat.projectId) return this.gone(chatId);
+          // Keep quoted context out of the person's words. In particular a prior
+          // answer cannot name a repository, choose an app URL or change checks.
+          priorInput = { runId: prior.runId, quote: prior.quote, evidence };
+          details.push(earlierInputLabel(priorInput));
+        }
         const facts: JobFacts = {
           card,
           title: null,
           option,
           depth: body.depth ?? null,
           words: (body.words ?? '').slice(0, 8000),
-          details: [],
+          details,
+          ...(priorInput ? { priorInput } : {}),
           // crew#1791: the repository the person's words clearly name, else the question asks.
           repoRef: repoNamedIn(body.words ?? '', chat.repos)?.id ?? null,
           projectId: chat.projectId,
@@ -3290,7 +3392,7 @@ export class ChatProposals {
     // reading of the person's clarification, the same card included); a repository or a detail leaves the question
     // standing (codex r3).
     const g = merged.facts.guess;
-    const seed = CATALOG_V2_CARDS.find((c) => c.id === merged.facts.card);
+    const seed = jobCard(merged.facts.card, ctx.served);
     // Named AND taken: a refused card or option leaves the question standing (codex r4).
     const namesShape = seed !== undefined
       && (rev.edits.card !== undefined || rev.edits.option !== undefined)
@@ -3328,8 +3430,8 @@ export class ChatProposals {
     }
     if (qe !== null || (loses && !covered)) {
       const base = keepReshape(await this.proposalOf(chatId, src.pid, factsOf(parent.proposal), ctx, records, true, parent.proposal), parent.proposal);
-      const newCard = CATALOG_V2_CARDS.find((c) => c.id === merged.facts.card)!;
-      const oldCard = CATALOG_V2_CARDS.find((c) => c.id === parent.proposal.shape!.card)!;
+      const newCard = jobCard(merged.facts.card, ctx.served)!;
+      const oldCard = jobCard(parent.proposal.shape!.card, ctx.served)!;
       const newNoun = nounOf(newCard, optionFor(newCard, merged.facts.option));
       const oldNoun = nounOf(oldCard, parent.proposal.shape!.option);
       // The choice carries exactly the edits crew kept (codex r1: never a refused seat skip), plus the press.
@@ -3593,12 +3695,21 @@ export class ChatProposals {
    */
   private async jobStale(chatId: string, f0: FoldedProposal, instance: string | null): Promise<DecideResult | null> {
     // Re-read under the chat's lock: a revision that won the lock first made this one stale (codex r1).
-    const f = foldProposals(this.deps.records(chatId)).get(f0.proposal.pid);
+    const folded = foldProposals(this.deps.records(chatId));
+    const f = folded.get(f0.proposal.pid);
     if (f === undefined || f.state !== f0.state) {
       return { code: 409, body: { code: 'proposal_stale', error: 'this proposal changed while it was being started; check it again', ...(f !== undefined ? { view: viewOf(f) } : {}) } };
     }
     const p = f.state === 'accepting' && f.accepting !== undefined ? f.accepting.resolution : f.proposal;
     if (p.shape === undefined) return null;
+    // Older catalog refreshes lost the binding when they replaced a document retry with a fresh card.
+    const previous = p.revises === undefined || p.revises === null
+      ? undefined : folded.get(p.revises)?.proposal;
+    const retry = [p, previous].find((candidate) => candidate?.kind === 'create' && candidate.sourceRunId !== undefined
+      && candidate.artifactRef !== undefined && candidate.filedIn.projectId === p.filedIn.projectId
+      && candidate.launch === p.launch && candidate.shape?.card === p.shape?.card && candidate.shape?.option === p.shape?.option);
+    const restoreRetry = p.kind === 'create' && retry !== undefined && retry !== p;
+    const retryNote = 'The original draft was restored to this retry. Check the proposal again before starting.';
     // A chat that has ended is re-checked from the proposal's own facts (codex r2): the check never depends on it being open.
     const chat: JobChat = this.jobChat(chatId) ?? {
       projectId: p.filedIn.projectId,
@@ -3610,19 +3721,21 @@ export class ChatProposals {
     const pid = `${p.pid.replace(/(?::c:[0-9a-z]+)+$/u, '')}:c:${this.now().toString(36)}`;
     let ctx: JobContext;
     try {
-      ctx = await this.jobContext(chatId, pid, p.turnId, p.seat, chat, { revises: p.pid, lineage: p.lineage ?? p.pid, notes: [CATALOG_CHANGED_NOTE] });
+      ctx = await this.jobContext(chatId, pid, p.turnId, p.seat, chat, {
+        revises: p.pid, lineage: p.lineage ?? p.pid, notes: [restoreRetry ? retryNote : CATALOG_CHANGED_NOTE],
+      });
       await this.loadJobSources(factsOf(p), ctx);
     } catch (err) {
       const refused = this.refusalOf(err);
       if (refused !== null) return refused;
       throw err;
     }
-    const card = CATALOG_V2_CARDS.find((c) => c.id === p.shape!.card);
+    const card = jobCard(p.shape!.card, ctx.served);
     const r = card === undefined ? null : resolveOption(card.id, optionFor(card, p.shape.option), ctx.served);
     const sameCatalog = r !== null && ctx.served.rev === p.catalogRev && r.resolved.resolution === p.resolution;
     // (crew#1884) A card carrying the person's stand-in choice is also checked for its checks (a daemon setting, QE
     // acceptance, changes them with no catalog revision): consent given on one set of checks never launches another.
-    if (sameCatalog && p.standIns !== true) return null;
+    if (sameCatalog && p.standIns !== true && !restoreRetry) return null;
     let fresh: ArtifactProposal;
     try {
       fresh = keepReshape(await this.proposalOf(chatId, pid, factsOf(p), ctx, this.deps.records(chatId), true, p), p);
@@ -3631,7 +3744,11 @@ export class ChatProposals {
       if (refused !== null) return { code: 409, body: { code: 'catalog_changed', error: `the catalog changed since this was proposed: ${String(refused.body['error'])}`, view: viewOf(f) } };
       throw err;
     }
-    if (sameCatalog) {
+    if (p.kind === 'create' && retry?.sourceRunId !== undefined && retry.artifactRef !== undefined && fresh.kind === 'create'
+      && fresh.launch === retry.launch && fresh.filedIn.projectId === retry.filedIn.projectId) {
+      fresh = { ...fresh, artifactRef: retry.artifactRef, sourceRunId: retry.sourceRunId };
+    }
+    if (sameCatalog && !restoreRetry) {
       if (sameChecks(fresh, p)) return null;
       // The refreshed card carries no choice (`factsOf` keeps none), so its Start asks again.
       const notes = [...(fresh.sentence?.notes ?? []).filter((n) => n !== CATALOG_CHANGED_NOTE), STAND_IN_CHECKS_CHANGED_NOTE];
@@ -3649,7 +3766,7 @@ export class ChatProposals {
     }
     if (!this.write(chatId, { at: this.now(), turnId: f.turnId, kind: 'proposal', proposal: fresh }, instance)) return this.gone(chatId);
     const after = foldProposals(this.deps.records(chatId)).get(pid);
-    const error = sameCatalog
+    const error = restoreRetry ? retryNote : sameCatalog
       ? 'this job\'s checks changed since you chose stand-ins for it; check the job again and press Start (it asks again)'
       : 'the catalog changed since this was proposed; check the job again and press Start';
     return { code: 409, body: { code: 'catalog_changed', error, ...(after !== undefined ? { view: viewOf(after) } : {}) } };
@@ -3698,8 +3815,9 @@ export class ChatProposals {
         if (chat === null) return { code: 409, body: { code: 'chat_gone', error: CHAT_ENDED } };
         const parent = x.parentPid === null ? undefined : foldProposals(this.deps.records(chatId)).get(x.parentPid);
         let proposal: ArtifactProposal;
+        let ctx: JobContext;
         try {
-          const ctx = await this.jobContext(chatId, x.pid, null, 'person', chat, {
+          ctx = await this.jobContext(chatId, x.pid, null, 'person', chat, {
             revises: x.parentPid,
             lineage: parent?.proposal.lineage ?? x.parentPid ?? x.pid,
             notes: x.reducedAssurance ? ['Reduced assurance, as the held run had it.'] : [],
@@ -3712,7 +3830,7 @@ export class ChatProposals {
           if (heldP?.shape !== undefined) {
             const merged = await this.mergeJobRevision(heldP, x.edits as ProposalRevisionEdits, ctx);
             // Nothing is answered for a shape, or an input, that is not the one asked for (codex r3, r4).
-            const wantCard = CATALOG_V2_CARDS.find((c) => c.id === (x.edits.card ?? merged.facts.card));
+            const wantCard = jobCard((x.edits.card ?? merged.facts.card), ctx.served);
             const norm = (o: string | null | undefined): string | null => (wantCard === undefined ? null : o === null || o === undefined ? (wantCard.variant?.default ?? null) : o);
             const optionOk = wantCard !== undefined && (x.edits.option === undefined || norm(merged.facts.option) === norm(x.edits.option));
             const depthOk = x.edits.depth === undefined || x.edits.depth === null || merged.facts.depth === x.edits.depth;
@@ -3746,8 +3864,8 @@ export class ChatProposals {
         const held = parent?.accepting?.resolution ?? parent?.proposal;
         if (held !== undefined) {
           const lost = (held.gate ?? []).filter((g) => !(proposal.gate ?? []).includes(g));
-          const heldCard = held.shape === undefined ? null : CATALOG_V2_CARDS.find((c) => c.id === held.shape!.card) ?? null;
-          const before = held.seatRules ?? (heldCard === null ? [] : seatProtections(resolveOption(heldCard.id, optionFor(heldCard, held.shape!.option), (await this.deps.served!(chat.projectId)))));
+          const heldCard = held.shape === undefined ? null : jobCard(held.shape!.card, ctx.served) ?? null;
+          const before = held.seatRules ?? (heldCard === null ? [] : seatProtections(resolveOption(heldCard.id, optionFor(heldCard, held.shape!.option), ctx.served)));
           const after = proposal.seatRules ?? [];
           const lostSeats = before.filter((k) => !after.includes(k));
           // Confirmed only for exactly what the person was shown (a loss since asks again; codex r4).
@@ -3870,6 +3988,31 @@ export class ChatProposals {
         blocked: ended ? CHAT_ENDED : fresh !== base ? fresh.blocked : null,
       };
       return this.write(chatId, { at: this.now(), turnId: failed.turnId, kind: 'proposal', proposal: retry }, instance) ? pid : null;
+    });
+  }
+
+  /** Reopen the newest retry after the operator restores this conversation's original transport. */
+  async reopenResumedRetry(chatId: string): Promise<boolean> {
+    const instance = this.deps.instanceOf(chatId);
+    if (instance === null || this.deps.chat(chatId) === null) return false;
+    return this.lock.run(`chat\u0000${instance}`, async () => {
+      if (this.deps.instanceOf(chatId) !== instance || this.deps.chat(chatId) === null) return false;
+      const newest = (): FoldedProposal | undefined => [...foldProposals(this.deps.records(chatId)).values()].at(-1);
+      const retry = newest();
+      if (retry?.state !== 'open') return false;
+      const p = retry.proposal;
+      if (p.blocked !== CHAT_ENDED || p.sourceRunId === undefined || p.artifactRef === undefined
+        || p.pid !== `${p.chatId}:retry:${p.sourceRunId}`) return false;
+      const open: ArtifactProposal = { ...p, blocked: null };
+      const fresh = p.kind === 'refine' ? await this.refreshTarget(open) : open;
+      const current = newest();
+      if (this.deps.instanceOf(chatId) !== instance || this.deps.chat(chatId) === null
+        || current?.state !== 'open' || current.proposal.pid !== p.pid || current.proposal.blocked !== CHAT_ENDED) return false;
+      const proposal: ArtifactProposal = {
+        ...fresh,
+        ...(p.kind === 'refine' ? { allow: (p.allow ?? []).filter((id) => fresh.protected?.some((edit) => edit.id === id)) } : {}),
+      };
+      return this.write(chatId, { at: this.now(), turnId: retry.turnId, kind: 'proposal', proposal }, instance);
     });
   }
 

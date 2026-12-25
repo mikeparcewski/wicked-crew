@@ -12,7 +12,7 @@ import type { FastifyInstance } from 'fastify';
 import type { ChatMessagesResponse, ChatProposalView } from 'wicked-crew-api-types';
 
 import { createServer } from '../src/api/server.js';
-import { SeedRequestStore } from '../src/api/chat-history.js';
+import { SeedRequestStore, titleOf } from '../src/api/chat-history.js';
 import { onePersonUrl } from '../src/api/chat-proposals.js';
 import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
@@ -53,7 +53,10 @@ describe('a seeded chat open makes its proposal the first time (F36)', () => {
     workflowCatalog: async () => ({ workflows: BUILTIN_WORKFLOWS, unavailable: [] }),
     getWorkflow: (id: string) => BUILTIN_WORKFLOWS.find((w) => w.id === id),
     catalog: async () => [{ id: 'demo_record' }],
-    listPresets: async () => [],
+    listPresets: async (projectId?: string) => projectId === 'p-demo' ? [{
+      name: 'reading-brief', scope: 'project', project_id: projectId, created_by: 'api',
+      steps: [{ id: 'read', catalog: 'understand', instructions: 'List decisions and open questions.' }],
+    }] : [],
     supportsPowerMode: () => false,
     chatClose: async () => undefined,
     chatList: async () => [],
@@ -94,6 +97,23 @@ describe('a seeded chat open makes its proposal the first time (F36)', () => {
     return (read.json() as ChatMessagesResponse).messages.filter((r) => r.kind === 'proposal').map((r) => (r as { proposal: { pid: string } }).proposal.pid);
   };
 
+  it('opens a saved workflow only in the project that offers it, as an unsent job proposal', async () => {
+    const seed = { card: 'reading-brief', words: 'Read our notes.', source: 'command' };
+    const refused = await seededOpen(randomUUID(), seed);
+    expect(refused.statusCode, refused.body).toBe(400);
+    const payload = { projectId: 'p-demo', seed, requestId: randomUUID(), accepts: ['job'] };
+    const opened = await app.inject({ method: 'POST', url: '/api/v1/chats', payload });
+    expect(opened.statusCode, opened.body).toBe(201);
+    const body = opened.json() as OpenBody;
+    expect(body.seedRefused, opened.body).toBeUndefined();
+    expect(body.proposal?.proposal.shape?.card).toBe(seed.card);
+    expect(await proposalPids(body.chatId)).toEqual([body.proposal!.proposal.pid]);
+    const retry = await app.inject({ method: 'POST', url: '/api/v1/chats', payload });
+    expect(retry.statusCode, retry.body).toBe(200);
+    expect(retry.json().chatId).toBe(body.chatId);
+    expect(launches).toHaveLength(0);
+  });
+
   it('a first seeded open with a fresh request id answers 201 with the chat and its proposal', async () => {
     const opened = await seededOpen(randomUUID());
     expect(opened.statusCode, opened.body).toBe(201);
@@ -130,6 +150,41 @@ describe('a seeded chat open makes its proposal the first time (F36)', () => {
     expect(body.proposal?.proposal.shape?.card, opened.body).toBe('migrate');
     expect(body.proposal?.proposal.shape?.source).toBe('command');
     expect(await proposalPids(body.chatId)).toEqual([body.proposal!.proposal.pid]);
+  });
+
+  it('names a workflow-only chat in the list and after reopen without adding a chat turn', async () => {
+    const opened = await seededOpen(randomUUID(), {
+      card: 'migrate', source: 'command', words: '  upgrade   node\n to version 22  ',
+    });
+    expect(opened.statusCode, opened.body).toBe(201);
+    const { chatId } = opened.json() as OpenBody;
+    for (const status of ['open', 'closed']) {
+      if (status === 'closed') {
+        const close = await app.inject({ method: 'POST', url: `/api/v1/chats/${chatId}/close` });
+        expect(close.statusCode).toBe(200);
+      }
+      const read = await app.inject({ method: 'GET', url: `/api/v1/chats/${chatId}/messages` });
+      const { chat, messages } = read.json() as ChatMessagesResponse;
+      expect(chat).toMatchObject({ status, title: '/migrate in-place upgrade node to version 22', messageCount: 0 });
+      expect(messages.map((record) => record.kind)).toEqual(['proposal']);
+      const list = await app.inject({ method: 'GET', url: '/api/v1/chats?limit=20' });
+      expect(list.json().items).toContainEqual(expect.objectContaining({ id: chatId, title: chat.title }));
+    }
+  });
+
+  it('keeps personal titles and never uses a helper brief, an unrequested proposal or a revision as the opening words', async () => {
+    const opened = await seededOpen(randomUUID());
+    const { proposal } = (opened.json() as OpenBody).proposal!;
+    const record = { kind: 'proposal' as const, at: 1, turnId: 't', proposal: { ...proposal, brief: 'generated description' } };
+    expect(titleOf([record])).toBe('/migrate in-place');
+    const writtenByHelper = { ...record.proposal };
+    delete writtenByHelper.request;
+    expect(titleOf([{ ...record, proposal: { ...writtenByHelper, words: 'guessed text' } }])).toBe('New chat');
+    expect(titleOf([{ ...record, proposal: { ...record.proposal, revises: 'previous', words: 'revision' } }])).toBe('New chat');
+    const long = titleOf([{ ...record, proposal: { ...record.proposal, words: 'x'.repeat(90) } }]);
+    expect(long).toHaveLength(80);
+    expect(long.endsWith('…')).toBe(true);
+    expect(titleOf([{ at: 0, turnId: 'u', kind: 'user', text: 'My question', seats: [] }, record])).toBe('My question');
   });
 
   // JobProjectChoices opens a new chat in the chosen project with these same seed words.
@@ -175,6 +230,38 @@ describe('a seeded chat open makes its proposal the first time (F36)', () => {
     const p = (revised.json() as { view: ChatProposalView }).view.proposal;
     expect(p.inputs?.['url']).toEqual({ kind: 'url', value: 'http://127.0.0.1:4319/' });
     expect(p.question?.input?.edit).not.toBe('inputs.url');
+  });
+
+  it.each([
+    ['http://localhost:7721/apps/workshop', true],
+    ['http://127.0.0.1:7721/apps/workshop?conversation=foo', true],
+    ['http://127.0.0.1:7721/projects', false],
+    ['http://localhost:4319/apps/workshop', false],
+  ] as const)('explains the visible recording area only for a Studio app at %s', async (url, frame) => {
+    const previous = process.env.WICKED_CREW_URL;
+    process.env.WICKED_CREW_URL = 'http://127.0.0.1:7721';
+    try {
+      const body = await demoSeed(`Record a demo of ${url}`);
+      const revise = async (pid: string, inputs: Record<string, { kind: 'text'; value: string }>) => {
+        const res = await app.inject({
+          method: 'POST', url: `/api/v1/chats/${body.chatId}/proposals`,
+          payload: { revises: pid, source: 'question', requestId: randomUUID(), edits: { inputs } },
+        });
+        expect(res.statusCode, res.body).toBe(201);
+        return (res.json() as { view: ChatProposalView }).view.proposal;
+      };
+      const asking = await revise(body.proposal!.proposal.pid, { audience: { kind: 'text', value: 'App users' } });
+      expect(asking.question?.input?.edit).toBe('inputs.show');
+      expect(asking.question?.text.startsWith('What to show?')).toBe(true);
+      expect(asking.question?.text.includes('inside the app')).toBe(frame);
+      const ready = await revise(asking.pid, { show: { kind: 'text', value: 'Switch pages' } });
+      expect(ready.question).toBeNull();
+      expect(ready.inputs?.['show']).toEqual({ kind: 'text', value: 'Switch pages' });
+      expect(JSON.stringify(ready.sentence).includes('inside the app')).toBe(frame);
+    } finally {
+      if (previous === undefined) delete process.env.WICKED_CREW_URL;
+      else process.env.WICKED_CREW_URL = previous;
+    }
   });
 
   it('a demo seed’s external address is still refused by the demo launcher', async () => {

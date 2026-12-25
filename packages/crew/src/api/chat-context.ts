@@ -162,6 +162,11 @@ export interface ChatContextDeps {
   workOutput(unitId: string): Promise<string | null>;
   /** The run's acceptance line. */
   acceptanceLine?(view: SessionView): Promise<string | null>;
+  /**
+   * How many review follow-ups the run's evaluators flagged; throws when that cannot be read. Absent = a plain
+   * phrase such as "the review comments" is never resolved to a job (only an id the person typed is).
+   */
+  followUpCount?(view: SessionView): Promise<number>;
   /** The style recorded when the document was created (`ppt`, `web`, …), when there is one. */
   docStyle?(docsRoot: string, doc: string): string | undefined;
   /** (studio#1140 (a)) The project's video tool, for a cut the chat may change; absent = no cut is changed here. */
@@ -581,6 +586,84 @@ export function runTokensOf(text: string, page: string | undefined): RunToken[] 
   return out;
 }
 
+/**
+ * (B1) A plain phrase in the person's OWN typed words that points at a job's review comments without an id:
+ * `comments` = "the review comments", "that review", "its comments", "the follow-ups"; `last` = "the last job". Never
+ * read from studio's page summary or anywhere but the message text. `null` = no such phrase: nothing is resolved.
+ */
+export function followUpReferenceOf(text: string): 'comments' | 'last' | null {
+  const t = text.normalize('NFKC');
+  if (
+    /\b(?:the|that|this|those)\s+review(?:er)?s?['\u2019]?\s*(?:comments?|follow-?ups?|notes|findings)\b/i.test(t) ||
+    /\b(?:the|those)\s+(?:review\s+)?follow-?ups?\b/i.test(t) ||
+    /\bits\s+(?:review\s+)?(?:comments?|follow-?ups?)\b/i.test(t) ||
+    /\b(?:that|this)\s+review\b/i.test(t)
+  ) return 'comments';
+  if (/\b(?:the|that)\s+(?:last|latest|previous|finished)\s+(?:job|run)\b/i.test(t)) return 'last';
+  return null;
+}
+
+/** A finished job is a run in one of these. */
+const TERMINAL_STATUS = new Set(['completed', 'failed', 'cancelled']);
+
+/** A job's name for the person (its title, else its first words), one short line of plain characters. */
+function jobWords(v: SessionView): string {
+  const s = v.session as { title?: unknown; problem?: unknown };
+  const raw = typeof s.title === 'string' && s.title.trim() !== '' ? s.title : String(s.problem ?? '');
+  const flat = raw.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029`]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return flat.length > 60 ? `${flat.slice(0, 59)}…` : flat;
+}
+
+/**
+ * (B1) Resolve a plain follow-up reference against THIS chat's jobs only: runs launched from this chat
+ * (`chat_id` and `from_proposal`), in the chat's project (`inScope`), never another chat's or project's. Only the
+ * newest job can be meant, and only once it has finished; when two finished jobs have follow-ups, or the newest is
+ * still going, or it has none while an older one has, the answer is to ASK (the reason names the jobs), never to guess.
+ * `null` = nothing to attach and nothing to say (no job of this chat, or none has follow-ups).
+ */
+export async function resolveFollowUpReference(
+  kind: 'comments' | 'last',
+  chatId: string,
+  runs: readonly SessionView[],
+  inScope: (v: SessionView) => boolean,
+  count: (v: SessionView) => Promise<number>,
+): Promise<{ run: SessionView } | { ask: string } | null> {
+  const stamp = (v: SessionView): number => Number((v.session as { created_at?: unknown }).created_at ?? 0);
+  const jobs = runs
+    .filter((v) => {
+      const s = v.session as { chat_id?: unknown; from_proposal?: unknown };
+      return s.chat_id === chatId && typeof s.from_proposal === 'string' && s.from_proposal !== '' && inScope(v);
+    })
+    .sort((a, b) => stamp(b) - stamp(a) || (a.session.id < b.session.id ? -1 : 1));
+  const newest = jobs[0];
+  if (newest === undefined) return null;
+  const short = (v: SessionView): string => `${v.session.id.slice(0, 8)} (${jobWords(v)})`;
+  if (!TERMINAL_STATUS.has(String(newest.session.status))) {
+    return { ask: `this chat's newest job, ${short(newest)}, is still ${String(newest.session.status)}, so its review comments are not read; ask the person which finished job they mean, or to wait for it to finish` };
+  }
+  const finished = jobs.filter((v) => TERMINAL_STATUS.has(String(v.session.status)));
+  const withFollowUps: SessionView[] = [];
+  for (const v of finished) {
+    let n: number;
+    try {
+      n = await count(v);
+    } catch {
+      return { ask: `the follow-ups of ${short(v)} could not be read; ask the person to name the run` };
+    }
+    if (n > 0) withFollowUps.push(v);
+  }
+  if (withFollowUps.length === 0) return null;
+  if (withFollowUps.length > 1) {
+    return { ask: `more than one finished job of this chat has review follow-ups (${withFollowUps.slice(0, 4).map(short).join('; ')}); ask the person which job they mean` };
+  }
+  const only = withFollowUps[0]!;
+  if (only.session.id !== newest.session.id) {
+    return { ask: `the newest job, ${short(newest)}, has no review follow-ups but an earlier one, ${short(only)}, has; ask the person which job they mean` };
+  }
+  void kind; // both phrases point at the same single job; the kind only decides that a phrase was said
+  return { run: only };
+}
+
 /** Resolve a token against the runs: an exact id first, then a hex prefix uniquely. */
 function resolveToken(token: string, runs: readonly SessionView[]): { run: SessionView } | { ambiguous: number } | null {
   const exact = runs.find((v) => v.session.id === token || v.session.id.toLowerCase() === token);
@@ -685,6 +768,14 @@ export async function buildTurnContext(input: TurnContextInput, deps: ChatContex
 
   // ── runs named in this message ─────────────────────────────────────────────────────────────────────────────────
   const allTokens = runTokensOf(input.text, ctx?.page);
+  // (B1) A plain phrase for a job's review comments, in the person's own words, resolves only against this chat's own
+  // newest finished job in this project, or is answered with a question; with no such phrase nothing is added.
+  const reference = deps.followUpCount === undefined ? null : followUpReferenceOf(input.text);
+  if (reference !== null && deps.followUpCount !== undefined) {
+    const hit = await resolveFollowUpReference(reference, input.chatId, await allRuns(), runInScope, deps.followUpCount);
+    if (hit !== null && 'ask' in hit) refuse('reference:the review comments', hit.ask);
+    else if (hit !== null && !allTokens.some((t) => t.token === hit.run.session.id)) allTokens.push({ token: hit.run.session.id, explicit: true });
+  }
   const tokens = allTokens.slice(0, RUN_TOKENS_MAX);
   if (allTokens.length > tokens.length) refuse('run:…', `${allTokens.length - tokens.length} more ids were not looked at; ask about fewer at a time`);
   const briefed: ChatContextBinding['runs'] = [];

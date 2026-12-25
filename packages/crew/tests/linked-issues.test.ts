@@ -48,6 +48,24 @@ describe('resolveLinkedIssues', () => {
     expect(r.block).toContain('- reviewer: Also happens on retries.');
   });
 
+  it('does not look up a decimal HTML entity or CSS color, even alongside a PR with the same number', async () => {
+    const css = 'Reject style="background:u&#114;l(#local)" and render color: #224a5e';
+    const { exec, calls } = stubGh({});
+    for (const problem of [css, 'Review PR #114. ' + css, css + ' (MR #114)']) {
+      expect(await resolveLinkedIssues(problem, '/srv/repo', 'repo', exec)).toEqual({ issues: [], block: null });
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('still reads a real issue once alongside a PR, a decimal HTML entity and a CSS color', async () => {
+    const { exec, calls } = stubGh({ '541': { stdout: ISSUE_541 } });
+    const r = await resolveLinkedIssues('Review PR #114 and PR #541. u&#114;l(#local) #224a5e. Fix #541.', '/srv/repo', 'repo', exec);
+    expect(calls.map((c) => c.args[2])).toEqual(['541']);
+    expect(r.issues.map((i) => i.ref)).toEqual(['#541']);
+    expect(r.block).toContain('### #541:');
+    expect(r.block).not.toContain('#114');
+  });
+
   it('a failed read is disclosed in the block and in the answer — never silent', async () => {
     const { exec } = stubGh({});
     const r = await resolveLinkedIssues('fix #540', '/srv/repo', 'repo', exec);

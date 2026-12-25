@@ -310,7 +310,7 @@ export function normalizeProposedRule(
     // Coerced to the EMPTY facet object (not deleted): the published ConformanceRule shape has
     // targets required, and readers like GET /governance/rules touch rule.targets.* directly.
     out['targets'] = {};
-    note('replaced non-facet targets with {} (the engine Targets is a {language,layer,framework} object)');
+    note('replaced non-facet targets with {} (the engine Targets is a {language,layer,framework,project} object)');
   }
   const trigger = out['trigger'];
   if (trigger !== undefined && (typeof trigger !== 'object' || trigger === null || Array.isArray(trigger))) {

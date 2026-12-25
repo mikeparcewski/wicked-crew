@@ -116,12 +116,13 @@ describe('a chat job names only seats a default launch would seat (F43, server)'
   it('opencode signed in and seated in the chat: the job neither names it nor offers it as a lead', async () => {
     onlyOpencode = false;
     const p = await proposed(['claude', 'codex', 'pi', 'opencode']);
-    // The registry's other seats may change; what F43 needs is that the chat's lead stays and opencode never shows.
+    // The registry's other seats may change; the current lead stays and the default launch excludes OpenCode.
     expect(p.seats?.keys[0]).toBe('claude');
     expect(p.seats?.keys).not.toContain('opencode');
     expect(p.blocked, JSON.stringify(p)).toBeNull();
-    // The sentence's seats label and its lead swap choices are drawn from the same roster.
-    expect(JSON.stringify(p.sentence)).not.toContain('opencode');
+    const seatToken = p.sentence?.tokens.find((token) => token.kind === 'seats');
+    expect(seatToken?.label.toLowerCase()).not.toContain('opencode');
+    expect(seatToken?.swap?.choices.some((choice) => choice.edit.lead === 'opencode')).toBe(false);
   });
 
   const pick = (seats: string[] | null): void => {
@@ -158,6 +159,24 @@ describe('a chat job names only seats a default launch would seat (F43, server)'
     const p = await proposed(['claude', 'codex', 'pi', 'opencode']);
     expect(p.seats?.keys).not.toContain('opencode');
     expect((await start(p, { seats: ['claude', 'codex', 'opencode'] })).sort()).toEqual(['claude', 'codex', 'opencode']);
+  });
+
+  it('offers an eligible opt-in helper as an explicit card choice and keeps it on launch', async () => {
+    onlyOpencode = false;
+    const proposal = await proposed(['claude', 'codex', 'pi', 'opencode']);
+    expect(proposal.seats?.keys).not.toContain('opencode');
+    const add = proposal.sentence?.tokens.find((token) => token.kind === 'seats')?.swap?.choices
+      .find((choice) => choice.edit.addSeats?.includes('opencode') === true);
+    expect(add?.label).toMatch(/^Add /);
+    const revised = await app.inject({
+      method: 'POST',
+      url: `/api/v1/chats/opt-in-${n}/proposals`,
+      payload: { revises: proposal.pid, edits: add!.edit, source: 'swap', requestId: 'explicit-opt-in' },
+    });
+    expect(revised.statusCode, revised.body).toBe(201);
+    const current = (revised.json() as { view: ChatProposalView }).view.proposal;
+    expect(current.seats?.keys).toContain('opencode');
+    expect(await start(current)).toContain('opencode');
   });
 
   // A guard, not the discriminating case (the old filter kept opencode here too): the fix must not leave a job seatless.

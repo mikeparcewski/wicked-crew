@@ -202,12 +202,13 @@ export function extractRuleCitations(text: string): string[] {
 /**
  * A file-ish token with an optional `:line`, `:line-line` or `:symbol` suffix.
  *
- * The filename must carry an extension of 2–10 lowercase alphanumerics starting with a letter:
+ * Allow dotted stems (slow.test.js, types.d.ts) but never accept just the shorter prefix.
+ * The filename must carry a final extension of 2–10 lowercase alphanumerics starting with a letter:
  * that is what keeps `e.g`, `0.7.33` and a sentence's `end.Next` out (one char, digits first,
  * uppercase respectively) while admitting `.ts`, `.rs`, `.md`, `.json`, `.tsx`, `.yml`.
  */
 const PATH_RE =
-  /(?<![\w/.:-])((?:[\w.-]+\/)*[\w-]+\.[a-z][a-z0-9]{1,9})(?::(\d+(?:-\d+)?|[A-Za-z_]\w*))?(?![\w-])/g;
+  /(?<![\w/.:-])((?:[\w.-]+\/)*(?:[\w-]+\.)+[a-z][a-z0-9]{1,9}(?!\.[\w-]))(?::(\d+(?:-\d+)?|[A-Za-z_]\w*))?(?![\w-])/g;
 
 /** A 7–40 hex run that is a whole token (never part of a path, a version or a colour). */
 const SHA_RE = /(?<![\w/.:#-])([0-9a-f]{7,40})(?![\w-])/g;
@@ -228,6 +229,17 @@ function symbolNamedBefore(text: string, at: number): string | undefined {
 
 /** Prose that looks like a file but is not: extension-shaped words we never treat as citations. */
 const PATH_STOPWORDS = new Set(['e.g', 'i.e', 'vs.']);
+
+/** Dotted stems also admit release labels, names and hostnames. A directory or an explicit
+ * line/symbol still identifies a file even when its bare name would be ambiguous. */
+function looksLikeProse(path: string): boolean {
+  if (path.includes('/')) return false;
+  return (
+    /^[vV]?\d+\.\d+\./.test(path) ||
+    /^(?:Mr|Mrs|Ms|Dr|Prof)\.[A-Z][A-Za-z-]+\./.test(path) ||
+    /^(?:[\w-]+\.){2,}(?:com|org|net)$/.test(path)
+  );
+}
 
 /** `wicked-crew` is cited as `crew` as often as by its name: every alias a reply may use. */
 export function repoAliases(root: CitationRoot): string[] {
@@ -273,7 +285,7 @@ export function extractCitations(text: string, roots: readonly CitationRoot[]): 
   for (const m of text.matchAll(PATH_RE)) {
     const path = m[1]!;
     const suffix = m[2];
-    if (PATH_STOPWORDS.has(path)) continue;
+    if (PATH_STOPWORDS.has(path) || (suffix === undefined && looksLikeProse(path))) continue;
     const raw = m[0]!;
     if (suffix === undefined) {
       push({ raw, kind: 'path', path });
