@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
+import type { SystemSnapshot } from 'wicked-crew-api-types';
 
 import { tokenHash } from '../src/api/auth.js';
 import { createServer } from '../src/api/server.js';
@@ -581,6 +582,23 @@ describe('R4: durable private marks, fail-closed predicate, learning guard, proj
         expect(((await local.inject({ method: 'GET', url })).json() as Record<string, unknown[]>)[key]).toHaveLength(max);
       } finally { await local.close(); }
     });
+
+    it('GET /system: the seven-day totals count no private run and do not depend on who asks first', async () => {
+      const runsRead = async (first: string): Promise<number> => {
+        await app.close();
+        app = await bootOn(auditA()); // a fresh daemon: nothing cached
+        const seen = await vi.waitFor(async () => {
+          const { clis } = (await get(app, '/api/v1/system', first)).json() as SystemSnapshot;
+          const stats = clis.find((c) => c.stats !== null)?.stats;
+          expect(stats, 'the fold landed').toBeTruthy();
+          return stats!.runsRead;
+        }, { timeout: 25_000 });
+        return seen;
+      };
+      const shared = await runsRead('other-token');
+      expect(shared).toBeGreaterThan(0);
+      expect(await runsRead(OWNER)).toBe(shared);
+    }, 60_000);
 
     it('/decisions: an unknown id with an invalid body is indistinguishable from a foreign id (writes), for non-owners and admin; the owner is not refused', async () => {
       new DecisionLedger().appendRecord({
