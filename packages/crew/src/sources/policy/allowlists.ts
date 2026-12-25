@@ -91,6 +91,8 @@ export const SQLITE_FUNCTIONS: ReadonlySet<string> = new Set([
   'log10', 'log2', 'mod', 'pi',
   'lower', 'upper', 'length', 'substr', 'substring', 'trim', 'ltrim', 'rtrim', 'replace', 'instr', 'printf',
   'format', 'coalesce', 'ifnull', 'nullif', 'iif', 'typeof', 'cast',
+  // The LIKE and GLOB operators, which SQLite reports as functions of these names. MATCH and REGEXP stay out.
+  'like', 'glob',
   'date', 'time', 'datetime', 'julianday', 'unixepoch', 'strftime',
   'json_extract', 'json_array_length', 'json_type',
 ]);

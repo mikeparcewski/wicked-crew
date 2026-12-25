@@ -231,6 +231,41 @@ describe('uploads become content-addressed SQLite snapshots (DES §5.1)', () => 
     expect(SourcePolicyError).toBeDefined();
   });
 
+  it('crew#2290: LIKE and GLOB run on an uploaded CSV and an uploaded .sqlite, bound or literal, with ESCAPE and NOT', async () => {
+    const csv = await ingestUpload('tickets.csv', Buffer.from('id,title\n1,Login fails\n2,Slow search\n3,100% cpu\n'), { dir });
+    const h = { driver: 'sqlite' as const, snapshotPath: snapshotPath(csv.digest, dir), catalog: csv.catalog };
+    // The query the issue's builder wrote: checked first, then run with the person's text.
+    const search = "SELECT id FROM tickets WHERE title LIKE '%' || ? || '%' ORDER BY id";
+    expect(await checkSqlQuery(h, search)).toMatchObject({ ok: true });
+    expect((await readSqlQuery(h, search, ['LOGIN'])).rows).toEqual([['1']]);
+    expect((await readSqlQuery(h, "SELECT id FROM tickets WHERE title NOT LIKE '%s%' ORDER BY id", [])).rows).toEqual([['3']]);
+    expect((await readSqlQuery(h, "SELECT id FROM tickets WHERE title LIKE ? ESCAPE '!'", ['%!%%'])).rows).toEqual([['3']]);
+    expect((await readSqlQuery(h, 'SELECT id FROM tickets WHERE title GLOB ?', ['S*'])).rows).toEqual([['2']]);
+    const file = await ingestUpload('ok.sqlite', readFileSync(join(work, 'ok.sqlite')), { dir });
+    const f = { driver: 'sqlite' as const, snapshotPath: snapshotPath(file.digest, dir), catalog: file.catalog };
+    expect((await readSqlQuery(f, "SELECT count(*) FROM refunds WHERE CAST(id AS TEXT) LIKE '%'", [])).rows).toEqual([['2']]);
+  });
+
+  it('crew#2290: LIKE opens nothing else: its operand is still read under the policy, its switch and the other match operators stay refused', async () => {
+    const up = await ingestUpload('tickets.csv', Buffer.from('id,title\n1,Login fails\n'), { dir });
+    const h = { driver: 'sqlite' as const, snapshotPath: snapshotPath(up.digest, dir), catalog: up.catalog };
+    for (const q of [
+      "SELECT id FROM tickets WHERE title LIKE (SELECT sql FROM sqlite_schema)",
+      "SELECT id FROM tickets WHERE title LIKE load_extension('x')",
+      "SELECT id FROM tickets WHERE title MATCH 'x'",
+      "SELECT id FROM tickets WHERE title REGEXP 'x'",
+      'PRAGMA case_sensitive_like = 1',
+    ]) await expect(readSqlQuery(h, q, []), q).rejects.toThrow(/not authorized|prohibited|no such function|is not a read/);
+  });
+
+  it('crew#2290: a costly LIKE pattern is ended at the read\'s deadline, and SQLite refuses an over-long one', async () => {
+    // Each row costs about 25,000 x 25,000 comparisons, and there are 400 of them.
+    const up = await ingestUpload('long.csv', Buffer.from(`id,t\n${`1,${'a'.repeat(50_000)}\n`.repeat(400)}`), { dir });
+    const path = snapshotPath(up.digest, dir);
+    await expect(sqliteRead(path, up.catalog, 'SELECT count(*) FROM long WHERE t LIKE ?', [`%${'a'.repeat(25_000)}b%`], { deadlineMs: 1_500 })).rejects.toMatchObject({ errorClass: 'timeout' });
+    await expect(sqliteRead(path, up.catalog, 'SELECT count(*) FROM long WHERE t LIKE ?', ['%'.repeat(50_001)])).rejects.toThrow(/pattern too complex/);
+  }, 30_000);
+
   it('a long SQLite read is stopped at its deadline: the process running it is ended (codex r1)', async () => {
     const up = await ingestUpload('ok.sqlite', readFileSync(join(work, 'ok.sqlite')), { dir });
     const joins = Array.from({ length: 40 }, (_v, i) => `refunds t${i}`).join(', ');
