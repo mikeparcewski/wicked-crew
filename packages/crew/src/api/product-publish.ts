@@ -345,9 +345,10 @@ const sameGate = (g: unknown): boolean => typeof g === 'object' && g !== null &&
  * recorded (same catalog, same instructions, no amendments), the review the evaluator behind an unconditional human
  * gate; the engine's own units around them (scope, test plan, design) are its to add. (crew#1902) A step whose
  * instructions a person changed at the plan's gate is taken as edited when {@link gateEditOf} proves it; `edited`
- * names the revision.
+ * names the revision. `noted` is the refusal of a plan that carries an approval note: the caller's to give, unless the
+ * publication was already begun (crew#1985), which is finished as it was approved.
  */
-export async function composedPlan(deps: Pick<ProductPublishDeps, 'composeOf' | 'runView' | 'workOutput'>, projectId: string, runId: string, p: Publisher = PRIMARY): Promise<{ ok: true; facts: ComposeFacts; items: PublishItem[]; edited: { planRev: number } | null } | Refusal> {
+export async function composedPlan(deps: Pick<ProductPublishDeps, 'composeOf' | 'runView' | 'workOutput'>, projectId: string, runId: string, p: Publisher = PRIMARY): Promise<{ ok: true; facts: ComposeFacts; items: PublishItem[]; edited: { planRev: number } | null; noted: Refusal | null } | Refusal> {
   const view = await deps.runView(runId);
   if (view === undefined) return refuse(404, 'run_not_found', `no run ${runId}`);
   const facts = deps.composeOf(runId);
@@ -392,8 +393,9 @@ export async function composedPlan(deps: Pick<ProductPublishDeps, 'composeOf' | 
       }
     }
   }
+  let noted: Refusal | null = null;
   for (const [u, id] of [[d, 'draft'], [r, 'review']] as const) {
-    if (!noNoteOn(u)) return refuse(409, 'compose_unverified', edited !== null ? EDITED_WITH_NOTE : APPROVED_WITH_NOTE, { detail: `the ${id} step carries a note from its gate` });
+    if (noted === null && !noNoteOn(u)) noted = refuse(409, 'compose_unverified', edited !== null ? EDITED_WITH_NOTE : APPROVED_WITH_NOTE, { detail: `the ${id} step carries a note from its gate` });
   }
   if (r.role !== 'evaluator' || !sameGate(r.gate)) return unverified("the review step is not the evaluator behind a person's confirmation", true);
   if (d.status !== 'done' || r.status !== 'done') return unverified('the draft or its review did not finish');
@@ -414,7 +416,7 @@ export async function composedPlan(deps: Pick<ProductPublishDeps, 'composeOf' | 
   }
   const items = publishItems(runId, parsed.data, facts, p);
   if (!items.ok) return refuse(409, 'plan_unreadable', items.error);
-  return { ok: true, facts, items: items.items, edited: edited === null ? null : { planRev: edited } };
+  return { ok: true, facts, items: items.items, edited: edited === null ? null : { planRev: edited }, noted };
 }
 
 // ── The journal ────────────────────────────────────────────────────────────────────────────────────────
@@ -790,6 +792,7 @@ export function registerProductPublishRoutes(app: FastifyInstance, deps: Product
       if (err instanceof JournalUnreadable) return refuse(409, 'journal_unreadable', `${err.message}; nothing is sent until it is repaired`);
       throw err;
     }
+    if (plan.noted !== null && f.first === null) return plan.noted;
     let items = plan.items;
     if (pub.types !== undefined) {
       // (crew#1901, DES-1901) Each level's issue type, read from the tracker now: part of the card and of its content.
@@ -1079,6 +1082,7 @@ export function registerProductPublishRoutes(app: FastifyInstance, deps: Product
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return reply.code(503).send({ error: 'the publish journal could not be read now', code: 'journal_unavailable' });
       }
       const publications: PublicationState[] = [];
+      const begun = new Set<Publisher>();
       for (const n of files) {
         const publication = n.slice(0, 64);
         let f: Folded;
@@ -1091,10 +1095,15 @@ export function registerProductPublishRoutes(app: FastifyInstance, deps: Product
         if (f.first === null || f.first.projectId !== projectId || f.first.runId !== runId) continue;
         const x = targetOfCard(f.first.card);
         if (x === null) return reply.code(409).send({ error: 'the publish journal names a target crew cannot read; nothing is sent until it is repaired', code: 'journal_unreadable' });
+        begun.add(x.p);
         publications.push(await stateOf(f, projectId, x, list, 'observer'));
       }
       // (crew#1901; crew#2011 P3) Every publisher's targets in the registry's order, each other publisher's saying whether
       // the plan meets its own text rules (the top-level answer stays the primary's, GitHub's, as before).
+      const publishableOf = (own: Awaited<ReturnType<typeof composedPlan>>, p: Publisher): ProductPublicationsResponse['publishable'] => {
+        const no = !own.ok ? own : begun.has(p) ? null : own.noted;
+        return no !== null ? { ok: false, code: no.code, error: no.error } : { ok: true, items: (own as Extract<typeof own, { ok: true }>).items.length };
+      };
       const targets: ProductPublicationsResponse['targets'] = [];
       for (const p of PUBLISHERS) {
         const listed = projectPublishTargets(list, projectId, p) as ProductPublicationsResponse['targets'];
@@ -1102,13 +1111,12 @@ export function registerProductPublishRoutes(app: FastifyInstance, deps: Product
           targets.push(...listed);
           continue;
         }
-        const own = await composedPlan(deps, projectId, runId, p);
-        const publishable = own.ok ? { ok: true as const, items: own.items.length } : { ok: false as const, code: own.code, error: own.error };
+        const publishable = publishableOf(await composedPlan(deps, projectId, runId, p), p);
         targets.push(...listed.map((t) => ({ ...t, publishable })));
       }
       const answer: ProductPublicationsResponse = {
         runId,
-        publishable: plan.ok ? { ok: true, items: plan.items.length } : { ok: false, code: plan.code, error: plan.error },
+        publishable: publishableOf(plan, PRIMARY),
         targets,
         publications,
       };
