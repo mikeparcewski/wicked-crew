@@ -137,6 +137,7 @@ function repos() {
 
 
 beforeEach(async () => {
+  vi.stubEnv('WICKED_CHAT_SWITCH_PREVIEW', '1');
   projectRepoRefs = [];
   registryFails = false;
   alphaFolderGone = false;
@@ -203,6 +204,7 @@ beforeEach(async () => {
 afterEach(async () => {
   void relay; // held for its subscriptions; nothing reads it
   await app.close();
+  vi.unstubAllEnvs();
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -341,6 +343,36 @@ describe('route level: the only matching job is not this conversation\'s', () =>
   });
   it('(2b) the matching job is filed in another project: not bound, never its text', async () => {
     await none([{ ...A, project: 'p-other' }]);
+  });
+});
+
+describe('route level: the first message after the helper is switched', () => {
+  async function switched(jobs: SeedJob[], text: string): Promise<string> {
+    signedIn = () => true;
+    expect((await openIn('chat-1')).statusCode).toBe(201);
+    seed('chat-1', jobs);
+    const change = await app.inject({ method: 'POST', url: '/api/v1/rigor/jobs/chat-1/handoff', payload: { to: 'codex', at: 'next_safe' } });
+    expect(change.statusCode, change.body).toBe(200);
+    expect((await send('chat-1', text)).statusCode).toBe(202);
+    expect(launched[0]?.primary).toBe('codex');
+    expect(firstInstructions()).toContain('HANDOFF PACKET');
+    expect(firstInstructions()).toContain('## constraints');
+    return firstInstructions();
+  }
+  it('carries the review the person points at, inside the handoff', async () => {
+    const instructions = await switched([A], ASK);
+    const review = handoff(instructions)!.rows.find((r) => r.speaker === 'review')!;
+    expect(review.text).toContain(CHECK);
+    expect(instructions.match(/## transcript_tail/g)).toHaveLength(1);
+  });
+  it('asks which run is meant when two finished jobs have a review', async () => {
+    const instructions = await switched([A, { ...A, id: 'job-b', pid: 'chat-1:p:2' }], ASK);
+    expect(handoff(instructions)!.rows.find((r) => r.speaker === 'crew note')!.text).toContain('name the run');
+    expect(instructions).not.toContain('COMMENT-1');
+  });
+  it('leaves the handoff as recorded for any other message', async () => {
+    const instructions = await switched([A], 'What is the standup time on Friday?');
+    expect(handoff(instructions)!.rows.some((r) => r.speaker === 'review' || r.speaker === 'crew note')).toBe(false);
   });
 });
 

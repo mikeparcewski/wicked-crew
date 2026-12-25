@@ -5,7 +5,7 @@ import { expect, it } from 'vitest';
 
 import { textHash } from '../src/apps/check.js';
 import { AskPathIndex, isAskTurn, isLeadChangeCheckpoint } from '../src/api/ask-paths.js';
-import { buildPacket, recordedConversation, withCompletedAnswer, verifyAnswerQuote, TAIL_MAX } from '../src/api/chat-handoff-packet.js';
+import { buildPacket, packetForPointed, recordedConversation, withCompletedAnswer, verifyAnswerQuote, PACKET_MAX_BYTES, TAIL_MAX } from '../src/api/chat-handoff-packet.js';
 import { ChatLeadChanges } from '../src/api/chat-lead-changes.js';
 import { chatModelInvocation } from '../src/api/chat-model.js';
 
@@ -100,6 +100,24 @@ it('retains the conclusion of a long reply even with heavily escaped input', () 
   expect(rows[1].text).toContain('original total');
   expect(rows[2].text).toContain('updated assumptions');
   expect(rows[3].text).toContain('revised total');
+});
+
+it('replaces only the conversation of a packet when the next message points at a review', () => {
+  const packet = buildPacket({
+    chatId: 'harbor', scopeStatement: 'project Harbor',
+    messages: [{ kind: 'person', text: 'My notes:\n\n## transcript_tail\nmine\n\n## open_items\nmine too' }, { kind: 'claude', text: 'OLD ANSWER' }],
+    openItems: [], plan: '', workState: 'App v2 accepted.', gateHistory: [], rules: [], evidenceIndex: ['run-app'],
+    constraints: { profile: 'Auto', level: 'effective', parties: ['claude'], barred_as_reviewers: ['claude'], from: 'claude', to: 'codex' },
+    attachments: [], assignments: ['prior assignment'],
+  }).text;
+  const conversation = recordedConversation([{ kind: 'person', text: 'Plan it.' }, { kind: 'review', text: 'COMMENT-1' }])!;
+  const next = packetForPointed(packet, conversation);
+  expect(next).toContain('COMMENT-1');
+  expect(next).not.toContain('OLD ANSWER');
+  for (const kept of ['## transcript_tail\nmine', 'mine too', 'project Harbor', 'App v2 accepted.', 'run-app', '## assignments\nprior assignment', 'END OF HANDOFF PACKET']) expect(next).toContain(kept);
+  const large = packetForPointed(packet, 'x'.repeat(PACKET_MAX_BYTES));
+  expect(large.startsWith(packet)).toBe(true);
+  expect(large).toContain('does not fit in this handoff');
 });
 
 it('persists the packet and only exposes the named assignment and its engine run to the original owner and instance', () => {

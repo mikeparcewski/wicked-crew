@@ -154,9 +154,10 @@ export async function verifyAnswerQuote(
   } catch { return false; }
 }
 
+/** `pointed`: this message points at a finished review, so the messages carry that review or a note that says why not. */
 export async function withCompletedAnswer(
   records: readonly ChatTranscriptRecord[], scope: AnswerScope, source: AnswerSource, ask?: string,
-): Promise<{ messages: ChatMsg[]; added: boolean; budget?: number }> {
+): Promise<{ messages: ChatMsg[]; added: boolean; budget?: number; pointed?: true }> {
   const result = await completedSource(records, scope, source);
   const named = ask === undefined ? null : reviewNamed(records, ask);
   if (named !== null) return referencedReview(records, scope, source, result, named);
@@ -225,7 +226,7 @@ function reviewNamed(records: readonly ChatTranscriptRecord[], ask: string): { a
  * unreadable, too long) say so in a note that asks the person to name the run; never clip the review's middle silently. */
 async function referencedReview(
   records: readonly ChatTranscriptRecord[], scope: AnswerScope, source: AnswerSource, latest: Selected | null, named: { at: number | null },
-): Promise<{ messages: ChatMsg[]; added: boolean; budget?: number }> {
+): Promise<{ messages: ChatMsg[]; added: boolean; budget?: number; pointed?: true }> {
   const now = named.at === null;
   const ids = [...new Set(records.flatMap((r) => r.kind === 'proposal_decided' && r.decision === 'go' && r.result?.runId && !r.result.stub ? [r.result.runId] : []))];
   if (ids.length === 0) return plainAnswer(records, latest);
@@ -237,10 +238,10 @@ async function referencedReview(
   }
   if (finished.length === 0) return plainAnswer(records, latest); // no finished job here: nothing is added
   const reviewed = finished.filter((f) => f.critics.some((c) => c.ord > f.answerOrd));
-  function ask(why: string, jobs: readonly Selected[]): { messages: ChatMsg[]; added: boolean } {
+  function ask(why: string, jobs: readonly Selected[]): { messages: ChatMsg[]; added: boolean; pointed: true } {
     const base = plainAnswer(records, latest);
     const names = jobs.slice(0, 4).filter((f) => /^[\w.-]{1,128}$/u.test(f.runId)).map((f) => `run:${f.runId}`).join(', ');
-    return { added: true, messages: [...base.messages, { kind: 'crew note', origin: 'generated', text: `[Crew note, not the person's words. The person pointed at a review, but ${why}${names ? ` (${names})` : ''}. Say so, and ask them to name the run before answering from any review. Do not guess.]` }] };
+    return { added: true, pointed: true, messages: [...base.messages, { kind: 'crew note', origin: 'generated', text: `[Crew note, not the person's words. The person pointed at a review, but ${why}${names ? ` (${names})` : ''}. Say so, and ask them to name the run before answering from any review. Do not guess.]` }] };
   }
   const fail = (why: string, jobs: readonly Selected[]) => (now ? ask(why, jobs) : plainAnswer(records, latest));
   if (reviewed.length !== 1) return fail(reviewed.length === 0 ? 'no finished job of this chat has a review' : `${reviewed.length} finished jobs of this chat have a review`, reviewed);
@@ -265,7 +266,7 @@ async function referencedReview(
   const serialized = JSON.stringify(reviewRow.text);
   for (const budget of [...new Set([Math.min(TAIL_MAX, CAP.transcript_tail + serialized.length), TAIL_MAX])]) {
     const text = recordedConversation(messages, budget);
-    if (text !== null && text.length <= budget && text.includes(serialized) && planKept(text, job.answerOrd, planText)) return { messages, added: true, budget };
+    if (text !== null && text.length <= budget && text.includes(serialized) && planKept(text, job.answerOrd, planText)) return { messages, added: true, budget, pointed: true };
   }
   return fail(`its review (${review.length} characters) is too long to carry whole here`, [job]);
 }
@@ -435,4 +436,20 @@ export function buildPacket(i: PacketInput): Packet {
     id: `pk_${createHash('sha256').update(text).digest('hex').slice(0, 12)}`, bytes, tokens_est: tokensEst(text.length), fields, text,
     not_carried: ['the old lead\'s own session memory and tool history', 'hidden reasoning', 'the provider prompt cache (first unit on the new seat pays full price)', 'uncommitted edits', 'credentials and sign-ins'],
   };
+}
+
+/** The largest handoff a new lead is given, in UTF-8 bytes. */
+export const PACKET_MAX_BYTES = 40_000;
+/** The packet of a lead change is written before the next message is known. When that message points at a finished review,
+ * the packet's conversation is replaced by the one read for the message; every other field stays as recorded. One that
+ * would exceed the limit leaves the packet as it was and says so. */
+export function packetForPointed(packet: string, conversation: string): string {
+  // The person's own words can hold these headings, but only in `intent`, which comes first: the last ones are the packet's.
+  const end = packet.lastIndexOf('\n\n## open_items\n');
+  if (end >= 0) {
+    const tail = packet.lastIndexOf('\n\n## transcript_tail\n', end);
+    const next = `${packet.slice(0, tail >= 0 ? tail : end)}\n\n## transcript_tail\n${conversation}${packet.slice(end)}`;
+    if (Buffer.byteLength(next) <= PACKET_MAX_BYTES) return next;
+  }
+  return `${packet}\n\n[Crew note, not the person's words. The person pointed at a review that does not fit in this handoff. Say so, and ask them to send the comments they mean. Do not guess.]`;
 }

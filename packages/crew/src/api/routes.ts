@@ -146,7 +146,7 @@ import {
 } from './seat-container-login.js';
 import { ChatTurnIndex, chatTurnBudgetSecs } from './chat-turns.js';
 import { CHAT_ADVISORIES_FILENAME, ChatAdvisories, registerChatAdvisories } from './chat-advisories.js';
-import { buildPacket, withCompletedAnswer, recordedConversation, verifyAnswerQuote, type AnswerSource } from './chat-handoff-packet.js';
+import { PACKET_MAX_BYTES, TAIL_MAX, buildPacket, packetForPointed, withCompletedAnswer, recordedConversation, verifyAnswerQuote, type AnswerSource } from './chat-handoff-packet.js';
 import { CHAT_LEAD_CHANGES_FILENAME, ChatLeadChanges, type LeadAssignment } from './chat-lead-changes.js';
 import { chatModelId, chatModelInvocation } from './chat-model.js';
 import { registerManagedSeatRoutes, type ManagedSeats } from './managed-seats.js';
@@ -7024,7 +7024,7 @@ export function registerRoutes(
             attachments: chatAttachments.list(id).map(({ id: attachmentId, name, sha256 }) => JSON.stringify({ attachmentId, name, sha256 })),
             assignments: prior.slice(-12).map(({ id: changeId, to: assignment, runId: run }) => JSON.stringify({ changeId, ...assignment, run })),
           });
-          if (packet.bytes > 40_000) return refuse(409, 'The handoff exceeds the context budget.');
+          if (packet.bytes > PACKET_MAX_BYTES) return refuse(409, 'The handoff exceeds the context budget.');
           const change = leadChanges.append(owned.owner.id, owned.state.instance, {
             conversationId: id, checkpoint: runId === undefined ? 'before-answer' : `${runId}:${path.steps.at(-1) ?? 'answer'}`,
             from, to: target, partiesAfter, seatsRemainingIndependent,
@@ -7592,7 +7592,9 @@ export function registerRoutes(
           return reply.code(409).send({ error: 'The chat closed while reading the previous answer. Nothing was sent.' });
         }
         const resumed = history.some((entry) => String(entry.kind) === 'transport_resumed');
-        const context = change !== undefined && change.change.runId === undefined ? change.packet
+        const pointed = previous.pointed === true ? recordedConversation(previous.messages, previous.budget ?? TAIL_MAX) : null;
+        const context = change !== undefined && change.change.runId === undefined
+          ? pointed === null ? change.packet : packetForPointed(change.packet, pointed)
           : resumed || previous.added ? recordedConversation(previous.messages, previous.budget) : null;
         const handoffContext = withPreface(pending.preface, context);
         // crew#823: the run is titled by the operator's question (every reader titles a run from
