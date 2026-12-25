@@ -209,24 +209,11 @@ function acceptedStepIs(view: SessionView, id: string, u: SessionView['units'][n
   return step !== undefined && step['catalog'] === u.catalog && typeof step['instructions'] === 'string' && sha256Hex(step['instructions']) === sha256Hex(u.instructions ?? '');
 }
 
-/** wicked-core's `REWORK_MARKER_PREFIX` (actor.rs): what a send-back appends to the draft it re-runs. */
-const REWORK_MARKER_PREFIX = ' (requested changes r';
-
-/**
- * Whether no approval note is on a step. The engine records each one as an `amend` ruling (actor.rs `amend_unit`, its only
- * writer) and appends its words to the description, `<step> ||| <instructions>`, split at the FIRST separator (plan.rs
- * `INSTRUCTION_SEP`). The ruling is read too because a later send-back cuts the description at its last marker, and a
- * note written after an earlier marker goes with it. The only text allowed after the instructions is a send-back's
- * marker, directly after them: a note's own segment opens with ` (operator amendment: `, so one that quotes the marker
- * is still a note.
- */
+/** Whether a structured description is exactly `<step> ||| <instructions>`: the engine splits it at the FIRST separator
+ *  (wicked-core plan.rs `INSTRUCTION_SEP`, `split_once`), and a gate's note is appended after the instructions. */
 function noNoteOn(u: SessionView['units'][number]): boolean {
-  if ((u.operator_rulings ?? []).some((x) => x.action === 'amend')) return false;
   const at = typeof u.description === 'string' ? u.description.indexOf(INSTRUCTION_SEP) : -1;
-  const text = at >= 0 ? u.description.slice(at + INSTRUCTION_SEP.length) : null;
-  if (text === null || typeof u.instructions !== 'string' || !text.startsWith(u.instructions)) return false;
-  const rest = text.slice(u.instructions.length);
-  return rest === '' || rest.startsWith(REWORK_MARKER_PREFIX);
+  return at >= 0 && u.description.slice(at + INSTRUCTION_SEP.length) === u.instructions;
 }
 
 /** The last fenced ```json block of a draft's output, or `null`. */
@@ -380,8 +367,8 @@ export async function composedPlan(deps: Pick<ProductPublishDeps, 'composeOf' | 
   // (crew#1902, coord Q1; crew#1985) A gate answer's note lands on the description of the step the plan releases next
   // (` (operator amendment: …)`), never in `amendments` or the instructions, and that need not be the step the person
   // edited (codex on #1988: an edit of the review alone put its note on the unchanged draft). A plain approval may carry
-  // one too. So NEITHER step may carry a note ({@link noNoteOn}: codex r2, agy: an exact split, never a suffix match),
-  // whether or not a step was edited.
+  // one too. So NEITHER step may carry text after its `<step> ||| <instructions>` (codex r2, agy: an exact split, never a
+  // suffix match), whether or not a step was edited.
   // The published plan is the accepted revision as a whole (agy on #1988): a step left as launched must still be that
   // revision's step too, so a revision that changed a step which had already run never stands behind the card.
   if (edited !== null) {
