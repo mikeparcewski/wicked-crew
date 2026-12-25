@@ -312,6 +312,45 @@ describe('scope card: garden scope.py output', () => {
     }
   }, 60_000);
 
+  it('crew#1939: a running read whose request closes is ended with its whole tree, and its slot goes to the next ask', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'k1-gone-'));
+    dirs.push(dir);
+    const launcher = join(dir, 'launcher.sh');
+    const pids = join(dir, 'pids.txt');
+    writeFileSync(launcher, `#!/bin/sh\nsleep 60 &\necho $! >> "${pids}"\nwait\n`);
+    chmodSync(launcher, 0o755);
+    const running = (): number[] => (existsSync(pids) ? readFileSync(pids, 'utf8').trim().split('\n').filter(Boolean).map(Number) : []);
+    const gone = new AbortController();
+    // Two real reads hold both slots (their limit is far past this test's own), and a third waits.
+    const held = [0, 1].map(() => scopeCardFor({
+      root: '/r', db: '/d', gardenRoot: null, scope: { intent: 'x' }, signal: gone.signal,
+      exec: (_c, _a, opts) => execScope(launcher, [], { ...opts, env: { ...process.env }, timeoutMs: 300_000 }),
+    }));
+    const next = scopeCardFor({
+      root: '/r', db: '/d', gardenRoot: null, scope: { intent: 'y' },
+      exec: async (_c, args) => {
+        writeFileSync(args[args.indexOf('--out') + 1]!, readFileSync(join(FIX, 'scope-mini-cobol.json')));
+        return { outcome: 'exit', code: 0, stderr: '' };
+      },
+    });
+    try {
+      await vi.waitFor(() => expect(running()).toHaveLength(2), { timeout: 20_000 });
+      gone.abort();
+      expect(await Promise.all(held)).toEqual([0, 1].map(() => ({ error: 'the scope was not read: the request ended first' })));
+      expect('card' in (await next)).toBe(true);
+      const alive = (pid: number): boolean => {
+        try { process.kill(pid, 0); } catch { return false; }
+        const st = (spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '').trim();
+        return st !== '' && !st.startsWith('Z');
+      };
+      for (let i = 0; i < 150 && running().some(alive); i += 1) await new Promise((res) => setTimeout(res, 20));
+      expect(running().filter(alive)).toEqual([]);
+    } finally {
+      gone.abort();
+      await Promise.allSettled([...held, next]);
+    }
+  }, 50_000);
+
   it('the time limit ends the whole process tree, so nothing writes after the scratch directory is gone', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'k1-tree-'));
     dirs.push(dir);
