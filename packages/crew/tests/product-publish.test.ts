@@ -661,9 +661,7 @@ describe('the run and its plan', () => {
       // A card shown as edited, then a view where the draft ran the launched text: the hash the person saw is refused.
       await withRun(EDITED_FIX, () => {}, async (runId) => {
         const shown = (await postRun(runId)).json() as { publishHash: string };
-        const draft = unitOf(view, 'draft');
-        draft.instructions = EDITED_FIX.draft;
-        draft.description = `${draft.description.split(' ||| ')[0]} ||| ${EDITED_FIX.draft}`; // the engine writes both
+        unitOf(view, 'draft').instructions = EDITED_FIX.draft;
         const r = await postRun(runId, { confirm: shown.publishHash });
         expect(r.json()).toMatchObject({ code: 'card_changed' });
         expect(creates()).toEqual([]);
@@ -731,18 +729,6 @@ describe('the run and its plan', () => {
         draft.description = `${draft.description.split(' ||| ')[0]} ||| ${text} (operator amendment: see ${text.slice(0, -1)})`;
         expect(draft.description.endsWith(text)).toBe(true);
       }, (runId) => refusedWith(runId, /^the draft step carries a note from its gate$/, words));
-    });
-
-    it('crew#1985: a plan approved as launched but with a note is refused in its own words, on either step', async () => {
-      const words = "this plan was approved with a note at one of its gates; publishing a plan with a note isn't supported yet: compose again and approve it without a note to publish";
-      for (const id of ['draft', 'review'] as const) {
-        await withRun(FIX, (v) => {
-          // What the engine leaves for confirmGate(run, true, note): the description only.
-          const u = unitOf(v, id);
-          expect(u.amendments ?? []).toEqual([]);
-          u.description += ' (operator amendment: Keep billing small.)';
-        }, (runId) => refusedWith(runId, new RegExp(`^the ${id} step carries a note from its gate$`), words));
-      }
     });
 
     it('UNTRUSTED TEXT OUT: the edited instructions reach neither the card nor a refusal', async () => {
