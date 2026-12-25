@@ -1,0 +1,42 @@
+# Builds the crew 0.28.7 candidate as the release workflow does and keeps the package as an artifact. Publishes nothing.
+name: Pack 0.28.7 candidate
+on:
+  push:
+    branches: ['ci/pack-0.28.7']
+permissions:
+  contents: read
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: 73c92bdd2355effa17de159f0a9cbf583c72324f
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
+        with:
+          node-version: '24'
+      - run: npm install -g npm@12
+      - name: Install and build with Studio, as release.yml does
+        run: |
+          set -euo pipefail
+          node scripts/fetch-core-checkout.mjs
+          npm install
+          npm run -w packages/crew build:with-studio
+          git diff --exit-code -- package.json package-lock.json packages/crew/package.json
+      - name: Pack
+        run: |
+          set -euo pipefail
+          mkdir out
+          (cd packages/crew && npm pack --pack-destination "$GITHUB_WORKSPACE/out")
+          cd out
+          sha256sum *.tgz | tee SHA256SUMS
+          tar -tzf *.tgz | sort > FILES
+          git -C .. rev-parse HEAD 'HEAD^{tree}' > SOURCE
+          wc -l FILES
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: wicked-crew-0.28.7-candidate
+          path: out
+          retention-days: 7
