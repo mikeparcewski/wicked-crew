@@ -58,7 +58,7 @@ describe('GET /interactive/docs — daemon-wide, non-spawning', () => {
     mkdirSync(join(defaultRoot, 'malformed'));
     writeFileSync(join(defaultRoot, 'malformed', 'versions.json'), '{not json'); // skipped, as the bridge skips it
     mkdirSync(join(defaultRoot, 'projects', 'p9'), { recursive: true }); // the partitions dir is not a doc
-    writeDoc(p1Root, 'brief', { kind: 'source', style: 'web', head: 2, versions: [v(0, '2026-09-11T11:00:00.000Z'), v(1, '2026-09-11T11:30:00.000Z'), v(2, '2026-09-11T12:00:00.000Z')] });
+    writeDoc(p1Root, 'brief', { kind: 'source', style: 'web', artifact_kind: 'workshop-checklist', head: 2, versions: [v(0, '2026-09-11T11:00:00.000Z'), v(1, '2026-09-11T11:30:00.000Z'), v(2, '2026-09-11T12:00:00.000Z')] });
 
     settings = new ProjectSettingsStore(join(base, 'project-settings.json'), () => undefined);
     settings.set('p1', { interactiveRoot: p1Root });
@@ -172,7 +172,7 @@ describe('GET /interactive/docs — daemon-wide, non-spawning', () => {
         groundingStore: store,
       });
       const brief = listing.docs.find((d) => d.name === 'brief');
-      expect(brief).toMatchObject({ projectId: 'p1', style: 'web', grounding: record });
+      expect(brief).toMatchObject({ projectId: 'p1', style: 'web', artifact_kind: 'workshop-checklist', grounding: record });
       // A doc with no sidecar and no manifest style carries neither key (absent, not null).
       const overview = listing.docs.find((d) => d.name === 'overview')!;
       expect('grounding' in overview).toBe(false);

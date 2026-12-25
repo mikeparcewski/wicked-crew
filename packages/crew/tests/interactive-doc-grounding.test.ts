@@ -98,6 +98,7 @@ describe('style: inference + the format contract (F-046, F-050/F-053)', () => {
     expect(styleContract('ppt')).toContain('top-level <section>');
     expect(styleContract('web')).toContain('scrollable');
     expect(styleContract('doc')).toContain('prose');
+    expect(styleContract('doc')).toContain('without colored rules, accent borders or banners');
     expect(styleContract('odd')).toContain('"odd"');
     for (const s of ['web', 'ppt', 'brochure', 'doc']) expect(styleContract(s)).not.toMatch(/[\n\r\t]/);
   });

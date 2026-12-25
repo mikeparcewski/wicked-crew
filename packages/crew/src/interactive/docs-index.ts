@@ -58,6 +58,7 @@ export interface InteractiveDocIndexRow {
   runs: string[];
   /** Manifest `style`, the bridge's `listDocs` rule (absent when the manifest has none). */
   style?: string;
+  artifact_kind?: string;
   /** crew#896: the grounding the draft seam recorded beside the doc, as the per-project list
    *  serves it (doc-list-routes.ts). Absent when none was recorded. */
   grounding?: GroundingRecord;
@@ -118,6 +119,7 @@ function rowsOfRoot(
     let m: {
       kind?: unknown;
       style?: unknown;
+      artifact_kind?: unknown;
       head?: unknown;
       versions?: unknown;
       retired_at?: unknown;
@@ -144,6 +146,7 @@ function rowsOfRoot(
       kinds: docRuns.kindsOf(entry.name),
       runs: docRuns.runsOf(entry.name),
       ...(typeof m.style === 'string' && m.style !== '' ? { style: m.style } : {}),
+      ...(typeof m.artifact_kind === 'string' && /^[a-z][a-z0-9-]{1,40}$/u.test(m.artifact_kind) ? { artifact_kind: m.artifact_kind } : {}),
       ...(grounding !== undefined ? { grounding } : {}),
     });
   }

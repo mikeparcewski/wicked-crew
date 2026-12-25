@@ -100,7 +100,7 @@ export function styleContract(style: string): string {
         'overflow:hidden that clips content'
       );
     case 'doc':
-      return 'minimal content-first prose in a single column, no decorative chrome';
+      return 'minimal content-first prose in a single column, no decorative chrome. Separate headings with spacing and type weight only, without colored rules, accent borders or banners';
     default:
       return `the requested style "${style}"`;
   }

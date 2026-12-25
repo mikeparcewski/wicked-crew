@@ -14,14 +14,15 @@
  * The capability is narrow, and every part of it is checked on each request, from the daemon's own memory:
  *  - it is minted for ONE bridge spawn (one docs root) and dies with it: a recycle, a dead pid or a daemon restart
  *    drops it (the key is never written to disk; the sidecar holds only a short hash of it);
- *  - it names exactly two calls, the project read and the `interactive.doc` member attach (the two a document create
- *    makes), from a loopback peer, and only while the bridge it was minted for is alive;
- *  - it is honoured only WHILE a create for that project that came through the daemon's authenticated front door is in
+ *  - it works only from loopback while the bridge it was minted for is alive;
+ *  - the project read and the `interactive.doc` member attach work only WHILE a create for that project is in
  *    flight (re-checked on every call) and then only for what one create makes (a few reads, one attach), so a local
  *    process that dials the bridge's own port gets nothing outside that window;
+ *  - a separate video operation may read the derived video palette once as an observer. It cannot read settings,
+ *    read the project or attach a document. Both grants start only after front-door authorization;
  *  - the project it is used on must resolve to the SAME docs root the bridge serves, so a bridge for one project
  *    cannot read or attach into another project;
- *  - the caller acts as a plugin `operator` for those two calls and nothing else. Auth off never mints one.
+ *  - only the two document-create calls act as a plugin `operator`. Auth off never mints a key.
  */
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -67,10 +68,10 @@ export interface BridgeGate {
 }
 
 const LOOPBACK: ReadonlySet<string> = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
-/** The only two calls the bridge makes back (`wicked-interactive` `service/project.js`), by route shape. */
+/** The two calls a document create makes back (`wicked-interactive` `service/project.js`), by route shape. */
 const CALLS: ReadonlySet<string> = new Set(['GET /api/v1/projects/x', 'POST /api/v1/projects/x/members']);
 
-export type BridgeVerdict = { ok: true; user: Actor; spawn: string } | { ok: false; status: 401 | 403; error: string };
+export type BridgeVerdict = { ok: true; user: Actor; spawn: string; paletteProjectId?: string } | { ok: false; status: 401 | 403; error: string };
 
 /** Judge one bridge call from what the daemon itself holds. `route` is the matched route's shape (`:id` as `x`). */
 export async function judgeBridgeCall(
@@ -84,6 +85,14 @@ export async function judgeBridgeCall(
     return { ok: false, status: 401, error: 'Invalid or unknown token' };
   }
   if (!LOOPBACK.has(call.peer)) return { ok: false, status: 403, error: 'the interactive bridge runs on the daemon\'s own machine' };
+  if (call.method === 'GET' && call.route === '/api/v1/appearance/video-palette') {
+    // The callback carries no project id. Only a still-live, unambiguous video grant can supply it.
+    const video = await gate.credentials.takeVideoPalette(root, (id) => gate.rootFor(id));
+    if (video === null || !gate.isLive(root) || gate.credentials.rootOf(call.key) !== root) {
+      return { ok: false, status: 403, error: 'the video palette requires an active video operation for this project' };
+    }
+    return { ok: true, user: video.user, spawn: gate.credentials.spawnIdOf(call.key), paletteProjectId: video.projectId };
+  }
   if (!CALLS.has(`${call.method.toUpperCase()} ${call.route}`)) return { ok: false, status: 403, error: 'the interactive bridge may only read its project and attach its documents' };
   let projectRoot: string | null;
   try {
@@ -114,6 +123,12 @@ interface Grant {
   expiresAt: number;
 }
 
+interface VideoGrant {
+  projectId: string;
+  user: Actor;
+  expiresAt: number;
+}
+
 const sha = (s: string): string => createHash('sha256').update(s).digest('hex');
 
 /** The scoped identity a bridge's request acts as. */
@@ -138,6 +153,7 @@ export class BridgeCredentials {
   private readonly byRoot = new Map<string, string>();
   /** projectId -> the ONE create in flight through the daemon's own (authenticated) front door, with its budget. */
   private readonly creating = new Map<string, Grant>();
+  private readonly video = new Map<string, Set<VideoGrant>>();
   constructor(private readonly now: () => number = Date.now, private readonly ttlMs = GRANT_TTL_MS, private readonly reads = 3) {}
 
   /**
@@ -164,6 +180,44 @@ export class BridgeCredentials {
     return w.user;
   }
 
+  /** One palette fetch, only for this live spawn and only until the authorized cut request finishes. */
+  beginVideoPalette(root: string, projectId: string, user: Actor): (() => void) | undefined {
+    if (!this.byRoot.has(root)) return undefined;
+    const grants = this.video.get(root) ?? new Set<VideoGrant>();
+    const grant = { projectId, user, expiresAt: this.now() + this.ttlMs };
+    grants.add(grant);
+    this.video.set(root, grants);
+    return () => {
+      grants.delete(grant);
+      if (!grants.size && this.video.get(root) === grants) this.video.delete(root);
+    };
+  }
+
+  /** Concurrent calls by the same person may share a bridge. The callback cannot identify a particular
+   *  user, so overlapping users or project bindings must fall back rather than misattribute a read. */
+  async takeVideoPalette(root: string, rootFor: BridgeGate['rootFor']): Promise<VideoGrant | null> {
+    const grants = this.video.get(root);
+    if (grants === undefined) return null;
+    const active = (): VideoGrant[] => [...grants].filter((g) => g.expiresAt > this.now());
+    const pending = active();
+    const first = pending[0];
+    if (first === undefined) return null;
+    const different = ({ projectId, user }: VideoGrant): boolean =>
+      projectId !== first.projectId || user.id !== first.user.id || user.kind !== first.user.kind || user.trust !== first.user.trust;
+    if (pending.some(different)) return null;
+    try {
+      if (await rootFor(first.projectId) !== root) return null;
+    } catch {
+      return null;
+    }
+    // Recheck after the asynchronous lookup. Revoked spawns and closed grants cannot donate their read.
+    if (this.video.get(root) !== grants || active().some(different)) return null;
+    const grant = pending.find((g) => grants.has(g) && g.expiresAt > this.now());
+    if (grant === undefined) return null;
+    grants.delete(grant);
+    return grant;
+  }
+
   /** The short non-secret id of the spawn a key belongs to (what audit names as the bridge). */
   spawnIdOf(key: string): string {
     return sha(key).slice(0, 12);
@@ -180,6 +234,7 @@ export class BridgeCredentials {
   }
 
   revoke(root: string): void {
+    this.video.delete(root);
     const h = this.byRoot.get(root);
     if (h !== undefined) this.byHash.delete(h);
     this.byRoot.delete(root);

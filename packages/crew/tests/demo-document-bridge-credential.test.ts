@@ -40,6 +40,7 @@ let docsRoot = '';
 let dialledBase = '';
 let readsProject = PROJECT; // the project the stand-in reads (a bridge asking about another project)
 let stopped = false;
+let checkPalette = false;
 
 const view = (): SessionView =>
   ({
@@ -47,8 +48,8 @@ const view = (): SessionView =>
     units: ['pa-scope', 'plan', 'record', 'review'].map((s, i) => ({ id: `${RUN}:${s}`, session_id: RUN, ord: i + 1, status: 'done', assigned_cli: null })),
   }) as unknown as SessionView;
 
-/** wicked-interactive: POST /api/docs with a `project` reads it and attaches the doc (no Authorization); the demo import
- *  calls (PUT/POST /d/:doc/api/demo/import...) never call back. */
+/** POST /api/docs with a project reads it and attaches the doc. A render that follows Studio's
+ *  appearance also reads the derived palette. Neither callback sends an Authorization header. */
 async function standInBridge(root: string, crewApi: string, spawnToken: string): Promise<void> {
   const server = createHttpServer((req, res) => {
     const json = (status: number, body: unknown): void => void res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
@@ -78,7 +79,18 @@ async function standInBridge(root: string, crewApi: string, spawnToken: string):
         return;
       }
       if (req.method === 'PUT' && /^\/d\/[^/]+\/api\/demo\/import\/[^/]+$/u.test(req.url ?? '')) return json(200, { staged: true });
-      if (req.method === 'POST' && /^\/d\/[^/]+\/api\/demo\/import$/u.test(req.url ?? '')) return json(200, { rev: 1, version: 1 });
+      if (req.method === 'POST' && /^\/d\/[^/]+\/api\/demo\/import$/u.test(req.url ?? '')) {
+        if (!checkPalette) return json(200, { rev: 1, version: 1 });
+        void (async () => {
+          const url = `${dialledBase}/api/v1/appearance/video-palette`;
+          const read = await fetch(url);
+          const appearance = await read.json() as { palette?: { canvas?: string } };
+          bridgeSaw.push(`palette ${read.status} ${appearance.palette?.canvas}`);
+          bridgeSaw.push(`again ${(await fetch(url)).status}`);
+          json(200, { rev: 1, version: 1 });
+        })().catch(() => json(502, { error: 'palette request failed' }));
+        return;
+      }
       res.writeHead(404).end();
     });
   });
@@ -148,6 +160,7 @@ beforeEach(() => {
   readsProject = PROJECT;
   dialledBase = '';
   stopped = false;
+  checkPalette = false;
 });
 afterEach(async () => {
   stopped = true;
@@ -192,6 +205,18 @@ describe('Edit the cut on an auth-required daemon (the demo document create open
     expect(used.every((r) => r.actor.id === ADMIN.id && r.detail?.via === 'bridge')).toBe(true);
     const crumb = JSON.parse(readFileSync(join(docsRoot, JSON.parse(text).docId, 'project.json'), 'utf8')) as { crew_api: string };
     expect(crumb.crew_api).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/); // no bridge key left in the document's breadcrumb
+  });
+
+  it('gives the subsequent native import its own single palette read under the initiating actor', async () => {
+    checkPalette = true;
+    await start('required');
+    expect((await editTheCut('admin-token')).status).toBe(200);
+    expect(bridgeSaw).toEqual(['read 200', 'attach 201', 'palette 200 #e8edf1', 'again 403']);
+    expect((await fetch(`${dialledBase}/api/v1/appearance/video-palette`)).status).toBe(403);
+    const rows = await waitForAuditRows((r) => r.filter((x) => x.action === 'delegation.used').length >= 3);
+    const used = rows.filter((r) => r.action === 'delegation.used');
+    expect(used).toHaveLength(3);
+    expect(used.every((r) => r.actor.id === ADMIN.id && r.detail?.via === 'bridge')).toBe(true);
   });
 
   it('NEGATIVE: the grant ends with the create: a later bridge callback for that project is still 403', async () => {
