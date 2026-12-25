@@ -1545,12 +1545,12 @@ describe('xreview r5 folds (A3)', () => {
     const before = launcher.packetDeps.runs;
     launcher.packetDeps = {
       ...launcher.packetDeps,
-      runs: async () => {
+      runs: async (chatId) => {
         // The person retires the new document in another tab while crew reads the run briefs.
         for (const name of readdirSync(join(w.docs, '_unfiled'))) {
           writeFileSync(join(w.docs, '_unfiled', name, 'versions.json'), JSON.stringify({ head: 0, kind: 'doc', versions: [{ version: 0 }], retired_at: '2026-11-02T12:00:00Z' }));
         }
-        return before();
+        return before(chatId);
       },
     };
     const out = await w.svc.decide('c1', 'c1:t2', { decision: 'go' }, ME, 'i1');

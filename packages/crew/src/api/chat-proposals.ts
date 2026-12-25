@@ -1321,7 +1321,7 @@ export class ChatProposals {
         repos: [],
         helpers,
         ...(seatsUnread ? { seatsUnread: true } : {}),
-        time: await this.timeOf('refine', null, projectId),
+        time: await this.timeOf(chatId, 'refine', null, projectId),
         stops: STOPS.refine,
         filedIn: await filedIn(projectId),
         ...(target !== undefined ? { target } : {}),
@@ -1392,7 +1392,7 @@ export class ChatProposals {
       ...(repoRefs.length > 0 ? { repoRefs } : {}),
       helpers,
       ...(seatsUnread ? { seatsUnread: true } : {}),
-      time: await this.timeOf(kind, seed ?? null, chat.projectId),
+      time: await this.timeOf(chatId, kind, seed ?? null, chat.projectId),
       stops: STOPS[kind],
       filedIn: await filedIn(chat.projectId),
       ...(demo !== undefined ? { demo } : {}),
@@ -1424,18 +1424,18 @@ export class ChatProposals {
     return { seats, label: `${name(seats[0]!)} and ${name(seats[1]!)}: one writes, the other checks` };
   }
 
-  /** The runs a proposal of this chat may name or read as sources: another person's private run is no run at all here. */
+  /** The runs this chat may use as sources or include in time and cost estimates. */
   private async sourceRuns(chatId: string): Promise<SessionView[]> {
     return (await this.deps.runs()).filter((v) => this.deps.runHiddenFromChat?.(v.session.id, chatId) !== true);
   }
 
   /** Time and cost: the catalog's band, the workflow's steps, and medians over completed runs here. */
-  private async timeOf(kind: Exclude<ArtifactProposalKind, 'theme' | 'job' | 'onboard' | 'cut'>, seed: CatalogSeed | null, projectId: string | null): Promise<ProposalTime> {
+  private async timeOf(chatId: string, kind: Exclude<ArtifactProposalKind, 'theme' | 'job' | 'onboard' | 'cut'>, seed: CatalogSeed | null, projectId: string | null): Promise<ProposalTime> {
     const workflow = PROPOSAL_WORKFLOWS[kind];
     const minutes = seed?.typicalMinutes ?? null;
     const cost = seed?.cost ?? null;
     const steps = await this.deps.workflowSteps(workflow, projectId).catch(() => null);
-    const done = (await this.deps.runs())
+    const done = (await this.sourceRuns(chatId))
       .filter((v) => String(v.session.status) === 'completed' && workflowOf(v) === workflow)
       .map((v) => ({ v, start: secondsOf((v.session as { created_at?: unknown }).created_at), end: secondsOf((v.session as { ended_at?: unknown }).ended_at) }))
       .filter((r): r is { v: SessionView; start: number; end: number } => r.start !== null && r.end !== null && r.end >= r.start)
