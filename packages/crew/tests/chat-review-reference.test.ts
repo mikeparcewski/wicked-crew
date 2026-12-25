@@ -194,6 +194,18 @@ describe('the review is lossless at its serialized size and pinned', () => {
     expect(r.messages.some((m) => m.kind === 'review')).toBe(false);
     expect(r.budget).toBeUndefined();
   });
+  it('a short plan is carried whole with its review, also after a long conversation', async () => {
+    const plan = '# Plan\nPLAN-FIRST: the Cedar handover starts at 08:00.\nPLAN-LAST: hand off at 18:00.\n';
+    const review = '# Check\nCOMMENT-1: name who hands over.\nVERDICT: PASS\n';
+    for (const extra of [[], later(12)]) {
+      const r = await go({ jobs: [{ id: 'job-a', pid: 'p1', review }], plan, extra }, ASK);
+      expect(note(r)).toBeUndefined();
+      const text = recordedConversation(r.messages, r.budget)!;
+      expect(text.length).toBeLessThanOrEqual(r.budget!);
+      expect(reviewRow(text)!.text).toContain(review);
+      expect(rows(text).find((x) => x.text?.startsWith('[The plan, step 2'))!.text).toContain(plan);
+    }
+  });
   it('later messages cannot push the review (or the plan) out of the excerpt', async () => {
     const r = await go({ ...one, extra: later(12) }, ASK);
     expect(r.messages.length).toBeGreaterThan(14);
