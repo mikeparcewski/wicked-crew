@@ -17,7 +17,8 @@ import { registerRoutes } from '../src/api/routes.js';
 import { readNewWorkSeats, type CoreAdapter } from '../src/core/adapter.js';
 import { ReviewService } from '../src/insights/review-service.js';
 import { InsightsStore } from '../src/insights/store.js';
-import type { LaunchRunInput } from '../src/core/types.js';
+import type { LaunchRunInput, WorkflowDef } from '../src/core/types.js';
+import { servedFor } from '../src/workflow-catalog/shape.js';
 
 // (J6 K1) A domain-extraction launch carries its scope only on an addon that can (Core.supportsDomainScope).
 vi.mock('../src/core/adapter.js', async (importOriginal) => ({
@@ -299,6 +300,25 @@ describe('POST /runs/preview == POST /runs (studio#1150)', () => {
     } finally {
       if (armed === undefined) delete process.env['WICKED_CREW_SYSTEM_SETTINGS'];
       else process.env['WICKED_CREW_SYSTEM_SETTINGS'] = armed;
+    }
+  });
+
+  it('passes the Retro project to review preparation and keeps the regular review on schedule scope', async () => {
+    const reviewLaunch = vi.fn(async () => undefined);
+    const { app, adapter } = await daemon(d, { reviewLaunch });
+    const defs = [{ ...READ_ONLY_DEF, id: 'review-recent-work' }] as WorkflowDef[];
+    adapter['listWorkflows'] = vi.fn(() => defs);
+    adapter['listPresets'] = vi.fn(async () => []);
+    adapter['catalog'] = vi.fn(async () => []);
+    const projectId = 'test-project';
+    const served = await servedFor({ defs: () => defs, presets: async () => [], entries: async () => [] }, projectId);
+    for (const [card, scope] of [['retro', projectId], ['review-recent-work', undefined]] as const) {
+      const launched = await app.inject({ method: 'POST', url: '/api/v1/runs', payload: {
+        problem: 'Review the recorded work.', clisJson: '[]', projectId, workflow: 'review-recent-work',
+        shape: { card, option: null, depth: null, by: 'person', catalogRev: served.rev },
+      } });
+      expect(launched.statusCode, launched.body).toBe(201);
+      expect(reviewLaunch).toHaveBeenLastCalledWith(expect.objectContaining({ projectId }), scope);
     }
   });
 

@@ -1534,6 +1534,17 @@ export function readLaunchBench(
 /** The engine's one-seat Apps turn preset (no review step). */
 export const ONE_SEAT_PRESET = 'apps-turn-solo';
 
+/** The fields of the engine's transcript record (`unitTranscript`) that the output endpoint reads. */
+export interface UnitTranscriptRecord {
+  unit_id: string;
+  resolution: string;
+  partial: boolean;
+  phase_status?: string;
+  output?: string;
+  attempt?: number;
+  attempts?: number[];
+}
+
 export class CoreAdapter {
   private readonly core: CoreHandleFull;
   private readonly subscription: Subscription;
@@ -3487,6 +3498,17 @@ export class CoreAdapter {
   /** A unit's captured transcript (string, or `null`). */
   async workOutput(unitId: string): Promise<string | null> {
     return JSON.parse(await this.core.workOutput(unitId)) as string | null;
+  }
+
+  /**
+   * (core#791) A unit's transcript RECORD, optionally of ONE attempt: `{ unit_id, resolution, partial, phase_status?,
+   * output?, attempt?, attempts? }`. A failed or superseded attempt keeps its own bytes here, flagged `partial`, which
+   * `workOutput` never returns. `undefined` when the engine binding predates the call (the caller then falls back to
+   * attributing the stored bytes by length), `null` when the unit or attempt left no record.
+   */
+  async unitTranscript(unitId: string, attempt?: number): Promise<UnitTranscriptRecord | null | undefined> {
+    if (typeof this.core.unitTranscript !== 'function') return undefined;
+    return JSON.parse(await this.core.unitTranscript(unitId, attempt ?? null)) as UnitTranscriptRecord | null;
   }
 
   // ── Presets (DES-TEAMING-002 §8.4, seam C2) ─────────────────────────────────

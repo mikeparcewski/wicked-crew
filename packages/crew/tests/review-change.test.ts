@@ -224,7 +224,7 @@ describe('reviewChangeExclusion', () => {
     d.git = vi.fn(async (args) => ({ code: 0, stdout: args[0] === 'for-each-ref' ? 'refs/heads/wicked/A\nrefs/remotes/origin/wicked/B\n' : '', stderr: '' }));
     const result = success(await reviewChangeExclusion(`commit ${COMMIT}`, d));
     expect(result).toMatchObject({ provenance: 'built_here', runs: ['A', 'B', 'C'], headSha: COMMIT });
-    expect(result.baseRef).toBeUndefined();
+    expect(result.baseRef).toBe(`commit:${COMMIT}`);
     expect(d.git).toHaveBeenCalledWith(['fetch', 'origin'], d.repoRoot);
     expect(d.git).toHaveBeenCalledWith(['cat-file', '-e', `${COMMIT}^{commit}`], d.repoRoot);
     expect(d.git).toHaveBeenCalledWith(['for-each-ref', '--contains', COMMIT, '--format=%(refname)', 'refs/heads/wicked/', 'refs/remotes/origin/wicked/'], d.repoRoot);

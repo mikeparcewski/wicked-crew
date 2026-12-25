@@ -259,6 +259,19 @@ describe('review-change launch', () => {
     }
   });
 
+  it('passes a named review commit to the engine without enabling delivery', async () => {
+    const { post, launched } = buildApp();
+    const res = await post({ problem: `Review commit ${HEAD}` });
+    expect(res.statusCode, res.body).toBe(201);
+    expect(launched[0]).toMatchObject({
+      workflow: 'review-change',
+      baseRef: `commit:${HEAD}`,
+    });
+    expect(launched[0]).not.toHaveProperty('deliver');
+    expect(launched[0]!.autoDeliver).not.toBe(true);
+    expect(launched[0]!.revisesPr).toBeUndefined();
+  });
+
   it('leaves an ordinary workflow launch unchanged', async () => {
     const { post, launched, gh, git, record } = buildApp();
     const res = await post({ workflow: 'bug' });

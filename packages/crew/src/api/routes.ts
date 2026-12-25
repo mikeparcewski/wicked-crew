@@ -88,12 +88,12 @@ import { GateReadTimer, untimed, type TimePart } from './gate-timing.js';
 import { SharedGateReads } from './gate-actions-shared.js';
 import { detectRefusal, gateSeqOf, isOpenGate, offeredChoices, replayOpenGate, type GateCache, type GateRead, type GateResolution } from './gate-cache.js';
 import type { ElicitationCache } from './elicitation-cache.js';
-import { acceptanceRequirementOf, buildAcceptanceView, readAcceptanceLedger } from '../qe/acceptance.js';
+import { acceptanceRequirementOf, buildAcceptanceView, explainSuiteLedger, readAcceptanceLedger } from '../qe/acceptance.js';
 import { runQeLedgerRoot, type EngineBoundVerdict } from '../qe/ledger.js';
 import { runIdentityOf, wireIdentity } from '../core/run-identity.js';
 import { buildWorkflowCatalog, type CatalogRun } from '../workflow-catalog/build.js';
 import { buildEvidenceBundle, coreUnitId, evidenceFilename } from './evidence.js';
-import { attemptUnavailableReason, capturedAttempts, outputUnavailableReason, resolveUnit, storedAttempt, unitKeysFor } from './unit-output.js';
+import { attemptUnavailableReason, attributeStored, engineAttemptReason, capturedAttempts, outputUnavailableReason, resolveUnit, unitKeysFor } from './unit-output.js';
 import type {
   ApproveProposalResponse,
   EditMemoryResponse,
@@ -4604,7 +4604,8 @@ export function registerRoutes(
     const isReview = b.workflow !== undefined && reviewPrepared(b.workflow);
     if (isReview) {
       try {
-        await (runtime.reviewLaunch as NonNullable<RuntimeDeps['reviewLaunch']>)(input);
+        const projectScope = shapeChecked?.shape.card === 'retro' ? b.projectId : undefined;
+        await (runtime.reviewLaunch as NonNullable<RuntimeDeps['reviewLaunch']>)(input, projectScope);
       } catch (err) {
         // (crew#1375) No seat that ran none of the reviewed work: the review-change refusal's shape, so a chat job's Start
         // offers reduced assurance.
@@ -7919,6 +7920,7 @@ export function registerRoutes(
     },
   );
 
+  const ENGINE_UNREADABLE = Symbol('engine-transcript-unreadable');
   app.get(`${V}/runs/:id/units/:unitKey/output`, async (req, reply) => {
     const { id, unitKey } = req.params as { id: string; unitKey: string };
     const run = await adapter.runView(id);
@@ -7958,14 +7960,39 @@ export function registerRoutes(
       return reply.code(503).send(unreadable instanceof RunHistoryLost ? { code: HISTORY_UNREADABLE, error: unreadable.message } : historyUnreadableBody(id, unreadable));
     }
     const attempts = capturedAttempts((events ?? []) as unknown as Record<string, unknown>[], unit.ord);
-    const served = output !== null ? storedAttempt(attempts, output) : null;
+    // The engine names the attempt when it can: its resolution record carries `attempt`, and that record's text is
+    // the stored text. Only an engine that cannot say (an older binding, a record that differs) is read by length.
+    const coreId = coreUnitId(id, unit);
+    // An engine record is used only when it is for THIS unit (fail closed: a record for another unit is "no record").
+    // With the log unreadable or lossy there is no attempt metadata at all, so the engine is not asked either.
+    const ask = async (n?: number) => {
+      if (events === null || typeof adapter.unitTranscript !== 'function') return undefined;
+      let rec: Awaited<ReturnType<NonNullable<typeof adapter.unitTranscript>>>;
+      try {
+        rec = await adapter.unitTranscript(coreId, n);
+      } catch {
+        return ENGINE_UNREADABLE;
+      }
+      return rec == null || rec.unit_id === coreId ? rec : null;
+    };
+    const asked = output !== null && wanted === undefined ? await ask() : undefined;
+    const engineHead = asked === ENGINE_UNREADABLE ? null : asked;
+    // The engine's number must be an attempt the log knows, else it is no label (a lagging or foreign number fails closed).
+    const engineSays = engineHead != null && typeof engineHead.attempt === 'number' && engineHead.output === output
+      && attempts.some((a) => a.attempt === engineHead.attempt) ? engineHead.attempt : undefined;
+    // A rejected head's text is a partial, not a finished output: say so (additive).
+    const headPartial = engineHead != null && engineHead.output === output && engineHead.partial === true ? { partial: true } : {};
+    // Length is consulted only when the engine cannot answer at all; an engine that answered without confirming the
+    // stored text leaves it unlabelled.
+    const byLength = output !== null && engineSays === undefined && engineHead === undefined ? attributeStored(attempts, output) : { attempt: null, ambiguous: false };
+    const served = output !== null ? (engineSays ?? byLength.attempt) : null;
     const latest = attempts[attempts.length - 1];
     const meta = {
       ...(served !== null ? { attempt: served } : {}),
       ...(latest !== undefined ? { latestAttempt: latest.attempt } : {}),
       ...(events !== null ? { attempts } : {}),
     };
-    if (served !== null) void reply.header('x-wicked-unit-attempt', String(served));
+    const label = (n: number | null) => { if (n !== null) void reply.header('x-wicked-unit-attempt', String(n)); };
     if (wanted !== undefined) {
       const rec = attempts.find((a) => a.attempt === wanted);
       if (rec === undefined) {
@@ -7974,15 +8001,29 @@ export function registerRoutes(
           attempts: attempts.map((a) => a.attempt),
         });
       }
-      if (output !== null && served === wanted) return reply.send({ output, ...meta });
-      return reply.send({ output: null, ...meta, attempt: wanted, outputUnavailable: attemptUnavailableReason(unit, rec, served) });
+      // When the engine can say, it decides: attempt N's own retained text, labelled N, or nothing. Length is not consulted.
+      const own = await ask(wanted);
+      if (own === ENGINE_UNREADABLE) {
+        // Cannot tell is not "no such attempt": the same status family as an unreadable history.
+        return reply.code(503).send({ code: 'transcript_unreadable', error: `The engine's transcript record for attempt ${wanted} of unit ${unit.ord} of run ${id} could not be read, so it cannot be said whether the attempt has text. Retry.` });
+      }
+      if (own !== undefined) {
+        if (own !== null && own.attempt === wanted && typeof own.output === 'string') {
+          label(wanted);
+          return reply.send({ output: own.output, ...meta, attempt: wanted, ...(own.partial ? { partial: true, ...(own.phase_status !== undefined ? { stepStatus: own.phase_status } : {}) } : {}) });
+        }
+        return reply.send({ output: null, ...meta, attempt: wanted, outputUnavailable: engineAttemptReason(unit, rec, own !== null && own.attempt === wanted ? 'blank' : 'none') });
+      }
+      if (output !== null && served === wanted) { label(served); return reply.send({ output, ...meta }); }
+      return reply.send({ output: null, ...meta, attempt: wanted, outputUnavailable: attemptUnavailableReason(unit, rec, served, byLength.ambiguous) });
     }
     if (output !== null) {
       // A later attempt that left no transcript: the stored bytes are SUPERSEDED — say so, and why.
+      label(served);
       if (served !== null && latest !== undefined && latest.attempt > served) {
-        return reply.send({ output, ...meta, superseded: true, latestUnavailable: attemptUnavailableReason(unit, latest, served) });
+        return reply.send({ output, ...meta, ...headPartial, superseded: true, latestUnavailable: attemptUnavailableReason(unit, latest, served, byLength.ambiguous) });
       }
-      return reply.send({ output, ...meta });
+      return reply.send({ output, ...meta, ...headPartial });
     }
     return reply.send({ output: null, ...meta, outputUnavailable: outputUnavailableReason(unit) });
   });
@@ -8071,7 +8112,7 @@ export function registerRoutes(
    * ({@link qeAcceptanceCheckFor}).
    */
   async function acceptanceViewOf(run: SessionView, opts: { qeRunId?: string; forceDeclared?: boolean; treeScoped?: boolean }) {
-    return buildAcceptanceView({
+    const result = await buildAcceptanceView({
       ...(await acceptanceInputsOf(run, { ...opts, repoRow: 'always' })),
       // AW-14 (arch-R13a + R16): the conformance section reads the same wires the standalone
       // `/governance/claims` and `/runs/:id/events` routes serve, but run-scoped and resolved
@@ -8098,6 +8139,8 @@ export function registerRoutes(
         })(),
       },
     });
+    // Only the plain run-page read is explained: a pinned QE run, a forced requirement or any tree option keeps the original body.
+    return opts.forceDeclared !== undefined || opts.qeRunId !== undefined || opts.treeScoped !== undefined ? result : explainSuiteLedger(run, result);
   }
 
   /**

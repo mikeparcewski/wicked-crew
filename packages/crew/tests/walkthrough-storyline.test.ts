@@ -409,19 +409,19 @@ describe('acceptanceSummary — the deliver card acceptance line (WT-W3)', () =>
     expect(s.walkthrough).toMatchObject({ failed: 1 });
   });
   it('nothing required, and accepted without a walkthrough', () => {
-    expect(acceptanceSummary(gate({ required: false }), [], []).line).toBe('Nothing had to be proved before delivery.');
-    expect(acceptanceSummary(gate({}), [], [])).toEqual({ required: true, satisfied: true, line: 'Accepted: the checks this run had to pass have passed.', walkthrough: null });
+    expect(acceptanceSummary(gate({ required: false }), [], []).line).toBe('No acceptance evidence was required.');
+    expect(acceptanceSummary(gate({}), [], [])).toEqual({ required: true, satisfied: true, line: 'Required acceptance checks passed.', walkthrough: null });
   });
   it('the override removed the pair: no walkthrough ran, the steps are the operator\'s and the line says so (#791)', () => {
     const yours = steps('owned_by_you', 'owned_by_you');
     expect(acceptanceSummary(gate({ required: false }), [], yours, null, true)).toEqual({
       required: false,
       satisfied: true,
-      line: 'Nothing had to be proved before delivery; 2 left to your own testing.',
+      line: 'No acceptance evidence was required; 2 left to your own testing.',
       walkthrough: { checked: 0, failed: 0, ownedByYou: 2, steps: 2, sealed: true, tree: null },
     });
     expect(acceptanceSummary(gate({}), [], yours, null, true).line).toBe(
-      'Accepted: the checks this run had to pass have passed; 2 left to your own testing.',
+      'Required acceptance checks passed; 2 left to your own testing.',
     );
     expect(acceptanceSummary(gate({ satisfied: false, reason: 'no verdict' }), [], yours, null, true).line).toBe('Not accepted yet: no verdict');
   });
