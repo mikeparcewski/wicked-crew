@@ -120,6 +120,27 @@ describe('every child process goes through the capped helper (FINDING-016)', () 
   });
 
   /// A non-overflow failure must NOT be relabelled as an overflow.
+  it.each([false, true])('keeps a completed error record only by request and out of serialized errors (%s)', async (captureFailureStdout) => {
+    const child = execCapped(process.execPath, ['-e', 'console.log("record");console.error("hidden");process.exitCode=3'], {
+      killProcessTree: true, captureFailureStdout,
+    });
+    const error = await child.catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ code: 3 });
+    if (captureFailureStdout) expect(error).toHaveProperty('stdout', 'record\n');
+    else expect(error).not.toHaveProperty('stdout');
+    expect(error).not.toHaveProperty('stderr');
+    expect(JSON.stringify(error)).not.toMatch(/record|hidden/);
+  });
+
+  it('drops even requested stdout when the child exceeded a cap', async () => {
+    const child = execCapped(process.execPath, ['-e', 'console.log("record");console.error("x".repeat(2048));process.exitCode=1'], {
+      killProcessTree: true, captureFailureStdout: true, maxBuffer: 64,
+    });
+    await expect(child).rejects.toBeInstanceOf(ExecOutputTooLarge);
+    await expect(child).rejects.not.toHaveProperty('stdout');
+  });
+
   it.each([false, true])('does not mistake an ordinary failure for an overflow (process tree: %s)', async (killProcessTree) => {
     let caught: unknown;
     try {

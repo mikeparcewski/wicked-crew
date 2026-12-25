@@ -51,6 +51,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { trackHermeticBridges } from './hermetic-bridges.js';
 import { RETIRED_ENV } from '../../src/core/retired-env.js';
 import { setCrewStateHome } from '../../src/projects/state-home.js';
 
@@ -64,10 +65,12 @@ if (slot[KEY] === undefined) {
   const base = mkdtempSync(join(tmpdir(), 'wicked-crew-hermetic-'));
   mkdirSync(join(base, 'worker-home'), { recursive: true });
   slot[KEY] = base;
+  const stopBridges = trackHermeticBridges(join(base, 'state-home', 'interactive', 'docs'));
 
   // Best-effort: an `exit` handler must be synchronous, and a worker killed outright never runs
   // it. The base is under the OS temp root either way.
   process.on('exit', () => {
+    stopBridges();
     try {
       rmSync(base, { recursive: true, force: true });
     } catch {

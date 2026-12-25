@@ -88,6 +88,38 @@ async function front(): Promise<Front> {
   return f;
 }
 
+// WebKit has no host resolver preference. Forward only this issuer's TLS connection to
+// the local fixture so the browser sees the same issuer origin, CSP and PKCE exchange.
+async function issuerEndpoint(idp: TestIdp): Promise<{ server: string; close(): Promise<void> }> {
+  const target = new URL(idp.issuer);
+  const proxy = createServer((_req, res) => { res.writeHead(403).end(); });
+  const sockets = new Set<import('node:stream').Duplex>();
+  proxy.on('connect', (req, client, head) => {
+    if (req.url !== target.host) return void client.destroy();
+    const fixture = connect(Number(target.port), '127.0.0.1', () => {
+      client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) fixture.write(head);
+      client.pipe(fixture).pipe(client);
+    });
+    for (const socket of [client, fixture]) {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      socket.on('error', () => { client.destroy(); fixture.destroy(); });
+    }
+  });
+  await new Promise<void>((resolve, reject) => {
+    proxy.once('error', reject);
+    proxy.listen(0, '127.0.0.1', () => resolve());
+  });
+  return {
+    server: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`,
+    async close() {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    },
+  };
+}
+
 const PAGES = [
   {
     id: 'main',
@@ -179,12 +211,17 @@ describe.skipIf(PG === undefined)('the site page in a browser', () => {
   for (const name of BROWSERS) {
     describe(name, () => {
       let browser: Browser;
+      let endpoint: Awaited<ReturnType<typeof issuerEndpoint>> | undefined;
       beforeAll(async () => {
-        // The issuer's name resolves to loopback in the browser (WebKit has no such switch: it skips the sign-in legs).
-        browser = await ENGINES[name].launch(name === 'chromium' ? { args: [`--host-resolver-rules=MAP ${IDP_HOST} 127.0.0.1`] } : name === 'firefox' ? { firefoxUserPrefs: { 'network.dns.localDomains': IDP_HOST } } : {});
+        if (name === 'webkit') endpoint = await issuerEndpoint(idp);
+        browser = await ENGINES[name].launch(
+          name === 'chromium' ? { args: [`--host-resolver-rules=MAP ${IDP_HOST} 127.0.0.1`] }
+            : name === 'firefox' ? { firefoxUserPrefs: { 'network.dns.localDomains': IDP_HOST } }
+              : { proxy: { server: endpoint!.server, bypass: 'localhost,127.0.0.1' } },
+        );
       });
       afterAll(async () => {
-        await browser?.close();
+        try { await browser?.close(); } finally { await endpoint?.close(); }
       });
       const context = async () => {
         const c = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1440, height: 700 } });
@@ -195,7 +232,7 @@ describe.skipIf(PG === undefined)('the site page in a browser', () => {
         return c;
       };
 
-      it.skipIf(RUNTIME === null || name === 'webkit')('signs in with code + PKCE, draws live rows under the CSP with 0 violations, runs the card; a second user opens the share link; unsigned and outsiders are stopped', async () => {
+      it.skipIf(RUNTIME === null)('signs in with code + PKCE, draws live rows under the CSP with 0 violations, runs the card; a second user opens the share link; unsigned and outsiders are stopped', async () => {
         const share = `http://localhost:${realPort}/`;
         // User 1.
         idp.signInAs = user('u-priya', 'priya@example.com');
@@ -261,6 +298,19 @@ describe.skipIf(PG === undefined)('the site page in a browser', () => {
         ctx.on('request', (r) => {
           if (/\/a\//.test(new URL(r.url()).pathname)) actionRequests.push(r.url());
         });
+        // Observe actual host mounts. A denied Firefox child may have no execution context to query,
+        // while WebKit may start an init script for the blocked document before applying the policy.
+        const mounts = new Set<string>();
+        await ctx.exposeFunction('__testAppMounted', (url: string) => { mounts.add(url); });
+        await ctx.addInitScript(() => {
+          if (window === window.top) return;
+          const observer = new MutationObserver(() => {
+            if (!document.querySelector('[data-testid="apps-host"]')) return;
+            observer.disconnect();
+            void (window as unknown as { __testAppMounted(url: string): Promise<void> }).__testAppMounted(location.href);
+          });
+          observer.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-testid'] });
+        });
         // Framed by the allowed parent: the host refuses before any request.
         const page = await ctx.newPage();
         await page.goto(`http://127.0.0.1:${parentPort}/?site=${encodeURIComponent(`http://localhost:${framedPort}/`)}`);
@@ -270,14 +320,21 @@ describe.skipIf(PG === undefined)('the site page in a browser', () => {
         expect(await frame.locator('body').getAttribute('data-k6-framed')).toBe('true');
         expect(answer).toMatchObject({ ok: false, error: { code: 'refused', message: 'Open to make changes' } });
         expect(actionRequests).toEqual([]);
+        await expect.poll(() => mounts.has(`http://localhost:${framedPort}/`), { timeout: 5_000 }).toBe(true);
         // The real site (frame-ancestors 'none') refuses to be framed by the same parent.
         if (RUNTIME !== null) {
           const p2 = await ctx.newPage();
-          await p2.goto(`http://127.0.0.1:${parentPort}/?site=${encodeURIComponent(`http://localhost:${realPort}/`)}`);
+          const target = `http://localhost:${realPort}/`;
+          const response = await ctx.request.get(target);
+          expect(response.status()).toBe(200);
+          expect(response.headers()['content-security-policy']).toContain("frame-ancestors 'none'");
+          expect(response.headers()['x-frame-options']).toBe('DENY');
+          const attempted = p2.waitForRequest((req) => req.isNavigationRequest() && req.url() === target, { timeout: 10_000 });
+          await Promise.all([attempted, p2.goto(`http://127.0.0.1:${parentPort}/?site=${encodeURIComponent(target)}`)]);
+          expect(await p2.locator('#f').getAttribute('src')).toBe(target);
           await p2.waitForTimeout(1500);
-          expect(await p2.frameLocator('#f').locator('[data-testid="apps-host"]').count()).toBe(0);
+          expect(mounts.has(target)).toBe(false);
         }
-        if (name === 'webkit') return void (await ctx.close());
         // Top-level, the same action reaches the card and runs once the person presses Run.
         idp.signInAs = user('u-teams', 'teams@example.com');
         const top = await ctx.newPage();
