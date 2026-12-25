@@ -293,11 +293,26 @@ describe('R4: durable private marks, fail-closed predicate, learning guard, proj
       mkdirSync(join(learnDir, goRun), { recursive: true });
       rmSync(join(learnDir, m1Run), { recursive: true, force: true });
       mkdirSync(join(learnDir, m1Run), { recursive: true });
-      app = await bootOn(auditA());
-      await app.listen({ port: 0, host: '127.0.0.1' });
-      await vi.waitFor(() => expect(existsSync(join(learnDir, goRun, 'filed.json'))).toBe(true), { timeout: 15_000 });
-      expect(existsSync(join(learnDir, m1Run, 'filed.json'))).toBe(false);
-      expect(readdirSync(join(learnDir, m1Run))).toEqual([]);
+      // Supply an empty proposal queue and memory store for CI. The opt-in run uses the real Estate service.
+      const estate = await import('../src/core/estate-mcp-client.js');
+      const call = estate.callEstateTool;
+      const reads = vi.spyOn(estate, 'callEstateTool').mockImplementation(async (tool, args, io) => {
+        if (process.env['WICKED_TEST_REAL_ESTATE'] === '1') return call(tool, args, io);
+        if (tool === 'proposal.list') return { proposals: [] };
+        if (tool === 'memory.list') return { items: [] };
+        return call(tool, args, io);
+      });
+      try {
+        app = await bootOn(auditA());
+        await app.listen({ port: 0, host: '127.0.0.1' });
+        await vi.waitFor(() => expect(existsSync(join(learnDir, goRun, 'filed.json'))).toBe(true), { timeout: 15_000 });
+        expect(existsSync(join(learnDir, m1Run, 'filed.json'))).toBe(false);
+        expect(readdirSync(join(learnDir, m1Run))).toEqual([]);
+        expect(reads).toHaveBeenCalledWith('proposal.list', {});
+        expect(reads).toHaveBeenCalledWith('memory.list', {});
+      } finally {
+        reads.mockRestore();
+      }
     });
 
     it('flag removed from one run, launch entry removed for the other: both stay hidden after restart (the mark is independent of the audit trail); owner keeps hers', async () => {
