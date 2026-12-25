@@ -10,6 +10,22 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+## [0.28.7] — 2026-12-25
+
+This patch updates the Studio UI bundled with wicked-crew from 0.24.3 to 0.24.4. The engine stays at wicked-core-ts 0.19.2 and the API contract stays at wicked-crew-api-types 0.246.0.
+
+### Fixed
+
+- Voice now requires a complete confirmation before sending a pending action. “Send it back” and “yes, but not yet” no longer confirm an approval, a stop or an instruction to a job.
+
+### Known issues
+
+**Use the on-screen buttons in the intended job to answer decisions, give instructions or stop work.**
+
+- After a reconnect, Voice can apply an answer to a different decision on the same job. Reopen the job and read the current decision before answering. [#1647](https://github.com/mikeparcewski/wicked-studio/issues/1647)
+- If Voice announces a second job while the first job’s confirmation is open, saying “confirm” still answers the first job. Close Voice and check the job name before you act.
+- In continuous listening mode, a pause of 900 milliseconds or more after “yes” can confirm the action before Voice hears the rest of your sentence. Hold Space for the whole sentence or use the on-screen buttons.
+
 ## [0.28.6] — 2026-12-20
 
 Patch release on 0.28.5. Requires wicked-core-ts 0.19.2 exactly and bundles wicked-studio 0.24.3 exactly; wicked-crew-api-types moves to 0.246.0 (adds the Apps weekly-review surfaces: staged writes, review, lineage and assignments, one-seat turn preview, chat resume; it adds fields and widens a few unions, so a consumer with an exhaustive switch on those unions must handle the new members). What changed: the weekly-review Apps path (stage, approve, reconcile, separate-seat review, conversation lineage, one-seat turn and its preview), chat resume, the shared per-seat model catalog and review models, the recorder's scratch daemon routes (REST fixture source, a bounded demo of the daemon's own origin, demo script and export, editor pack install) and the wicked-core-ts 0.19.2 pin.
