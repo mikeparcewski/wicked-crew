@@ -313,6 +313,16 @@ describe("the proxy's chat_id grant (A3, §5.2)", () => {
   const grant = { doc: 'release-note-abc12345', projectId: 'default', repos: [{ id: 'repo-crew', name: 'wicked-crew' }] };
   const body = (o: Record<string, unknown>): Buffer => Buffer.from(JSON.stringify({ name: 'release-note-abc12345', kind: 'source', brief: 'x', ...o }));
 
+  it('forwards the editor kind for a source document and refuses invalid or demo kinds', async () => {
+    const valid = await prepareDocCreate(body({ artifact_kind: 'workshop-checklist' }), 'application/json', adapter, 'default');
+    expect(valid.refusal).toBeUndefined();
+    expect(JSON.parse(valid.body.toString())).toMatchObject({ artifact_kind: 'workshop-checklist' });
+    for (const fields of [{ artifact_kind: 3 }, { artifact_kind: 'Bad/Kind' }, { kind: 'demo', artifact_kind: 'workshop-checklist' }]) {
+      const invalid = await prepareDocCreate(body(fields), 'application/json', adapter, 'default');
+      expect(invalid.refusal?.code).toBe('invalid_artifact_kind');
+    }
+  });
+
   it('a bare chat_id (or proposal_id) grants nothing: refused, never ignored', async () => {
     for (const extra of [{ chat_id: 'c1' }, { proposal_id: 'c1:t2' }, { chat_id: 'c1', proposal_id: 7 }]) {
       const out = await prepareDocCreate(body({ ...extra, repo_refs: ['wicked-crew'] }), 'application/json', adapter, 'default', undefined, () => grant);

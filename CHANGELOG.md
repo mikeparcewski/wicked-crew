@@ -12,6 +12,7 @@ mentioned only where a daemon release depends on them.
 
 ### Added
 
+- **A chat or document create can name an installed editor kind (`artifact_kind`), kept separate from the export style (api-types next).** A malformed kind, or a kind on a demo, is refused with `invalid_artifact_kind`; the recorded kind is returned on the created document and the document read.
 - **wicked-crew-api-types: the contract declares the new workflow, review, seat, setup and usage shapes (api-types next).** Declarations only, no runtime change and no version change: `SeatDefaults`, `SeatProvider`, `SeatCompatibility` and `CheckSeatImagesResponse`, `seat_defaults` and `compatibility` on the roster, the `unitReviewStarted` event, the `selected_reviewer` stall reason, `reviewer_seat` and `cursor_review_excluded_seats`, the `studioUsage`, `chatAnswerContext` and `chatHelperGates` capabilities, the exact repository symbol id and edge confidence, and the accepted ask's `answer` identities on a chat message. The train's crew version PR stamps the number (`npm run stamp:api-types`).
 
 ## [0.28.6] — 2026-12-20

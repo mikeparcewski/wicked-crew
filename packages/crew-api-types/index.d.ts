@@ -9667,6 +9667,8 @@ export interface InteractiveDemoStepDraft {
  *    bridge's `web` default.
  */
 export interface InteractiveDocCreateRequest {
+  /** (api-types next) Installed editor kind for explicit custom document routing. */
+  artifact_kind?: string;
   /** The doc name; the bridge slugifies it (409 when taken or retired). */
   name?: string;
   /**
@@ -9719,6 +9721,8 @@ export interface InteractiveDocCreateRequest {
  * `project_id` echoed for a project-bound doc.
  */
 export interface InteractiveDocCreateResult {
+  /** (api-types next) Editor kind recorded on the created document, when requested. */
+  artifact_kind?: string;
   name: string;
   head: number;
   kind?: 'doc' | 'demo';
@@ -9743,8 +9747,9 @@ export interface InteractiveDocCreateRefusal {
    * canonicalizes an OMITTED `project` from the route. `proposal_grant_refused` (api-types 0.171.0) — `chat_id`
    * without `proposal_id` (or the reverse), or no `proposal_accepting` record of the caller's in that chat that names
    * this document, this mount and every requested repository.
+   * `invalid_artifact_kind` (api-types next) — a malformed editor kind or an editor kind on a demo.
    */
-  code: 'repo_not_in_project' | 'unfiled_doc_repo' | 'invalid_repo_ref' | 'ambiguous_repo_ref' | 'project_mismatch' | 'proposal_grant_refused';
+  code: 'repo_not_in_project' | 'unfiled_doc_repo' | 'invalid_repo_ref' | 'ambiguous_repo_ref' | 'project_mismatch' | 'proposal_grant_refused' | 'invalid_artifact_kind';
   /** The refs the request named, as spelled (best-effort stringified when malformed). */
   requested: string[];
   /** The subset of `requested` that matched no member repo (`repo_not_in_project` only). */
@@ -9955,6 +9960,8 @@ export interface DocFloorCheck {
  * docs from several projects at once cannot otherwise recover.
  */
 export interface InteractiveDocSummary {
+  /** (api-types next) Recorded editor kind, separate from export style. */
+  artifact_kind?: string;
   /** The doc name (slug). */
   name: string;
   /** Manifest `kind`; a manifest without one lists as `doc`. */
@@ -10010,6 +10017,8 @@ export type InteractiveSeamKind = 'draft' | 'edit' | 'chat' | 'demo' | 'theme' |
 
 /** One document on the daemon-wide listing (api-types 0.36.0). */
 export interface InteractiveDocIndexRow {
+  /** (api-types next) Recorded editor kind, separate from export style. */
+  artifact_kind?: string;
   /** The project whose docs root holds the document. A root SHARED by several projects (the same
    *  explicit `interactiveRoot` binding on each) lists once,
    *  under the first project in listing order (the synthesized `default` first). */
