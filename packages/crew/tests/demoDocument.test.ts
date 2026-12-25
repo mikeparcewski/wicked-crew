@@ -1,6 +1,7 @@
 // A demo run's video as an editable document (POST /runs/:id/demo/document): the run's recorded segments become a
 // wicked-interactive document (one take per chapter), linked from crew's state home and shown on DemoView.document.
 
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -59,6 +60,83 @@ describe('a demo run becomes an editable document', () => {
     if (prevDemo === undefined) delete process.env.WICKED_DEMO_DIR;
     else process.env.WICKED_DEMO_DIR = prevDemo;
     removeScratch(scratch);
+  });
+
+  function labsFixture(opts: { intro?: boolean; stale?: boolean; failed?: boolean; reorder?: boolean; handMade?: boolean } = {}): SessionView {
+    const root = demoRootDir(RUN);
+    const keys = ['01-open', '02-close'];
+    const story = JSON.stringify({
+      skin: 'wicked-labs', title: 'Ticket review', segments: keys.map((key) => ({ key })),
+      ...(opts.intro === false ? {} : { intro: { title: 'Review one ticket', ms: 1900 } }), closing: { title: 'Ready', ms: 1800 },
+    });
+    mkdirSync(join(root, 'approved', '1'), { recursive: true });
+    writeFileSync(join(root, 'approved', 'current.json'), JSON.stringify({ run: RUN, gen: 1 }));
+    writeFileSync(join(root, 'approved', '1', 'storyline.json'), story);
+    writeFileSync(join(root, 'approved', '1', 'chapters.json'), JSON.stringify(keys.map((key) => ({ key, title: key, blurb: 'Presenter notes' }))));
+    mkdirSync(join(root, 'demo-video', 'segments', 'intro'), { recursive: true });
+    writeFileSync(join(root, 'demo-video', 'segments', 'intro', 'segment.mp4'), Buffer.alloc(8, 3));
+    const recorded = opts.intro === false ? keys : ['intro', ...keys];
+    writeFileSync(join(root, 'demo-video', 'record.json'), JSON.stringify({
+      overall: opts.failed ? 'FAIL' : 'PASS', storyline_sha: createHash('sha256').update(opts.stale ? 'earlier plan' : story).digest('hex'),
+      chapters: (opts.reorder ? recorded.reverse() : recorded).map((key) => ({ key, status: 'ok' })),
+    }));
+    const session = view('completed');
+    if (!opts.handMade) Object.assign(session.units.find((u) => u.id === RUN + ':record')!, { catalog: 'demo_record' });
+    return session;
+  }
+
+  it('preserves the approved Labs intro as the first take and marks existing artwork once', async () => {
+    const b = bridge();
+    const result = await makeDemoDocument(labsFixture(), { bridgeFor: async () => b.call });
+    expect(result.status).toBe(200);
+    expect(b.calls.filter((c) => c.method === 'PUT').map((c) => [c.path.split('/').pop(), c.bytes])).toEqual([['intro', 8], ['01-open', 10], ['02-close', 20]]);
+    expect(b.calls.at(-1)?.body).toMatchObject({
+      sourceStyle: 'wicked-labs',
+      chapters: [{ id: 'intro', title: 'Review one ticket' }, { id: '01-open', say: 'Presenter notes' }, { id: '02-close' }],
+    });
+  });
+
+  it('imports a Labs take without an intro and ignores any intro on disk from an older recording', async () => {
+    const b = bridge();
+    expect((await makeDemoDocument(labsFixture({ intro: false }), { bridgeFor: async () => b.call })).status).toBe(200);
+    expect(b.calls.at(-1)?.body).toMatchObject({ sourceStyle: 'wicked-labs', chapters: [{ id: '01-open' }, { id: '02-close' }] });
+    expect(b.calls.some((c) => c.path.endsWith('/intro'))).toBe(false);
+  });
+
+  it('never takes the recording skin from a live, unapproved plan', async () => {
+    writeFileSync(join(demoRootDir(RUN), 'storyline.json'), JSON.stringify({ skin: 'wicked-labs', intro: { title: 'Unapproved' } }));
+    const b = bridge();
+    expect((await makeDemoDocument(view('completed'), { bridgeFor: async () => b.call })).status).toBe(200);
+    expect(b.calls.at(-1)?.body).not.toHaveProperty('sourceStyle');
+    expect(b.calls.some((c) => c.path.endsWith('/intro'))).toBe(false);
+  });
+
+  it.each([{ stale: true }, { failed: true }, { reorder: true }, { handMade: true }])('refuses an unverified Labs recording before bridge calls %j', async (opts) => {
+    const b = bridge();
+    expect(await makeDemoDocument(labsFixture(opts), { bridgeFor: async () => b.call })).toMatchObject({ status: 409 });
+    expect(b.calls).toHaveLength(0);
+    expect(await demoDocumentLink(RUN)).toBeNull();
+  });
+
+  it('refuses to import a Labs intro through a symlink', async () => {
+    const session = labsFixture();
+    const root = demoRootDir(RUN);
+    const intro = join(root, 'demo-video', 'segments', 'intro', 'segment.mp4');
+    rmSync(intro);
+    symlinkSync(join(root, 'demo-video', 'segments', '01-open', 'segment.mp4'), intro);
+    const b = bridge();
+    expect(await makeDemoDocument(session, { bridgeFor: async () => b.call })).toMatchObject({ status: 409 });
+    expect(b.calls.some((c) => c.method === 'PUT')).toBe(false);
+    expect(await demoDocumentLink(RUN)).toBeNull();
+  });
+
+  it('does not silently downgrade a Labs recording on an older renderer', async () => {
+    const b = bridge();
+    const refused: BridgeCall = (method, path, body) => path.endsWith('/api/demo/import')
+      ? Promise.resolve({ status: 400, body: { error: 'invalid_body', field: 'body.sourceStyle' } }) : b.call(method, path, body);
+    const result = await makeDemoDocument(labsFixture(), { bridgeFor: async () => refused });
+    expect(result).toMatchObject({ status: 502, body: { error: expect.stringContaining('update Wicked Interactive') } });
+    expect(await demoDocumentLink(RUN)).toBeNull();
   });
 
   it('creates the document, uploads each segment, imports the chapters and links it (once)', async () => {

@@ -553,7 +553,7 @@ export async function demoLaunch(
   for (const d of [plan, ...DEMO_TOOL_DIRS.map((t) => join(root, t))]) await fsp.mkdir(d, { recursive: true });
   await fsp.writeFile(join(root, 'launch.json'), JSON.stringify(manifest, null, 2), { encoding: 'utf8', mode: 0o600 });
   const briefPath = join(plan, 'BRIEF.md');
-  await fsp.writeFile(briefPath, demoBrief(plan, { ...parsed.data, url: demoUrl }, manifest.target.kind === 'loopback_app' && manifest.target.scratch !== undefined ? { origin: scratch!.origin, ...manifest.target.scratch.consent } : undefined), 'utf8');
+  await fsp.writeFile(briefPath, demoBrief(plan, { ...parsed.data, url: demoUrl, appFrameOnly: crewApp !== null }, manifest.target.kind === 'loopback_app' && manifest.target.scratch !== undefined ? { origin: scratch!.origin, ...manifest.target.scratch.consent } : undefined), 'utf8');
   demoLaunchRoots.set(runId, { root, write: plan, read: live ? [join(root, 'probe'), join(root, 'review')] : [join(root, 'probe')] });
   let launched: { statusCode: number; payload: unknown };
   try {
@@ -752,7 +752,7 @@ async function encodeDemoExport(
 }
 
 /** The brief the demo run reads (the problem statement stays one short line: worker prompts are capped). */
-export function demoBrief(root: string, b: { url: string; audience: string; show: string }, scratch?: { origin: string; actor: string; at: string; repos: string[]; fixtures?: Array<{ name: string; sha256: string; bytes: number; from: string }> }): string {
+export function demoBrief(root: string, b: { url: string; audience: string; show: string; appFrameOnly?: boolean }, scratch?: { origin: string; actor: string; at: string; repos: string[]; fixtures?: Array<{ name: string; sha256: string; bytes: number; from: string }> }): string {
   return [
     '# Demo brief',
     '',
@@ -793,8 +793,14 @@ export function demoBrief(root: string, b: { url: string; audience: string; show
       '  launch, approve, delete, create, cancel or save. The recorder blocks every write and fails the',
       '  chapter; show a control without pressing it.',
     ]),
+    ...(b.appFrameOnly ? [
+      '- Only the app frame is recorded. Use "in":"content" for every target, including ready. Check each target',
+      '  against the app frame in the probe or a verified rehearsal. Studio controls such as Versions, Edit, Preview,',
+      '  Share and the chat panel sit outside the frame. Flag any requested steps there and explain the limitation.',
+    ] : []),
+    '- For a button target use {"role":"button","name":"its accessible name","exact":true}. Validate every target against the declarative storyline grammar.',
     '- Label synthetic data and simulated systems as such, in the script and on screen.',
-    '- Measured numbers are timed on this app; anything else is labelled an estimate.',
+    '- Include the measured duration of the demonstrated task in the closing card when a timed rehearsal or prior take is supplied. Name the measurement and never invent a timing. Any estimate must be labelled as such.',
     '',
   ].join('\n');
 }
@@ -968,6 +974,15 @@ async function planText(root: string, name: string): Promise<string | null> {
   return (await readText(root, `${DEMO_PLAN_DIR}/${name}`)) ?? (await readText(root, name));
 }
 
+function parsedRecord(raw: string | null): Record<string, unknown> | null {
+  if (raw === null) return null;
+  try {
+    return record(JSON.parse(raw) as unknown);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The plan the person approves and the engine records (DES-DEMO-RECORD-001 §3.3), read as ONE pair from ONE pointer:
  *   - `approved`: the engine's snapshot for THIS run (`approved/current.json` names the run and the generation);
@@ -1046,15 +1061,6 @@ export async function demoView(adapter: CoreAdapter, view: SessionView): Promise
   // `recording.json`.
   let readOnly: boolean | null = null;
   let jail: string | null = null;
-  const parsedRecord = (raw: string | null): Record<string, unknown> | null => {
-    if (raw === null) return null;
-    try {
-      const v = JSON.parse(raw) as unknown;
-      return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-    } catch {
-      return null;
-    }
-  };
   const rec = parsedRecord(recordRaw);
   if (rec !== null) {
     readOnly = typeof rec.read_only === 'boolean' ? rec.read_only : null;
@@ -1209,6 +1215,34 @@ export interface DemoDocumentDeps {
   segmentMaxBytes?: number;
 }
 
+/** Garden composites the original cards and captions into a Labs recording. The intro is the one
+ *  separate segment outside chapters.json. Trust only the approved plan paired with its engine receipt,
+ *  never a skin supplied by a caller, the presenter's notes, or files left by an earlier take. */
+async function labsRecording(
+  root: string, view: SessionView, storyline: string | null, chapters: Pick<DemoChapter, 'key'>[],
+): Promise<{ intro: string | null } | { error: string } | null> {
+  if (storyline === null) return null;
+  const story = parsedRecord(storyline);
+  if (story?.skin !== 'wicked-labs') return null;
+  const refused = { error: 'This Wicked Labs recording does not match a verified take of the approved plan. Check the recording before importing it.' };
+  if (stepUnit(view, 'record')?.catalog !== 'demo_record') return refused;
+  const receipt = parsedRecord(await readText(root, 'demo-video/record.json'));
+  if (receipt?.overall !== 'PASS' || receipt.storyline_sha !== createHash('sha256').update(storyline).digest('hex')) return refused;
+  const keys = chapters.map((c) => c.key);
+  const segments = story.segments;
+  if (keys.includes('intro') || new Set(keys).size !== keys.length || !Array.isArray(segments) ||
+    segments.length !== keys.length || segments.some((s, i) => record(s)?.key !== keys[i])) return refused;
+  const intro = str(record(story.intro)?.title);
+  if (story.intro !== undefined) {
+    if (intro === null) return refused;
+    keys.unshift('intro');
+  }
+  const takes = receipt.chapters;
+  if (!Array.isArray(takes) || takes.length !== keys.length ||
+    takes.some((t, i) => record(t)?.key !== keys[i] || record(t)?.status !== 'ok')) return refused;
+  return { intro };
+}
+
 /** Make (once) and link the run's demo document. */
 export async function makeDemoDocument(view: SessionView, deps: DemoDocumentDeps, actor?: Actor): Promise<{ status: number; body: DemoDocumentResponse | { error: string } }> {
   const runId = view.session.id;
@@ -1222,6 +1256,9 @@ export async function makeDemoDocument(view: SessionView, deps: DemoDocumentDeps
   const approved = await approvedPlan(root, runId);
   const chapters = parseChapters(approved.state === 'approved' ? approved.chapters : approved.state === 'none' ? await planText(root, 'chapters.json') : null);
   if (chapters.length === 0) return { status: 409, body: { error: 'the demo has no chapters to import' } };
+  const labs = await labsRecording(root, view, approved.state === 'approved' ? approved.storyline : null, chapters);
+  if (labs !== null && 'error' in labs) return { status: 409, body: labs };
+  if (labs?.intro) chapters.unshift({ key: 'intro', title: labs.intro, blurb: '', tags: [], resets: [] });
   for (const c of chapters) {
     if (!IMPORT_KEY.test(c.key)) return { status: 409, body: { error: `chapter key ${JSON.stringify(c.key)} cannot name a take` } };
     const size = await fileSize(root, `demo-video/segments/${c.key}/segment.mp4`);
@@ -1253,9 +1290,13 @@ export async function makeDemoDocument(view: SessionView, deps: DemoDocumentDeps
   }
   const imported = await call('POST', `/d/${encodeURIComponent(docId)}/api/demo/import`, {
     title,
+    ...(labs === null ? {} : { sourceStyle: 'wicked-labs' }),
     ...(url !== null ? { url } : {}),
     chapters: chapters.map((c) => ({ id: c.key, title: c.title.replace(/[\r\n]+/gu, ' ').slice(0, 80) || c.key, ...(c.blurb ? { say: c.blurb.slice(0, 2000) } : {}) })),
   });
+  if (labs !== null && imported.status === 400 && imported.body['field'] === 'body.sourceStyle') {
+    return { status: 502, body: { error: 'To edit this recording with its original cards and captions, update Wicked Interactive. The recording is unchanged.' } };
+  }
   if (imported.status !== 200 && !(imported.status === 409 && imported.body['error'] === 'cut_exists')) {
     return { status: 502, body: { error: `interactive refused the import (${imported.status}): ${String(imported.body['error'] ?? '')}` } };
   }

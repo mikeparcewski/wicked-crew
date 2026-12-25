@@ -91,6 +91,8 @@ export const LaunchCampaignSchema = z.strictObject({
 });
 
 export interface CampaignRoutesDeps extends RollupDeps {
+  /** Owner-only chat runs: true when the run is a chat's run the requester may not see. Absent = nothing hidden. */
+  runHiddenFrom?: (req: FastifyRequest, runId: string) => boolean;
   audit: AuditLog;
   actorOf: (req: FastifyRequest & { actor?: Actor }) => Actor;
   /** The default council roster for agent scenarios (already parsed) — WITH crew's standing
@@ -195,7 +197,7 @@ export function registerCampaignRoutes(
         manifest: { responseType: 'CampaignsListResponse', statusCodes: [200, 501] },
       },
     },
-    async (_req, reply) => {
+    async (req, reply) => {
       try {
         // ONE campaigns read + ONE sessions read serve the whole grouping surface
         // (wicked-studio#27): each campaign gains its daemon-joined `node_delivery` +
@@ -206,7 +208,7 @@ export function registerCampaignRoutes(
           adapter.campaignList(),
           adapter.sessionsDetail(),
         ]);
-        const byId = sessionsById(views);
+        const byId = sessionsById(views.filter((v) => deps.runHiddenFrom?.(req, v.session.id) !== true));
         return {
           campaigns: await Promise.all(campaigns.map((c) => enrichCampaign(c, byId, deps))),
           groups: await buildGroups(byId, deps),
@@ -238,7 +240,7 @@ export function registerCampaignRoutes(
           return reply.code(404).send({ error: `unknown campaign: ${id}` });
         }
         // Same 0.19.0 join as the list — detail and list must never disagree on delivery.
-        const byId = sessionsById(await adapter.sessionsDetail());
+        const byId = sessionsById((await adapter.sessionsDetail()).filter((v) => deps.runHiddenFrom?.(req, v.session.id) !== true));
         return { campaign: await enrichCampaign(campaign, byId, deps) };
       } catch (err) {
         if (err instanceof CampaignsUnsupportedError) {
