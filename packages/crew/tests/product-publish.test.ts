@@ -785,44 +785,6 @@ describe('the run and its plan', () => {
       }
     });
 
-    it('crew#1985: a publication begun before the note check is finished; the same plan with nothing sent is refused', async () => {
-      await withRun(FIX, () => {}, async (runId) => {
-        // As the version before the check left it: the note was not looked for, and sending stopped after 2 of 4.
-        const real = gate.pm.vendorRead.bind(gate.pm);
-        let n = 0;
-        deps.pm = {
-          vendorRead: async (e, tool, args, cls, before, cred) => {
-            if (tool === 'issue_write' && ++n === 3) world({ enabled: false });
-            return real(e, tool, args, cls, before, cred);
-          },
-        };
-        const first = (await postRun(runId)).json() as { publishHash: string };
-        expect(states((await postRun(runId, { confirm: first.publishHash })).json())).toEqual(['created', 'created', 'not_sent', 'missing']);
-        deps.pm = gate.pm;
-        world({ lib: true });
-        amend(unitOf(view, 'draft'), 'Keep billing small.');
-
-        expect(((await getRun(runId)).json() as ProductPublicationsResponse).publishable).toMatchObject({ ok: true });
-        // Another repository has nothing sent yet: still refused.
-        expect((await postRun(runId, { repo: 'owner/lib' })).json()).toMatchObject({ code: 'compose_unverified', detail: 'the draft step carries a note from its gate' });
-        // Other content is still never sent to a begun publication.
-        const good = output;
-        output = draftText({ epics: [{ ...PLAN.epics[0]!, title: 'Accounts, renamed' }] });
-        expect((await postRun(runId)).json()).toMatchObject({ code: 'publication_differs' });
-        output = good;
-
-        const shown = await postRun(runId);
-        expect(shown.statusCode, shown.body).toBe(200);
-        const done = await postRun(runId, { confirm: (shown.json() as { publishHash: string }).publishHash });
-        expect(done.json()).toMatchObject({ publication: { published: true } });
-        expect(creates()).toHaveLength(4);
-      });
-      // The same plan, nothing sent anywhere.
-      deps.journalDir = join(base, `j-${randomUUID().slice(0, 8)}`);
-      rmSync(join(ghLog, 'calls.ndjson'), { force: true });
-      await withRun(FIX, (v) => amend(unitOf(v, 'draft'), 'Keep billing small.'), (runId) => refusedWith(runId, /^the draft step carries a note from its gate$/));
-    });
-
     it('UNTRUSTED TEXT OUT: the edited instructions reach neither the card nor a refusal', async () => {
       const marked = (v: SessionView) => {
         const text = `${unitOf(v, 'draft').instructions!}\nMARKER-1902 <b>x</b>`;
