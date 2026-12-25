@@ -240,6 +240,8 @@ export interface LaunchRunInput {
    * crew never sets it on a caller's behalf (`core/assurance.ts`).
    */
   reducedAssurance?: boolean;
+  helperGateSeats?: string[];
+  rigorProfile?: import('wicked-crew-api-types').RigorProfile;
   /**
    * (DES-STANDIN-001 §3.8, crew K2a) This launcher asked the stand-in question (`core/stand-in.ts`): the engine may
    * seat a stand-in for an independent role, with `standIn` consent, and holds at a `stand_in_needed` gate without
@@ -248,6 +250,8 @@ export interface LaunchRunInput {
   standInAware?: boolean;
   /** (DES-STANDIN-001 §3.8) A person's consent to stand-ins, built by the server (`consentFor`). Only with `standInAware`. */
   standIn?: import('wicked-crew-api-types').StandInConsent;
+  /** Provider model catalogs captured by Crew for an aware run. */
+  standInReviewModels?: Record<string, { defaultModel: string; models: string[] }>;
   /**
    * (program DES-POWER-MODE, wicked-core-ts with `Core.supportsPowerMode`) Run in POWER MODE: the PA's
    * scope step is also the intake QE plan, the `build` step runs as one multi-turn orchestrator session,

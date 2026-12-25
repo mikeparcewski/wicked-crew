@@ -56,8 +56,10 @@ function isRequestId(v: unknown): v is string | number {
   return typeof v === 'string' || typeof v === 'number';
 }
 
-/** The field a call names wrongly, by the engine's rules (byte caps, distinct choices, a recommended index). */
+/** Validate the engine’s limits and reject calls with no actual question before opening a prompt. */
 function badInput(args: z.infer<typeof inputSchema>): string | undefined {
+  const question = args.question.trim().toLowerCase();
+  if (question === '' || question === 'placeholder') return 'question must describe the decision you need the operator to make';
   if (Buffer.byteLength(args.question, 'utf8') > 8192) return 'question must be at most 8192 bytes';
   if (args.choices?.some((c) => Buffer.byteLength(c, 'utf8') > 512)) return 'choices entries must be at most 512 bytes';
   if (args.choices !== undefined && new Set(args.choices).size < 2) return 'choices must hold at least 2 distinct entries';
@@ -156,7 +158,7 @@ export class AskServer {
       server = new McpServer({ name: 'wicked', version: '1.0.0' }, { maxToolInputElements: ASK_MAX_INPUT_ELEMENTS });
       server.registerTool('ask', {
         title: 'Ask the operator',
-        description: 'Ask the human operator a question and wait for the answer. Use it only when you cannot continue without a human decision. Give `choices` when the answer is one of a few options. Returns the operator\'s answer, or a no-answer result after the time limit; on no answer, continue with your best judgment and state the assumption in your output.',
+        description: 'Ask the human operator a question and wait for the answer. Check the brief and supplied context first. Use it only when you cannot continue without a human decision. Ask the actual question in full. Give `choices` when the answer is one of a few options. Returns the operator\'s answer, or a no-answer result after the time limit; on no answer, continue with your best judgment and state the assumption in your output.',
         inputSchema,
         outputSchema,
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },

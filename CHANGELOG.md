@@ -19,6 +19,7 @@ mentioned only where a daemon release depends on them.
 
 ### Added
 
+- **Chats can say when an agent timed out, and blank or placeholder agent questions are refused.** When an agent runs out of time answering a chat, the chat can now say so instead of only that the run failed. An agent's `ask` call is now refused if its question is only spaces or the word "placeholder". The message that offers stand-ins now says Wicked uses a different model when it can select one. Starting a run that may use stand-ins can take up to about 8 seconds longer while Crew asks signed-in Claude and Codex for their models; wicked-core-ts 0.19.2 ignores that list. The API for starting a chat job has new fields for chosen reviewers and a rigor level, but with wicked-core-ts 0.19.2 a start that uses them is refused.
 - **Administrators can review local Kubernetes setup before applying it.** Setup requires the matching one-use review for that person, context and target. The `serve`, `start` and `resume` commands reject a URL supplied as a local `--db` path.
 - **Named Studio seats can use the same CLI with different settings.** The roster reports seat readiness and worker compatibility separately. Profiles can share a sign-in, so a different seat name alone cannot prove an independent review.
 - **A change review can target a specific commit on a compatible engine.** Crew describes the delivery choice and ties stored output to the attempt it can identify. Ambiguous output can have no attempt label.

@@ -32,4 +32,17 @@ describe('reassign_refused mirrors the engine', () => {
   it('a creator whose earlier attempt ran on another seat counts both (968e8c7c: claude then codex)', () => {
     expect(reassignRefusedSeats(view([scope, { ...build, authored_by: ['claude', 'codex'] }, review]), 3)).toEqual(['codex', 'claude']);
   });
+  it('keeps the replacement writer available and excludes both authors at review and test', () => {
+    const failed = { ...build, assigned_cli: 'claude', authored_by: ['claude'], worker_failed_clis: ['claude'] };
+    const after = { ...failed, assigned_cli: 'codex', authored_by: ['claude', 'codex'] };
+    const twoSeats = (writer: typeof failed, stage: 'review' | 'test'): SessionView => {
+      const run = view([scope, writer, { ...review, stage, assigned_cli: 'codex' }]);
+      return { ...run, session: { ...run.session, clis: ['claude', 'codex'] } } as SessionView;
+    };
+    for (const stage of ['review', 'test'] as const) {
+      // Reserving Codex for a later check here would prevent the only possible takeover.
+      expect(reassignRefusedSeats(twoSeats(failed, stage), 2)).toEqual([]);
+      expect(reassignRefusedSeats(twoSeats(after, stage), 3)).toEqual(['codex', 'claude']);
+    }
+  });
 });

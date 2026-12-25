@@ -82,6 +82,7 @@ describe('stand-in consent and refusal bodies (pure)', () => {
     const e = preflightRefusal(p)!.error;
     expect(e).toMatch(/^This job's helpers can't check it independently: it needs a reviewer, a judge and a QE reviewer that did not build the work, and, if the job calls for them, a rules checker, a rules council, a council and a monitor\./);
     expect(e).toMatch(/They are not independent reviews\./);
+    expect(e).toContain('Wicked uses a different model when it can select one for that helper.');
     expect(e).not.toMatch(/signed in/i);
     expect(e).not.toMatch(/standIns/);
     expect(e).toMatch(/Use stand-ins for this job or for every job, or add another helper to the job\.$/);

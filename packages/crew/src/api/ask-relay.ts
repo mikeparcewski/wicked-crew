@@ -49,6 +49,7 @@ export interface RelayUnit {
   ord: number;
   status: string;
   assigned_cli: string | null;
+  modelUnavailable?: boolean;
   /** The engine's persisted attempt counter for the unit (0-based), when the run view carries it:
    *  the durable half of the attempt boundary (codex on #810 r4, 2). */
   last_attempt?: number;
@@ -295,7 +296,10 @@ export class AskRelay {
       return;
     }
     if (event.type === 'sessionFailed') {
-      await this.terminal(runId, chatId, ord, 'the run failed at this step');
+      const reason = this.capturedStatus(runId, ord) === 'timed_out'
+        ? 'the CLI timed out before completing its answer'
+        : 'the run failed at this step';
+      await this.terminal(runId, chatId, ord, reason);
       return;
     }
     const unit = await this.unit(runId, ord);
@@ -424,6 +428,13 @@ export class AskRelay {
     return boundary === undefined ? undefined : this.rows.get(runId)?.get(ord)?.get(boundary);
   }
 
+  private capturedStatus(runId: string, ord: number, boundary = this.attemptOf(runId, ord)): string | undefined {
+    const capture = this.captured.get(runId)?.get(ord);
+    return capture !== undefined && (boundary === undefined || capture.attempt === boundary)
+      ? capture.stepStatus
+      : undefined;
+  }
+
   private stopWaiting(key: string): void {
     const w = this.waiting.get(key);
     if (w !== undefined) clearTimeout(w.timer);
@@ -546,8 +557,7 @@ export class AskRelay {
     }
     const pa = this.paOf(runId, chatId, unit);
     const boundary = this.attemptOf(runId, ord);
-    const cap = this.captured.get(runId)?.get(ord);
-    const capturedStatus = cap !== undefined && (boundary === undefined || cap.attempt === boundary) ? cap.stepStatus : undefined;
+    const capturedStatus = this.capturedStatus(runId, ord, boundary);
     let text: string | null = null;
     try {
       text = await this.deps.workOutput(unit.id);
@@ -637,8 +647,11 @@ export class AskRelay {
       this.replied.add(key);
       this.spoken.add(key);
       this.tails.delete(key);
+      const reason = unit.modelUnavailable === true
+        ? 'the signed-in account cannot use this model. Select another model or use the CLI default.'
+        : why;
       for (const seat of voices) {
-        this.deps.fold({ type: 'chatReply', chat: chatId, cliKey: seat, text: `${seat} did not answer: ${why}`, ok: false, run_id: runId, ord: unit.ord } as CoreEvent);
+        this.deps.fold({ type: 'chatReply', chat: chatId, cliKey: seat, text: `${seat} did not answer: ${reason}`, ok: false, run_id: runId, ord: unit.ord } as CoreEvent);
       }
       spoke = true;
     }
