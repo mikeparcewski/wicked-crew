@@ -18,6 +18,7 @@ import { proposalRunId } from '../src/api/chat-proposals.js';
 import { DocBindingStore } from '../src/interactive/doc-binding.js';
 import { isPrivateChatRun, plainChatRunHidden } from '../src/api/chat-run-privacy.js';
 import { RunTimingIndex } from '../src/api/run-timing-index.js';
+import { SourceReadLog } from '../src/knowledge/gate/record.js';
 import { DecisionLedger } from '../src/decisions/ledger.js';
 import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
 import { CoreAdapter } from '../src/core/adapter.js';
@@ -553,6 +554,32 @@ describe('R4: durable private marks, fail-closed predicate, learning guard, proj
         }
         expect((await raw('GET', prefix + jobRun, 'other-token')).status, `${prefix} shared`).toBe(200);
       }
+    });
+
+    it.each([
+      ['/api/v1/gates/decided', 'gates', 1000],
+      ['/api/v1/sources/queries/agent-queries', 'queries', 20],
+    ] as const)('%s leaves a private run out before its limit; the opener keeps hers', async (url, key, max) => {
+      await app.close();
+      const actor = { id: 'maria', kind: 'human', trust: 'operator' };
+      const decided = (runId: string, ts: number) => JSON.stringify({ ts, action: 'gate.decided', actor, runId, detail: { approve: true, ord: 1 } });
+      const path = join(scratch, 'audit-gates.log');
+      const at = Date.now();
+      writeFileSync(path, [readFileSync(auditA(), 'utf8').trimEnd(), decided(jobRun, at), ...Array.from({ length: 1000 }, (_, i) => decided(m1Run, at + 1 + i))].join('\n') + '\n');
+      const reads = new SourceReadLog();
+      const read = (runId: string, n: number) => reads.append({ callId: `${key}-${runId}-${n}`, at: new Date(at + n).toISOString(), runId, unit: 0, attempt: 0, seat: 'claude', source: key, sourceId: 's1', sqlHash: 'x', outcome: 'ok', rows: 1, truncated: false, ms: 1, released: true });
+      await read(jobRun, 0);
+      for (let n = 1; n <= 20; n += 1) await read(m1Run, n);
+      app = await bootOn(path);
+      const runsIn = async (t: string) => ((await get(app, url, t)).json() as Record<string, Array<{ runId: string }>>)[key]!.map((r) => r.runId);
+      expect(await runsIn(OWNER)).toEqual(Array.from({ length: max }, () => m1Run));
+      for (const t of OTHERS) expect(await runsIn(t), t).toEqual([jobRun]);
+      // auth off: one person, nothing is hidden
+      const local = await createServer(adapter(), { ...opts(), auth: { mode: 'off' }, auditPath: path });
+      try {
+        await local.ready();
+        expect(((await local.inject({ method: 'GET', url })).json() as Record<string, unknown[]>)[key]).toHaveLength(max);
+      } finally { await local.close(); }
     });
 
     it('/decisions: an unknown id with an invalid body is indistinguishable from a foreign id (writes), for non-owners and admin; the owner is not refused', async () => {

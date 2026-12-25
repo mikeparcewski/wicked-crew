@@ -92,7 +92,7 @@ describe('decided-gate history', () => {
       { ts: 1, action: 'gate.decided', actor, runId: RUN, detail: { approve: true, ord: 4 } },
     ];
     const rows = await decidedGates({
-      audit: { read: async () => entries } as never,
+      audit: { readAll: async () => entries } as never,
       views: async () => [view(RUN)] as never,
       gateRows: async () => [],
       projectOf: () => undefined,

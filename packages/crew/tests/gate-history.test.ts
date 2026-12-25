@@ -143,8 +143,8 @@ describe('re-check history', () => {
   for (const action of ['rejudge', 'retry_rules', 'retry_qe', 'extend', undefined]) {
     it(`preserves ${action ?? 'bare approve'} without counting a re-check as approval`, async () => {
       const [row] = await decidedGates({
-        audit: { read: async () => [{ ts: NOW, action: 'gate.decided', runId: 'r', actor: HUMAN,
-          detail: { approve: true, ord: 4, ...(action === undefined ? {} : { action }) } }] } as unknown as Pick<AuditLog, 'read'>,
+        audit: { readAll: async () => [{ ts: NOW, action: 'gate.decided', runId: 'r', actor: HUMAN,
+          detail: { approve: true, ord: 4, ...(action === undefined ? {} : { action }) } }] } as unknown as Pick<AuditLog, 'readAll'>,
         views: async () => [] as SessionView[], gateRows: async () => [], projectOf: () => undefined, landsDoctrine: () => false,
       }, undefined);
       expect(row?.decision).toBe(action !== undefined && action !== 'extend' ? 'recheck' : 'approve');
