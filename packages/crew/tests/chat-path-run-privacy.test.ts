@@ -520,8 +520,10 @@ describe('plain chat runs are owner-only; explicit jobs stay shared', () => {
   });
 
   it('write routes on a hidden run answer the same 404 as an unknown run; the owner is not refused; role checks still come first (P6)', async () => {
-    const post = (url: string, t: string) => app.inject({ method: 'POST', url, payload: {}, ...auth(t) });
+    const post = (url: string, t: string) => app.inject({ method: url.endsWith('/guidance') ? 'PUT' : 'POST', url, payload: {}, ...auth(t) });
     const unknown = await post('/api/v1/runs/not-a-run/cancel', 'other-token');
+    // a path no route serves says the same for a hidden run as for an unknown one
+    expect((await post(`/api/v1/runs/${chatRun}/no-such-route`, 'other-token')).body.replace(chatRun, 'X')).toBe((await post('/api/v1/runs/not-a-run/no-such-route', 'other-token')).body.replace('not-a-run', 'X'));
     for (const path of ['cancel', 'archive', 'guidance', 'gate']) {
       const hidden = await post(`/api/v1/runs/${chatRun}/${path}`, 'other-token');
       expect(hidden.statusCode, path).toBe(404);

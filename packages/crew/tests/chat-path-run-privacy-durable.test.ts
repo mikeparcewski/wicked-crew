@@ -4,6 +4,7 @@
 process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -501,7 +502,7 @@ describe('R4: durable private marks, fail-closed predicate, learning guard, proj
       for (const t of ['agent-token', 'system-token', 'admin-token']) {
         expect((await get(app, `/api/v1/runs/${m1Run}`, t)).body, t).toBe(NOT_FOUND);
         for (const path of ['cancel', 'archive', 'guidance', 'gate']) {
-          const res = await app.inject({ method: 'POST', url: `/api/v1/runs/${m1Run}/${path}`, payload: {}, ...auth(t) });
+          const res = await app.inject({ method: path === 'guidance' ? 'PUT' : 'POST', url: `/api/v1/runs/${m1Run}/${path}`, payload: {}, ...auth(t) });
           expect(res.statusCode, `${t} ${path}`).toBe(404);
           expect(res.body, `${t} ${path}`).toBe(NOT_FOUND);
         }
@@ -515,6 +516,43 @@ describe('R4: durable private marks, fail-closed predicate, learning guard, proj
       const ownRun = launches.at(-1)!.sessionId!;
       for (const t of ['agent-token', 'system-token', 'other-token']) expect((await get(app, `/api/v1/runs/${ownRun}`, t)).statusCode, t).toBe(200);
       expect((await get(app, `/api/v1/runs/${m1Run}`, OWNER)).statusCode).toBe(200);
+    });
+
+    it('a private run answers as unknown however its path is spelled: encoded, a sub-route, a write, a full-URL request target', async () => {
+      await app.close();
+      app = await bootOn(auditA());
+      await app.listen({ port: 0, host: '127.0.0.1' });
+      const addr = app.server.address();
+      if (!addr || typeof addr === 'string') throw new Error('Missing test port');
+      // On a real socket, so the request target is sent exactly as written (inject normalises a full URL to its path).
+      const raw = (method: string, target: string, t: string) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = request({ host: '127.0.0.1', port: addr.port, method, path: target, headers: { authorization: `Bearer ${t}`, 'content-type': 'application/json' } }, (res) => {
+          let body = '';
+          res.on('data', (c) => { body += String(c); });
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+        });
+        req.on('error', reject);
+        req.end(method === 'POST' ? '{}' : undefined);
+      });
+      const prefixes = ['/api/v1/runs/', '/api/v1/%72uns/', '/%61pi/v1/run%73/', `http://127.0.0.1:${addr.port}/api/v1/runs/`];
+      const encoded = `%${m1Run.charCodeAt(0).toString(16)}${m1Run.slice(1)}`;
+      const calls: Array<[string, string]> = [['GET', ''], ['GET', '/events'], ['GET', '/evidence'], ['GET', '/units/u0/output'], ['POST', '/cancel'], ['POST', '/gate']];
+      for (const prefix of prefixes) {
+        for (const id of [m1Run, encoded]) {
+          expect((await raw('GET', prefix + id, OWNER)).status, `${prefix} owner`).toBe(200);
+          for (const [method, path] of calls) {
+            const res = await raw(method, prefix + id + path, 'other-token');
+            expect(res, `${method} ${prefix}${path}`).toEqual({ status: 404, body: NOT_FOUND });
+          }
+        }
+        const injected = await get(app, prefix + m1Run, 'other-token');
+        expect(injected.body, `inject ${prefix}`).toBe(NOT_FOUND);
+        // an unknown id, and a shared job, answer as they do on the plain path
+        for (const [method, path] of calls.slice(0, 4)) {
+          expect(await raw(method, `${prefix}no-such-run${path}`, 'other-token'), `${prefix} unknown${path}`).toEqual(await raw(method, `/api/v1/runs/no-such-run${path}`, 'other-token'));
+        }
+        expect((await raw('GET', prefix + jobRun, 'other-token')).status, `${prefix} shared`).toBe(200);
+      }
     });
 
     it('/decisions: an unknown id with an invalid body is indistinguishable from a foreign id (writes), for non-owners and admin; the owner is not refused', async () => {
@@ -537,6 +575,10 @@ describe('R4: durable private marks, fail-closed predicate, learning guard, proj
             expect(foreign.body.replace('dec-m1', 'X'), `${t} ${action}`).toBe(unknown.body.replace('dec-nope', 'X'));
           }
         }
+      }
+      for (const url of ['/api/v1/%64ecisions/dec-m1/dismiss', '/api/v1/decisions/%64ec-m1/dismiss']) {
+        const spelled = await app.inject({ method: 'POST', url, payload: { reason: 'one-off' }, ...auth('other-token') });
+        expect({ status: spelled.statusCode, body: spelled.json() }, url).toEqual({ status: 404, body: { error: 'decision dec-m1 is not in the ledger' } });
       }
       expect((await post('dec-m1', 'dismiss', OWNER, { bogus: 1 })).body).not.toContain('is not in the ledger');
       for (const t of ['other-token', 'admin-token']) {
