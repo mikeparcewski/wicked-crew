@@ -2814,6 +2814,10 @@ export function registerRoutes(
   /** True when the run is a plain chat's run the requesting actor may not see. `auth: off` is never hidden. */
   const runHiddenFrom = (req: { actor?: import('../core/types.js').Actor }, runId: string): boolean =>
     plainChatRunHidden(chatRunPrivacy, runId, actorOf(req).id);
+  /** The same for the opener of a chat, where only the chat is known (a document's sources). A chat with no entry has no
+   *  opener, so a private run is hidden from it. */
+  const runHiddenFromChat = (runId: string, chatId: string | undefined): boolean =>
+    plainChatRunHidden(chatRunPrivacy, runId, chatId === undefined ? undefined : chatHistory?.stateOf(chatId)?.actorId);
   // Every read under `/runs/:id...` answers a hidden run exactly as an unknown one. One hook for the whole family
   // (the run page, events, evidence, units, files, gate, demo...), so a new run read is covered by its path.
   app.addHook('preHandler', async (req, reply) => {
@@ -6654,6 +6658,7 @@ export function registerRoutes(
     // (F1/F2) Agents › "Use <seat> for new work": the pool every new chat job and document is drawn from.
     newWorkSeats: readNewWorkSeats,
     runs: async () => (await adapter.sessionsDetail()).map((v) => decorateRun(v)),
+    runHiddenFromChat,
     chatOfRun: (runId) => runTimingIndex.chatIdFor(runId),
     isAskPath: (runId) => runTimingIndex.isAskPath(runId),
     docsRoot: (projectId) => projectDocsRoot(adapter, projectSettings, projectId),
@@ -13973,7 +13978,7 @@ export function registerRoutes(
   });
   const sourceDecisionLedger = runtime.decisionLedger;
   const proposalPacketDeps: import('../interactive/source-packet.js').PacketDeps = {
-    runs: chatContextDeps.runs,
+    runs: async (chatId) => (await chatContextDeps.runs()).filter((v) => !runHiddenFromChat(v.session.id, chatId)),
     ...(sourceDecisionLedger !== undefined ? { decision: (id: string) => {
       try {
         return sourceDecisionLedger.view(id);
