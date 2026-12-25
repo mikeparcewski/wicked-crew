@@ -31,6 +31,14 @@ function lockedDependency(from: string, name: string): { key: string; entry: Loc
 // manifest: Crew and its WebSocket plugin use ws; the SDK's stdio transport uses
 // cross-spawn (not imported by Crew itself). See crew#2117 and crew#2118.
 describe('published runtime dependency minimums', () => {
+  it('ships semver for Interactive bridge and chat version checks in production builds', () => {
+    const range = manifest.dependencies['semver'];
+    expect(range).toBeTypeOf('string');
+    expect(lock.packages['packages/crew']?.dependencies?.['semver']).toBe(range);
+    const { entry } = lockedDependency('packages/crew', 'semver');
+    expect(satisfies(entry.version!, range!)).toBe(true);
+  });
+
   it.each([
     { dependency: 'ws', consumer: '@fastify/websocket', floor: '8.23.0' },
     { dependency: 'cross-spawn', consumer: '@modelcontextprotocol/sdk', floor: '7.1.1' },

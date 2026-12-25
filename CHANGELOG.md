@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`semver` is now a runtime dependency of wicked-crew.** A production install (`npm install wicked-crew` without dev dependencies) now has it; the resolved version and every Wicked pin are unchanged.
+
 ### Added
 
 - **A chat or document create can name an installed editor kind (`artifact_kind`), kept separate from the export style (api-types next).** A malformed kind, or a kind on a demo, is refused with `invalid_artifact_kind`; the recorded kind is returned on the created document and the document read.
