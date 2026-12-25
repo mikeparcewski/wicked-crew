@@ -5,7 +5,7 @@
 // document, the project re-check of a Change something, and the boot reconcile before the resume sweep.
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -14,6 +14,8 @@ import type { Actor, ArtifactProposal, AuditEntry, ChatTranscriptRecord, CoreEve
 import { CATALOG_SEEDS } from '../src/workflow-catalog/catalog-data.js';
 import { CHAT_ENDED, ChatProposals, foldProposals, LaunchOnceRegistry, proposalRunId, type ChatProposalDeps, type ProposalChat } from '../src/api/chat-proposals.js';
 import { DocBindingError, DocBindingStore } from '../src/interactive/doc-binding.js';
+import { readBeneath } from '../src/api/beneath.js';
+import { RefineLauncher } from '../src/interactive/proposal-refine.js';
 import { buildSourcePacket, packetClause, packetDirOf, PACKET_FILE_MAX_BYTES, PACKET_MAX_BYTES, type PacketDeps } from '../src/interactive/source-packet.js';
 import { boundAttemptKey, isAnotherProjectsDraftKey, packetChanged, removeAttemptDirs, removePacketCopy, writePacketCopy, type BoundDraft } from '../src/interactive/draft-events.js';
 import { CreateLauncher, reconcileBoundAttempts, recoveredChatId, recoveredLaunchDetail, type CreateLauncherDeps } from '../src/interactive/proposal-create.js';
@@ -484,7 +486,7 @@ function world(o: {
   records?: Map<string, ChatTranscriptRecord[]>;
   engine?: Set<string>;
   docs?: string;
-  draftHistory?: Pick<CreateLauncherDeps, 'readPriorDraft' | 'fence'>;
+  draftHistory?: Pick<CreateLauncherDeps, 'readPriorDraft' | 'fence' | 'log'>;
 } = {}): World {
   const w = {
     records: o.records ?? new Map<string, ChatTranscriptRecord[]>(),
@@ -711,6 +713,91 @@ describe('Go creates one grounded document and one run, exactly once (A3, §4.3)
       files: [{ file: `sources/${name}`, bytes: html.length, sha256: sha(html) }],
     }));
     expect(packetClause('/inbox', retry.packet, 'here')).toContain(`Revise the earlier draft in sources/${name}`);
+  });
+
+  it('keeps retry material for the retry only, then refines the landed version with its real sources', async () => {
+    const w = world({ draftHistory: { readPriorDraft: () => Buffer.from('rejected text') } });
+    withChat(w, 'c1');
+    expect((await w.svc.decide('c1', 'c1:t2', { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    const first = w.launches[0]!;
+    const ref = first.artifactRef;
+    w.bindings.setOutcome(ref, first.runId, { kind: 'failed', reason: 'rejected' });
+    const retryPid = (await w.svc.appendRetry('c1', 'c1:t2', first.runId, ref, 'rejected'))!;
+    expect((await w.svc.decide('c1', retryPid, { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    const retry = w.launches[1]!;
+    const token = `retry-draft:${first.runId}`;
+    expect(retry.packet.manifest.files.map((f) => f.token).slice(0, 3)).toEqual(['brief', token, 'chat']);
+    expect(packetClause('/inbox', retry.packet, 'here')).toContain('Revise the earlier draft');
+    w.bindings.setOutcome(ref, retry.runId, { kind: 'landed', version: 1 });
+    writeFileSync(join(w.docs, ref, 'versions.json'), JSON.stringify({ head: 1, kind: 'doc', versions: [{ version: 1 }] }));
+    const edits: BoundDraft['packet'][] = [];
+    const launcher = new RefineLauncher({
+      bindings: w.bindings, runExists: async () => false, docsRoot: async () => join(w.docs, '_unfiled'),
+      records: (id) => w.records.get(id)!, instanceOf: () => 'i1', chatIdOf: (id) => id,
+      packetDeps: packetDeps([]), clisJsonFor: () => '[]', launchBound: async (s) => { edits.push(s.packet); },
+    });
+    const pid = 'c1:t3';
+    const resolution = proposal(pid, { kind: 'refine', target: { ref, title: 'Release note', base: 1 }, sources: [] });
+    await launcher.launch({ kind: 'refine', pid, chatId: 'c1', actor: ME, identity: { artifactRef: ref, runId: proposalRunId(pid) }, resolution });
+    expect(edits).toHaveLength(1);
+    expect(edits[0]!.tokens).toEqual(first.packet.tokens);
+    expect(edits[0]!.files.some((f) => f.name.startsWith('prior-draft-'))).toBe(false);
+    expect(packetClause('/inbox', edits[0]!, 'here')).not.toContain('Revise the earlier draft');
+    expect(w.bindings.get(ref)!.tokens[token]).toEqual(retry.packet.tokens[token]);
+  });
+
+  it('omits oversized retry material before fencing and still launches with the promised sources', async () => {
+    const dir = fresh('oversized');
+    const messages: string[] = [];
+    const seen: string[] = [];
+    writeFileSync(join(dir, 'draft.html'), Buffer.alloc(PACKET_FILE_MAX_BYTES + 1));
+    const w = world({ draftHistory: {
+      readPriorDraft: () => { seen.push('read'); return readBeneath(realpathSync(dir), 'draft.html', PACKET_FILE_MAX_BYTES).data; },
+      fence: (_doc, ids) => { if (ids.length > 0) seen.push('fence'); },
+      log: (msg) => messages.push(msg),
+    } });
+    withChat(w, 'c1');
+    expect((await w.svc.decide('c1', 'c1:t2', { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    const first = w.launches[0]!;
+    w.bindings.setOutcome(first.artifactRef, first.runId, { kind: 'failed', reason: 'rejected' });
+    const pid = (await w.svc.appendRetry('c1', 'c1:t2', first.runId, first.artifactRef, 'rejected'))!;
+    expect((await w.svc.decide('c1', pid, { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    expect(w.launches[1]!.packet.tokens).toEqual(first.packet.tokens);
+    expect(seen).toEqual(['read', 'fence']);
+    expect(messages.some((line) => line.includes('earlier draft') && line.includes('512'))).toBe(true);
+  });
+
+  it('keeps the containment guard when reading retry material', async () => {
+    const dir = fresh('linked');
+    writeFileSync(join(dir, 'actual.html'), 'untrusted');
+    symlinkSync('actual.html', join(dir, 'draft.html'));
+    const w = world({ draftHistory: {
+      readPriorDraft: () => readBeneath(realpathSync(dir), 'draft.html', PACKET_FILE_MAX_BYTES).data,
+    } });
+    withChat(w, 'c1');
+    expect((await w.svc.decide('c1', 'c1:t2', { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    const first = w.launches[0]!;
+    w.bindings.setOutcome(first.artifactRef, first.runId, { kind: 'failed', reason: 'rejected' });
+    const pid = (await w.svc.appendRetry('c1', 'c1:t2', first.runId, first.artifactRef, 'rejected'))!;
+    expect((await w.svc.decide('c1', pid, { decision: 'go' }, ME, 'i1')).code).toBe(502);
+    expect(w.launches).toHaveLength(1);
+    expect(w.bindings.get(first.artifactRef)!.tokens).toEqual(first.packet.tokens);
+  });
+
+  it('gives real sources priority when retry material fits alone but both files exceed the packet budget', async () => {
+    const name = 'prior-draft-old.html';
+    const token = `run:${R1}`;
+    const real = `run-${R1}-12345678.md`;
+    const resolution = proposal('c1:t2', { sources: [{ token, label: 'run', status: 'ok' }] });
+    const packet = await buildSourcePacket({
+      runId: 'retry', chatId: 'c1', pid: resolution.pid, cutoffTurnId: 't2', resolution, records: [],
+      priorDraftToken: 'retry-draft:old',
+      held: { tokens: { 'retry-draft:old': [name], [token]: [real] }, bytes: () => Buffer.alloc(PACKET_FILE_MAX_BYTES) },
+    }, packetDeps([]));
+    expect(packet.tokens).toEqual({ [token]: [real] });
+    expect(packet.struck).toEqual([]);
+    expect(packet.files.map((f) => f.name)).toEqual([real, 'brief-retry.md', 'MANIFEST-retry.json']);
+    expect(packetClause('/inbox', packet, 'here')).not.toContain('Revise the earlier draft');
   });
 
   it('leaves out the earlier unlanded draft if the retry removes some of its sources', async () => {

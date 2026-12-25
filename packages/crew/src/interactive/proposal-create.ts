@@ -29,7 +29,7 @@ import { readBeneath } from '../api/beneath.js';
 import { INTERACTIVE_CHAT_WORKFLOW, readDocHead } from './chat-events.js';
 import type { BoundRepo, DocBinding, DocBindingAttempt, DocBindingStore } from './doc-binding.js';
 import type { BoundDraft, BoundOutcome, InteractiveDraftSubscription } from './draft-events.js';
-import { buildSourcePacket, packetCutoff, type PacketDeps, type SourcePacket } from './source-packet.js';
+import { buildSourcePacket, packetCutoff, PACKET_FILE_MAX_BYTES, type PacketDeps, type SourcePacket } from './source-packet.js';
 
 export interface CreateLauncherDeps {
   bindings: DocBindingStore;
@@ -214,6 +214,9 @@ export class CreateLauncher implements ProposalDispatcher {
       this.deps.packetDeps,
     );
     refuseLostSources(res, packet);
+    if (priorDraftToken !== undefined && base === beforeFence && packet.tokens[priorDraftToken] === undefined) {
+      this.deps.log?.(`[proposals] ${d.pid}: omitted the earlier draft to keep the requested sources within the packet limit`);
+    }
     // Read again after the packet's awaits: a document retired meanwhile is refused here, not drafted (xreview r5).
     refuseUnanswerable();
     this.deps.bindings.addPacket(ref.ref, packet.canonical, packet.tokens);
@@ -251,7 +254,15 @@ export class CreateLauncher implements ProposalDispatcher {
     if (original === undefined || retryDraftScope(original) !== retryDraftScope(d.resolution)) return undefined;
     const token = `retry-draft:${prior.runId}`;
     if (binding.tokens[token]?.length === 1) return token;
-    const bytes = this.deps.readPriorDraft?.(binding.doc, prior.runId, binding.mount);
+    let bytes: Buffer | null | undefined;
+    try {
+      bytes = this.deps.readPriorDraft?.(binding.doc, prior.runId, binding.mount);
+    } catch (err) {
+      // Only the optional output may exceed this limit. Keep identity, containment and other read errors visible.
+      if ((err as NodeJS.ErrnoException).code !== 'EFBIG') throw err;
+      this.deps.log?.(`[proposals] ${d.pid}: omitted the earlier draft because it exceeds ${PACKET_FILE_MAX_BYTES / 1024} KB`);
+      return undefined;
+    }
     if (bytes === undefined || bytes === null || bytes.length === 0) return undefined;
     const name = `prior-draft-${prior.runId}.html`;
     this.deps.bindings.addPacket(binding.ref, [{ name, bytes }], { [token]: [name] });
