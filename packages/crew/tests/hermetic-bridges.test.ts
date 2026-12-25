@@ -12,7 +12,8 @@ it.skipIf(process.platform === 'win32')('closes only detached interactive server
   const root = join(dir, 'docs');
   const running: ChildProcess[] = [];
   const start = async (name: string, args: string[], detached = true) => {
-    const file = join(dir, name);
+    // The shell may still be opening the script after spawn. Never truncate a sibling's executable.
+    const file = join(mkdtempSync(join(dir, 'bin-')), name);
     writeFileSync(file, '#!/bin/sh\nexec /bin/sleep 20\n', { mode: 0o700 });
     const child = spawn(file, args, { detached, stdio: 'ignore' });
     running.push(child);
