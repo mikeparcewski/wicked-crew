@@ -74,6 +74,9 @@ export interface SampleStat {
 }
 
 export interface MetricResult {
+  /** Every value and interval in this cell uses these units, including the baseline. */
+  unit: MetricDef['unit'];
+  kind: MetricKind;
   metric: MetricId;
   /** `all`, `repo:<id>`, `agent:<cli>`, `workflow:<id>`. */
   segment: string;
@@ -136,7 +139,11 @@ export interface Facts {
   window: Window;
   baselineWindows: Window[];
   projectIds: string[];
-  totals: { runs: number; baselineRuns: number; passed: number; failed: number; cancelled: number; open: number; spendUsd: number; tokens: number };
+  totals: {
+    runs: number; baselineRuns: number; passed: number; failed: number; cancelled: number; open: number; spendUsd: number; tokens: number;
+    /** Confirmed subset of cancelled runs. An older snapshot may lack the evidence to count this. */
+    cancelledAfterAnswer?: number;
+  };
   minSample: number;
   metrics: MetricResult[];
   /** What got better (a notable improvement) and what is working (a high pass rate on enough runs). */
@@ -162,7 +169,7 @@ function sampleOf(metric: MetricId, runs: readonly RunFact[]): { ids: string[]; 
   };
   switch (metric) {
     case 'pass_rate':
-      // Cancelled is a person's decision, not a failure: the rate is passed / (passed + failed).
+      // Cancellation can also close an answered chat. The rate remains passed / (passed + failed).
       return pick((r) => r.outcome === 'passed' || r.outcome === 'failed', (r) => (r.outcome === 'passed' ? 1 : 0));
     case 'override_rate':
       return pick(terminalOf, (r) => (r.overrides.length > 0 ? 1 : 0));
@@ -215,7 +222,7 @@ function segmentsOf(runs: readonly RunFact[]): { segment: string; keep: (r: RunF
   return out;
 }
 
-const inWindow = (w: Window) => (r: RunFact): boolean => r.createdAtMs >= w.startMs && r.createdAtMs < w.endMs;
+export const inWindow = (w: Window) => (r: RunFact): boolean => r.createdAtMs >= w.startMs && r.createdAtMs < w.endMs;
 
 // ── words ───────────────────────────────────────────────────────────────────────────────────────────
 
@@ -224,7 +231,9 @@ export function formatValue(def: MetricDef, v: number | null, extra = 0): string
   if (v === null) return 'none';
   switch (def.unit) {
     case 'ratio': return extra === 0 ? `${Math.round(v * 100)}%` : `${(v * 100).toFixed(extra)}%`;
-    case 'minutes': return v >= 120 ? `${(v / 60).toFixed(1 + extra)} h` : extra === 0 ? `${Math.round(v)} min` : `${v.toFixed(extra)} min`;
+    case 'minutes':
+      if (extra === 0 && v > 0 && v < 1) return '<1 min';
+      return v >= 120 ? `${(v / 60).toFixed(1 + extra)} h` : extra === 0 ? `${Math.round(v)} min` : `${v.toFixed(extra)} min`;
     case 'usd': return `$${v.toFixed(2 + extra)}`;
     case 'count': return v.toFixed(v % 1 === 0 && extra === 0 ? 0 : 1 + extra);
   }
@@ -460,6 +469,8 @@ export function analyze(snapshot: Snapshot): Facts {
       const baseline = statOf(def, bs.values, `${def.id}|${seg.segment}|baseline`);
       metrics.push({
         metric: def.id,
+        unit: def.unit,
+        kind: def.kind,
         segment: seg.segment,
         window,
         baseline,
@@ -492,6 +503,7 @@ export function analyze(snapshot: Snapshot): Facts {
   const candidates = [...patternCandidates(windowRuns, snapshot.generatedAtMs), ...regressionCandidates(regressed, windowRuns)]
     .sort((a, b) => b.impact - a.impact || a.id.localeCompare(b.id));
   const sum = (f: (r: RunFact) => number): number => windowRuns.reduce((a, r) => a + f(r), 0);
+  const cancelledAfterAnswer = windowRuns.filter((r) => r.outcome === 'cancelled' && r.answerBeforeCancellation === true).length;
   return {
     version: FACTS_VERSION,
     generatedAtMs: snapshot.generatedAtMs,
@@ -504,6 +516,7 @@ export function analyze(snapshot: Snapshot): Facts {
       passed: windowRuns.filter((r) => r.outcome === 'passed').length,
       failed: windowRuns.filter((r) => r.outcome === 'failed').length,
       cancelled: windowRuns.filter((r) => r.outcome === 'cancelled').length,
+      ...(cancelledAfterAnswer > 0 ? { cancelledAfterAnswer } : {}),
       open: windowRuns.filter((r) => r.outcome === 'open').length,
       spendUsd: round(sum((r) => r.spendUsd), 2) as number,
       tokens: sum((r) => r.tokens),

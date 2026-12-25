@@ -1480,6 +1480,8 @@ export interface LaunchNotice {
   /** The workflow id a NEW run launches (`LaunchRunInput.workflow` — the base id, before any per-run
    *  composition). Absent on a resume, a gate answer, a campaign, and a launch naming no workflow. */
   workflow?: string;
+  /** Present only after Core accepted a new run and filed it into this project. */
+  projectId?: string;
 }
 export type LaunchListener = (notice: LaunchNotice) => void;
 
@@ -2136,9 +2138,10 @@ export class CoreAdapter {
     kind: LaunchNotice['kind'],
     id: string,
     call: () => Promise<T>,
-    workflow?: string,
+    launch?: Pick<LaunchRunInput, 'workflow' | 'projectId'>,
     resumesWork = true,
   ): Promise<T> {
+    const { workflow, projectId } = launch ?? {};
     // No gate, no extra turn: a launch without one is handed exactly as before.
     if (this.launchGate !== null) await this.launchGate();
     if (resumesWork && this.drainSince !== null) throw new MaintenanceDrainError();
@@ -2155,7 +2158,11 @@ export class CoreAdapter {
       this.releaseAfterFailure(kind, id, err);
       throw err;
     }
-    this.announceAccepted({ kind, id, status: 'accepted', ...(workflow !== undefined ? { workflow } : {}) });
+    this.announceAccepted({
+      kind, id, status: 'accepted',
+      ...(workflow !== undefined ? { workflow } : {}),
+      ...(projectId !== undefined ? { projectId } : {}),
+    });
     return out;
   }
 
@@ -2784,7 +2791,7 @@ export class CoreAdapter {
         throw new Error('this wicked-core addon cannot take a demo root (evidenceRoot, wicked-core-ts >= 0.7.35): upgrade it to record a demo');
       }
       (opts as LaunchOptions & { evidenceRoot?: string }).evidenceRoot = input.demoRoot;
-      return await this.handedToEngine('run', input.sessionId, () => this.core.launchRun(opts), input.workflow);
+      return await this.handedToEngine('run', input.sessionId, () => this.core.launchRun(opts), input);
     }
     const evidenceRoot =
       input.repoRef !== undefined && isPlainRunId(input.sessionId) && this.evidenceRootsSupported()
@@ -2807,7 +2814,7 @@ export class CoreAdapter {
     }
     try {
       if (evidenceRoot !== null) await mkdir(join(evidenceRoot, WALKTHROUGH_AUTHOR_SUBDIR), { recursive: true });
-      return await this.handedToEngine('run', input.sessionId, () => this.core.launchRun(opts), input.workflow);
+      return await this.handedToEngine('run', input.sessionId, () => this.core.launchRun(opts), input);
     } catch (err) {
       if (evidenceRoot !== null && mintedHere) await rm(evidenceRoot, { recursive: true, force: true }).catch(() => undefined);
       throw err;

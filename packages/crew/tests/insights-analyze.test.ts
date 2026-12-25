@@ -66,6 +66,18 @@ const failed = (at: number, over: Partial<RunFact> = {}): RunFact =>
 function snapshot(runs: RunFact[]): Snapshot {
   return { version: 1, generatedAtMs: NOW, window: WINDOW, baselineWindows: BASELINES, projectIds: [], runs };
 }
+it('carries the statistic and units beside every metric supplied to the review seat', () => {
+  const facts = analyze(snapshot([run(1, { waitHumanMs: 44_097 })]));
+  expect(cell(facts, 'wait_on_people')).toMatchObject({ unit: 'minutes', kind: 'median', window: { n: 1, value: 0.735 } });
+  expect(cell(facts, 'pass_rate')).toMatchObject({ unit: 'ratio', kind: 'rate', window: { value: 1 } });
+  expect(cell(facts, 'spend')).toMatchObject({ unit: 'usd', kind: 'median' });
+  expect(cell(facts, 'retries')).toMatchObject({ unit: 'count', kind: 'median' });
+  for (const result of facts.metrics) {
+    const def = METRICS.find((entry) => entry.id === result.metric);
+    expect([result.unit, result.kind]).toEqual([def?.unit, def?.kind]);
+  }
+});
+
 const cell = (facts: ReturnType<typeof analyze>, metric: string, segment = 'all') =>
   facts.metrics.find((m) => m.metric === metric && m.segment === segment);
 /** n runs spread over the baseline windows. */
@@ -98,6 +110,50 @@ describe('the statistics', () => {
 });
 
 describe('the analysis on a fixture run store', () => {
+  it('keeps an answered chat in the cancellation count without changing the sample or recording a pass', () => {
+    const cancelled = run(2, { status: 'cancelled', outcome: 'cancelled', deliverRequested: false, delivered: false });
+    const baselineRun = run(60, { status: 'cancelled', outcome: 'cancelled', answerBeforeCancellation: true });
+    const old = analyze(snapshot([cancelled, baselineRun]));
+    const after = analyze(snapshot([{ ...cancelled, answerBeforeCancellation: true }, baselineRun]));
+    expect(old.totals).not.toHaveProperty('cancelledAfterAnswer');
+    expect(after.totals).toMatchObject({ runs: 1, cancelled: 1, cancelledAfterAnswer: 1, passed: 0, failed: 0, open: 0 });
+    expect(after).toEqual({ ...old, totals: { ...old.totals, cancelledAfterAnswer: 1 } });
+  });
+
+  it('requires a successful final answer, an allowed gate, a waiting turn and a matching cancellation in the run log', () => {
+    const session = { id: 'x', ask_path: true, status: 'cancelled' };
+    const unit = { id: 'x:answer-2', session_id: 'x', status: 'done', ord: 2 };
+    const events: LooseEvent[] = [
+      { type: 'unitOutputCaptured', session: 'x', ord: 2, attempt: 0, stepStatus: 'ok', outputBytes: 12 },
+      { type: 'gateEvaluated', session: 'x', ord: 2, combined: true },
+      { type: 'gateDecided', session: 'x', ord: 2, allow: true },
+      { type: 'unitDone', session: 'x', ord: 2 },
+      { type: 'awaitingHuman', session: 'x', ord: 2, gateKind: 'terminal' },
+      { type: 'runCancelled', session: 'x' },
+    ];
+    const first = { ...unit, ord: 1, id: 'x:answer-1' };
+    const fold = (log: LooseEvent[], units = [unit, first], s = session) =>
+      runFactOf({ session: s, units } as never, log, NOW).answerBeforeCancellation;
+    expect(fold(events)).toBe(true);
+    expect(fold([...events.slice(0, -1), { type: 'sessionCancelled', session: 'x' }])).toBe(true);
+    expect(fold(events, [unit], { ...session, ask_path: false })).toBeUndefined();
+    expect(fold(events, [unit], { ...session, status: 'awaiting_human' })).toBeUndefined();
+    expect(fold(events, [unit, { ...first, id: 'x:build-1' }])).toBeUndefined();
+    expect(fold(events, [{ ...unit, id: undefined } as never])).toBeUndefined();
+    expect(fold(events, [{ ...unit, status: 'rejected' }])).toBeUndefined();
+    expect(fold(events, [first])).toBeUndefined();
+    expect(fold([])).toBeUndefined();
+    for (const [i, change] of [
+      [0, { stepStatus: 'failed' }], [0, { outputBytes: 0 }], [0, { ord: 1 }], [1, { combined: false }],
+      [2, { allow: false }], [3, { type: 'stepFailed' }], [4, { gateKind: 'team_dispute' }], [5, { session: 'y' }],
+    ] as const) {
+      expect(fold(events.map((e, j) => i === j ? { ...e, ...change } : e))).toBeUndefined();
+    }
+    for (const type of ['eventLogGap', 'resumed', 'unitDispatched', 'gateEscalated']) {
+      expect(fold([...events.slice(0, -1), { type, session: 'x', ord: 2 }, events[5]!])).toBeUndefined();
+    }
+  });
+
   it('flags a real shift: the pass rate fell from 90% to 40% on 20 runs each', () => {
     const runs = [
       ...baseline(20, (at) => (at < 60 ? failed(at) : run(at))), // 2 of 20 failed
@@ -267,6 +323,92 @@ describe('the analyze Tool step', () => {
     writeFileSync(join(runDir, SNAPSHOT_FILE), JSON.stringify(snapshot([...baseline(6, (at) => run(at)), ...recent(6, (at) => run(at))])));
     const facts = runAnalyze(runDir);
     expect(JSON.parse(readFileSync(join(runDir, FACTS_FILE), 'utf8'))).toEqual(JSON.parse(JSON.stringify(facts)));
+  });
+});
+
+describe('recorded waits on people', () => {
+  const start = NOW - H;
+  const parked: LooseEvent = { type: 'awaitingHuman', ord: 1, ts: start, gateKind: 'plan_approval' };
+  const cancelled: LooseEvent = { type: 'runCancelled', ts: start + 31_227 };
+  const fold = (events: LooseEvent[], status = 'cancelled') =>
+    runFactOf({ session: { id: 'local', status, created_at: start - 200, workflow_id: 'decide' },
+      units: [{ assigned_cli: 'a' }, { assigned_cli: 'b' }] } as never, events, NOW);
+
+  it('counts time on a declined plan even though cancellation has no unit or gate decision', () => {
+    const f = fold([
+      { type: 'unitDistributed', ord: 1, ts: start - 5, cli: 'a' },
+      { type: 'unitDistributed', ord: 2, ts: start - 4, cli: 'b' },
+      parked, cancelled,
+    ]);
+    expect(f).toMatchObject({ waitHumanMs: 31_227, outcome: 'cancelled', tokens: 0, overrides: [], ranBy: ['a', 'b'] });
+    expect(cell(analyze(snapshot([f])), 'wait_on_people')).toMatchObject({ unit: 'minutes', window: { n: 1, value: 0.5205 } });
+  });
+
+  it.each(['runCancelled', 'sessionCancelled', 'sessionFailed', 'sessionCompleted'])('closes all parked units once on %s', (type) => {
+    const events = [parked, { ...parked, type: 'gateEscalated', ts: start + 1 },
+      { ...parked, ord: 2, ts: start + 20_000 }, { ...cancelled, type }, { ...cancelled, ts: NOW }];
+    expect(fold(events).waitHumanMs).toBe(31_227 + 11_227);
+  });
+
+  it.each(['resumed', 'gateDecided'])('closes a resolved gate only once at %s and allows another wait', (type) => {
+    const end = { type, ord: 1, ts: start + 9_000 };
+    expect(fold([parked, end, cancelled]).waitHumanMs).toBe(9_000);
+    expect(fold([parked, end, { ...parked, ts: start + 11_000 }, cancelled]).waitHumanMs).toBe(9_000 + 20_227);
+  });
+
+  it('never infers a terminal wait from the last progress frame, the current time, or a gap', () => {
+    expect(fold([parked, { type: 'progress', ts: start + 1_000 }]).waitHumanMs).toBe(0);
+    expect(fold([parked, { type: 'eventLogGap', ts: start + 1_000 }, cancelled]).waitHumanMs).toBe(0);
+    expect(fold([parked, { ...cancelled, ts: start - 1 }]).waitHumanMs).toBe(0);
+    expect(fold([parked, { type: 'resumed', ord: 1, ts: start - 1 }, cancelled]).waitHumanMs).toBe(0);
+    expect(fold([cancelled, parked]).waitHumanMs).toBe(0);
+  });
+
+  it('never substitutes epoch zero or a later cancellation for missing or malformed timestamps', () => {
+    for (const ts of [undefined, null, 'bad', 0, -1, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, start + 0.5]) {
+      const invalid = (event: LooseEvent) => ({ ...event, ts } as LooseEvent);
+      expect(fold([invalid(parked), cancelled]).waitHumanMs).toBe(0);
+      expect(fold([parked, invalid(cancelled), cancelled]).waitHumanMs).toBe(0);
+      expect(fold([parked, invalid({ type: 'gateDecided', ord: 1 }), cancelled]).waitHumanMs).toBe(0);
+      expect(fold([invalid(parked)], 'awaiting_human').waitHumanMs).toBe(0);
+    }
+  });
+
+  it('preserves live waits and the seven-day cap on each interval', () => {
+    expect(fold([parked], 'awaiting_human').waitHumanMs).toBe(H);
+    expect(fold([parked, { ...cancelled, ts: start + 9 * 24 * H }]).waitHumanMs).toBe(7 * 24 * H);
+  });
+
+  it('excludes only the proven idle continuation after an answer, preserving earlier human waits', () => {
+    const session = { id: 'x', ask_path: true, status: 'cancelled' };
+    const unit = { id: 'x:answer-2', session_id: 'x', status: 'done', ord: 2 };
+    const log: LooseEvent[] = [
+      { type: 'awaitingHuman', session: 'x', ord: 1, ts: start },
+      { type: 'resumed', session: 'x', ord: 1, ts: start + 5_000 },
+      { type: 'gateEscalated', session: 'x', ord: 2, ts: start + 6_000 },
+      { type: 'unitOutputCaptured', session: 'x', ord: 2, ts: start + 7_000, stepStatus: 'ok', outputBytes: 12 },
+      { type: 'gateDecided', session: 'x', ord: 2, ts: start + 9_000, allow: true },
+      { type: 'unitDone', session: 'x', ord: 2, ts: start + 9_100 },
+      { type: 'awaitingHuman', session: 'x', ord: 2, ts: start + 10_000, gateKind: 'terminal' },
+      { ...cancelled, session: 'x' },
+    ];
+    const read = (events: LooseEvent[], ask = true) => runFactOf({
+      session: { ...session, ask_path: ask }, units: [unit, { ...unit, ord: 1, id: 'x:answer-1' }],
+    } as never, events, NOW);
+    expect(read(log)).toMatchObject({ answerBeforeCancellation: true, waitHumanMs: 8_000 });
+    expect(read(log.slice(3)).waitHumanMs).toBe(0);
+    expect(read(log, false).waitHumanMs).toBe(8_000 + 21_227);
+    expect(read(log.filter((e) => e.type !== 'unitDone')).waitHumanMs).toBe(8_000 + 21_227);
+  });
+
+  it('displays positive waits below one minute distinctly from exact zero', () => {
+    const metric = METRICS.find((m) => m.id === 'wait_on_people')!;
+    expect(formatValue(metric, 0)).toBe('0 min');
+    expect(formatValue(metric, 0.001)).toBe('<1 min');
+    expect(formatValue(metric, 0.5205)).toBe('<1 min');
+    expect(formatValue(metric, 0.9999)).toBe('<1 min');
+    expect(formatValue(metric, 1)).toBe('1 min');
+    expect(formatValue(metric, 0.5205, 2)).toBe('0.52 min');
   });
 });
 

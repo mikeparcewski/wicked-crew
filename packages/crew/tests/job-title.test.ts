@@ -7,9 +7,11 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 
+import { AuditLog } from '../src/api/audit.js';
+import { DEPTH_LINES, REPORT_DEPTH_LINES, withBriefLines } from '../src/workflow-catalog/shape.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import { createServer } from '../src/api/server.js';
-import { JOB_TITLE_MAX, jobTitle } from '../src/api/job-title.js';
+import { JOB_TITLE_MAX, jobTitle, runJobTitle } from '../src/api/job-title.js';
 import type { SessionView } from '../src/core/types.js';
 import { removeScratch } from './setup/scratch.js';
 
@@ -63,6 +65,29 @@ describe('jobTitle', () => {
     expect(jobTitle('x'.repeat(200)).length).toBeLessThanOrEqual(JOB_TITLE_MAX);
   });
 
+  it('keeps literal, mismatched and unverified requests, including exact catalog wording', () => {
+    const words = 'Find the failing step';
+    const shape = { card: 'reconstruct', option: null, by: 'person', catalogRev: 'v1', depth: 'standard' } as const;
+    const envelope = { shape, words, deliver: 'none' } as const;
+    const problem = withBriefLines(words, [DEPTH_LINES.standard]);
+    expect(runJobTitle(problem)).toBe('Depth: standard');
+    expect(runJobTitle(problem, { words, deliver: 'none' })).toBe('Depth: standard');
+    expect(runJobTitle(problem, { ...envelope, words: problem })).toBe('Depth: standard');
+    expect(runJobTitle(problem, { ...envelope, words: 'An unrelated request' })).toBe('Depth: standard');
+    expect(runJobTitle('Depth: custom\n\n' + words, envelope)).toBe('Depth: custom');
+    expect(runJobTitle(DEPTH_LINES.standard + '\n' + words, envelope)).toBe('Depth: standard');
+  });
+
+  it('also recognizes a catalog option or a two-line report heading before visible input', () => {
+    const words = 'Check the timeline';
+    const base = { by: 'person', catalogRev: 'v1' } as const;
+    const option = { ...base, card: 'suite-health', option: 'snapshots', depth: null };
+    const report = { ...base, card: 'research', option: null, depth: 'deep' } as const;
+    expect(runJobTitle(withBriefLines(words, ['Focus: snapshot rot.']), { words, shape: option, deliver: 'none' })).toBe(words);
+    const problem = withBriefLines(words, ['Lens: research.', REPORT_DEPTH_LINES.deep]) + '\n\nInputs:\n- public records';
+    expect(runJobTitle(problem, { words, shape: report, deliver: 'none' })).toBe(words);
+  });
+
   it('tolerates a missing problem', () => {
     expect(jobTitle(undefined)).toBe('Untitled job');
     expect(jobTitle(null)).toBe('Untitled job');
@@ -77,16 +102,25 @@ describe('GET /api/v1/runs serves the title', () => {
     units: [],
   };
 
+  const words = 'Find when weeklyTotal changed. Cite the commit.';
+  const shape = { card: 'reconstruct', option: null, by: 'person', catalogRev: 'v1', depth: 'standard' } as const;
+  const problem = withBriefLines(words, [DEPTH_LINES.standard]);
+
   beforeAll(async () => {
     scratch = mkdtempSync(join(tmpdir(), 'crew-job-title-'));
+    const audit = new AuditLog(join(scratch, 'audit.log'), () => undefined);
+    audit.record('run.launched', { id: 'local', kind: 'human', trust: 'operator' }, {
+      runId: 'run-shaped', detail: { shape, envelope: { words, shape, deliver: 'none' } },
+    });
+    await audit.flush();
     const adapter = {
       stub: true,
       projectsSupported: () => false,
       getSettings: async () => ({}),
       onLaunch: (): (() => void) => () => undefined,
       onEvent: () => () => {},
-      sessions: async () => ['run-t'],
-      sessionsDetail: async () => [structuredClone(RUN)],
+      sessions: async () => ['run-t', 'run-shaped'],
+      sessionsDetail: async () => [structuredClone(RUN), { session: { ...RUN.session, id: 'run-shaped', problem }, units: [] }],
       getSession: async () => structuredClone(RUN),
     } as unknown as CoreAdapter;
     app = await createServer(adapter, {
@@ -110,7 +144,11 @@ describe('GET /api/v1/runs serves the title', () => {
     expect(res.statusCode).toBe(200);
     const body = res.json() as SessionView[] | { runs: SessionView[] };
     const runs = Array.isArray(body) ? body : body.runs;
-    expect(runs[0]?.session.title).toBe('Fix the login bug');
-    expect(runs[0]?.session.problem).toBe('Fix the login bug. Then add a test.');
+    expect(runs.find((r) => r.session.id === 'run-t')?.session).toMatchObject({
+      title: 'Fix the login bug', problem: 'Fix the login bug. Then add a test.',
+    });
+    expect(runs.find((r) => r.session.id === 'run-shaped')?.session).toMatchObject({
+      title: 'Find when weeklyTotal changed', problem, shape,
+    });
   });
 });

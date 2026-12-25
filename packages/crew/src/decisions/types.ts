@@ -52,6 +52,8 @@ export interface DecisionRecord {
     actor: { id: string; kind: 'human'; trust: TrustLevel };
     auth_mode: 'off' | 'required';
     chat_id?: string;
+    /** Private provenance. Never returned on the public decision view. */
+    chat_instance?: string;
     turn_id?: string;
     run_id?: string;
     ord?: number;

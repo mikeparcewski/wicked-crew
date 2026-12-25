@@ -385,6 +385,7 @@ import {
 import { DiskStoreCache, readDiskStores } from './disk-stores.js';
 import { GovernanceDiagnostics } from './governance-health.js';
 import { ATTACHMENT_LIMITS, ATTACHMENT_MAX_MESSAGE_BYTES, AttachmentError, ChatAttachmentStore, attachmentWire, attachmentsBlock, boundaryOf, parseMultipart, stageForSeat } from './chat-attachments.js';
+import { chatHiddenFrom, frameHiddenFrom, plainChatRunHidden, type ChatRunPrivacyDeps } from './chat-run-privacy.js';
 import { CHAT_HISTORY_MAX_LIMIT, ChatHistoryStore, SeedRequestStore, decodeCursor } from './chat-history.js';
 import {
   PROBE_TIMEOUT_MS,
@@ -442,7 +443,7 @@ import { startOnLoginStatus } from './start-on-login.js';
 import { foldDeadletters } from './governance-health.js';
 import { RetryIndex } from './retry-index.js';
 import { SEAT_RECORD_DEFAULT_DAYS, SEAT_RECORD_MAX_DAYS, seatRecord } from './seat-record.js';
-import { jobTitle } from './job-title.js';
+import { runJobTitle } from './job-title.js';
 import { DeliveryFreeze, frozenRefusal, isDeliverUnit, registerDeliveryFreezeRoutes } from './delivery-freeze.js';
 import { VoiceService, defaultVoiceDir } from '../voice/service.js';
 import { TtsService } from '../voice/tts.js';
@@ -2328,7 +2329,18 @@ export function registerRoutes(
           log: (m) => app.log.warn(m),
         })
       : null;
-  if (decisions !== null) registerDecisionRoutes(app, decisions);
+  // Owner-only chats: the typed words of a chat turn (and a decision taken in a chat's own run) are its opener's only.
+  if (decisions !== null) {
+    registerDecisionRoutes(app, decisions, (req, { origin, at }) => {
+      if (origin.run_id !== undefined && runHiddenFrom(req, origin.run_id)) return false;
+      if (origin.chat_id === undefined || security.authMode !== 'required') return true;
+      const actor = actorOf(req).id;
+      if (chatHistory === null || origin.auth_mode !== 'required' || origin.actor?.id !== actor) return false;
+      if (origin.chat_instance === undefined) return chatHistory.ownedAt(origin.chat_id, actor, at);
+      const id = chatHistory.idOfInstance(origin.chat_id, origin.chat_instance);
+      return id !== null && chatHistory.ownedBy(id, actor);
+    }, () => security.authMode === 'required');
+  }
   // DC-S4b: the studio chat host. The recorder writes the transcript's `decisions` record and the
   // `chatDecisions` frame, so without the store or the /ws fan-out there is no chat host at all.
   // DC-S7: considered · set aside · cited (unchecked) for chat turns and run units, and how the
@@ -2337,7 +2349,12 @@ export function registerRoutes(
   const considerations = new ConsiderationService({
     adapter,
     ...(runtime.decisionLedger !== undefined ? { ledger: runtime.decisionLedger } : {}),
-    ...(chatTranscripts !== undefined ? { transcripts: chatTranscripts } : {}),
+    // Use the transcript the operator is reading. Once a chat ends its live
+    // file goes away, but /messages still serves the retained history. The
+    // operator and owner checks run before this lookup on the HTTP route.
+    transcripts: {
+      read: id => chatHistory?.messages(id) ?? chatTranscripts?.read(id) ?? [],
+    },
     projectOf: (id) => projects.index.projectOf(id),
     emit: runtime.decisionsEmit ?? null,
     log: (m) => app.log.warn(m),
@@ -2683,7 +2700,7 @@ export function registerRoutes(
     view.session.document_id = docRuns.documentOf(view.session.id) ?? null;
     // api-types 0.113.0 (operator ruling 2026-10-12): the run's short job title, derived here from its
     // own problem (pure, `job-title.ts`) so every skin shows the same one; the full text stays `problem`.
-    view.session.title = jobTitle(view.session.problem);
+    view.session.title = runJobTitle(view.session.problem, runTimingIndex.envelopeOf(view.session.id));
     const retryOf = retryIndex.retryOfFor(view.session.id);
     if (retryOf !== undefined) view.session.retry_of = retryOf;
     // wicked-studio#27 (api-types 0.19.0): the launch-time group attach, from the same durable
@@ -2792,6 +2809,21 @@ export function registerRoutes(
   // driving this function directly (tests) has no hooks, so downstream code
   // still gets the ONE actor shape via this accessor.
   const actorOf = (req: { actor?: import('../core/types.js').Actor }) => req.actor ?? LOCAL_ACTOR;
+  // Owner-only plain-chat runs (api/chat-run-privacy.ts): the run a plain chat launches is visible to the chat's opener only.
+  const chatRunPrivacy: ChatRunPrivacyDeps = { authMode: () => security.authMode, runTimingIndex, chatHistory: () => chatHistory };
+  /** True when the run is a plain chat's run the requesting actor may not see. `auth: off` is never hidden. */
+  const runHiddenFrom = (req: { actor?: import('../core/types.js').Actor }, runId: string): boolean =>
+    plainChatRunHidden(chatRunPrivacy, runId, actorOf(req).id);
+  // Every read under `/runs/:id...` answers a hidden run exactly as an unknown one. One hook for the whole family
+  // (the run page, events, evidence, units, files, gate, demo...), so a new run read is covered by its path.
+  app.addHook('preHandler', async (req, reply) => {
+    // Every method: a hidden run is not cancelled, steered or gated by a reader who cannot see it (and the answer does not
+    // confirm it exists). Role checks ran first (the auth hook): an observer's write is still the same 403.
+    if (!req.url.startsWith(`${V}/runs/`)) return;
+    let id: string;
+    try { id = decodeURIComponent(req.url.slice(`${V}/runs/`.length).split(/[/?#]/u)[0] as string); } catch { return; }
+    if (runHiddenFrom(req, id)) return reply.code(404).send({ error: 'Run not found' });
+  });
   function clientDetail(req: FastifyRequest): { client?: { userAgent: string } } {
     const userAgent = req.headers['user-agent'];
     return typeof userAgent === 'string' ? { client: { userAgent: userAgent.slice(0, 200) } } : {};
@@ -3185,7 +3217,20 @@ export function registerRoutes(
           ...(since !== undefined ? { since } : {}),
         });
         // (crew#1317) A non-human reader gets the MCP and source lines without their connection data.
-        return { entries: auditFor(actorOf(req), entries) };
+        // Owner-only chat runs: no entry about a hidden run, nor about a chat the reader does not own (ids, askPath launch
+        // lines, gate decisions of the run). The cap above counts before this filter, so a page may be shorter.
+        const shown = entries.filter((e) => {
+          const rec = e as unknown as { runId?: unknown; detail?: Record<string, unknown> | null };
+          if (typeof rec.runId === 'string' && runHiddenFrom(req, rec.runId)) return false;
+          for (const k of ['chatId', 'chat', 'chat_id']) {
+            const c = rec.detail?.[k];
+            if (typeof c === 'string' && security.authMode === 'required' && !chatHistory?.ownedAt(c, actorOf(req).id, e.ts)) return false;
+          }
+          // Any other run named in the detail (retryOf, chainedFrom...) that is a hidden run.
+          for (const v of Object.values(rec.detail ?? {})) if (typeof v === 'string' && runHiddenFrom(req, v)) return false;
+          return true;
+        });
+        return { entries: auditFor(actorOf(req), shown) };
       } catch (err) {
         return reply.code(500).send({ error: message(err) });
       }
@@ -3273,7 +3318,9 @@ export function registerRoutes(
     const detail = structuredClone(snapshot.views) as SessionView[];
     await backfillEndedAt(detail);
     const all = detail.map(decorateRun);
-    const views = project === undefined ? all : all.filter((v) => v.session.project_id === project);
+    // Private chat runs are no part of the team's seat record (counts and cost would reveal their existence and size).
+    const open = all.filter((v) => !plainChatRunHidden(chatRunPrivacy, v.session.id, undefined));
+    const views = project === undefined ? open : open.filter((v) => v.session.project_id === project);
     return seatRecord(
       views,
       async (id) => {
@@ -4048,6 +4095,10 @@ export function registerRoutes(
       return reply.code(400).send(invalidBody(parsed.error, 'Invalid request body'));
     }
     const b = { ...parsed.data };
+    // A direct job can retain a live transcript. Only its opener may create that link in a team.
+    if (b.chatId !== undefined && chatHiddenFrom(chatRunPrivacy, b.chatId, req.actor.id)) {
+      return reply.code(404).send({ error: 'Source chat not found' });
+    }
     // (DES-STANDIN-001 §3.8) Consent to stand-ins is a person's: a worker's or agent's bearer may only inherit the
     // consent a person already gave (the `standInReview` setting), never send its own.
     if (b.standIns === true && !isHumanOperator(req.actor)) {
@@ -4396,7 +4447,8 @@ export function registerRoutes(
     // loudly (400, before anything is committed) rather than filing a dangling edge.
     if (b.retryOf !== undefined) {
       const known = await adapter.sessions();
-      if (!known.includes(b.retryOf)) {
+      // A hidden chat run is as unknown to this reader as a run that never existed (the same 400).
+      if (!known.includes(b.retryOf) || runHiddenFrom(req, b.retryOf)) {
         return reply.code(400).send({
           error: `retryOf names an unknown run: ${b.retryOf} — lineage must point at an existing run id`,
         });
@@ -5150,7 +5202,11 @@ export function registerRoutes(
     `${V}/runs`,
     { config: { manifest: { responseType: '{ runs: SessionView[] }', statusCodes: [200, 400] } } },
     async (req, reply) => {
-    const views = await adapter.sessionsDetail();
+    // Read the same versioned, deep-frozen fold as sessionsDetail. Reconcile every run, then
+    // copy only the rows being served. Partial adapters may expose only sessionsDetail.
+    const views = typeof (adapter as Partial<CoreAdapter>).runViewsSnapshot === 'function'
+      ? [...(await adapter.runViewsSnapshot()).views]
+      : await adapter.sessionsDetail();
     gateCache.reconcile(views);
     elicitationCache.reconcile(views);
     // Archived runs are WRITTEN OFF (crew#265): excluded from the default view so finished
@@ -5199,10 +5255,18 @@ export function registerRoutes(
     const unarchived = includeArchived
       ? views
       : views.filter((v) => v.session.archived_at == null);
-    const visible =
+    const docFiltered =
       doc === undefined ? unarchived : unarchived.filter((v) => docRuns.documentOf(v.session.id) === doc.trim());
+    // Owner-only plain-chat runs are left out of the served rows (the caches above reconciled over the whole set).
+    const visible = docFiltered.filter((v) => !runHiddenFrom(req, v.session.id));
     const ordered = sortActionableFirst(visible);
-    const served = cap !== undefined ? ordered.slice(0, cap) : ordered;
+    // decorateRun writes session fields and unit.reassign_refused. Own those shells per read,
+    // keeping nested plan and unit data frozen. Never reuse a decorated response across requests.
+    const served = (cap !== undefined ? ordered.slice(0, cap) : ordered).map((view) => ({
+      ...view,
+      session: { ...view.session },
+      units: view.units.map((unit) => ({ ...unit })),
+    }));
     await settleDeliveries(served);
     await backfillEndedAt(served);
     return { runs: served.map(decorateRun) };
@@ -6122,6 +6186,16 @@ export function registerRoutes(
       // A chat id this daemon already holds a scope for is LIVE: re-preparing its scratch root and
       // re-opening it would overwrite the statement its seats are reading and (on a changed scope)
       // evict them mid-conversation (Copilot, #518). Close it first, or let the daemon mint the id.
+      // A promoted job keeps the live transcript until its final hold ends. Reusing its file would
+      // give the next chat the previous messages. Only an authenticated resume may use that file.
+      if (security.authMode === 'required') {
+        const live = chatTranscripts?.pathOf(chatId);
+        const resume = chatResumes.has(chatId) && req.headers['x-crew-internal-resume'] === resumeSecret;
+        if (resume && !chatHistory?.ownedBy(chatId, actorOf(req).id)) return reply.code(404).send({ error: 'Chat not found' });
+        if (!resume && live && existsSync(live) && !chatScopes.has(chatId)) {
+          return reply.code(409).send({ error: 'That chat id is still in use. Omit chatId to start a new conversation.' });
+        }
+      }
       const token = chatScopes.reserve(chatId);
       if (token === null) {
         const state = chatScopes.stateOf(chatId);
@@ -6892,7 +6966,7 @@ export function registerRoutes(
     let turnBinding: ChatContextBinding | null = null;
     // What an ACCEPTED message records — the engine has it, so a persistence failure here is
     // logged, never a retraction of a turn that is already being answered (codex on #808 r2, 9).
-    const persistAccepted = (preface: string | null, after: () => void): void => {
+    const persistAccepted = (preface: string | null, answer: { runId: string; stepId: string }, after: () => void): void => {
       try {
         // DES-CATALOG-002 §4.6: the client's declaration takes effect with an ACCEPTED message only (a refused one, a
         // second tab's 409, never changes how a turn in flight is read; codex r2 on Lane D).
@@ -6903,7 +6977,7 @@ export function registerRoutes(
         }
         after();
         if (preface !== null) chatTranscripts?.appendSystem(id, turnId, preface);
-        chatTranscripts?.appendUser(id, turnId, text, voice, attached.map(attachmentWire), contextAllowed);
+        chatTranscripts?.appendUser(id, turnId, text, voice, attached.map(attachmentWire), contextAllowed, answer);
         if (turnBinding !== null) chatTranscripts?.appendContext(id, turnId, turnBinding);
         // DES-CATALOG-002 §4.6: the person's message holds the chat's open job proposal while its seat turn may revise
         // it (Go waits: 409 `proposal_revising`), written under the lock Go takes.
@@ -7052,7 +7126,8 @@ export function registerRoutes(
               // This message's own declaration, else the chat's (the reply to this turn is resolved the same way).
               acceptsCut: chatArtifactFlags.cut === true && (parsed.data.accepts !== undefined ? parsed.data.accepts.includes('cut') : chatAcceptsCut.get(id) === true),
             },
-            chatContextDeps,
+            // The sender sees no other opener's plain chat run (a brief of it by id would copy its question).
+            { ...chatContextDeps, runs: async () => (await chatContextDeps.runs()).filter((v) => !runHiddenFrom(req, v.session.id)) },
           );
           contextBlock = built.block;
           turnBinding = built.binding;
@@ -7177,6 +7252,21 @@ export function registerRoutes(
           // what the person asked about, so its repositories stay required.
           ...(scope?.kind === 'everything' && readRoots.length > 0 ? { optionalReadRoots: [...readRoots] } : {}),
         };
+        // Owner-only chat runs: the run is the chat's own BEFORE the engine can emit its first frame, so no launch-time
+        // frame or read can precede the ownership record (the durable record follows in recordRunLaunched below).
+        if (input.sessionId !== undefined) {
+          // The DURABLE private mark first (written and fsynced, kept with the chat's ownership data, independent of the audit
+          // trail): when it cannot be made, the run is not launched at all.
+          try {
+            chatHistory?.markPrivateRun(input.sessionId, id);
+          } catch (err) {
+            if (turn !== null) chatTurns.abort(id, turn.turnId);
+            askPaths.release(id, lease);
+            return reply.code(503).send({ error: `the chat's privacy record could not be written, so nothing was launched: ${message(err)}` });
+          }
+          runTimingIndex.setAskPath(input.sessionId);
+          runTimingIndex.setChatId(input.sessionId, id);
+        }
         const runId = await adapter.launchRun(input);
         // The scope's roots (not the attachments directory) are what a later turn compares against.
         if (!askPaths.started(id, generation, runId, stepId, input.projectGraph?.dbPath ?? null, readRoots)) {
@@ -7186,7 +7276,7 @@ export function registerRoutes(
           return reply.code(409).send({ error: `chat '${id}' was closed while its path was launching; the run was cancelled` });
         }
         pending.commit();
-        persistAccepted(pending.preface, () => {
+        persistAccepted(pending.preface, { runId, stepId }, () => {
           runtime.linkChatRun?.(id, runId);
           if (projectId !== undefined) {
             // crew#823: the engine attached the crew.run membership with the launch record (as for
@@ -7249,8 +7339,8 @@ export function registerRoutes(
         return reply.code(409).send({ error: `chat '${id}' was closed while the message was in flight; its path was cancelled` });
       }
       pending.commit();
-      persistAccepted(pending.preface, () => undefined);
-      return reply.code(202).send({ seats: voice, turnId, runId: path.runId, stepId, ...singleSeat202 });
+      persistAccepted(pending.preface, { runId: pathRunId, stepId }, () => undefined);
+      return reply.code(202).send({ seats: voice, turnId, runId: pathRunId, stepId, ...singleSeat202 });
     } catch (err) {
       askPaths.release(id, lease);
       if (turn !== null) chatTurns.abort(id, turn.turnId);
@@ -7571,11 +7661,12 @@ export function registerRoutes(
     async (req, reply) => {
       const { id } = req.params as { id: string };
       if (refuseHiddenChat(req, reply, id)) return reply;
+      const instance = security.authMode === 'required' ? chatHistory?.stateOf(id)?.instance : undefined;
       try {
         await chatProposals.recheckHeldSeats(id).catch(() => false);
         // The scope recorded at open (crew#502) — `null` for a chat this daemon did not open — and
         // the seats refused at open (F-A45-011), so the studio's admission copy survives a reload.
-        return {
+        const detail = {
           chatId: id,
           // ASK-C1: the eligible roster is the chat's seats (no warm pool); a chat this daemon
           // did not open answers `[]`.
@@ -7591,6 +7682,10 @@ export function registerRoutes(
           // can't be honored.
           ...(chatTranscripts !== undefined ? { messages: await chatProposals.withSeatsSetting(chatTranscripts.read(id)) } : {}),
         };
+        if (security.authMode === 'required' && (!instance || chatHistory?.stateOf(id)?.instance !== instance)) {
+          return reply.code(404).send({ error: `no chat ${id} on this daemon` });
+        }
+        return detail;
       } catch (err) {
         return reply.code(400).send({ error: message(err) });
       }
@@ -7722,6 +7817,7 @@ export function registerRoutes(
       const { id } = req.params as { id: string };
       if (chatHistory === null) return reply.code(501).send({ error: 'this daemon keeps no chat history' });
       const viewer = security.authMode === 'required' ? actorOf(req).id : null;
+      const instance = viewer !== null ? chatHistory.stateOf(id)?.instance : undefined;
       const chat = chatHistory.visibleTo(id, viewer)
         ? chatHistory.entry(id, askPaths.get(id)?.pa ?? null, (cid) => askPaths.get(cid) !== undefined || chatScopes.get(cid) !== undefined)
         : null;
@@ -7732,7 +7828,11 @@ export function registerRoutes(
       const messages = chat === null ? null : chatHistory.messages(id);
       if (chat === null || messages === null) return reply.code(404).send({ error: `no chat ${id} in this daemon's history` });
       // (F1/F2) An open job or document reads blocked while `newWorkSeats` can't be honored: a live state, read now.
-      return { chat, messages: await chatProposals.withSeatsSetting(messages), attachments: chatAttachments.list(id) };
+      const shown = await chatProposals.withSeatsSetting(messages);
+      if (viewer !== null && (!instance || chatHistory.stateOf(id)?.instance !== instance)) {
+        return reply.code(404).send({ error: `no chat ${id} in this daemon's history` });
+      }
+      return { chat, messages: shown, attachments: chatAttachments.list(id) };
     },
   );
 
@@ -10315,7 +10415,9 @@ export function registerRoutes(
     }
     try {
       const page = await CoreAdapter.listTeamRecords(spec, TEAM_KIND_BY_NAME[kind as TeamKindName], filter);
-      return { kind, records: page.records, ...(page.next !== undefined ? { next_cursor: `${page.next[0]}:${page.next[1]}` } : {}) };
+      // Owner-only chat runs: no team record names a private chat run to a reader who is not its opener (admin included).
+      const records = page.records.filter((r) => !frameHiddenFrom(chatRunPrivacy, r, actorOf(req).id));
+      return { kind, records, ...(page.next !== undefined ? { next_cursor: `${page.next[0]}:${page.next[1]}` } : {}) };
     } catch (err) {
       const e = classifyTeamAuditError(err);
       return reply.code(e.status).send({ error: e.message });
@@ -13020,7 +13122,7 @@ export function registerRoutes(
   );
 
   // ── Projects (DES-PROJECT-001) — the 9-route experience-plane surface ────────
-  registerProjectRoutes(app, adapter, { ...projects, settings: projectSettings }, security);
+  registerProjectRoutes(app, adapter, { ...projects, settings: projectSettings, runHiddenFrom, chatHiddenFrom: (req, chatId) => chatHiddenFrom(chatRunPrivacy, chatId, actorOf(req).id) }, security);
   // crew#371: a project's requirements / domain / coverage, folded over its repos' own reads.
   registerProjectAggregateRoutes(app, adapter);
   // crew#372: draft a product plan from selected requirements, as a governed run via POST /runs.
@@ -13057,6 +13159,8 @@ export function registerRoutes(
   registerCampaignRoutes(app, adapter, {
     audit,
     actorOf,
+    // Owner-only chat runs never appear in a campaign rollup or group (their titles would).
+    runHiddenFrom,
     // The roster WITH crew's standing (F-086 — parity with POST /runs and POST /testing/*): the
     // adapter turns `council_eligible` into the engine's per-seat bench at launch, per campaign
     // node (`core/engine-roster.ts` `engineCampaignDef`), so a signed-out seat is never convened
@@ -13121,9 +13225,12 @@ export function registerRoutes(
   const defaultEvalDeps: DefaultEvalDeps = {
     ...(runtime.defaultEvalStore !== undefined ? { store: runtime.defaultEvalStore } : {}),
     // Served runs, as GET /runs serves them: the derived title and the project membership join (codex r1).
-    runs: async () => (await adapter.sessionsDetail()).map(decorateRun) as unknown as RunLike[],
+    // Private chat runs (and decisions of private chats) are no eval or judge input in team mode: raw text, ids and titles
+    // could ride into scores and reports that the whole team reads.
+    runs: async () => (await adapter.sessionsDetail()).filter((v) => !plainChatRunHidden(chatRunPrivacy, v.session.id, undefined)).map(decorateRun) as unknown as RunLike[],
     events: async (id) => (typeof adapter.runEvents === 'function' ? ((await adapter.runEvents(id)) as unknown as EventLike[] | null) : null),
-    decisions: () => (runtime.decisionLedger?.list({}) ?? []) as unknown as DecisionLike[],
+    decisions: () => (runtime.decisionLedger?.list({}).filter((d) => (d.origin.chat_id === undefined || !chatHiddenFrom(chatRunPrivacy, d.origin.chat_id, undefined))
+      && (d.origin.run_id === undefined || !plainChatRunHidden(chatRunPrivacy, d.origin.run_id, undefined))) ?? []) as unknown as DecisionLike[],
     ...(runtime.evalStore !== undefined ? { steeringEvals: runtime.evalStore } : {}),
     replay: defaultReplaySet({ gardenRoot: gardenRootFor(process.env) }),
   };
@@ -13508,7 +13615,7 @@ export function registerRoutes(
   app.get(
     `${V}/system`,
     { config: { manifest: { responseType: 'SystemSnapshot', statusCodes: [200] } } },
-    async () => {
+    async (req) => {
       const startedAt = Date.now();
       const deadline = startedAt + SYSTEM_BUDGET_MS - 500;
       const left = (): number => Math.max(0, deadline - Date.now());
@@ -13527,7 +13634,7 @@ export function registerRoutes(
       // The snoozes in force (studio#1416): a read that fails or runs late holds nothing back.
       const snoozesP = settleWithin(() => deskSnoozes.list(), PROBE_TIMEOUT_MS);
       const viewsP = settleWithin(async () => {
-        const detail = await adapter.sessionsDetail();
+        const detail = (await adapter.sessionsDetail()).filter((v) => !runHiddenFrom(req, v.session.id));
         await backfillEndedAt(detail);
         return detail.map(decorateRun);
       }, PROBE_TIMEOUT_MS);
@@ -13863,8 +13970,16 @@ export function registerRoutes(
     actorOf: (req) => actorOf(req).id,
     log: (m) => app.log.warn(m),
   });
+  const sourceDecisionLedger = runtime.decisionLedger;
   const proposalPacketDeps: import('../interactive/source-packet.js').PacketDeps = {
     runs: chatContextDeps.runs,
+    ...(sourceDecisionLedger !== undefined ? { decision: (id: string) => {
+      try {
+        return sourceDecisionLedger.view(id);
+      } catch {
+        return null;
+      }
+    } } : {}),
     brief: (view) => buildRunBrief(view, { workOutput: chatContextDeps.workOutput, ...(chatContextDeps.acceptanceLine !== undefined ? { acceptanceLine: chatContextDeps.acceptanceLine } : {}) }),
     docsRoot: chatContextDeps.docsRoot,
     attachment: (chatId, id) => {
@@ -14002,6 +14117,7 @@ export function registerRoutes(
     projectOf: (id) => projects.index.projectOf(id),
     runFacts: runTimingIndex,
     ...(chatTranscripts !== undefined ? { chatsDir: () => chatTranscripts.directory } : {}),
+    ...(security.authMode === 'required' ? { chatInstance: (id: string) => chatHistory?.stateOf(id)?.instance ?? null } : {}),
     memories: async () => {
       const raw = await estateTool('memory.list', {});
       const items = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>)['items'] : undefined;
@@ -14016,7 +14132,17 @@ export function registerRoutes(
     })).docs,
     log: (m) => app.log.warn(m),
   });
-  registerSearchRoutes(app, search);
+  // Owner-only chats: a chat is found by its opener only, and so is the run a plain chat launched (and its unit outputs).
+  registerSearchRoutes(app, search, (req, target) => {
+    const t = (typeof target === 'object' && target !== null ? target : {}) as { kind?: string; run_id?: string; chat_id?: string | null };
+    if (t.kind === 'run' || t.kind === 'unit') return typeof t.run_id !== 'string' || !runHiddenFrom(req, t.run_id);
+    if (t.kind === 'chat') {
+      if (security.authMode !== 'required') return true;
+      return typeof t.chat_id === 'string' && search.currentChatHit(t.chat_id, t)
+        && !chatHiddenFrom(chatRunPrivacy, t.chat_id, actorOf(req).id);
+    }
+    return true;
+  });
 
   const runEvalsPrepare = async (input: LaunchRunInput, scope: RunEvalsScope = { project: null }): Promise<void> => {
     await prepareRunEvalsLaunch(

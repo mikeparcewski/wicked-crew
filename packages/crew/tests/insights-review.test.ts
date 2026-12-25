@@ -65,7 +65,7 @@ function eventsOf(id: string) {
   ];
 }
 
-function rig(opts: { views?: () => unknown[]; seats?: unknown[]; newWorkSeats?: () => Promise<readonly string[] | null> } = {}) {
+function rig(opts: { views?: () => unknown[]; events?: (id: string) => unknown[]; seats?: unknown[]; newWorkSeats?: () => Promise<readonly string[] | null> } = {}) {
   const root = scratch();
   const store = new InsightsStore(join(root, 'daemon-insights.json'));
   const calls: { tool: string; args: Record<string, unknown> }[] = [];
@@ -73,7 +73,7 @@ function rig(opts: { views?: () => unknown[]; seats?: unknown[]; newWorkSeats?: 
     store,
     adapter: {
       sessionsDetail: async () => (opts.views ?? views)() as never,
-      runEvents: async (id) => eventsOf(id) as never,
+      runEvents: async (id) => (opts.events ?? eventsOf)(id) as never,
       seatsForWorkflow: async () => opts.seats ?? [{ key: 'pi', council_eligible: false }, { key: 'claude', council_eligible: true }, { key: 'codex' }],
       listRepos: async () => [{ id: 'core', git_url: 'git@github.com:acme/core.git' }],
     },
@@ -229,6 +229,13 @@ describe('the review seat ran none of the work it reviews (crew#1375, R≠)', ()
     expect(seatOf(await r.service.prepareLaunch(launchInput(), { trigger: 'manual' }))).toEqual(['codex']);
   });
 
+  it.each([[0, '0 runs'], [1, '1 run'], [2, '2 runs']] as const)('counts %i current runs independently of earlier comparisons', async (count, label) => {
+    const r = rig({ views: () => [...views().slice(0, count), views()[6]] });
+    const input = await r.service.prepareLaunch(launchInput(), { trigger: 'manual' });
+    expect(input.problem).toContain(`results for ${label} in this period`);
+    expect(input.problem).toContain('Use earlier runs only for comparison');
+  });
+
   it('a run in the baseline only (reviewed before) does not exclude its seat', async () => {
     const r = rig({ views: ranBy('agy', 'claude') });
     expect(seatOf(await r.service.prepareLaunch(launchInput(), { trigger: 'manual' }))).toEqual(['claude']);
@@ -341,6 +348,28 @@ describe('a review launch', () => {
 });
 
 describe('ingest, Accept and Dismiss', () => {
+  it('explains a recorded answer using only public run metadata, even when the report is unavailable', async () => {
+    const session = { id: 'ask', ask_path: true, project_id: 'p1', status: 'cancelled', created_at: sec(1) };
+    const r = rig({
+      views: () => [{ session, units: [{ ...unitOn(session.id, 'claude'), id: 'ask:answer-1' }] }],
+      events: (id) => [
+        { type: 'unitOutputCaptured', stepStatus: 'ok', outputBytes: 54 },
+        { type: 'gateDecided', allow: true }, { type: 'unitDone' },
+        { type: 'awaitingHuman', gateKind: 'terminal' }, { type: 'runCancelled' },
+      ].map((event, i) => ({ ...event, ord: 1, session: id, ts: sec(1) * 1000 + i })),
+    });
+    const input = await r.service.prepareLaunch(launchInput(), { trigger: 'manual', projectIds: ['p1'] });
+    expect(input.problem).toContain('totals.cancelledAfterAnswer');
+    const dir = join(r.root, 'reviews', 'rev-1');
+    const facts = runAnalyze(dir);
+    expect(facts.totals).toMatchObject({ runs: 1, cancelled: 1, cancelledAfterAnswer: 1, passed: 0 });
+    writeFileSync(join(dir, FACTS_FILE), JSON.stringify({ ...facts, totals: { cancelledAfterAnswer: 99 } }));
+    await r.service.reconcile(new Map([['rev-1', 'completed']]));
+    expect(r.store.get('rev-1')?.totals).toEqual(facts.totals);
+    expect(r.calls).toEqual([]);
+    expect(session.status).toBe('cancelled');
+  });
+
   async function reviewed(report: unknown) {
     const r = rig();
     await r.service.prepareLaunch(launchInput(), { trigger: 'schedule', scheduleId: 'review-recent-work' });
@@ -363,6 +392,31 @@ describe('ingest, Accept and Dismiss', () => {
     expect(submit?.args['kind_type']).toBe('policy:operations');
     expect(review?.recommendations.find((x) => x.kind === 'steering-rule')?.proposalId).toBe('prop-1');
     expect(review?.series.find((s) => s.metric === 'pass_rate')?.window.n).toBeGreaterThan(0);
+  });
+
+  it('withholds a misread duration and keeps the measured values and ranked candidates', async () => {
+    const { review, facts } = await reviewed({ summary: 'The run recorded 73.5 % wait time on people.' });
+    expect(review?.interpreted).toBe(false);
+    expect(review?.summary).toBeNull();
+    expect(review?.series.find((s) => s.metric === 'wait_on_people')?.window).toEqual(
+      facts.metrics.find((m) => m.segment === 'all' && m.metric === 'wait_on_people')?.window,
+    );
+    expect(review?.recommendations.map((x) => x.candidate)).toEqual(facts.recommended);
+  });
+
+  it('keeps supported rates and a wait stated in minutes', async () => {
+    const { facts } = await reviewed(undefined);
+    const rate = facts.metrics.find((m) => m.segment === 'all' && m.metric === 'pass_rate')?.window.value;
+    expect(typeof rate).toBe('number');
+    const summary = `The pass rate was ${Math.round(Number(rate) * 100)}%. The wait on people is measured in minutes.`;
+    const { review } = await reviewed({ summary });
+    expect(review?.summary).toBe(summary);
+    expect(review?.interpreted).toBe(true);
+    const sameValue = Math.round(Number(rate) * 100) + '%';
+    for (const wrong of ['Wait time was ' + sameValue, sameValue + ' wait time on people']) {
+      const invalid = await reviewed({ summary: summary + ' ' + wrong });
+      expect(invalid.review?.interpreted).toBe(false);
+    }
   });
 
   it('drops a report entry naming no recommended candidate, and caps a raised confidence', async () => {

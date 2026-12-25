@@ -130,6 +130,23 @@ describe('project aggregates (crew#371)', () => {
     expect(empty.totals.coverage).toBeNull();
   });
 
+  it('coverage distinguishes an unindexed repository from an unreadable graph and unrelated errors', async () => {
+    const openFailure = 'storage error: unable to open database file';
+    const partial = {
+      ...adapter,
+      listRepos: vi.fn(async () => repos.map(r => r.id === 'beta' ? r : { ...r, code_graph_db: join(base, 'absent', r.id) })),
+      getCoverageReportForRepo: vi.fn(async (ref: string) => {
+        throw new Error(ref === 'gamma' ? 'invalid engine response' : openFailure);
+      }),
+    };
+    const res = await projectCoverage(partial as unknown as CoreAdapter, 'p1');
+    expect(res.rows.map(row => row.state)).toEqual(['absent', 'error', 'error', 'dangling']);
+    expect(res.rows[0]).toMatchObject({ report: null, reason: expect.stringMatching(/Index the repository/) });
+    expect(res.rows[1]?.reason).toBe(openFailure);
+    expect(res.rows[2]?.reason).toBe('invalid engine response');
+    expect(res.totals.coverage).toBeNull();
+  });
+
   it('coverage: a repo that does not answer in time is that row\'s error, the rest still answer', async () => {
     const slow = { ...adapter, getCoverageReportForRepo: vi.fn(async (ref: string) => (ref === 'alpha' ? new Promise(() => undefined) : report(4, 2))) };
     const res = await projectCoverage(slow as unknown as CoreAdapter, 'p1', 50);

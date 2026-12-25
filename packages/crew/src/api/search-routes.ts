@@ -17,15 +17,15 @@
 import { open, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 
 import type {
-  ConformanceRule, CoreEvent, InteractiveDocIndexRow, MemoryItem, Project, RepoEntry, SearchResponse,
+  ConformanceRule, CoreEvent, InteractiveDocIndexRow, LaunchEnvelope, MemoryItem, Project, RepoEntry, SearchResponse,
   SearchSourceState, SearchType, SessionView, WorkUnit,
 } from '../core/types.js';
 import { API_PREFIX } from './api-prefix.js';
 import { coreUnitId } from './evidence.js';
-import { jobTitle } from './job-title.js';
+import { jobTitle, runJobTitle } from './job-title.js';
 import {
   MAX_QUERY_CHARS, MIN_QUERY_CHARS, SEARCH_TYPES, SearchIndex, parseQuery, type SearchDoc, type SearchIndexOptions,
 } from './search-index.js';
@@ -77,12 +77,15 @@ export interface SearchServiceDeps {
   projectOf: (id: string) => string | undefined;
   /** What the daemon remembers about a run beyond the engine's row (unix SECONDS). */
   runFacts?: {
+    envelopeOf?(runId: string): LaunchEnvelope | undefined;
     chatIdFor(runId: string): string | undefined;
     createdAtFor(runId: string): number | undefined;
     endedAtFor(runId: string): number | undefined;
   };
   /** The chat transcript directory (`<id>.jsonl` per live chat); absent = no chat transcripts. */
   chatsDir?: () => string;
+  /** Team chats may reuse a route id. Tie the index entry to the original history instance. */
+  chatInstance?: (id: string) => string | null;
   /** The memory store (estate `memory.list`, shaped); absent = memories are not searched. */
   memories?: () => Promise<MemoryItem[]>;
   /** The documents index; absent = documents are not searched. */
@@ -127,6 +130,11 @@ export class SearchService {
   private readonly unitQueue: Array<{ runId: string; ord: number }> = [];
   private unitWorkers = 0;
   private readonly chatTimers = new Map<string, NodeJS.Timeout>();
+  private readonly chatInstances = new WeakMap<object, string>();
+
+  currentChatHit(id: string, target: object): boolean {
+    return this.deps.chatInstance === undefined || this.chatInstances.get(target) === this.deps.chatInstance(id);
+  }
 
   constructor(deps: SearchServiceDeps) {
     this.deps = deps;
@@ -333,7 +341,7 @@ export class SearchService {
       const archived = s.archived_at !== null && s.archived_at !== undefined;
       const unitText = v.units.flatMap((u) => [u.description, u.denial_reason ?? '']).filter((x) => x !== '');
       return {
-        type: 'run', id: s.id, title: jobTitle(s.problem) || s.id,
+        type: 'run', id: s.id, title: runJobTitle(s.problem, this.deps.runFacts?.envelopeOf?.(s.id)) || s.id,
         body: [s.problem, ...unitText, s.workflow_id ?? '', s.repo_ref ?? '', s.id].filter((x) => x !== '').join('\n'),
         updatedAt: this.runUpdatedAt(s.id), projectId: this.deps.projectOf(s.id) ?? null,
         status: archived ? 'archived' : s.status,
@@ -383,7 +391,7 @@ export class SearchService {
     const output = await this.deps.workOutput(unitId);
     const id = `unit:${runId}:${ord}`;
     if (output === null || output.trim() === '') { this.index.remove('transcript', id); return; }
-    const runTitle = view !== undefined ? jobTitle(view.session.problem) || runId : runId;
+    const runTitle = view !== undefined ? runJobTitle(view.session.problem, this.deps.runFacts?.envelopeOf?.(runId)) || runId : runId;
     this.index.upsert({
       type: 'transcript', id,
       title: `${runTitle} · ${unit?.description.trim() || `step ${ord + 1}`}`,
@@ -411,6 +419,8 @@ export class SearchService {
   /** One chat's transcript file: its head and tail (bounded), as one entity. */
   private async readChat(chatId: string): Promise<void> {
     if (this.closed || !/^[A-Za-z0-9._-]+$/.test(chatId)) return;
+    const instance = this.deps.chatInstance?.(chatId);
+    if (instance === null) return;
     const file = join(this.deps.chatsDir!(), `${chatId}.jsonl`);
     let text: string;
     try {
@@ -455,16 +465,21 @@ export class SearchService {
       }
     }
     if (parts.length === 0) { this.index.remove('transcript', `chat:${chatId}`); return; }
+    const target = { kind: 'chat' as const, chat_id: chatId };
+    if (instance !== undefined) {
+      if (this.deps.chatInstance?.(chatId) !== instance) return;
+      this.chatInstances.set(target, instance);
+    }
     this.index.upsert({
       type: 'transcript', id: `chat:${chatId}`, title: title || 'A chat', body: parts.join('\n'),
       updatedAt: last, projectId: this.deps.projectOf(chatId) ?? null, status: 'chat',
-      target: { kind: 'chat', chat_id: chatId },
+      target,
     });
   }
 
   // ── The query ────────────────────────────────────────────────────────────────────────────────
 
-  async search(q: string, opts: { types: readonly SearchType[]; limit: number; offset: number; signal?: AbortSignal }): Promise<SearchResponse> {
+  async search(q: string, opts: { types: readonly SearchType[]; limit: number; offset: number; signal?: AbortSignal; allow?: (doc: { id: string; target: unknown }) => boolean }): Promise<SearchResponse> {
     const started = performance.now();
     const budget = this.deps.budgetMs ?? 300;
     const first = this.ensure(opts.types);
@@ -486,6 +501,7 @@ export class SearchService {
       types: searchable, limit: opts.limit, offset: opts.offset,
       budgetMs: Math.max(1, budget - (performance.now() - scanStart)),
       ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+      ...(opts.allow !== undefined ? { allow: opts.allow } : {}),
     });
     const sources: SearchSourceState[] = opts.types.map((type) => this.sourceState(type));
     return { query: parsed.text, groups, sources, partial, took_ms: Math.round(performance.now() - started) };
@@ -521,7 +537,10 @@ export function parseTypes(raw: string | undefined): SearchType[] | null {
 
 const one = (v: string | string[] | undefined): string | undefined => (Array.isArray(v) ? v[0] : v);
 
-export function registerSearchRoutes(app: FastifyInstance, service: SearchService): void {
+/** The reader's view of an entry's target: `false` hides it (a chat that is not theirs, or a plain chat's run). */
+export type SearchTargetVisible = (req: FastifyRequest, target: unknown) => boolean;
+
+export function registerSearchRoutes(app: FastifyInstance, service: SearchService, visible?: SearchTargetVisible): void {
   // Writes keep the index current: a successful mutating request re-reads what its path can change.
   app.addHook('onResponse', (req, reply, done) => {
     if (reply.statusCode < 400) service.noteWrite(req.method, req.url);
@@ -555,7 +574,7 @@ export function registerSearchRoutes(app: FastifyInstance, service: SearchServic
       const onClose = (): void => { if (!reply.raw.writableEnded) ac.abort(new Error('client closed')); };
       reply.raw.once('close', onClose);
       try {
-        return await service.search(q, { types, limit, offset, signal: ac.signal });
+        return await service.search(q, { types, limit, offset, signal: ac.signal, ...(visible !== undefined ? { allow: (doc) => visible(req, doc.target) } : {}) });
       } catch (err) {
         // Nobody is listening: hand the (closed) socket back instead of answering it.
         if (ac.signal.aborted) { reply.hijack(); return undefined; }

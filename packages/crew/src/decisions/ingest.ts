@@ -33,6 +33,7 @@ export interface HostWords {
   elicitationId?: string;
   /** The chat host: the chat and the turn whose operator message carried the words. */
   chatId?: string;
+  chatInstance?: string;
   turnId?: string;
   /** The chat host: the recorder seat's labels for this span, and the other seats' votes. */
   labels?: DecisionModelLabels;
@@ -85,6 +86,7 @@ export async function ingestDecision(service: DecisionService, input: HostWords)
         actor: { id: input.actor.id, kind: 'human', trust: input.actor.trust },
         auth_mode: authMode,
         ...(input.chatId !== undefined ? { chat_id: input.chatId } : {}),
+        ...(input.chatInstance !== undefined ? { chat_instance: input.chatInstance } : {}),
         ...(input.turnId !== undefined ? { turn_id: input.turnId } : {}),
         ...(input.runId !== undefined ? { run_id: input.runId } : {}),
         ...(input.ord !== undefined ? { ord: input.ord } : {}),

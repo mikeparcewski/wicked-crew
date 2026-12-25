@@ -360,12 +360,15 @@ describe('resolveChatScope — no scope, and the id guard', () => {
   });
 
   it('a chat id that would escape the scratch base ("..", ".", a separator) is a 400 before anything is created', async () => {
+    // Keep the checked sibling inside the fixture, even if the system temp directory already has an x.
+    const scratchBase = mkdtempSync(join(base, 'scratch-'));
     for (const bad of ['..', '.', 'a/b', '../x', '']) {
-      const res = await resolveChatScope({ chatId: bad, repoRefs: [] }, deps());
+      const res = await resolveChatScope({ chatId: bad, repoRefs: [] }, deps({ scratchBase }));
       expect(res.ok, bad).toBe(false);
       if (!res.ok) expect(res.status, bad).toBe(400);
     }
-    expect(existsSync(join(base, '..', 'x'))).toBe(false);
+    expect(existsSync(join(scratchBase, '..', 'x'))).toBe(false);
+    expect(existsSync(join(scratchBase, 'a'))).toBe(false);
   });
 });
 
@@ -399,6 +402,10 @@ describe('the scratch root and its statement', () => {
     expect(agents).not.toMatch(/wicked-garden-(mem|search)/);
     expect(agents).toMatch(/## Answer format/);
     expect(agents).toMatch(/"Work State", "Next Move"/);
+    const answer = chatScopeStatement('c6', res.scope, undefined, { analysis: false });
+    expect(answer).toContain('Keep the worker role, step identifiers, reporting instructions and internal counts out of the answer');
+    expect(answer).toContain('give only the requested words');
+    expect(chatScopeStatement('c6', res.scope, undefined, { analysis: true })).not.toContain('give only the requested words');
     expect(agents).toMatch(/say so in one line/);
     // crew#618: repo-relative citation instruction and crew#620: wicked-worktrees exclusion.
     expect(agents).toMatch(/relative to their repository root/);
