@@ -569,6 +569,12 @@ export class SkillsRuntime {
     return this.bootRun;
   }
 
+  /** A read-only picker can defer its list without holding up unrelated status.
+   * Actual launches still await bootSettled and validate the published snapshot. */
+  get preparingGuides(): boolean {
+    return !this.ladderLanded || this.store.isPublishing();
+  }
+
   /**
    * crew#1145: does the generation the ladder last verified and EXPORTED hold skill `name`? Its
    * metadata only, no re-walk — for the interactive seams' one arm-time log line, which used to walk
