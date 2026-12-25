@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CoreAdapter } from '../src/core/adapter.js';
-import { COMPOSE_MAX_REQUIREMENTS, ComposeSelectionTooLargeError, composeInstructions, composeLaunch, composePreflight, registerProductRoutes, reviewInstructions } from '../src/api/product.js';
+import { COMPOSE_MAX_REQUIREMENTS, ComposeSelectionTooLargeError, composeInstructions, composeLaunch, composePreflight, registerProductRoutes, requirementsMapEvidence, reviewInstructions } from '../src/api/product.js';
 
 describe('POST /projects/:id/product/compose (crew#372)', () => {
   let base: string;
@@ -78,6 +78,18 @@ describe('POST /projects/:id/product/compose (crew#372)', () => {
 
   const compose = (payload: unknown, headers: Record<string, string> = {}) =>
     app.inject({ method: 'POST', url: '/api/v1/projects/p1/product/compose', payload: payload as Record<string, unknown>, headers });
+
+  it('grounds a requirements map in the selected server records from its repository', async () => {
+    const [repo] = await adapterRef.listRepos();
+    const evidence = await requirementsMapEvidence(adapterRef, repo!, [{ repoId: 'alpha', key: 'billing::r1' }]);
+    expect(evidence).toContain('alpha billing::r1: Invoices are numbered');
+    expect(evidence).toContain('Each invoice gets the next number');
+    expect(evidence).not.toContain('Refunds need approval');
+    await expect(requirementsMapEvidence(adapterRef, repo!, [{ repoId: 'outsider', key: 'billing::r1' }]))
+      .rejects.toThrow('from the repository this job will map');
+    await expect(requirementsMapEvidence(adapterRef, repo!, [{ repoId: 'alpha', key: 'billing::gone' }]))
+      .rejects.toThrow('billing::gone is no longer in alpha');
+  });
 
   // crew#1884: the person's answer (`standIns: true`) reaches the launch, and the route asks a person the choice as
   // `POST /runs` does (studio's Draft is to draw it, studio#1468); a chat Backlog job's Go asks it too, a reshape's does not.

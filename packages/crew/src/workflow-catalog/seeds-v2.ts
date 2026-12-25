@@ -54,7 +54,7 @@ export interface OptionSeedV2 {
 
 export interface CardSeedV2 {
   id: string;
-  category: Exclude<CatalogCategoryV2Id, 'yours'>;
+  category: CatalogCategoryV2Id;
   release: CatalogRelease;
   title: string;
   archetype?: string;
