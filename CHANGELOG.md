@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Write tests asks for the QE verdict only when the installed engine's recipe includes it.** A coming engine adds an acceptance step to the test-writing job. Crew reads the installed steps, so the job card, the launch and unattended delivery agree with the engine. With the engine this release pins, nothing changes.
+
 ## [0.28.6] — 2026-12-20
 
 Patch release on 0.28.5. Requires wicked-core-ts 0.19.2 exactly and bundles wicked-studio 0.24.3 exactly; wicked-crew-api-types moves to 0.246.0 (adds the Apps weekly-review surfaces: staged writes, review, lineage and assignments, one-seat turn preview, chat resume; it adds fields and widens a few unions, so a consumer with an exhaustive switch on those unions must handle the new members). What changed: the weekly-review Apps path (stage, approve, reconcile, separate-seat review, conversation lineage, one-seat turn and its preview), chat resume, the shared per-seat model catalog and review models, the recorder's scratch daemon routes (REST fixture source, a bounded demo of the daemon's own origin, demo script and export, editor pack install) and the wicked-core-ts 0.19.2 pin.
