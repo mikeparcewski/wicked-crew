@@ -171,11 +171,12 @@ describe('the chat accepting a document attempt owns its run', () => {
     expect(() => markDocumentRun(f.chats, f.docs, f.request, f.idx)).toThrow();
   });
 
-  it('repairs an exact legacy mark during re-Go only with independent launch and instance proof', () => {
+  it.each(['legacy', 'unresolved'])('repairs an exact %s mark during re-Go only with independent launch and instance proof', kind => {
     const f = sample();
     f.docs.markLaunched(f.ref, f.runId);
     f.idx.applyLaunchEntry(f.launch);
-    f.chats.recoverPrivateRuns(f.idx);
+    if (kind === 'legacy') f.chats.markPrivateRun(f.runId, '');
+    else f.chats.recoverPrivateRuns(f.idx);
     expect(f.chats.hasEmptyRecoveryMark(f.runId)).toBe(true);
     const empty = readFileSync(f.mark);
     f.idx.applyLaunchEntry({ ...f.launch, detail: { ...f.launch.detail, actor: 'another' } });

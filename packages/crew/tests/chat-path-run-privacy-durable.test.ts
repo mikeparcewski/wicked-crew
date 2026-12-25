@@ -353,6 +353,28 @@ describe('R4: durable private marks, fail-closed predicate, learning guard, proj
       }
     });
 
+    it('gives back a run from before the marks, whose transcript names no answer run, to its opener only', async () => {
+      await app.close();
+      const dir = join(home, 'chats', 'history', 'private-runs');
+      for (const run of [m1Run, x1Run]) rmSync(join(dir, run + '.json'));
+      let stripped = 0;
+      for (const chat of ['m1', 'x1']) {
+        for (const file of [join(home, 'chats', chat + '.jsonl'), join(home, 'chats', 'history', chat + '.jsonl')]) {
+          if (!existsSync(file)) continue;
+          const lines = readFileSync(file, 'utf8').split('\n').filter((l) => l.trim() !== '').map((l) => {
+            const r = JSON.parse(l) as { answer?: unknown };
+            if (r.answer !== undefined) stripped += 1;
+            delete r.answer;
+            return JSON.stringify(r);
+          });
+          writeFileSync(file, lines.join('\n') + '\n');
+        }
+      }
+      expect(stripped).toBeGreaterThanOrEqual(2);
+      app = await bootOn(auditA());
+      await expectProtected(app, 'legacy transcript', [m1Run, x1Run], [jobRun, goRun, NODE_RUN]);
+    });
+
     it('audit log deleted entirely: the marks still hide both private runs; explicit shared jobs stay shared; the owner keeps her runs and chat', async () => {
       await app.close();
       app = await bootOn(join(scratch, 'audit-gone.log'));
@@ -714,7 +736,7 @@ describe('R4: durable private marks, fail-closed predicate, learning guard, proj
       audit.record('run.launched', actor, { runId, detail });
       if (mode === 'empty') {
         index.applyLaunchEntry({ actor, runId, detail, ts: Date.now() });
-        chats.recoverPrivateRuns(index); // exercise the actual older recovery path
+        chats.markPrivateRun(runId, ''); // the exact mark an older recovery pass left
         expect(chats.hasEmptyRecoveryMark(runId)).toBe(true);
       }
       const row = viewOf({ sessionId: runId, problem: 'Woodpecker document ' + mode } as LaunchRunInput);
