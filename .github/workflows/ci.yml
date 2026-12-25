@@ -80,7 +80,8 @@ jobs:
   check:
     name: ${{ matrix.check_name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # A slow macOS runner needs 32 to 42 minutes; 45 cancelled a run whose tests were all passing.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
