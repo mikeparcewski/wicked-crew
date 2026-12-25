@@ -29,7 +29,7 @@ import { ErrorRing, teeStreamWithErrorRing } from './diagnostics.js';
 import { GateCache } from './gate-cache.js';
 import { ElicitationCache } from './elicitation-cache.js';
 import { AskServer } from '../mcp/ask-server.js';
-import { bearerHashOf, registerAuthHooks, resolveAuth, selectWsProtocol, type AuthOptions } from './auth.js';
+import { bearerHashOf, LOCAL_ACTOR, registerAuthHooks, resolveAuth, selectWsProtocol, type AuthOptions } from './auth.js';
 import type { BoundSocket } from './auth-tokens.js';
 import { InstallConsent, installUnitResolver } from './install-consent.js';
 import { corsAllowed, refuseRequest } from './origin-guard.js';
@@ -1463,6 +1463,7 @@ export async function createServer(
       const events = await adapter.runEvents(runId).catch(() => null);
       return { ended, events: events === null ? null : events.length };
     },
+    hiddenFrom: (req, record) => frameHiddenFrom(chatRunPrivacy, record, (req.actor ?? LOCAL_ACTOR).id),
   });
 
   /** The post-commit half of a project-FILED launch, shared with the launch route (§2.2/§4):
@@ -3362,6 +3363,7 @@ export async function createServer(
       typeof adapter.interactionRequests === 'function' ? ((await adapter.interactionRequests(undefined, undefined)) ?? []) : [],
     projectOf: (id) => membershipIndex.projectOf(id),
     landsDoctrine: isSteeringAuthorRun,
+    runHiddenFrom: (req, runId) => plainChatRunHidden(chatRunPrivacy, runId, (req.actor ?? LOCAL_ACTOR).id),
   });
   // Program DES-POWER-MODE §8.3/§9 (spike 3): the run's working document — a wicked-interactive document of kind
   // `phase-report` — and the steering notes a person's edits of it become. Steering rides the engine's operator

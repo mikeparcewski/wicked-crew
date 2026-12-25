@@ -13314,6 +13314,7 @@ export function registerRoutes(
     ...(runtime.sourceReads !== undefined ? { record: runtime.sourceReads } : {}),
     audit,
     actorOf,
+    runHiddenFrom,
   });
   // DES-PM-001 §3.3: tracker links (human-only), on the PM source's registry entry, projected into estate.
   registerTrackerRoutes(app, {
