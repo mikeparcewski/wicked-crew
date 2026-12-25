@@ -10,6 +10,10 @@ mentioned only where a daemon release depends on them.
 
 ## [Unreleased]
 
+### Added
+
+- **wicked-crew-api-types: the contract declares the new workflow, review, seat, setup and usage shapes (api-types next).** Declarations only, no runtime change and no version change: `SeatDefaults`, `SeatProvider`, `SeatCompatibility` and `CheckSeatImagesResponse`, `seat_defaults` and `compatibility` on the roster, the `unitReviewStarted` event, the `selected_reviewer` stall reason, `reviewer_seat` and `cursor_review_excluded_seats`, the `studioUsage`, `chatAnswerContext` and `chatHelperGates` capabilities, the exact repository symbol id and edge confidence, and the accepted ask's `answer` identities on a chat message. The train's crew version PR stamps the number (`npm run stamp:api-types`).
+
 ## [0.28.6] — 2026-12-20
 
 Patch release on 0.28.5. Requires wicked-core-ts 0.19.2 exactly and bundles wicked-studio 0.24.3 exactly; wicked-crew-api-types moves to 0.246.0 (adds the Apps weekly-review surfaces: staged writes, review, lineage and assignments, one-seat turn preview, chat resume; it adds fields and widens a few unions, so a consumer with an exhaustive switch on those unions must handle the new members). What changed: the weekly-review Apps path (stage, approve, reconcile, separate-seat review, conversation lineage, one-seat turn and its preview), chat resume, the shared per-seat model catalog and review models, the recorder's scratch daemon routes (REST fixture source, a bounded demo of the daemon's own origin, demo script and export, editor pack install) and the wicked-core-ts 0.19.2 pin.
