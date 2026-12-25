@@ -441,7 +441,8 @@ export interface HealthCapabilities {
    * older daemon: send no `power` (the strict body refuses it); a chat job then always stops at its first plan.
    */
   chatJobPower?: boolean;
-  /** (api-types next) Optional support signal for helper gates. Check helperGateChoice on each proposal. */
+  /** (api-types next) Optional daemon signal for helper gates. If absent, support is unconfirmed. Also check
+   *  `helperGateChoice` on each proposal, which says whether the workflow allows them. */
   chatHelperGates?: boolean;
   /**
    * (api-types 0.169.0, DES-CHAT-ARTIFACTS-001 §14) What a chat can do with artifacts, one flag per operation, each
@@ -1979,7 +1980,8 @@ export interface SeatDefaults {
 }
 
 /** (api-types next) A CLI a managed seat can use: whether it is ready, whether it lists its models, and its effort
- *  levels. From GET /seat-defaults on daemons with managed seats. */
+ *  levels. From GET /seat-defaults on daemons with managed seats. `ready` means signed in or local. It does not say
+ *  that the seat can take work: read `work_eligible` on the roster for that. */
 export interface SeatProvider {
   key: string;
   name: string;
@@ -9734,8 +9736,8 @@ export interface InteractiveDocCreateResult {
 }
 
 /**
- * Crew's 400 on `POST /projects/:projectId/interactive/api/docs` when the request names a
- * repository the document cannot be grounded on (F-046; api-types 0.30.0). Nothing was created
+ * Crew's 400 on `POST /projects/:projectId/interactive/api/docs` for a repository, project, proposal
+ * or editor-kind refusal (F-046; api-types 0.30.0; editor kinds: api-types next). Nothing was created
  * on the bridge.
  */
 export interface InteractiveDocCreateRefusal {
@@ -10550,7 +10552,8 @@ export type ChatTranscriptRecord =
       answer?: {
         runId: string;
         stepId: string;
-        /** (api-types next) Exact published guide used on this accepted turn. The guide body remains private. */
+        /** (api-types next) Exact published guide used on this accepted turn. The transcript omits the guide's text;
+         *  that text is part of the answer step's instructions. */
         guide?: Pick<CapabilityGuide, 'name' | 'label' | 'provider' | 'generation' | 'sha256'>;
       };
       /** (api-types 0.170.0) Sent by the chat's owner, a person (the message route's own check). Only these words count
@@ -10870,7 +10873,10 @@ export interface PersonProposalBody {
   /** The person's words after the command, the job's intent. */
   words?: string;
   source: 'pick' | 'command' | 'question' | 'suggestion' | 'swap';
-  /** (api-types next) Verbatim line of a completed answer in this chat. Send only when the daemon advertises chatAnswerContext. */
+  /** (api-types next) One line of a completed answer in this chat, for `source` `pick` or `command`. Send only when the
+   *  daemon advertises chatAnswerContext. For `quote`, use a complete trimmed line after removing enclosing `**` and a
+   *  leading answer label: `**Answer: 45 folders remain.**` is quoted as `45 folders remain.`. A length outside 1 to
+   *  150 UTF-16 code units returns 400. Failed verification returns 409 `answer_unavailable`. */
   priorAnswer?: { runId: string; quote: string };
   requestId: string;
 }
@@ -11025,7 +11031,8 @@ export interface ArtifactProposal {
   helperGateSeats?: string[];
   /** (api-types next) Rigor selected at Start. */
   rigorProfile?: RigorProfile;
-  /** (api-types next) The proposal supports choosing helper reviewers at Start. */
+  /** (api-types next) The workflow allows choosing helper reviewers at Start. The installed engine must support them
+   *  too; otherwise the choice is refused with 409 `proposal_blocked`. */
   helperGateChoice?: true;
   chatId: string;
   /** The turn whose reply carried the block; `null` for a crew-made proposal (`sourceRunId`). */
@@ -11265,9 +11272,13 @@ export interface ChatProposalView {
 export interface ChatProposalDecisionBody {
   decision: 'go' | 'not_now';
   edits?: ProposalEdits;
-  /** (api-types next) Reviewer CLIs for a proposal with helperGateChoice. Omit for workflow gates and older daemons. */
+  /** (api-types next) Reviewer CLIs for the Go of a governed job whose proposal has helperGateChoice. Choose 1 to 8
+   *  available reviewers whose CLI families and binaries are independent of the lead and of each other. Omit in power
+   *  mode, with reduced assurance, for workflow gates and on older daemons. Retrying Go keeps the accepted reviewers. */
   helperGateSeats?: string[];
-  /** (api-types next) Requested rigor. Omit when the daemon does not accept rigor profiles. */
+  /** (api-types next) Requested rigor for the Go of a governed job whose workflow supports it. When available,
+   *  `GET /rigor` lists the `jobProfiles` the engine supports. Omit with reduced assurance and when the daemon does not
+   *  accept rigor profiles. Retrying Go keeps the starting profile. */
   rigorProfile?: RigorProfile;
   /** Accept reduced assurance on a job's Go. Else 400 `reduced_assurance_not_applicable`.
    * A refused launch's `retryWith: { reducedAssurance: true }` can be sent with Go again. */
@@ -13142,9 +13153,11 @@ export interface ClusterSetupStatus {
   finishedAt: string | null;
   state: 'running' | 'succeeded' | 'refused' | 'failed';
   reason?: string;
-  /** Resource names reported by Core after setup, including any partial changes. */
+  /** Resources a successful setup created. Empty after a failure: read `left`. */
   created: string[];
+  /** Resources a successful setup found in place and left alone. */
   skipped: string[];
+  /** Resources reported as left behind after a failed setup, including deliberately retained resources. */
   left: string[];
 }
 
@@ -13152,12 +13165,13 @@ export interface ClusterSetupStatus {
 export interface ClusterSetupOptions {
   /** An administrator must explicitly choose the desktop account configuration at inspection. */
   desktopConfig?: true;
-  /** An unsigned local operator confirms the read in a separate macOS dialog. */
+  /** When set, macOS asks for separate confirmation before inspection and again before setup. */
   macConfirmation?: true;
   guides: CapabilityGuide[];
   /** Loading is temporary. Local inspection and setup status are available immediately. */
   guidance: 'loading' | 'available' | 'unavailable' | 'ambiguous';
-  /** Only an operator can inspect or apply. All users can read setup guidance. */
+  /** Inspecting or applying setup requires a human administrator. Others receive `admin` here and a null `status`, and
+   *  can still read the setup guidance. */
   access: 'ready' | 'admin' | 'host' | 'unavailable' | 'profile' | 'scratch' | 'configuration';
   status: ClusterSetupStatus | null;
 }
