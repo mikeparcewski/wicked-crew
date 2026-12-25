@@ -311,6 +311,11 @@ describe('POST /system/seat-images/rebuild', () => {
     let statusOk = true;
     process.env['WICKED_SEAT_FLOOR'] = 'container';
     const h = heldRunner();
+    let running = false;
+    const workerChecks = {
+      read: () => undefined, running: () => running,
+      refresh: () => { if (running) return false; running = true; return true; },
+    };
     const app = Fastify({ logger: false });
     app.decorateRequest('actor', null as unknown as never);
     app.addHook('onRequest', async (req) => {
@@ -335,10 +340,10 @@ describe('POST /system/seat-images/rebuild', () => {
           return st;
         },
         // The roster names a seat the engine has no image for: it is never passed to the build.
-        rosterWithStanding: (() => {
+        rosterWithStanding: Object.assign(() => {
           if (roster === null) throw new Error('FAKE roster unreadable');
           return roster;
-        }) as unknown as NonNullable<RuntimeDeps['rosterWithStanding']>,
+        }, { workerChecks }) as unknown as NonNullable<RuntimeDeps['rosterWithStanding']>,
       },
     );
     await app.ready();
@@ -349,6 +354,18 @@ describe('POST /system/seat-images/rebuild', () => {
   const HUMAN = { 'x-actor': 'human:operator' };
   const AGENT = { 'x-actor': 'agent:operator' };
   const post = (app: FastifyInstance, headers: Record<string, string>) => app.inject({ method: 'POST', url: '/api/v1/system/seat-images/rebuild', headers });
+
+  it('checks worker updates as a person only and serializes them with rebuilds', async () => {
+    const { app, h } = await harness();
+    const check = (headers: Record<string, string>) => app.inject({ method: 'POST', url: '/api/v1/system/seat-images/check', headers });
+    expect((await check(AGENT)).statusCode).toBe(403);
+    expect((await check(HUMAN)).statusCode).toBe(202);
+    expect((await check(HUMAN)).statusCode).toBe(409);
+    expect((await post(app, HUMAN)).statusCode).toBe(409);
+    expect(h.calls).toHaveLength(0);
+    process.env['WICKED_SEAT_FLOOR'] = 'host';
+    expect((await check(HUMAN)).statusCode).toBe(503);
+  });
 
   it('is a person only: an operator-trust agent is refused and nothing runs', async () => {
     const { app, h } = await harness();

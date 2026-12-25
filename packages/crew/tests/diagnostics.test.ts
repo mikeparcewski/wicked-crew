@@ -6,7 +6,7 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   AcpFoldCache,
@@ -38,6 +38,7 @@ function scratch(): string {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   while (scratches.length > 0) {
     rmSync(scratches.pop() as string, { recursive: true, force: true });
   }
@@ -246,6 +247,7 @@ describe('component version readers', () => {
       calls.push(file);
       return { stdout: file === '/opt/estate-0.20.0/wicked-estate' ? 'wicked-estate 0.20.0 — usage:\n' : 'wicked-estate 0.16.7 — usage:\n', stderr: '' };
     };
+    vi.stubEnv('WICKED_CORE_EXE', undefined);
     const saved = process.env['WICKED_ESTATE_BIN'];
     process.env['WICKED_ESTATE_BIN'] = '/opt/estate-0.20.0/wicked-estate';
     try {
@@ -268,6 +270,7 @@ describe('component version readers', () => {
   });
 
   it('EngineVersionCache answers from the first probe forever (one spawn set per process)', async () => {
+    vi.stubEnv('WICKED_CORE_EXE', undefined);
     let probes = 0;
     const exec = async (): Promise<{ stdout: string; stderr: string }> => {
       probes += 1;

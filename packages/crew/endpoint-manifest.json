@@ -3975,9 +3975,46 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/system/cluster/inspect",
+      "requestType": "ClusterInspectionRequest",
+      "responseType": "ClusterInspection",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        409,
+        503
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/system/cluster/install",
       "requestType": "ClusterInstallRequest",
       "responseType": "ClusterInstallResponse",
+      "statusCodes": [
+        202,
+        400,
+        403,
+        409,
+        503
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/system/cluster/options",
+      "requestType": null,
+      "responseType": "ClusterSetupOptions",
+      "statusCodes": [
+        200,
+        403,
+        503
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/cluster/setup",
+      "requestType": "ClusterSetupRequest",
+      "responseType": "ClusterSetupStatus",
       "statusCodes": [
         202,
         400,
@@ -3995,6 +4032,18 @@
         202,
         403,
         409
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/seat-images/check",
+      "requestType": null,
+      "responseType": "CheckSeatImagesResponse",
+      "statusCodes": [
+        202,
+        403,
+        409,
+        503
       ]
     },
     {

@@ -3,7 +3,7 @@
 
 import { EventEmitter } from 'node:events';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { AuditLog } from '../src/api/audit.js';
 import { humanOnlyReason, registerAuthHooks, requiredTrust } from '../src/api/auth.js';
@@ -145,7 +145,7 @@ describe('ClusterInstaller', () => {
 
 describe('who may press', () => {
   it('both routes are an admin human\'s', () => {
-    for (const p of ['/api/v1/system/restart', '/api/v1/system/cluster/install']) {
+    for (const p of ['/api/v1/system/restart', '/api/v1/system/cluster/install', '/api/v1/system/cluster/inspect', '/api/v1/system/cluster/setup']) {
       expect(requiredTrust('POST', p, {})).toBe('admin');
       expect(humanOnlyReason(p, p)).not.toBeNull();
     }
@@ -175,7 +175,7 @@ describe('routes', () => {
     }
   });
 
-  async function harness(opts: { supervisor?: 'launchd' | null; auditDelayMs?: number; rebuilder?: unknown } = {}) {
+  async function harness(opts: { loadingGuides?: boolean; settle?: () => Promise<void>; supervisor?: 'launchd' | null; auditDelayMs?: number; rebuilder?: unknown; tokenProbe?: () => Promise<'unit' | 'unknown'> } = {}) {
     process.env['WICKED_SEAT_FLOOR'] = 'container';
     process.env['WICKED_CORE_EXE'] = '/opt/wicked-core';
     const h = heldRunner();
@@ -204,9 +204,12 @@ describe('routes', () => {
       new GateCache(),
       new ElicitationCache(),
       { bus: null, index: new MembershipIndex(), log: () => undefined },
-      { audit, authMode: 'required' },
+      { audit, authMode: opts.tokenProbe ? 'off' : 'required' },
       {
         clusterInstaller: new ClusterInstaller(h.run),
+        ...(opts.tokenProbe ? { editorUnitTokenProbe: opts.tokenProbe } : {}),
+        ...(opts.settle ? { skills: { bootSettled: opts.settle, health: () => ({ state: 'unavailable' }) } as never } : {}),
+        ...(opts.loadingGuides ? { skills: { preparingGuides: true, bootSettled: () => new Promise(() => {}) } as never } : {}),
         ...(opts.rebuilder !== undefined ? { seatImageRebuilder: opts.rebuilder as never } : {}),
         supervisor: () => (opts.supervisor === undefined ? 'launchd' : opts.supervisor),
         requestRestart: () => { restarts.push(1); },
@@ -214,11 +217,93 @@ describe('routes', () => {
     );
     await app.ready();
     apps.push(app);
-    return { app, h, restarts, recorded };
+    return { app, h, restarts, recorded, audit };
   }
   const HUMAN = { 'x-actor': 'human:admin' };
   const AGENT = { 'x-actor': 'agent:admin' };
   const post = (app: FastifyInstance, url: string, headers: Record<string, string>, payload?: unknown) => app.inject({ method: 'POST', url: `/api/v1${url}`, headers, payload: payload as never });
+
+  it.each([true, false])('cannot skip the review through a legacy desktop installation route with local access %s', async (local) => {
+    vi.stubEnv('WICKED_SETUP_DESKTOP', '1');
+    try {
+      const { app, h, audit } = await harness(local ? { tokenProbe: async () => 'unknown' } : {});
+      const record = vi.spyOn(audit, 'recordDurable').mockResolvedValue(1);
+      const reply = await post(app, '/system/cluster/install', HUMAN);
+      expect(reply.statusCode).toBe(409);
+      expect(reply.json()).toMatchObject({ started: false, install: null });
+      expect(h.calls).toHaveLength(0);
+      expect(record).toHaveBeenCalledExactlyOnceWith('system.cluster.setup.rejected',
+        expect.objectContaining({ kind: 'human' }), { detail: { reason: 'legacy_desktop_install' } });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('rechecks the worker profile after guides resolve before reporting the current status', async () => {
+    vi.stubEnv('WICKED_K8S_KUBECONFIG', '');
+    vi.stubEnv('WICKED_K8S_CONTEXT', '');
+    try {
+      // Another setup finishes during the skills read and publishes a connection.
+      const settle = vi.fn(async () => { await Promise.resolve(); vi.stubEnv('WICKED_K8S_CONTEXT', 'connected'); });
+      const { app } = await harness({ settle });
+      const reply = await app.inject({ method: 'GET', url: '/api/v1/system/cluster/options', headers: HUMAN });
+      expect(settle).toHaveBeenCalledOnce();
+      expect(reply.statusCode).toBe(200);
+      expect(reply.json()).toMatchObject({ access: 'profile', status: null });
+      expect(reply.json()).not.toHaveProperty('macConfirmation');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('returns local setup status while the published skills are still booting', async () => {
+    const { app, h } = await harness({ loadingGuides: true });
+    const reply = await app.inject({ method: 'GET', url: '/api/v1/system/cluster/options', headers: HUMAN });
+    expect(reply.statusCode).toBe(200);
+    expect(reply.json()).toMatchObject({ guidance: 'loading', guides: [], status: null });
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it.each(['unit', 'unknown'] as const)('fails closed for a local %s bearer on options, preview and setup', async (verdict) => {
+    const { app, h } = await harness({ tokenProbe: async () => verdict });
+    const headers = { authorization: 'Bearer synthetic-seat-key' };
+    const expected = verdict === 'unit' ? 403 : 503;
+    expect((await app.inject({ method: 'GET', url: '/api/v1/system/cluster/options', headers })).statusCode).toBe(expected);
+    for (const url of ['/system/cluster/inspect', '/system/cluster/setup']) {
+      expect((await post(app, url, headers, { context: 'test' })).statusCode).toBe(expected);
+    }
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it('flushes a refused setup before replying and never logs a malformed request body', async () => {
+    const { app, h, audit } = await harness();
+    const record = vi.spyOn(audit, 'recordDurable').mockResolvedValue(1);
+    const response = await post(app, '/system/cluster/setup', HUMAN, { review: 'private-input' });
+    expect(response.statusCode).toBe(400);
+    expect(record).toHaveBeenCalledExactlyOnceWith('system.cluster.setup.rejected',
+      expect.objectContaining({ kind: 'human' }), { detail: { reason: 'invalid_request' } });
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it('keeps the refusal private when the audit device is unavailable', async () => {
+    const { app, h, audit } = await harness();
+    vi.spyOn(audit, 'recordDurable').mockRejectedValue(new Error('private path'));
+    const response = await post(app, '/system/cluster/setup', HUMAN, { review: 'private-input' });
+    expect(response.statusCode).toBe(400);
+    expect(response.body).not.toContain('private');
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it('requires an admin person for both runtime actions, rejects extra fields and agent tokens', async () => {
+    const { app, h } = await harness();
+    for (const url of ['/system/cluster/inspect', '/system/cluster/setup']) {
+      for (const actor of [AGENT, { 'x-actor': 'human:operator' }]) {
+        expect((await post(app, url, actor, { context: 'test' })).statusCode).toBe(403);
+      }
+      expect((await post(app, url, HUMAN, { context: 'test', kubeconfig: '/outside' })).statusCode).toBe(400);
+    }
+    expect(h.calls).toHaveLength(0);
+  });
 
   it('restart: an agent is refused; unsupervised is 409 with the exact command and nothing exits', async () => {
     const { app, restarts } = await harness({ supervisor: null });

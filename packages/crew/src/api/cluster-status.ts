@@ -37,6 +37,8 @@ export interface ClusterStatus {
   gateway: ClusterGateway | null;
   runNamespaces: number | null;
   pendingPods: number | null;
+  unschedulablePods?: number;
+  insufficientMemoryPods?: number;
   /** This daemon's own namespace (created once by `cluster install`): `missing` on a fresh state home that booted "ok". `null` when the engine did not say (an older engine). */
   daemonNamespace: 'present' | 'missing' | null;
   /** The engine's own words when a read failed part-way (home paths spelled `~`). */
@@ -84,6 +86,8 @@ export function parseClusterStatus(stdout: string): ClusterStatus | null {
   if (typeof o['configured'] !== 'boolean' || typeof o['reachable'] !== 'boolean') return null;
   const c = o['controller'] as Record<string, unknown> | null | undefined;
   const gw = o['gateway'];
+  const unschedulable = count(o['unschedulablePods']);
+  const insufficientMemory = count(o['insufficientMemoryPods']);
   return {
     configured: o['configured'],
     reachable: o['reachable'],
@@ -94,6 +98,8 @@ export function parseClusterStatus(stdout: string): ClusterStatus | null {
     gateway: gw === 'serving' || gw === 'starting' || gw === 'stopped' || gw === 'absent' ? gw : null,
     runNamespaces: count(o['runNamespaces']),
     pendingPods: count(o['pendingPods']),
+    ...(unschedulable !== null ? { unschedulablePods: unschedulable } : {}),
+    ...(insufficientMemory !== null ? { insufficientMemoryPods: insufficientMemory } : {}),
     daemonNamespace: o['daemonNamespace'] === 'present' || o['daemonNamespace'] === 'missing' ? o['daemonNamespace'] : null,
     detail: words(o['detail']),
   };
@@ -133,7 +139,7 @@ export async function readClusterStatus(input: ClusterReadInput): Promise<Cluste
  *  running, and the next caller joins it rather than starting another. The process is bounded by the
  *  exec's own timeout ({@link CLUSTER_TIMEOUT_MS}), which kills it. */
 export class ClusterStatusReader {
-  private running: Promise<ClusterStatus> | null = null;
+  private running: Promise<Settled<ClusterStatus>> | null = null;
 
   constructor(private readonly input: () => ClusterReadInput) {}
 
@@ -144,15 +150,27 @@ export class ClusterStatusReader {
   }
 
   /** Settle within `boundMs` (default and maximum: {@link CLUSTER_TIMEOUT_MS}). */
-  read(boundMs: number = CLUSTER_TIMEOUT_MS): Promise<Settled<ClusterStatus>> {
+  async read(boundMs: number = CLUSTER_TIMEOUT_MS): Promise<Settled<ClusterStatus>> {
+    const wait = Math.max(0, Math.min(boundMs, CLUSTER_TIMEOUT_MS));
     if (this.running === null) {
-      const run = readClusterStatus(this.input());
-      this.running = run;
-      // Cleared only when the process has really ended (a timed-out wait does not end it).
-      run.then(() => undefined, () => undefined).finally(() => { if (this.running === run) this.running = null; });
+      const input = this.input();
+      const limit = Math.min(input.timeoutMs ?? CLUSTER_TIMEOUT_MS, CLUSTER_TIMEOUT_MS);
+      // Arm the shared deadline before starting the child. Otherwise its kill timer can turn
+      // the same deadline into a generic process error for every caller, losing the timeout.
+      const flight: Promise<Settled<ClusterStatus>> = settleWithin(() => {
+        const run = readClusterStatus(input);
+        // The timer ends the wait. Only the actual child finishing frees this slot.
+        const release = () => { if (this.running === flight) this.running = null; };
+        void run.then(release, release);
+        return run;
+      }, limit);
+      this.running = flight;
+      if (wait >= limit) return flight;
     }
-    const run = this.running;
-    return settleWithin(() => run, Math.max(0, Math.min(boundMs, CLUSTER_TIMEOUT_MS)));
+    // Shorter waits and callers joining later report their own elapsed time.
+    const flight = this.running;
+    const result = await settleWithin(() => flight, wait);
+    return result.kind === 'ok' ? { ...result.value, ms: result.ms } : result;
   }
 }
 
@@ -209,9 +227,9 @@ export function engineCommand(engine: EngineSpot, args: string, home = true): st
   return `${exe} ${args}${home && engine.home !== null ? ` --home ${shellPath(engine.home)}` : ''}`;
 }
 
-/** `cluster install` for this daemon, ready to paste. */
-export function clusterInstallCommand(engine: EngineSpot): string {
-  return engineCommand(engine, `cluster install --admin-context ${RANCHER_CONTEXT}`);
+/** Read-only terminal check for a known Studio profile. */
+export function clusterInspectCommand(engine: EngineSpot): string {
+  return engineCommand(engine, `cluster inspect --admin-context ${RANCHER_CONTEXT}`);
 }
 
 /** How the install command's context is chosen, said once beside it. */
@@ -284,7 +302,7 @@ const GATEWAY_DEPLOYMENT = 'agw';
 const GATEWAY_SELECTOR = 'wicked.dev/role=gateway';
 
 /** (crew#1851) What to do about a gateway pod that never becomes ready, every command filled in for this daemon: the
- *  pod's events and log (in its namespace, through the admin context), then the cluster row's own install command. The
+ *  pod's events and log (in its namespace, through the admin context), then the same read-only check as the cluster row. The
  *  log reads every container, the init containers where a broken image usually stops the pod included, and one that has
  *  not started yet does not stop the others' (`--ignore-errors`). */
 export function gatewayNotReadyFix(engine: EngineSpot, kubectlExe: string = kubectlWord()): string {
@@ -293,10 +311,14 @@ export function gatewayNotReadyFix(engine: EngineSpot, kubectlExe: string = kube
     ? `\`${kubectl} -n ${gatewayNamespace(engine.home)} describe pods -l ${GATEWAY_SELECTOR}\` shows the gateway pod's events, and ` +
       `\`${kubectl} -n ${gatewayNamespace(engine.home)} logs deploy/${GATEWAY_DEPLOYMENT} --all-containers --ignore-errors --prefix --tail 50\` its log`
     : `\`${kubectl} describe pods -A -l ${GATEWAY_SELECTOR}\` shows the gateway pod's events`;
-  return `See why in the cluster: ${look} (${CONTEXT_NOTE}). If its image is broken or missing, run \`${clusterInstallCommand(engine)}\`, then re-check.`;
+  return `Check the gateway logs and events with ${look} (${CONTEXT_NOTE}). ${setupHint(engine)}`;
 }
 
-const install = (engine: EngineSpot): string => `Run \`${clusterInstallCommand(engine)}\` (${CONTEXT_NOTE}), then re-check.`;
+export function setupHint(engine: EngineSpot): string {
+  const ui = 'Open Seats → Runtime to check the context and review setup.';
+  return engine.home ? ui + ` For a read-only terminal check, run \`${clusterInspectCommand(engine)}\` (${CONTEXT_NOTE}).` : ui;
+}
+
 const byHand = (engine: EngineSpot): string => `Re-check; if it persists, run \`${engineCommand(engine, 'cluster status')}\` by hand.`;
 const START = 'Start Rancher Desktop with Kubernetes on, then re-check.';
 
@@ -305,12 +327,13 @@ function detailsOf(s: ClusterStatus): Record<string, unknown> {
     configured: s.configured, reachable: s.reachable, kind: s.kind, context: s.context,
     controllerReady: s.controller?.ready ?? null, controllerVersion: s.controllerVersion,
     gateway: s.gateway, runNamespaces: s.runNamespaces, pendingPods: s.pendingPods, daemonNamespace: s.daemonNamespace,
+    unschedulablePods: s.unschedulablePods ?? null, insufficientMemoryPods: s.insufficientMemoryPods ?? null,
   };
 }
 
 /** The `cluster` and `gateway` rows from one read. Off the container floor both are `off`. */
 export function clusterRows(read: Settled<ClusterStatus> | null, containerFloor: boolean, startedAt: number, engine: EngineSpot = NO_ENGINE): { cluster: SystemInfraRow; gateway: SystemInfraRow } {
-  const INSTALL = install(engine);
+  const SETUP = setupHint(engine);
   const BY_HAND = byHand(engine);
   if (!containerFloor || read === null) {
     const why = 'not used: seats run on the host floor, not in pods';
@@ -346,8 +369,8 @@ export function clusterRows(read: Settled<ClusterStatus> | null, containerFloor:
   }
   if (!s.configured) {
     return {
-      cluster: infraRow('cluster', 'down', 'no Kubernetes cluster is configured for this daemon, so governed seats cannot start', INSTALL, startedAt, { ...d, installable: true }),
-      gateway: infraRow('gateway', 'down', 'no cluster is configured, so there is no gateway', INSTALL, startedAt, d),
+      cluster: infraRow('cluster', 'down', 'no Kubernetes cluster is configured for this daemon, so governed seats cannot start', SETUP, startedAt, { ...d, installable: true }),
+      gateway: infraRow('gateway', 'down', 'no cluster is configured, so there is no gateway', SETUP, startedAt, d),
     };
   }
   const ctx = s.context !== null ? ` (context ${s.context})` : '';
@@ -361,10 +384,10 @@ export function clusterRows(read: Settled<ClusterStatus> | null, containerFloor:
   }
   if (s.daemonNamespace === 'present') clearNamespaceMissing(engine.home);
   if (s.daemonNamespace === 'missing' || (s.daemonNamespace === null && namespaceMissingNoted(engine.home))) {
-    // A fresh state home boots "ok" against a shared controller, but this daemon's own namespace is made only by `cluster install`.
+    // A fresh state home boots "ok" against a shared controller, but this profile still needs a namespace.
     return {
-      cluster: infraRow('cluster', 'down', `answers${ctx}, but this daemon's own namespace isn't installed yet, so no seat can start (a fresh install needs it once)`, INSTALL, startedAt, { ...d, installable: true }),
-      gateway: infraRow('gateway', 'unknown', "this daemon's namespace isn't installed, so there is no gateway to read", INSTALL, startedAt, d),
+      cluster: infraRow('cluster', 'down', `answers${ctx}, but this daemon's own namespace isn't installed yet, so no seat can start (a fresh install needs it once)`, SETUP, startedAt, { ...d, installable: true }),
+      gateway: infraRow('gateway', 'unknown', "this daemon's namespace isn't installed, so there is no gateway to read", SETUP, startedAt, d),
     };
   }
   // Each row from its own evidence: a known controller failure is never hidden by an unread gateway,
@@ -374,13 +397,21 @@ export function clusterRows(read: Settled<ClusterStatus> | null, containerFloor:
     counted(s.runNamespaces, 'run namespace', 'run namespaces') ?? 'run namespaces not counted',
     s.pendingPods === null ? 'pending pods not counted' : s.pendingPods > 0 ? counted(s.pendingPods, 'pod waiting to start', 'pods waiting to start') : null,
   ].filter((x): x is string => x !== null).join(', ');
+  const blocked = s.unschedulablePods ?? 0;
+  const memory = Math.min(blocked, s.insufficientMemoryPods ?? 0);
+  const cannotSchedule = [
+    memory > 0 ? `${counted(memory, 'pod cannot start', 'pods cannot start')} because Kubernetes reports insufficient memory` : null,
+    blocked > memory ? `${counted(blocked - memory, 'pod is unschedulable', 'pods are unschedulable')}` : null,
+  ].filter((x): x is string => x !== null).join('. ');
   const cluster = s.controller === null
     ? infraRow('cluster', 'degraded', `answers${ctx}, but its sandbox controller could not be read${s.detail !== null ? `: ${s.detail}` : ''}`, BY_HAND, startedAt, d)
     : !s.controller.ready
-      ? infraRow('cluster', 'down', `answers${ctx}, but its sandbox controller isn't ready${s.controller.detail !== null ? ` (${s.controller.detail})` : ''}: missing, still starting or not the pinned version, so no seat can be created`, `If it stays so, ${INSTALL.charAt(0).toLowerCase()}${INSTALL.slice(1)}`, startedAt, d)
+      ? infraRow('cluster', 'down', `answers${ctx}, but its sandbox controller isn't ready${s.controller.detail !== null ? ` (${s.controller.detail})` : ''}: missing, still starting or not the pinned version, so no seat can be created`, `If it stays so, ${SETUP.charAt(0).toLowerCase()}${SETUP.slice(1)}`, startedAt, d)
       : s.detail !== null
         ? infraRow('cluster', 'degraded', `ready${ctx}, but part of it could not be read: ${s.detail}`, BY_HAND, startedAt, d)
-        : infraRow('cluster', 'ok', `ready${ctx}: ${load}`, null, startedAt, d);
+        : blocked > 0
+          ? infraRow('cluster', 'degraded', `answers${ctx}. ${cannotSchedule}.`, 'Re-check after resources become available. Kubernetes retries scheduling automatically.', startedAt, d)
+          : infraRow('cluster', 'ok', `ready${ctx}: ${load}`, null, startedAt, d);
   const gateway = s.gateway === null
     ? infraRow('gateway', 'unknown', 'the cluster answered, but the gateway could not be read', BY_HAND, startedAt, d)
     : s.gateway === 'serving'

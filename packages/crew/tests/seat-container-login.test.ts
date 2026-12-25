@@ -1,4 +1,7 @@
 import Fastify from 'fastify';
+import { homedir, tmpdir } from 'node:os';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { containerLoginReading, rosterWithStandingFactory, type RosterWithStanding } from '../src/api/roster-standing.js';
@@ -16,6 +19,7 @@ afterEach(() => { vi.unstubAllEnvs(); });
 
 describe('parseBrokerStatus', () => {
   it.each([
+    ['{"status":"google_profile"}', { signed_in: true, state: 'signed_in', google_profile: true }],
     ['{"status":"signed_in","detail":{"expires_at":1234}}', { signed_in: true, state: 'signed_in', expires_at: 1234 }],
     ['{"status":"signed_in","detail":{"expires_at":null}}', { signed_in: true, state: 'signed_in' }],
     ['{"status":"signed_out"}', { signed_in: false, state: 'signed_out' }],
@@ -74,6 +78,41 @@ const POD_ARGV = [
   '/usr/bin/env', '-u', 'KUBECONFIG', '/opt/k/kubectl', '--kubeconfig', '/state/k8s/kubeconfig', '--context', 'wicked',
   '--namespace', 'wicked-sys-wabc123def456', 'exec', '-it', POD_SESSION, '-c', 'login', '--', 'sh', '-c', 'claude setup-token', 'wicked-login',
 ];
+
+it('opens native Antigravity OAuth on the host floor and checks only its worker profile on close', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'crew-agy-login-'));
+  vi.stubEnv('WICKED_SEAT_FLOOR', 'host');
+  vi.stubEnv('WICKED_WORKER_HOME', root);
+  vi.stubEnv('WICKED_WORKER_INHERIT_OPERATOR_CONFIG', undefined);
+  const env = expect.objectContaining({ HOME: join(root, 'agy') });
+  const exec = vi.fn<ExecLike>(async () => ({ stdout: 'Signed in as fixture-account@example.invalid', stderr: '' }));
+  const openTerminal = vi.fn(async () => 'agy-term');
+  const closeTerminal = vi.fn(async () => 'ok');
+  const app = Fastify();
+  const rosterWithStanding = Object.assign(() => [{ key: 'agy' }], { reprobe: vi.fn() }) as unknown as RosterWithStanding;
+  registerSeatContainerLoginRoutes(app, {
+    adapter: { openTerminal, closeTerminal, onEvent: () => () => {} },
+    rosterWithStanding, seatHealth: new SeatHealthTracker(), containerStatus: new SeatContainerStatus({ exec }),
+    seatLoginDeps: { exec }, parseSession: (body) => SeatSessionSchema.safeParse(body),
+  });
+  const url = '/api/v1/seats/agy/container-login';
+  try {
+    expect((await app.inject({ method: 'POST', url })).statusCode).toBe(201);
+    expect(openTerminal).toHaveBeenCalledWith(homedir(), ['/usr/bin/env', `HOME=${join(root, 'agy')}`, 'agy', 'login', '--no-browser'], 100, 30, true);
+    expect((await app.inject({ method: 'POST', url })).statusCode).toBe(409);
+    expect((await app.inject({ method: 'DELETE', url })).json()).toEqual({ closed: true, saved: true });
+    expect(closeTerminal).toHaveBeenCalledWith('agy-term');
+    expect(exec).toHaveBeenCalledExactlyOnceWith('agy', ['login', '--status'], { env, timeout: 15_000 });
+    const outcome = await app.inject({ method: 'GET', url });
+    expect(outcome.json()).toMatchObject({ cli: 'agy', ok: true });
+    expect(outcome.body).not.toContain('fixture-account');
+    expect((await app.inject({ method: 'POST', url: '/api/v1/seats/agy/container-logout' })).statusCode).toBe(200);
+    expect(exec).toHaveBeenLastCalledWith('agy', ['logout'], { env, timeout: 15_000 });
+  } finally {
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 describe('cancelling a pod sign-in (crew#1523)', () => {
   function podSignIn() {
@@ -251,14 +290,14 @@ describe('isContainerSeatFloor', () => {
   // sign-in runs this host's own CLI (the engine's seat_login::host_login: codex, pi, opencode).
   it('says where each container seat signs in, and the engine never sees it', () => {
     const exec = vi.fn<ExecLike>(async () => ({ stdout: '{"status":"signed_out"}', stderr: '' }));
-    const keys = ['claude', 'codex', 'pi', 'opencode', 'copilot'];
+    const keys = ['claude', 'codex', 'pi', 'opencode', 'copilot', 'agy'];
     const roster = rosterWithStandingFactory({
       seatHealth: new SeatHealthTracker(), registry: () => keys.map((key) => ({ key, display_name: key, enabled_for_council: true })),
       env: { WICKED_SEAT_FLOOR: 'container' }, signedIn: () => false, probe: null,
       containerStatus: new SeatContainerStatus({ exec, gatewayDir: '/fixture/gateway' }),
     });
     const where = Object.fromEntries(roster().map((s) => [s.key, (s as Record<string, unknown>)['sign_in_on']]));
-    expect(where).toEqual({ claude: 'container', codex: 'host', pi: 'host', opencode: 'host', copilot: 'container' });
+    expect(where).toEqual({ claude: 'container', codex: 'host', pi: 'host', opencode: 'host', copilot: 'container', agy: 'container' });
     expect(toEngineSeat(roster()[0]!)).not.toHaveProperty('sign_in_on');
     const host = rosterWithStandingFactory({
       seatHealth: new SeatHealthTracker(), registry: () => [{ key: 'claude', display_name: 'Claude', enabled_for_council: true }],
@@ -270,7 +309,6 @@ describe('isContainerSeatFloor', () => {
 });
 
 describe('container roster standing', () => {
-  // agy crew-r1: a seat with no container login keeps its own check in container mode.
   it('leaves a seat without a container login on its own check', async () => {
     const exec = vi.fn<ExecLike>(async () => ({ stdout: '{"status":"signed_in","detail":{"expires_at":null}}', stderr: '' }));
     const containerStatus = new SeatContainerStatus({ exec, gatewayDir: '/fixture/gateway' });
@@ -284,6 +322,21 @@ describe('container roster standing', () => {
     expect(exec).not.toHaveBeenCalled();
   });
 
+
+  it('uses the broker for Antigravity in container mode even when the host profile is signed in', async () => {
+    const exec = vi.fn<ExecLike>(async () => ({ stdout: '{"status":"signed_out"}', stderr: '' }));
+    const roster = rosterWithStandingFactory({
+      seatHealth: new SeatHealthTracker(),
+      registry: () => [{ key: 'agy', display_name: 'Antigravity', seat_eligible_for_work: true }],
+      env: { WICKED_SEAT_FLOOR: 'container' },
+      signedIn: () => true,
+      probe: null,
+      containerStatus: new SeatContainerStatus({ exec, gatewayDir: '/fixture/gateway' }),
+    });
+    await roster.ready!();
+    expect(roster()[0]).toMatchObject({ key: 'agy', auth: 'signed_out', sign_in: 'container', work_eligible: false });
+    expect(exec.mock.calls.some(([, argv]) => argv.includes('agy') && argv.includes('status'))).toBe(true);
+  });
 
   it.each([
     ['signed_in', true, 'signed_in'], ['signed_out', false, 'signed_out'], ['expired', false, 'signed_out'], ['unknown', null, 'unknown'],

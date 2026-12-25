@@ -22,6 +22,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { resolveGovernanceStore } from '../src/core/governance-store.js';
 import { versionLines } from '../src/core/versions.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -49,6 +50,29 @@ async function cli(args: string[]): Promise<Outcome> {
   const [code] = (await once(proc, 'close')) as [number | null];
   return { code, stdout, stderr };
 }
+
+describe('Crew Core database location', () => {
+  it('rejects URL arguments before side effects without echoing the supplied value', async () => {
+    const url = 'postgresql://placeholder@db.invalid/jobs?schema=private_scope';
+    // --help keeps this CLI probe side-effect free even if the guard regresses.
+    const result = await cli(['serve', '--db', url, '--help']);
+    expect(result.code).toBe(2);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('--db requires a local Core file');
+    expect(result.stderr).not.toMatch(/postgresql|placeholder|db\.invalid|private_scope/);
+  });
+
+  it('allows a local Core file alongside a team governance URL', () => {
+    const store = resolveGovernanceStore({
+      coreDbPath: '/state/core.db',
+      runtime: 'team',
+      teamStoreUrl: 'postgresql://test@db.invalid:5432/jobs?schema=qa_store',
+      teamGovernanceSupported: true,
+    });
+    expect(store.source).toBe('team-store');
+    expect(store.dbPath).toBe('postgresql://test@db.invalid:5432/jobs?schema=qa_governance');
+  });
+});
 
 /** A port on which nothing listens (bound once to find it, then released). */
 async function closedPort(): Promise<number> {
