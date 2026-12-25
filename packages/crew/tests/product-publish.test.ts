@@ -641,6 +641,7 @@ describe('the run and its plan', () => {
       await withRun(REVIEW_NOTE_FIX, (v) => {
         const d = unitOf(v, 'draft');
         d.description = `${d.description.split(' ||| ')[0]} ||| ${d.instructions!}`;
+        delete d.operator_rulings;
       }, async (runId) => {
         const c = await postRun(runId);
         expect(c.statusCode, c.body).toBe(200);
@@ -692,6 +693,7 @@ describe('the run and its plan', () => {
       await withRun(REVIEW_NOTE_FIX, (v) => {
         const d = unitOf(v, 'draft');
         d.description = `${d.description.split(' ||| ')[0]} ||| ${d.instructions!}`;
+        delete d.operator_rulings;
         acceptedOf(v).steps.steps.find((x) => x['id'] === 'draft')!['instructions'] = `${d.instructions!}\n\nAnother epic.`;
       }, (runId) => refusedWith(runId, /^the draft step is not the one plan revision 3 accepted$/));
     });
@@ -742,6 +744,44 @@ describe('the run and its plan', () => {
           expect(u.amendments ?? []).toEqual([]);
           u.description += ' (operator amendment: Keep billing small.)';
         }, (runId) => refusedWith(runId, new RegExp(`^the ${id} step carries a note from its gate$`), words));
+      }
+    });
+
+    // wicked-core actor.rs `apply_rework_marker`: a send-back cuts the description at the last marker and appends its own.
+    const sendBack = (u: { description: string }, round: number, head: string): void => {
+      const at = u.description.lastIndexOf(' (requested changes r');
+      u.description = `${at < 0 ? u.description : u.description.slice(0, at)} (requested changes r${round}: ${head})`;
+    };
+    // wicked-core actor.rs `amend_unit`: the note's words on the description, and the person's record beside it.
+    const amend = (u: SessionView['units'][number], text: string): void => {
+      u.description += ` (operator amendment: ${text})`;
+      u.operator_rulings = [...(u.operator_rulings ?? []), { action: 'amend', text, attempt: 0, at: 1 }];
+    };
+
+    it('crew#1985: a draft its review sent back publishes, launched or edited, when nobody gave a note', async () => {
+      for (const fix of [FIX, EDITED_FIX]) {
+        await withRun(fix, (v) => {
+          sendBack(unitOf(v, 'draft'), 1, 'requirement REQ-2 has no story (operator amendment: none)');
+          sendBack(unitOf(v, 'draft'), 2, 'one story has no acceptance');
+        }, async (runId) => {
+          const c = await postRun(runId);
+          expect(c.statusCode, c.body).toBe(200);
+        });
+      }
+    });
+
+    it('crew#1985: a sent-back draft that also had a note is refused, wherever the note sits and whatever it says', async () => {
+      const cases: Array<(u: SessionView['units'][number]) => void> = [
+        (u) => { amend(u, 'Keep billing small.'); sendBack(u, 1, 'no story'); },
+        (u) => { sendBack(u, 1, 'no story'); amend(u, 'Keep billing small.'); },
+        // The second send-back cuts the note's words off the description; the person's record stays.
+        (u) => { sendBack(u, 1, 'no story'); amend(u, 'Keep billing small.'); sendBack(u, 2, 'no story'); expect(u.description).not.toContain('Keep billing small.'); },
+        // A note that quotes the marker, with and without the record beside it.
+        (u) => { amend(u, 'x (requested changes r1: y)'); },
+        (u) => { u.description += ' (operator amendment: x (requested changes r1: y))'; },
+      ];
+      for (const mutate of cases) {
+        await withRun(FIX, (v) => mutate(unitOf(v, 'draft')), (runId) => refusedWith(runId, /^the draft step carries a note from its gate$/, /^this plan was approved with a note at one of its gates/));
       }
     });
 
