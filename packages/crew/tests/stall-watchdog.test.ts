@@ -54,6 +54,26 @@ function build(opts?: {
 }
 
 describe('WorkerStallWatchdog (crew#287) — fake run, stubbed clock', () => {
+  it('keeps the replacement clock when a superseded attempt streams output or exits', async () => {
+    const { wd, frames, tick } = build();
+    const unit = { session: 'r-stall', ord: 3 };
+    wd.ingest(ev({ ...unit, type: 'unitDispatched', attempt: 4 }));
+    tick(MIN);
+    wd.ingest(ev({ ...unit, type: 'unitReassigned', attempt: 5, previousCli: 'codex', newCli: 'opencode' }));
+    wd.ingest(ev({ ...unit, type: 'unitDispatched', attempt: 5 }));
+    const replacementEvidence = wd.evidence('r-stall');
+    tick(14 * MIN);
+    wd.ingest(ev({ ...unit, type: 'unitOutputDelta', attempt: 4, text: 'late old review output' }));
+    wd.ingest(ev({ ...unit, type: 'supersededWorkerExited', attempt: 4 }));
+    expect(wd.evidence('r-stall')).toEqual(replacementEvidence);
+    tick(2 * MIN);
+    await wd.sweep();
+    expect(frames).toEqual([{ type: 'workerStalled', session: 'r-stall', ord: 3, quietForMs: 16 * MIN }]);
+
+    wd.ingest(ev({ ...unit, type: 'unitOutputDelta', attempt: 5, text: 'current worker output' }));
+    expect(wd.evidence('r-stall')?.at).toBeGreaterThan(replacementEvidence?.at ?? 0);
+  });
+
   it('crossing the threshold emits EXACTLY ONE workerStalled frame, repeated sweeps stay silent', async () => {
     const { wd, frames, logs, tick } = build();
     // Proof of life at t0: any event for the run stamps its clock.

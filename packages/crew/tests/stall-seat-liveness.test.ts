@@ -62,6 +62,20 @@ async function quietFor(wd: WorkerStallWatchdog, tick: (ms: number) => void, min
 }
 
 describe('evaluator ≠ creator across a stall failover (crew#638, crew#583)', () => {
+  it('reports a stalled named gate reviewer without attempting to replace it', async () => {
+    const { wd, frames, reassigns, tick } = build([
+      {
+        id: 'r-helper-gate', ord: 7, cli: 'codex', selectedReviewer: 'codex',
+        seats: ['claude', 'codex', 'opencode'], avoid: ['claude'], executor: 'agent',
+      },
+    ]);
+    await quietFor(wd, tick, 31);
+    expect(reassigns).toEqual([]);
+    expect(escalated(frames)).toEqual([
+      expect.objectContaining({ action: 'notify', reason: 'selected_reviewer', needsYou: true, previousCli: 'codex' }),
+    ]);
+  });
+
   it('a CREATOR cursor never fails over onto the run evaluator seat; with no other seat it asks a human', async () => {
     // run 12b7ddc3: fix = claude (creator, stalled), verify = pi (evaluator).
     const { wd, frames, reassigns, tick } = build([
@@ -408,6 +422,24 @@ describe('the listExecuting mapper derives avoid for creator and evaluator_disti
     );
     expect(reassigns).toEqual([]);
     expect(detail).toMatchObject({ action: 'notify', needsYou: true, reason: 'evaluator_distinct', avoided: ['pi'] });
+  }, 20_000);
+
+  it('uses Core’s report-author exclusions before reassigning a stalled review', async () => {
+    const run = view(
+      2,
+      [
+        { ord: 1, assigned_cli: 'claude', role: 'neutral' },
+        { ord: 2, assigned_cli: 'codex', role: 'evaluator' },
+        { ord: 3, assigned_cli: 'opencode', role: 'evaluator' },
+      ],
+      ['claude', 'codex', 'opencode'],
+    );
+    run.cursor_review_excluded_seats = ['claude', 'codex'];
+    const { detail, reassigns } = await escalationOf(run);
+    expect(reassigns).toEqual([]);
+    expect(detail).toMatchObject({
+      action: 'notify', needsYou: true, reason: 'evaluator_distinct', avoided: ['claude', 'codex'],
+    });
   }, 20_000);
 
   it('an evaluator_distinct neutral unit avoids the seat it was routed away from (run 753b4d66)', async () => {
