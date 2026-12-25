@@ -13803,9 +13803,11 @@ export function registerRoutes(
         const daemon = runtime.stallFrames?.(id) ?? [];
         return daemon.length === 0 ? engine : [...engine, ...(daemon as unknown as RecordedEvent[])];
       };
+      // One fold is shared by every reader, so it counts no private chat run: the totals must not depend on who asks first.
+      const weekViews = allViews.filter((v) => !plainChatRunHidden(chatRunPrivacy, v.session.id, undefined));
       const week =
         views.kind === 'ok' && typeof adapter.runEvents === 'function'
-          ? await settleWithin(() => weekFoldCache.get(() => readWeek(allViews, readEvents, { days: SYSTEM_STATS_DAYS, now: Date.now() })), left())
+          ? await settleWithin(() => weekFoldCache.get(() => readWeek(weekViews, readEvents, { days: SYSTEM_STATS_DAYS, now: Date.now() })), left())
           : null;
       const weekFold = week?.kind === 'ok' ? week.value : null;
       const weekNote =
