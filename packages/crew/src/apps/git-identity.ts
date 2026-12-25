@@ -12,8 +12,8 @@
  * refused before it runs, with the exact fix line.
  *
  * The app repo's `.git` is writable by agent seats (git.ts module doc), and another run on the repo may be live, so
- * the write is {@link AppGit.setConfig}: the current file read without following a link, edited in a private copy, and
- * placed by a rename that replaces the entry (never written through a link, whenever one is swapped in).
+ * the write is {@link AppGit.setMissingConfig}: under git's own `config.lock`, the current file read without following a
+ * link, edited in a private copy, and placed by a rename that replaces the entry (never written through a link).
  *
  * Known limit: git resolves the identity here in the app repo's checkout, and the engine in the run's worktree. They
  * share the repo config; only a conditional include that depends on the branch or the git directory
@@ -71,11 +71,13 @@ export async function ensureAppGitIdentity(root: string, env: NodeJS.ProcessEnv 
   const identity = { name: chosen(env, 'WICKED_CREW_APPS_GIT_NAME', APPS_GIT_IDENTITY.name), email: chosen(env, 'WICKED_CREW_APPS_GIT_EMAIL', APPS_GIT_IDENTITY.email) };
   const before = await gitCommitIdents({ cwd: root, env });
   if (before === null || (usableGitIdent(before.author) && usableGitIdent(before.committer))) return { set: [], identity };
-  const set: Array<'user.name' | 'user.email'> = [];
-  for (const key of ['user.name', 'user.email'] as const) if (!(await resolves(root, key, env))) set.push(key);
-  if (set.length > 0) {
+  const missing: Array<'user.name' | 'user.email'> = [];
+  for (const key of ['user.name', 'user.email'] as const) if (!(await resolves(root, key, env))) missing.push(key);
+  let set = missing;
+  if (missing.length > 0) {
     try {
-      await new AppGit(root).setConfig(set.map((key) => [key, key === 'user.name' ? identity.name : identity.email] as const));
+      const written = await new AppGit(root).setMissingConfig(missing.map((key) => [key, key === 'user.name' ? identity.name : identity.email] as const));
+      set = missing.filter((key) => written.includes(key));
     } catch (err) {
       throw new AppGitIdentityError(`crew could not set a git identity in this app's repository (${err instanceof Error ? err.message : String(err)}), so the turn's commits would be refused; fix: ${GIT_IDENTITY_FIX}`);
     }
