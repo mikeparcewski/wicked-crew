@@ -1294,6 +1294,35 @@ describe('xreview r2 folds (A3)', () => {
     expect(w2.launches).toHaveLength(0);
   });
 
+  it('a held run the chat\'s opener may not see is no run at all on Go; without the rule it still is one', async () => {
+    const w = world();
+    withChat(w, 'c1');
+    const asked = new Set<string>();
+    (w.svc as unknown as { deps: ChatProposalDeps }).deps.runHiddenFromChat = (runId, chatId) => { asked.add(chatId); return runId === R1; };
+    const out = await w.svc.decide('c1', 'c1:t2', { decision: 'go' }, ME, 'i1');
+    expect(out.code).toBe(409);
+    expect(String(out.body['error'])).toMatch(/run 29bbbfb1 is no longer on this daemon/);
+    expect(w.launches).toHaveLength(0);
+    expect([...asked]).toEqual(['c1']);
+    const open = world();
+    withChat(open, 'c1');
+    expect((await open.svc.decide('c1', 'c1:t2', { decision: 'go' }, ME, 'i1')).code).toBe(200);
+  });
+
+  it('the packet reads the runs of the chat it is kept under now: a run its opener may not see brings no brief, and a chat that is gone names nobody', async () => {
+    const asked: Array<string | undefined> = [];
+    const deps: PacketDeps = { ...packetDeps([]), runs: async (chatId) => { asked.push(chatId); return [run(R1), run(R2), run(R3)].filter((v) => v.session.id !== R1 || chatId === 'c1--1'); } };
+    const build = (storageChatId?: string) => buildSourcePacket({ runId: 'run-x', chatId: 'c1', pid: 'c1:t2', cutoffTurnId: 't2', resolution: proposal('c1:t2'), records: chatRecords('c1'), ...(storageChatId !== undefined ? { storageChatId } : {}) }, deps);
+    const own = await build('c1--1');
+    expect(own.files.map((f) => f.bytes.toString()).join('\n')).toContain(FIGURES[R1]);
+    for (const other of [await build('c9'), await build()]) {
+      expect(other.files.map((f) => f.bytes.toString()).join('\n')).not.toContain(FIGURES[R1]);
+      expect(other.files.map((f) => f.bytes.toString()).join('\n')).toContain(FIGURES[R2]);
+      expect(other.manifest.struck.find((s) => s.token === `run:${R1}`)?.reason).toBeTruthy();
+    }
+    expect(asked).toEqual(['c1--1', 'c9', undefined]);
+  });
+
   it('a work launch filed under the chat sees its live artifact job (one live job per chat)', async () => {
     const w = world();
     withChat(w, 'c1');
