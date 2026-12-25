@@ -99,14 +99,15 @@ describe('the v2 wire', () => {
   });
 
   it('the test-authoring card asks for QE acceptance only when the installed recipe has that step', () => {
-    const card = CATALOG_V2_CARDS.find((c) => c.launch.kind === 'run' && c.launch.workflow === 'qe-author-tests')!;
     const shipped = presets.find((p) => p.name === 'qe-author-tests')!;
     const four = shipped.steps.filter((s) => s.id !== 'acceptance');
     const five = [...four, { catalog: 'test', id: 'acceptance' }] as PresetStep[];
     for (const [steps, requiresQe] of [[four, false], [five, true]] as const) {
       const recipe = presets.map((p) => (p === shipped ? { ...shipped, steps } : p));
       const served = servedState({ defs, presets: recipe, entries });
-      expect(resolveOption(card.id, null, served)!.resolved.requiresQe, String(steps.length)).toBe(requiresQe);
+      const card = resolveOption('write-tests', null, served)!;
+      expect(card.workflow).toBe('qe-author-tests');
+      expect(card.resolved.requiresQe, String(steps.length)).toBe(requiresQe);
     }
   });
 
