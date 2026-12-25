@@ -30,7 +30,7 @@ import { promises as fsp } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { videoPalette } from '../appearance/video-palette.js';
-import { CampaignsUnsupportedError, ChatUnsupportedError, CoreAdapter, DomainRulingUnsupportedError, MaintenanceDrainError, RepoSeatBaseUnsupportedError, RepoUnregisterUnsupportedError, TERMINAL_RUN_STATUSES, ElicitationUnsupportedError, GovernanceReplayUnsupportedError, PlanGateNoteUnsupportedError, PlanLaunchUnsupportedError, SteeringUnsupportedError, addonSupportsDomainScope, addonSupportsQeOverride, addonSupportsReducedAssurance, humanGatePhaseIds, readNewWorkSeats, settingsFilePath, type RunViewsSnapshot } from '../core/adapter.js';
+import { CampaignsUnsupportedError, ChatUnsupportedError, CoreAdapter, DomainRulingUnsupportedError, MaintenanceDrainError, RepoSeatBaseUnsupportedError, RepoUnregisterUnsupportedError, TERMINAL_RUN_STATUSES, ElicitationUnsupportedError, GovernanceReplayUnsupportedError, PlanGateNoteUnsupportedError, PlanLaunchUnsupportedError, SteeringUnsupportedError, addonSupportsCommitBase, addonSupportsDomainScope, addonSupportsQeOverride, addonSupportsReducedAssurance, humanGatePhaseIds, readNewWorkSeats, settingsFilePath, type RunViewsSnapshot } from '../core/adapter.js';
 import { codeGraphBuilt, codeGraphDb, confirmedMissingGraph, codeGraphErrorStatus, repoFolderMissing, repoFolderMissingBody, TeamGraphUnsupportedError, type TeamGraphProbe } from '../core/repoPaths.js';
 import type {
   ConformanceRule,
@@ -4310,6 +4310,9 @@ export function registerRoutes(
       if (root === undefined) return reply.code(404).send({ error: `repoRef names an unknown repo: ${b.repoRef}` });
       const ex = await reviewChangeExclusion(envelopeWords, reviewChangeDeps(b.repoRef, root));
       if (!ex.ok) return reply.code(409).send({ code: ex.code, error: ex.error });
+      if (ex.baseRef?.startsWith('commit:') === true && !addonSupportsCommitBase()) {
+        return reply.code(409).send({ code: 'engine_too_old', error: 'this engine cannot start a review at a named commit: that needs a wicked-core-ts with Core.supportsCommitBase. Nothing was started. Review the branch or the pull request that holds the commit instead, or upgrade the engine' });
+      }
       const excluded = b.reducedAssurance === true ? [] : ex.excludeSeats;
       if (b.reducedAssurance !== true) {
         let parsed: unknown;
