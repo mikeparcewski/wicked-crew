@@ -1718,7 +1718,6 @@ export const CATALOG_V2_CARDS: readonly CardSeedV2[] = [
       "intent",
       "project",
       "repo?",
-      "documents?",
       "seats"
     ],
     "delivers": "document",
@@ -1851,7 +1850,6 @@ export const CATALOG_V2_CARDS: readonly CardSeedV2[] = [
       "intent",
       "project",
       "repo?",
-      "documents?",
       "seats"
     ],
     "delivers": "document",
