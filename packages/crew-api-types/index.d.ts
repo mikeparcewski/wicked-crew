@@ -1978,7 +1978,8 @@ export interface SeatDefaults {
   effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | null;
 }
 
-/** (api-types next) Provider and model options from GET /seat-defaults on daemons with managed seats. */
+/** (api-types next) A CLI a managed seat can use: whether it is ready, whether it lists its models, and its effort
+ *  levels. From GET /seat-defaults on daemons with managed seats. */
 export interface SeatProvider {
   key: string;
   name: string;
@@ -10869,7 +10870,7 @@ export interface PersonProposalBody {
   /** The person's words after the command, the job's intent. */
   words?: string;
   source: 'pick' | 'command' | 'question' | 'suggestion' | 'swap';
-  /** (api-types next) Verbatim line of a completed answer. Send only when the daemon advertises chatAnswerContext. */
+  /** (api-types next) Verbatim line of a completed answer in this chat. Send only when the daemon advertises chatAnswerContext. */
   priorAnswer?: { runId: string; quote: string };
   requestId: string;
 }
