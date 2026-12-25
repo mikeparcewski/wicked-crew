@@ -19,7 +19,7 @@ mentioned only where a daemon release depends on them.
 
 ### Added
 
-- **Choose a saved workflow in this project.** Chat can now open its job card. Saved workflows have no static slash command. Only built-in workflows are detected automatically. Repository maps use the selected requirements at launch.
+- **Repository maps use the selected requirements at launch.** The catalog resolves saved workflows for the current project. Only built-in workflows are detected automatically. Starting a saved workflow from chat needs the matching chat integration.
 - **Import a Wicked Labs recording with its original introduction and chapter order.** Crew checks the approved plan and recording receipt before asking a compatible Interactive editor to import the footage.
 - **On a daemon that requires sign-in, changing a video cut can now draw its title card, end card and burned-in captions in the Studio theme's colours instead of neutral grey.** This applies only to cuts that follow the theme. A change can still come out grey, for example when it waits more than two minutes to render or overlaps with someone else's video activity in the same documents folder. New drafts in the plain document style (`doc`) are now told not to put coloured rules, accent borders or banners around headings. The document list (`GET /api/v1/interactive/docs`) can also report a document's saved editor kind (`artifact_kind`), but only when the document service saves one, which version 0.17.0 does not.
 - **Crew can count Studio views and component use by day.** The receiver accepts names from the served catalog and is on by default when that catalog is available. Studio handles consent before sending. The active receiver prunes files outside a 30-day window.

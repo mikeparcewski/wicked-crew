@@ -53,7 +53,10 @@ describe('a seeded chat open makes its proposal the first time (F36)', () => {
     workflowCatalog: async () => ({ workflows: BUILTIN_WORKFLOWS, unavailable: [] }),
     getWorkflow: (id: string) => BUILTIN_WORKFLOWS.find((w) => w.id === id),
     catalog: async () => [{ id: 'demo_record' }],
-    listPresets: async () => [],
+    listPresets: async (projectId?: string) => projectId === 'p-demo' ? [{
+      name: 'reading-brief', scope: 'project', project_id: projectId, created_by: 'api',
+      steps: [{ id: 'read', catalog: 'understand', instructions: 'List decisions and open questions.' }],
+    }] : [],
     supportsPowerMode: () => false,
     chatClose: async () => undefined,
     chatList: async () => [],
@@ -105,6 +108,31 @@ describe('a seeded chat open makes its proposal the first time (F36)', () => {
     const chat = await app.inject({ method: 'GET', url: `/api/v1/chats/${body.chatId}` });
     expect(chat.statusCode, chat.body).toBe(200);
     expect(await proposalPids(body.chatId)).toEqual([body.proposal!.proposal.pid]);
+  });
+
+  it.each(['reading-brief', 'unknown-workflow'])('an unsupported pick %s leaves no chat and keeps the request id free', async (card) => {
+    const ids = async () => {
+      const list = await app.inject({ method: 'GET', url: '/api/v1/chats?limit=20' });
+      expect(list.statusCode, list.body).toBe(200);
+      return (list.json() as { items: { id: string }[] }).items.map((chat) => chat.id).sort();
+    };
+    const before = await ids();
+    const requestId = randomUUID();
+    const refused = await app.inject({
+      method: 'POST', url: '/api/v1/chats',
+      payload: { projectId: 'p-demo', seed: { card, source: 'pick' }, requestId, accepts: ['job'] },
+    });
+    expect(refused.statusCode, refused.body).toBe(400);
+    expect(refused.json()).toMatchObject({ code: 'card_unknown' });
+    expect(await ids()).toEqual(before);
+    const corrected = await seededOpen(requestId);
+    expect(corrected.statusCode, corrected.body).toBe(201);
+    const body = corrected.json() as OpenBody;
+    expect(body.adopted).toBeUndefined();
+    expect(body.seedRefused).toBeUndefined();
+    expect(body.proposal?.proposal.shape?.card).toBe('migrate');
+    expect(await ids()).toEqual([...before, body.chatId].sort());
+    expect(launches).toHaveLength(0);
   });
 
   it('a retry with the same request id is adopted: the same chat and the same proposal, nothing opened again', async () => {

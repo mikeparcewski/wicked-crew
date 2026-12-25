@@ -188,7 +188,7 @@ import { attachRepoToProject, createProjectRecorded, registerProjectRoutes, type
 import { registerProjectAggregateRoutes } from './project-aggregates.js';
 import { composeLaunch, composePreflight, registerProductRoutes, requirementsMapEvidence } from './product.js';
 import { registerProductPublishRoutes } from './product-publish.js';
-import { buildWorkflowCatalogV2, jobCard, parseCommand, resolveOption } from '../workflow-catalog/build-v2.js';
+import { buildWorkflowCatalogV2, parseCommand, resolveOption } from '../workflow-catalog/build-v2.js';
 import { DEFAULT_PROJECT_ID } from '../projects/default-project.js';
 import { DETECT_MAX_CHARS, DETECT_TIMEOUT_MS, DetectService, shadowCheck } from '../workflow-catalog/detect-service.js';
 import { checkLaunchShape, LaunchShapeSchema, launchShapeOf, servedFor, withBriefLines, type LaunchTarget, type ShapeReads } from '../workflow-catalog/shape.js';
@@ -5919,16 +5919,9 @@ export function registerRoutes(
     return { view: (out.body as { view: import('../core/types.js').ChatProposalView }).view };
   };
   /** A seed's card, checked before a chat is opened for it (a hidden card only by its alias). `null` = it resolves. */
-  const seedCardRefusal = async (card: string, projectId?: string): Promise<string | null> => {
+  const seedCardRefusal = (card: string): string | null => {
     if (card.startsWith('/')) return parseCommand(card) === null ? `no job has the command ${card.slice(0, 80)}` : null;
-    let c = CATALOG_V2_CARDS.find((x) => x.id === card);
-    if (c === undefined) {
-      try {
-        c = jobCard(card, await servedFor(shapeReads, projectId));
-      } catch {
-        return 'The saved workflow catalog could not be read. Nothing was opened.';
-      }
-    }
+    const c = CATALOG_V2_CARDS.find((x) => x.id === card);
     if (c === undefined) return `there is no job called “${card.slice(0, 80)}”`;
     return c.hidden === true ? `${c.title} is reached only by its own command` : null;
   };
@@ -5962,7 +5955,7 @@ export function registerRoutes(
           audit.record('chat.proposal.refused', seedActor, { detail: { reason: 'not_a_person', what: 'seed' } });
           return reply.code(403).send({ code: 'proposal_refused', error: `only a person starts a chat with a job (you are ${seedActor.kind}/${seedActor.trust}). Nothing was opened.` });
         }
-        const bad = await seedCardRefusal(b.seed.card, b.projectId);
+        const bad = seedCardRefusal(b.seed.card);
         if (bad !== null) return reply.code(400).send({ code: 'card_unknown', error: bad });
         seedChatId = proposalRunId(`seed\u0000${seedActor.id}\u0000${b.requestId!}`);
         const record = seedRequests!.get(seedChatId);
