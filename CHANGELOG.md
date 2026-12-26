@@ -12,6 +12,7 @@ mentioned only where a daemon release depends on them.
 
 ### Fixed
 
+- **This change has no effect for users of the product.** It adds and updates tests, and adds an internal option that no product feature uses yet.
 - **`semver` is now a runtime dependency of wicked-crew.** A production install (`npm install wicked-crew` without dev dependencies) now has it; the resolved version and every Wicked pin are unchanged.
 
 ### Added

@@ -181,6 +181,8 @@ type ExecOpts = {
   killSignal?: NodeJS.Signals;
   /** Own the probe's process tree and confirm its exit before releasing its working directory. */
   killProcessTree?: boolean;
+  /** Keep bounded stdout from a normal nonzero process exit for a typed result reader. */
+  captureFailureStdout?: boolean;
 };
 
 export const EXEC_PROCESS_TREE_DRAIN_MS = 1000;
@@ -194,7 +196,7 @@ async function waitUntil(check: () => boolean, deadline: number): Promise<boolea
 }
 
 /** Probe-only execution: execFile's abort kills just the wrapper, not its descendants. */
-async function execProcessTree(file: string, args: string[], opts: ExecOpts, env: NodeJS.ProcessEnv, maxBuffer: number): Promise<{ stdout: string; stderr: string }> {
+async function execProcessTree(file: string, args: string[], opts: ExecOpts, env: NodeJS.ProcessEnv, maxBuffer: number, captureFailureStdout = false): Promise<{ stdout: string; stderr: string }> {
   opts.signal?.throwIfAborted();
   const windows = process.platform === 'win32';
   const child = spawn(file, args, {
@@ -212,7 +214,15 @@ async function execProcessTree(file: string, args: string[], opts: ExecOpts, env
     child.once('error', fail);
     child.once('close', (code, signal) => {
       closed = true;
-      if (code !== 0) failure ??= Object.assign(new Error('Probe command failed'), { code, signal });
+      if (code !== 0 && failure === undefined) {
+        const error = Object.assign(new Error('Probe command failed'), { code, signal });
+        // Only a normal exit can complete a protocol record. Never parse partial
+        // data after overflow, cancellation or a signal, or log the raw output.
+        if (captureFailureStdout && code !== null && !signal) {
+          Object.defineProperty(error, 'stdout', { value: Buffer.concat(output.stdout).toString('utf8') });
+        }
+        failure = error;
+      }
       resolve();
     });
   });
@@ -313,8 +323,8 @@ export async function execCapped(
     // uv's, the estate CLI's or a version probe's. An explicit `opts.env` is scrubbed the same way,
     // so a caller that spreads `process.env` is covered too. A git also loses the raw Azure DevOps credential and runs
     // with fsmonitor off (`gitChildEnv`, crew#1843).
-    const { killProcessTree, ...execOpts } = opts;
-    if (killProcessTree) return await execProcessTree(file, launch.args, opts, launch.env, maxBuffer);
+    const { killProcessTree, captureFailureStdout, ...execOpts } = opts;
+    if (killProcessTree) return await execProcessTree(file, launch.args, opts, launch.env, maxBuffer, captureFailureStdout);
     return await execFileAsync(file, launch.args, {
       ...execOpts,
       maxBuffer,
