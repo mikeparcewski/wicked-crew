@@ -695,8 +695,8 @@ const SOURCE_MANAGEMENT_ROUTES: ReadonlySet<string> = new Set(['catalog', 'descr
 
 const HUMAN_ONLY_RULES = [
   {
-    routes: new Set([`${API_PREFIX}/system/restart`, `${API_PREFIX}/system/cluster/install`]),
-    path: new RegExp(`^${API_PREFIX}/system/(?:restart|cluster/install)$`),
+    routes: new Set([`${API_PREFIX}/system/restart`, `${API_PREFIX}/system/cluster/install`, `${API_PREFIX}/system/cluster/inspect`, `${API_PREFIX}/system/cluster/setup`]),
+    path: new RegExp(`^${API_PREFIX}/system/(?:restart|cluster/(?:install|inspect|setup))$`),
     reason: "restarting the daemon or installing its cluster is a human admin's only",
   },
   {
@@ -782,7 +782,8 @@ export function requiredTrust(method: string, path: string, body: unknown): Trus
   if (path.startsWith(`${API_PREFIX}/governance/`)) return 'admin';
   if (path === `${API_PREFIX}/settings`) return 'admin';
   // Settings' system actions (restart the daemon, install its cluster) are an admin's.
-  if (path === `${API_PREFIX}/system/restart` || path === `${API_PREFIX}/system/cluster/install`) return 'admin';
+  if (path === `${API_PREFIX}/system/restart` || path === `${API_PREFIX}/system/cluster/install`
+    || path === `${API_PREFIX}/system/cluster/inspect` || path === `${API_PREFIX}/system/cluster/setup`) return 'admin';
   if (
     method === 'PATCH' &&
     PROJECT_DETAIL_PATH.test(path) &&

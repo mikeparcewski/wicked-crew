@@ -223,6 +223,16 @@ describe('container seat login routes', () => {
     expect(openTerminal).not.toHaveBeenCalled();
   });
 
+  it('opens the managed Antigravity terminal with the Core-provided argv', async () => {
+    const { app, exec, openTerminal } = build();
+    const argv = ['/fixture/kubectl', 'exec', '-it', 'login-agy', '--', '/usr/local/bin/wicked-agy-login', 'login'];
+    exec.mockResolvedValueOnce({ stdout: JSON.stringify(argv), stderr: '' });
+    const res = await app.inject({ method: 'POST', url: '/api/v1/seats/agy/container-login' });
+    expect(res.statusCode).toBe(201);
+    expect(exec.mock.calls[0]?.[1]).toEqual(['seat-login', 'argv', 'agy']);
+    expect(openTerminal).toHaveBeenCalledOnce();
+  });
+
   it('rejects invalid size/body before spawning', async () => {
     const { app, exec } = build();
     for (const payload of [{ cols: 0 }, { cmd: ['anything'] }]) {

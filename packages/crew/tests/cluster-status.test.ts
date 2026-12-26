@@ -11,7 +11,7 @@ import {
   ClusterStatusReader,
   publicText,
   clusterDiagnostics,
-  clusterInstallCommand,
+  clusterInspectCommand,
   clusterRows,
   engineCommand,
   gatewayNamespace,
@@ -76,6 +76,54 @@ describe('ClusterStatusReader', () => {
     expect((await second).kind).toBe('ok');
     await reader.read(); expect(exec).toHaveBeenCalledTimes(2);
   });
+  it('keeps a bounded timeout for each caller when the process and caller timers coincide', async () => {
+    vi.useFakeTimers();
+    try {
+      const exec = vi.fn((_exe: string, _args: string[], opts: { timeout: number }) =>
+        new Promise<{ stdout: string; stderr: string }>((_, reject) => {
+          setTimeout(() => reject(Object.assign(new Error('child timed out'), { killed: true, signal: 'SIGTERM' })), opts.timeout);
+        }));
+      const reader = new ClusterStatusReader(() => ({ exe: '/core', home: '/h', exec }));
+      const start = Date.now();
+      const first = reader.read();
+      await vi.advanceTimersByTimeAsync(500);
+      const other = reader.read();
+      await vi.advanceTimersByTimeAsync(CLUSTER_TIMEOUT_MS - 500);
+      const a = await first;
+      const b = await other;
+      const rows = clusterRows(a, true, start, reader.engine());
+      expect(exec).toHaveBeenCalledTimes(1);
+      expect([a, b]).toEqual([{kind: 'timeout', ms: CLUSTER_TIMEOUT_MS}, {kind: 'timeout', ms: CLUSTER_TIMEOUT_MS - 500}]);
+      await vi.advanceTimersByTimeAsync(0);
+      const next = reader.read();
+      await vi.advanceTimersByTimeAsync(CLUSTER_TIMEOUT_MS);
+      expect((await next).kind).toBe('timeout');
+      expect(exec).toHaveBeenCalledTimes(2);
+      expect(rows.gateway).toMatchObject({ state: 'unknown', timeoutMs: CLUSTER_TIMEOUT_MS });
+    } finally { vi.useRealTimers(); }
+  });
+  it('does not start another probe while a timed out child is still shutting down', async () => {
+    vi.useFakeTimers();
+    try {
+      let release!: () => void;
+      const exec = vi.fn(() => new Promise<{ stdout: string; stderr: string }>((resolve) => {
+        release = () => resolve({ stdout: JSON.stringify(READY), stderr: '' });
+      }));
+      const reader = new ClusterStatusReader(() => ({ exe: '/core', home: '/h', exec }));
+      const first = reader.read();
+      await vi.advanceTimersByTimeAsync(CLUSTER_TIMEOUT_MS);
+      expect((await first).kind).toBe('timeout');
+      expect((await reader.read()).kind).toBe('timeout');
+      expect(exec).toHaveBeenCalledTimes(1);
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      const fresh = reader.read();
+      await vi.advanceTimersByTimeAsync(1);
+      release();
+      expect((await fresh).kind).toBe('ok');
+      expect(exec).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
   it('a caller never waits past the engine bound, whatever bound it asks for (crew#1780: proven on fake time)', async () => {
     vi.useFakeTimers();
     try {
@@ -101,6 +149,18 @@ describe('clusterRows', () => {
     expect(cluster.details).toMatchObject({ context: 'rancher-desktop', controllerReady: true, runNamespaces: 2, pendingPods: 1, gateway: 'serving' });
     expect(gateway).toMatchObject({ key: 'gateway', state: 'ok', reason: 'serving (in the cluster)' });
   });
+  it('reports blocked scheduling without treating a normal pending pod or the gateway as a failure', () => {
+    const { cluster, gateway } = clusterRows(ok({
+      ...READY, pendingPods: 3, unschedulablePods: 2, insufficientMemoryPods: 1,
+    }), true, at);
+    expect(cluster).toMatchObject({
+      state: 'degraded',
+      reason: expect.stringContaining('1 pod cannot start because Kubernetes reports insufficient memory. 1 pod is unschedulable.'),
+      details: expect.objectContaining({ pendingPods: 3, unschedulablePods: 2, insufficientMemoryPods: 1 }),
+    });
+    expect(gateway.state).toBe('ok');
+    expect(clusterRows(ok({ ...READY, unschedulablePods: 0, insufficientMemoryPods: 0 }), true, at).cluster.state).toBe('ok');
+  });
   it('each gateway state', () => {
     expect(clusterRows(ok({ ...READY, gateway: 'starting' }), true, at).gateway.state).toBe('degraded');
     expect(clusterRows(ok({ ...READY, gateway: 'stopped' }), true, at).gateway).toMatchObject({ state: 'down', reason: expect.stringContaining('quarantine') });
@@ -114,10 +174,10 @@ describe('clusterRows', () => {
     expect(fresh.reason).toContain('waits for the first seat run');
     expect(clusterRows(ok({ ...READY, gateway: 'starting', runNamespaces: 2 }), true, at).gateway.reason).toBe('starting: its pod is not serving yet');
   });
-  it('a fresh state home that boots "ok" but has no namespace of its own is down, with the install command (known first-run gap)', () => {
+  it('a fresh state home that boots "ok" but has no namespace of its own is down, with a read-only check (known first-run gap)', () => {
     const engine = { exe: '/opt/core/wicked-core', home: '/srv/state' };
     const { cluster, gateway } = clusterRows(ok({ ...READY, gateway: 'absent', runNamespaces: 0, daemonNamespace: 'missing' }), true, at, engine);
-    expect(cluster).toMatchObject({ state: 'down', reason: expect.stringContaining("own namespace isn't installed"), remedy: expect.stringContaining('/opt/core/wicked-core cluster install --admin-context rancher-desktop --home /srv/state') });
+    expect(cluster).toMatchObject({ state: 'down', reason: expect.stringContaining("own namespace isn't installed"), remedy: expect.stringContaining('/opt/core/wicked-core cluster inspect --admin-context rancher-desktop --home /srv/state') });
     expect(gateway.state).toBe('unknown');
     // An engine that does not say (older) or says present keeps the old reading.
     expect(clusterRows(ok({ ...READY, daemonNamespace: 'present' }), true, at, engine).cluster.state).toBe('ok');
@@ -126,7 +186,7 @@ describe('clusterRows', () => {
   it('an older engine (no field): a sign-in that proved the namespace missing keeps the row down until a read says present', () => {
     const engine = { exe: '/opt/core/wicked-core', home: '/srv/older-engine-home' };
     noteNamespaceMissing(engine.home);
-    expect(clusterRows(ok({ ...READY, gateway: 'absent', runNamespaces: 0 }), true, at, engine).cluster).toMatchObject({ state: 'down', remedy: expect.stringContaining('cluster install --admin-context rancher-desktop --home /srv/older-engine-home') });
+    expect(clusterRows(ok({ ...READY, gateway: 'absent', runNamespaces: 0 }), true, at, engine).cluster).toMatchObject({ state: 'down', remedy: expect.stringContaining('cluster inspect --admin-context rancher-desktop --home /srv/older-engine-home') });
     expect(clusterRows(ok({ ...READY, daemonNamespace: 'present' }), true, at, engine).cluster.state).toBe('ok');
     // The read said present: the note is gone, so a later read with no field is ok again.
     expect(clusterRows(ok({ ...READY }), true, at, engine).cluster.state).toBe('ok');
@@ -155,7 +215,7 @@ describe('clusterRows', () => {
   });
   it('not configured, not answering, no controller: down, with the one repair', () => {
     const none = clusterRows(ok({ configured: false, reachable: false, kind: 'no_cluster' }), true, at);
-    expect(none.cluster).toMatchObject({ state: 'down', remedy: expect.stringContaining('wicked-core cluster install') });
+    expect(none.cluster).toMatchObject({ state: 'down', remedy: expect.stringContaining('Open Seats → Runtime') });
     expect(none.gateway.state).toBe('down');
     const off = clusterRows(ok({ configured: true, reachable: false, kind: 'cluster_unreachable', context: 'rancher-desktop' }), true, at);
     expect(off.cluster).toMatchObject({ state: 'down', reason: "Kubernetes isn't answering (context rancher-desktop), so no seat can start", remedy: expect.stringContaining('Rancher Desktop') });
@@ -166,18 +226,20 @@ describe('clusterRows', () => {
       expect(row.remedy).not.toContain('Docker Desktop');
     }
     const noCtl = clusterRows(ok({ ...READY, controller: { ready: false, detail: 'no sandboxes CRD' } }), true, at);
-    expect(noCtl.cluster).toMatchObject({ state: 'down', reason: expect.stringContaining('no sandboxes CRD'), remedy: expect.stringContaining('cluster install') });
+    expect(noCtl.cluster).toMatchObject({ state: 'down', reason: expect.stringContaining('no sandboxes CRD'), remedy: expect.stringContaining('Seats → Runtime') });
   });
   it('crew#1844: every command a row names is filled in for this daemon, so it pastes and runs', () => {
     const engine = { exe: join(homedir(), '.wicked', 'bin/wicked-core'), home: join(homedir(), '.wicked-crew') };
     // The engine's own document for a state home with no cluster (wicked-core k8s/mod.rs resolve_settings).
     const none = clusterRows(ok({ configured: false, reachable: false, kind: 'no_cluster', detail: 'no cluster is configured for this daemon: run `wicked-core cluster install` or set WICKED_K8S_CONTEXT (the current kubectl context is never used implicitly)' }), true, at, engine);
-    expect(none.cluster.remedy).toBe("Run `~/.wicked/bin/wicked-core cluster install --admin-context rancher-desktop --home ~/.wicked-crew` (rancher-desktop is Rancher Desktop's cluster; for a different cluster, use its context), then re-check.");
+    expect(none.cluster.remedy).toContain('Open Seats → Runtime');
+    expect(none.cluster.remedy).toContain('`~/.wicked/bin/wicked-core cluster inspect --admin-context rancher-desktop --home ~/.wicked-crew`');
+    expect(none.cluster.remedy).not.toContain('cluster install');
     expect(none.gateway.remedy).toBe(none.cluster.remedy);
     const unread = clusterRows({ kind: 'error', error: 'boom', ms: 1 }, true, at, engine);
     expect(unread.cluster.remedy).toBe('Re-check; if it persists, run `~/.wicked/bin/wicked-core cluster status --home ~/.wicked-crew` by hand.');
     const noCtl = clusterRows(ok({ ...READY, controller: { ready: false } }), true, at, engine);
-    expect(noCtl.cluster.remedy).toContain('`~/.wicked/bin/wicked-core cluster install --admin-context rancher-desktop --home ~/.wicked-crew`');
+    expect(noCtl.cluster.remedy).toContain('`~/.wicked/bin/wicked-core cluster inspect --admin-context rancher-desktop --home ~/.wicked-crew`');
     for (const row of [none.cluster, none.gateway, unread.cluster, noCtl.cluster]) {
       expect(row.remedy).not.toMatch(/<[^>]+>/);
     }
@@ -209,7 +271,7 @@ describe('clusterRows', () => {
     expect(engineCommand({ exe: 'bin/engine', home: null }, 'cluster status')).toBe(`${shellPath(join(process.cwd(), 'bin', 'engine'))} cluster status`);
     expect(engineCommand({ exe: 'bin/engine', home: null }, 'cluster status')).not.toMatch(/^bin\//);
     expect(engineCommand({ exe: 'engine', home: null }, 'cluster status')).toBe('engine cluster status');
-    expect(clusterInstallCommand({ exe: '/opt/wc', home: '/var/crew' })).toBe('/opt/wc cluster install --admin-context rancher-desktop --home /var/crew');
+    expect(clusterInspectCommand({ exe: '/opt/wc', home: '/var/crew' })).toBe('/opt/wc cluster inspect --admin-context rancher-desktop --home /var/crew');
   });
   it("names the gateway's namespace the way the engine derives it from the state home (crew#1851)", () => {
     // wicked-core src/k8s/mod.rs: owner_id = "w" + the first 12 hex of sha256(the canonical home, missing tail kept);

@@ -100,9 +100,11 @@ import type {
   LaunchRunInput,
   ListMemoriesResponse,
   ListProposalsResponse,
+  CheckSeatImagesResponse,
   RebuildSeatImagesResponse,
   SystemRestartResponse,
   ClusterInstallResponse,
+  ClusterSetupOptions,
   ResolveRunResponse,
   MemoryCoverageResponse,
   MemoryItem,
@@ -162,7 +164,8 @@ import {
 } from './chat-scope.js';
 import { buildRequirementsMaps, publishRequirementsMaps, REQUIREMENTS_MAP_DIR } from './chat-requirements.js';
 import { AskPathIndex, isAskTurn } from './ask-paths.js';
-import { chatTurnStep, resolveChatWorkflow, servedChatWorkflows, writeCapableStep, type ChatWorkflow } from './chat-workflow.js';
+import { capabilityGuides } from '../skills/capabilities.js';
+import { INFRASTRUCTURE, chatTurnStep, resolveChatWorkflow, servedChatWorkflows, writeCapableStep, type ChatWorkflow } from './chat-workflow.js';
 import { reassignRefusedSeats } from '../core/reassign-refusal.js';
 import { allowedRootsFor, isInsideRoot, mayBeInsideRoot, openWithSystemDefault, relativeUnder } from './open-path.js';
 import {
@@ -439,7 +442,8 @@ import { createGovernanceAutoDrain } from './governance-autodrain.js';
 import { DEFAULT_DAEMON_PORT } from '../cli/port.js';
 import type { ServicePlatform } from '../cli/service.js';
 import { ClusterInstaller, detectSupervisor, manualRestartHelp, restartHook, validContext, type SupervisorKind } from './system-actions.js';
-import { scratchInstallDockerHost } from './scratch-daemon.js';
+import { ClusterSetup, MacCheckDeclined, MacPromptLimited, inspectBody, reviewReference, setupBody, setupEnvironment } from './cluster-setup.js';
+import { SCRATCH_ENV_ID, scratchInstallDockerHost } from './scratch-daemon.js';
 import { startOnLoginStatus } from './start-on-login.js';
 import { foldDeadletters } from './governance-health.js';
 import { RetryIndex } from './retry-index.js';
@@ -502,7 +506,7 @@ import { sharedConformanceProvisioner, conformanceRuntimeReady, conformanceRunti
 import { EditorRegistry } from '../editors/registry.js';
 import { packSkillsPort } from '../editors/pack-extras.js';
 import { registerEditorRoutes } from '../editors/routes.js';
-import { unitTokenProbe, type UnitTokenProbe } from './seat-token.js';
+import { seatTokenClear, unitTokenProbe, type UnitTokenProbe } from './seat-token.js';
 import { broadcast } from '../events/bus.js';
 import type { AppActionStore } from '../apps/actions/store.js';
 import { AppWritePath } from '../apps/actions/write-path.js';
@@ -13517,6 +13521,141 @@ export function registerRoutes(
   // into a daemon that is leaving, and the busy check below stays true up to the exit.
   let restarting = false;
   const RESTARTING = 'the daemon is restarting; try again once it is back';
+  const setup = new ClusterSetup(clusterSystemExec);
+  const setupEnv = () => {
+    const db = typeof adapter.dbPath === 'string' && adapter.dbPath && adapter.dbPath !== ':memory:' ? adapter.dbPath : null;
+    const env = setupEnvironment(coreExe(), db ? stateHomeOfDb(db) : null, isContainerSeatFloor(), Boolean(process.env[SCRATCH_ENV_ID]));
+    if (env.access === 'ready' && security.authMode !== 'required') {
+      // A local loopback caller has no authenticated identity. On the Mac
+      // require independent confirmation before resolving the account file.
+      if (process.platform !== 'darwin') return { access: 'admin' as const };
+      env.runtime.macConfirmation = true;
+    }
+    return env;
+  };
+  const setupBusy = () => restarting || clusterInstaller.current()?.running === true
+    || seatImageRebuilder.current()?.running === true || setup.current()?.state === 'running';
+  const humanAdmin = (actor: Actor) => isHumanOperator(actor) && trustAtLeast(actor, 'admin');
+  const setupDenied = 'Only a human administrator can check or change the runtime.';
+  const recordSetupRejection = async (req: FastifyRequest, reason: string, ref?: string): Promise<void> => {
+    try {
+      await audit.recordDurable('system.cluster.setup.rejected', actorOf(req),
+        { detail: { reason, ...(ref ? { reviewRef: reviewReference(ref) } : {}) } });
+    } catch {
+      // Keep the refusal and its status even when the audit disk is full.
+      req.log.warn('Could not save the rejected runtime setup request.');
+    }
+  };
+  app.get(
+    `${V}/system/cluster/options`,
+    { config: { manifest: { responseType: 'ClusterSetupOptions', statusCodes: [200, 403, 503] } } },
+    async (req, reply) => {
+      const actor = actorOf(req);
+      if (!(await seatTokenClear(req, reply, actor, seatProbe, setupDenied))) return reply;
+      // Preparing the skill environment can take minutes on first use.
+      // Local checks and progress do not depend on these optional guides.
+      const list = runtime.skills?.preparingGuides
+        ? { state: 'loading' as const, choices: [] }
+        : await capabilityGuides(runtime.skills, INFRASTRUCTURE);
+      // Setup can publish a worker profile during the async guide read.
+      // Read access and progress together so success never keeps the form open.
+      const environment = humanAdmin(actor) ? setupEnv() : null;
+      const access = environment?.access ?? 'admin';
+      const desktop = environment?.access === 'ready' && environment.runtime.config === null;
+      const macConfirmation = environment?.access === 'ready' && environment.runtime.macConfirmation;
+      const status = humanAdmin(actor) ? setup.current() : null;
+      reply.header('Cache-Control', 'no-store');
+      return reply.send({ access, status, ...(desktop ? { desktopConfig: true } : {}), ...(macConfirmation ? { macConfirmation: true } : {}),
+        guides: list.choices.map((r) => r.guide), guidance: list.state } satisfies ClusterSetupOptions);
+    },
+  );
+  app.post(
+    `${V}/system/cluster/inspect`,
+    { config: { manifest: { requestType: 'ClusterInspectionRequest', responseType: 'ClusterInspection', statusCodes: [200, 400, 403, 409, 503] } } },
+    async (req, reply) => {
+      const actor = actorOf(req);
+      if (!humanAdmin(actor)) return reply.code(403).send({ error: setupDenied });
+      if (!(await seatTokenClear(req, reply, actor, seatProbe, setupDenied))) return reply;
+      const body = inspectBody.safeParse(req.body);
+      if (!body.success) return reply.code(400).send({ error: 'Enter a Kubernetes context name from the trusted configuration on this machine.' });
+      const env = setupEnv();
+      if (env.access !== 'ready') return reply.code(503).send({ error: 'The local runtime is not available for setup. Check the prerequisites in Seats.' });
+      if (setupBusy()) return reply.code(409).send({ error: 'Wait for the running system action to finish.' });
+      const useDesktop = body.data.useDesktopConfig === true;
+      if (useDesktop !== (env.runtime.config === null)) return reply.code(409).send({ error: 'Refresh the setup options and choose the source for this check.' });
+      const source = useDesktop ? 'desktop' : 'configured';
+      const context = body.data.context;
+      const limited = () => {
+        audit.record('system.cluster.inspect', actor, { detail: { inspected: false, source, reason: 'mac_prompt_limited' } });
+        return reply.code(409).send({ code: 'mac_prompt_limited', error: 'Wait two minutes before asking the Mac for another check.' });
+      };
+      if (env.runtime.macConfirmation && !body.data.confirmationCode) {
+        const confirmationCode = setup.challenge(env.runtime, actor.id, context, useDesktop);
+        if (!confirmationCode) return limited();
+        audit.record('system.cluster.challenge', actor, { detail: { source, context } });
+        reply.header('Cache-Control', 'no-store');
+        return reply.code(409).send({ code: 'mac_verification', confirmationCode, error: 'Enter the six digits on the Studio Mac.' });
+      }
+      const result = await setup.inspect(env.runtime, actor.id, context, useDesktop, body.data.confirmationCode)
+        .catch((e: unknown) => { if (e instanceof MacCheckDeclined || e instanceof MacPromptLimited) return e; throw e; });
+      if (result instanceof MacPromptLimited) return limited();
+      if (result instanceof MacCheckDeclined) {
+        audit.record('system.cluster.inspect', actor, { detail: { inspected: false, source, reason: 'confirmation_required' } });
+        return reply.code(403).send({ code: 'confirmation_required', error: 'Check cancelled or expired. Enter the code on the Studio Mac to allow this check.' });
+      }
+      audit.record('system.cluster.inspect', actor, { detail: { inspected: result !== null, context, source, target: result?.target, modes: result?.allowedModes,
+        reviewRef: result ? reviewReference(result.review) : undefined,
+        confirmedBy: result ? (env.runtime.macConfirmation ? 'mac_dialog' : 'administrator') : undefined } });
+      if (!result) return reply.code(409).send({ error: 'Could not verify that context. Check that Kubernetes is running, the context exists, and you can read cluster status. Nothing changed.' });
+      reply.header('Cache-Control', 'no-store');
+      return reply.send(result);
+    },
+  );
+  app.post(
+    `${V}/system/cluster/setup`,
+    { config: { manifest: { requestType: 'ClusterSetupRequest', responseType: 'ClusterSetupStatus', statusCodes: [202, 400, 403, 409, 503] } } },
+    async (req, reply) => {
+      const actor = actorOf(req);
+      if (!humanAdmin(actor)) return reply.code(403).send({ error: setupDenied });
+      if (!(await seatTokenClear(req, reply, actor, seatProbe, setupDenied))) return reply;
+      const body = setupBody.safeParse(req.body);
+      if (!body.success) {
+        await recordSetupRejection(req, 'invalid_request');
+        return reply.code(400).send({ error: 'Confirm the mode and the exact target you reviewed.' });
+      }
+      const env = setupEnv();
+      if (env.access !== 'ready') {
+        await recordSetupRejection(req, 'unavailable', body.data.review);
+        return reply.code(503).send({ error: 'This runtime is not available for setup.' });
+      }
+      if (setupBusy()) {
+        await recordSetupRejection(req, 'busy', body.data.review);
+        return reply.code(409).send({ error: 'Wait for the running system action to finish.' });
+      }
+      const { mode, target, context } = body.data;
+      const review = { mode, target, context, prepareImage: body.data.prepareImage === true, source: env.runtime.config === null ? 'desktop' : 'configured',
+        reviewRef: reviewReference(body.data.review) };
+      const started = setup.start(env.runtime, actor.id, {
+        mode, target, context, review: body.data.review, ...(body.data.prepareImage ? { prepareImage: true } : {}),
+      },
+        async (namespace) => {
+          await audit.recordDurable('system.cluster.setup', actor, { detail: { ...review, namespace,
+            confirmedBy: env.runtime.macConfirmation ? 'mac_dialog' : 'administrator' } });
+        },
+        async (end) => {
+          await audit.recordDurable('system.cluster.outcome', actor, { detail: { ...review, state: end.state, reason: end.reason, left: end.left } });
+          if (end.state === 'succeeded') {
+            try { rosterWithStanding.workerChecks?.onRuntimeReady?.(); }
+            catch { req.log.warn('The connected worker could not start its automatic checks.'); }
+          }
+        });
+      if (!started) {
+        await recordSetupRejection(req, 'review_invalid', body.data.review);
+        return reply.code(409).send({ error: 'Check the context again. This preview expired, changed, or was already used.' });
+      }
+      return reply.code(202).send(started);
+    },
+  );
   const seatImageStatus = runtime.seatImageStatus ?? seatImageStatusVia(coreExe);
   // The roster's seats (on the container floor every seat runs in an image); `null` when unreadable.
   const rosterSeatsNow = (): RosterSeatLike[] => {
@@ -13534,6 +13673,27 @@ export function registerRoutes(
     }
   };
 
+  // Run the same engine-owned refresh as startup, including a fresh exercise
+  // for unchanged images. No package, executable or image comes from the client.
+  app.post(
+    `${V}/system/seat-images/check`,
+    { config: { manifest: { responseType: 'CheckSeatImagesResponse', statusCodes: [202, 403, 409, 503] } } },
+    async (req, reply) => {
+      if (!isHumanOperator(actorOf(req))) return reply.code(403).send({ error: 'Only a person can check for worker updates' });
+      const checks = rosterWithStanding.workerChecks;
+      if (!checks || !isContainerSeatFloor()) {
+        return reply.code(503).send({ started: false, reason: 'Worker updates are unavailable on this server.' } satisfies CheckSeatImagesResponse);
+      }
+      if (restarting || setup.current()?.state === 'running' || clusterInstaller.current()?.running === true || seatImageRebuilder.current()?.running === true) {
+        return reply.code(409).send({ started: false, reason: 'Wait for the current maintenance to finish.' } satisfies CheckSeatImagesResponse);
+      }
+      if (!checks.refresh()) {
+        return reply.code(409).send({ started: false, reason: 'Worker checks are already running.' } satisfies CheckSeatImagesResponse);
+      }
+      return reply.code(202).send({ started: true } satisfies CheckSeatImagesResponse);
+    },
+  );
+
   // ── POST /system/seat-images/rebuild — the seat images row's fix (api-types 0.162.0) ──
   // A person's only: it builds images in the container runtime for minutes. One at a time; the
   // progress reads on the `seat_images` row.
@@ -13546,9 +13706,12 @@ export function registerRoutes(
         const out: RebuildSeatImagesResponse = { started: false, reason: 'seats run on the host floor: there are no seat images to rebuild', rebuild: null };
         return reply.code(503).send(out);
       }
-      if (restarting || clusterInstaller.current()?.running === true) {
+      if (restarting || setup.current()?.state === 'running' || clusterInstaller.current()?.running === true) {
         const out: RebuildSeatImagesResponse = { started: false, reason: restarting ? RESTARTING : 'a cluster install is running; rebuild when it has finished', rebuild: seatImageRebuilder.current() };
         return reply.code(409).send(out);
+      }
+      if (rosterWithStanding.workerChecks?.running()) {
+        return reply.code(409).send({ started: false, reason: 'Worker checks are running.', rebuild: null } satisfies RebuildSeatImagesResponse);
       }
       // A rebuild already running is 409 before anything else is asked of a busy runtime.
       const active = seatImageRebuilder.current();
@@ -13570,7 +13733,7 @@ export function registerRoutes(
       }
       const known = new Set(st.value.seats.map((x) => x.cli));
       // Re-checked after the awaits above: a restart (or an install) that latched meanwhile wins.
-      if (restarting || clusterInstaller.current()?.running === true) {
+      if (restarting || setup.current()?.state === 'running' || clusterInstaller.current()?.running === true) {
         const out: RebuildSeatImagesResponse = { started: false, reason: restarting ? RESTARTING : 'a cluster install is running; rebuild when it has finished', rebuild: seatImageRebuilder.current() };
         return reply.code(409).send(out);
       }
@@ -13605,7 +13768,7 @@ export function registerRoutes(
         return reply.code(409).send(out);
       }
       // Not while the engine is mid-install or mid-rebuild, and not twice: checked and latched with NO await between them.
-      if (restarting || clusterInstaller.current()?.running === true || seatImageRebuilder.current()?.running === true) {
+      if (restarting || setup.current()?.state === 'running' || clusterInstaller.current()?.running === true || seatImageRebuilder.current()?.running === true) {
         const out: SystemRestartResponse = { restarting: restarting, reason: restarting ? 'a restart is already under way' : 'a cluster install or seat image rebuild is running; restart when it has finished', supervisor };
         return reply.code(409).send(out);
       }
@@ -13629,6 +13792,13 @@ export function registerRoutes(
     async (req, reply) => {
       const actor = actorOf(req);
       if (!isHumanOperator(actor) || !trustAtLeast(actor, 'admin')) return reply.code(403).send({ error: 'Only an admin person can install the cluster' });
+      if (!(await seatTokenClear(req, reply, actor, seatProbe, setupDenied))) return reply;
+      // A desktop daemon must never bypass its reviewed setup via the legacy installer.
+      if (process.env['WICKED_SETUP_DESKTOP'] === '1' || process.env['WICKED_SETUP_KUBECONFIG']?.trim()) {
+        await recordSetupRejection(req, 'legacy_desktop_install');
+        return reply.code(409).send({ started: false, reason: 'Review this installation in Seats → Runtime.', install: null } satisfies ClusterInstallResponse);
+      }
+      if (setup.current()?.state === 'running') return reply.code(409).send({ started: false, reason: 'Runtime setup is running.', install: null } satisfies ClusterInstallResponse);
       const body = (req.body ?? {}) as { context?: unknown };
       if (typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some((k) => k !== 'context')) return reply.code(400).send({ error: 'Invalid request body: only "context" is accepted' });
       const context = body.context === undefined ? RANCHER_CONTEXT : body.context;

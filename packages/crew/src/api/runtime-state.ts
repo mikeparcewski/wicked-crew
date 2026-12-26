@@ -1,6 +1,6 @@
 import { execCapped } from '../core/exec.js';
 import { crewStateHome } from '../projects/state-home.js';
-import { clusterInstallCommand, readClusterStatus, type EngineSpot } from './cluster-status.js';
+import { setupHint, readClusterStatus, type EngineSpot } from './cluster-status.js';
 import type { ExecLike } from './seat-container-login.js';
 
 /**
@@ -22,9 +22,8 @@ export const CONTROLLER_DOWN_REASON = "The cluster's sandbox controller isn't re
 /** How a bench for a cluster that was never set up for this daemon starts (crew#1844): a distinct reason, never
  *  {@link RUNTIME_DOWN_REASON}, since starting Kubernetes does not help. Studio reads this lead. */
 export const NO_CLUSTER_LEAD = 'No Kubernetes cluster is set up for these helpers yet';
-/** The bench words for no cluster: the lead and the install command filled in for this daemon (crew#1844). */
 export function noClusterReason(engine: EngineSpot): string {
-  return `${NO_CLUSTER_LEAD}. Set one up: \`${clusterInstallCommand(engine)}\``;
+  return `${NO_CLUSTER_LEAD}. ${setupHint(engine)}`;
 }
 
 export type ContainerRuntimeState = 'up' | 'down' | 'unknown';
@@ -82,6 +81,7 @@ export class RuntimeState implements RuntimeStateReader {
     this.pending = Promise.resolve().then(async () => {
       let next: ContainerRuntimeState = 'down';
       let why = RUNTIME_DOWN_REASON;
+      let namespaceMissing = false;
       try {
         const env = this.deps.env ?? process.env;
         const exe = this.deps.exe !== undefined ? this.deps.exe() : (env['WICKED_CORE_EXE'] ?? '').trim() || null;
@@ -90,17 +90,19 @@ export class RuntimeState implements RuntimeStateReader {
         const doc = await readClusterStatus({ exe, home, exec: (file, args, opts) => exec(file, args, { ...opts, env }), timeoutMs: CHECK_TIMEOUT_MS });
         // A reachable cluster whose controller is known not ready cannot create a seat either; one whose
         // controller could not be read proves neither (it never clears a known controller outage).
-        if (doc.configured && doc.reachable && doc.controller === null) return;
+        namespaceMissing = doc.reachable && doc.daemonNamespace === 'missing';
+        if (doc.configured && doc.reachable && doc.controller === null && !namespaceMissing) return;
         // Not configured: no cluster was set up for this state home (starting Kubernetes would not help), unless the
         // engine found no kubectl at all, which is Rancher Desktop not installed or not started.
         if (!doc.configured) why = /\bno kubectl\b/i.test(doc.detail ?? '') ? RUNTIME_DOWN_REASON : noClusterReason({ exe, home });
+        else if (namespaceMissing) why = 'Kubernetes is reachable, but this Studio profile has no worker namespace. Open Seats and choose Connect an existing runtime.';
         else if (doc.reachable && !doc.controller?.ready) why = CONTROLLER_DOWN_REASON;
         else if (doc.reachable) next = 'up';
       } catch { /* No engine CLI, a timeout or no status document is unavailable. */ }
       // Down takes three misses in a row (a check on a loaded laptop can time out with Docker up, and
       // a false "down" benches every container seat); up takes one answer.
       this.misses = next === 'down' ? this.misses + 1 : 0;
-      if (next === 'down' && this.misses < DOWN_AFTER_MISSES) return;
+      if (next === 'down' && !namespaceMissing && this.misses < DOWN_AFTER_MISSES) return;
       if (this.closed) return;
       if (next === 'down') this.why = why;
       if (next === this.current) return;
