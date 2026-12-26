@@ -7,7 +7,7 @@
 // exercised without a child process.
 
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
-import { lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer, type Server } from 'node:http';
@@ -42,6 +42,7 @@ import {
   readCrewSidecar,
   readLock,
   INTERACTIVE_SPEC,
+  resolveInteractiveSpec,
   resolveInteractiveBinary,
 } from '../src/interactive/bridge-pool.js';
 
@@ -440,6 +441,31 @@ describe('bridge pool keying + discovery (§7.2)', () => {
       healthTimeoutMs: 100,
     });
     await expect(pool.ensure(dir)).rejects.toThrow();
+  });
+
+  it('an older service crew did not start is left running, and the text asks for a save before a stop', async () => {
+    await fakeBridge(dir);
+    const lock = join(dir, '.wi-serve.json');
+    writeFileSync(lock, JSON.stringify({ ...JSON.parse(readFileSync(lock, 'utf8')), version: '0.1.0' }));
+    let spawned = 0;
+    const signals: unknown[] = [];
+    const pool = new InteractiveBridgePool({
+      spawn: () => {
+        spawned++;
+        return { on: () => undefined, unref: () => undefined } as unknown as ChildProcess;
+      },
+      kill: (...args) => { signals.push(args); },
+    });
+    const err = await pool.ensure(dir).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BridgeUnavailableError);
+    const hint = (err as BridgeUnavailableError).hint;
+    expect(hint).toContain('Wicked Interactive 0.1.0 is already running');
+    expect(hint).toContain(`this Crew needs ${resolveInteractiveSpec().range}`);
+    expect(hint).not.toContain('kill');
+    expect(hint.indexOf('Save open work')).toBeLessThan(hint.indexOf('to stop it'));
+    expect(hint.indexOf('Save open work')).toBeGreaterThan(-1);
+    expect(spawned).toBe(0);
+    expect(signals).toEqual([]);
   });
 
   it('a burst of concurrent first requests starts ONE bridge, not N', async () => {

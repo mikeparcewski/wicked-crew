@@ -911,7 +911,10 @@ export class InteractiveBridgePool {
     if (versionMismatch && match !== 'names-it') {
       throw new BridgeUnavailableError(
         `the interactive bridge for ${root} (pid ${live.pid}) has version ${live.version}; this daemon needs ${range}`,
-        `stop it yourself (kill ${live.pid}); the next request starts a compatible bridge`,
+        // Studio shows only this text. A stopped service loses unsaved work, so it asks for the save first.
+        `Wicked Interactive ${live.version} is already running for this folder (pid ${live.pid}), and this Crew needs ${range}. ` +
+          `Save open work where that service is in use and wait for its document jobs to finish. ` +
+          `Then ask the person who started it to stop it, and open the document again in the same project`,
       );
     }
     // crew#510: a sidecar that names this pid but a DIFFERENT bridge instance is about a bridge
