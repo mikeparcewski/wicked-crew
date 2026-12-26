@@ -187,6 +187,20 @@ export class DecisionService {
     this.deps.announce?.({ type: 'sharedChanged', kind: 'proposal' });
   }
 
+  /** A rule that was in force for the team is not any more. Whoever's decision it was, the rule was everyone's. */
+  private readonly ruleRetired = (ruleId: string): void => {
+    this.deps.announce?.({ type: 'sharedChanged', kind: 'rule', id: ruleId });
+  };
+
+  /** Retire a rule a landing replaces, and say so. */
+  private async retireReplaced(old: string): Promise<void> {
+    try {
+      if ((await this.deps.adapter.retireConformanceRule(old)) !== false) this.ruleRetired(old);
+    } catch (err) {
+      this.log(`[decisions] retiring superseded rule ${old} failed: ${message(err)}`);
+    }
+  }
+
   /** The decision that filed a queue entry the ledger does not link yet (a crash before the link was written), or `null`. */
   async unlinkedDecisionOf(proposalId: string): Promise<DecisionRecord | null> {
     if (this.deps.ledger.pending().length === 0) return null;
@@ -401,7 +415,7 @@ export class DecisionService {
       provenance: { ...built.rule.provenance, source_kinds: ['operator-words'] },
       ...(supersedes.length > 0 ? { supersedes } : {}),
     };
-    const landing = await landPolicyRule({ adapter: this.deps.adapter, audit: this.deps.audit }, { rule, steeringType: built.steeringType }, actor, {
+    const landing = await landPolicyRule({ adapter: this.deps.adapter, audit: this.deps.audit, onRetired: this.ruleRetired }, { rule, steeringType: built.steeringType }, actor, {
       via: 'decision',
       proposalId,
       decisionId: id,
@@ -422,11 +436,7 @@ export class DecisionService {
       throw new DecisionError(502, error);
     }
     for (const old of supersedes) {
-      try {
-        await this.deps.adapter.retireConformanceRule(old);
-      } catch (err) {
-        this.log(`[decisions] retiring superseded rule ${old} failed: ${message(err)}`);
-      }
+      await this.retireReplaced(old);
     }
     this.outcome({
       id,
@@ -516,7 +526,7 @@ export class DecisionService {
       }
       // The rule lands before the approval, so a landing_failed decision may have a live rule:
       // a dismissed decision has nothing in force.
-      const withdrawn = await withdrawLandedRule(this.deps.adapter, view.proposal_id);
+      const withdrawn = await withdrawLandedRule(this.deps.adapter, view.proposal_id, this.ruleRetired);
       if (withdrawn !== null) throw new DecisionError(502, withdrawn);
     }
     this.outcome({ id, state: 'dismissed', by: byOf(actor), reason, ...(view.proposal_id !== undefined ? { proposal_id: view.proposal_id } : {}) });
@@ -549,7 +559,7 @@ export class DecisionService {
         recordProposalDecision(this.deps.audit, actor, view.proposal_id, 'restated');
         this.queueChanged(record);
         // The rule lands before the approval: a landing_failed decision may have a live rule.
-        const withdrawn = await withdrawLandedRule(this.deps.adapter, view.proposal_id);
+        const withdrawn = await withdrawLandedRule(this.deps.adapter, view.proposal_id, this.ruleRetired);
         if (withdrawn !== null) throw new DecisionError(502, withdrawn);
       } catch (err) {
         if (err instanceof DecisionError) throw err;
@@ -595,7 +605,7 @@ export class DecisionService {
       provenance: { ...built.rule.provenance, source_kinds: ['operator-words'] },
       supersedes,
     };
-    const landing = await landPolicyRule({ adapter: this.deps.adapter, audit: this.deps.audit }, { rule, steeringType: built.steeringType }, actor, {
+    const landing = await landPolicyRule({ adapter: this.deps.adapter, audit: this.deps.audit, onRetired: this.ruleRetired }, { rule, steeringType: built.steeringType }, actor, {
       via: 'decision-widen',
       proposalId,
       decisionId: id,
@@ -612,7 +622,7 @@ export class DecisionService {
       // queue row (a stale row would route to remember() and report the original rule as landed).
       let retired: string;
       try {
-        await this.deps.adapter.retireConformanceRule(landing.ruleId);
+        if ((await this.deps.adapter.retireConformanceRule(landing.ruleId)) !== false) this.ruleRetired(landing.ruleId);
         retired = `rule ${landing.ruleId} was retired`;
       } catch (retireErr) {
         retired = `retiring rule ${landing.ruleId} FAILED (${message(retireErr)})`;
@@ -621,11 +631,7 @@ export class DecisionService {
       throw new DecisionError(502, `the review queue (estate) refused the widening after its rule landed: ${message(err)}; ${retired}`);
     }
     for (const old of supersedes) {
-      try {
-        await this.deps.adapter.retireConformanceRule(old);
-      } catch (err) {
-        this.log(`[decisions] retiring superseded rule ${old} failed: ${message(err)}`);
-      }
+      await this.retireReplaced(old);
     }
     for (const r of remembered) {
       this.outcome({ id: r.record.id, state: 'widened', by: byOf(actor), rule_id: landing.ruleId, proposal_id: proposalId });

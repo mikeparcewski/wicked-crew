@@ -263,6 +263,85 @@ describe('DC-S4a structured hosts → ledger → one landing path', () => {
     expect(heard(h)).toEqual([{ type: 'sharedChanged', kind: 'proposal', run_id: 'r1' }, { type: 'sharedChanged', kind: 'proposal', run_id: 'r1' }]);
   });
 
+  // A landing puts the rule in force before estate confirms: turning the decision down afterwards takes a live rule from
+  // everyone, and their pages show it as active until they hear.
+  const live = (h: Harness, pid: string, over: Partial<ConformanceRule> = {}): string => {
+    const id = `proposal:${pid}`;
+    h.rules.set(id, { id, rule_type: 'policy', statement: 's', severity: 'warn', confidence: 1, targets: {}, provenance: { source: 'chat', source_kinds: ['doc'] }, ...over } as unknown as ConformanceRule);
+    return id;
+  };
+  const ruleOut = (id: string): unknown => ({ type: 'sharedChanged', kind: 'rule', id });
+
+  it('a landing estate did not confirm, then dismissed: the team hears that the rule is out, and only that', async () => {
+    const h = await harness();
+    const d = taken(h, { chat_id: 'c1' });
+    const pid = await h.service.offer(d);
+    const plain = h.estate.tool.getMockImplementation()!;
+    h.estate.tool.mockImplementation(async (name, args) => { if (name === 'proposal.approve') throw new Error('store locked'); return plain(name, args); });
+    await expect(h.service.remember(d.id, ME, { how: 'chip' })).rejects.toThrow('did not confirm');
+    expect(h.rules.get(`proposal:${pid}`)?.retired).not.toBe(true);
+    h.frames.length = 0;
+    await h.service.dismiss(d.id, ME, 'one-off');
+    expect(h.rules.get(`proposal:${pid}`)?.retired).toBe(true);
+    expect(heard(h)).toEqual([ruleOut(`proposal:${pid}`)]);
+  });
+
+  it('matched to an existing rule, or turned down from the queue, with its rule already live: the same', async () => {
+    const h = await harness();
+    const same = taken(h, { chat_id: 'c1' }, { route: 'maybe-restated', rule_ref: 'r-old' });
+    const first = live(h, await h.service.offer(same));
+    const queued = taken(h, { chat_id: 'c1' });
+    const second = live(h, await h.service.offer(queued));
+    await h.service.same(same.id, ME, true);
+    expect((await h.app.inject({ method: 'POST', url: `/api/v1/proposals/${second.slice('proposal:'.length)}/reject`, headers: HUMAN })).statusCode).toBe(200);
+    expect(heard(h)).toEqual([ruleOut(first), ruleOut(second)]);
+    // An ordinary policy proposal turned down with its rule live: the queue and the rules both changed for the team.
+    const { id } = (await h.estate.tool('proposal.submit', { kind_type: 'policy:testing', payload: { rule: 'x' }, facets: {} })) as { id: string };
+    const third = live(h, id);
+    h.frames.length = 0;
+    expect((await h.app.inject({ method: 'POST', url: `/api/v1/proposals/${id}/reject`, headers: HUMAN })).statusCode).toBe(200);
+    expect(heard(h)).toEqual([{ type: 'sharedChanged', kind: 'proposal' }, ruleOut(third)]);
+  });
+
+  it('no rule, one already out, or one that could not be taken out: nobody is told a rule left', async () => {
+    const h = await harness();
+    const none = taken(h, { chat_id: 'c1' });
+    await h.service.offer(none);
+    await h.service.dismiss(none.id, ME, 'one-off');
+    const out = taken(h, { chat_id: 'c1' });
+    live(h, await h.service.offer(out), { retired: true } as Partial<ConformanceRule>);
+    await h.service.dismiss(out.id, ME, 'one-off');
+    const stuck = taken(h, { chat_id: 'c1' });
+    live(h, await h.service.offer(stuck));
+    h.adapter['retireConformanceRule']!.mockRejectedValueOnce(new Error('store busy'));
+    await expect(h.service.dismiss(stuck.id, ME, 'one-off')).rejects.toThrow('could not be retired');
+    expect(heard(h)).toEqual([]);
+  });
+
+  it('a widening estate did not confirm: its rule was live, so the team hears it is out; the narrower rules stay', async () => {
+    const h = await harness();
+    const one = taken(h, { chat_id: 'c1' });
+    const two = taken(h, { chat_id: 'c1' }, { project_id: 'heron' });
+    for (const d of [one, two]) await h.service.remember(d.id, ME, { how: 'chip' });
+    const kept = [...h.rules.keys()];
+    const plain = h.estate.tool.getMockImplementation()!;
+    h.estate.tool.mockImplementation(async (name, args) => { if (name === 'proposal.approve') throw new Error('store locked'); return plain(name, args); });
+    h.frames.length = 0;
+    await expect(h.service.widen(one.id, ME)).rejects.toThrow('refused the widening after its rule landed');
+    const successor = [...h.rules.keys()].find((id) => !kept.includes(id))!;
+    expect(h.rules.get(successor)?.retired).toBe(true);
+    for (const id of kept) expect(h.rules.get(id)?.retired, id).not.toBe(true);
+    expect(heard(h)).toEqual([ruleOut(successor)]);
+  });
+
+  it('a rule a new one replaces is announced as out once it is', async () => {
+    const old = { id: 'r-old', rule_type: 'policy', statement: 'old', severity: 'warn', confidence: 1, targets: {}, provenance: { source: 'chat', source_kinds: ['doc'] } } as unknown as ConformanceRule;
+    const h = await harness({ inForce: [old] });
+    const d = taken(h, { chat_id: 'c1' }, { route: 'conflict', rule_ref: 'r-old' });
+    await h.service.remember(d.id, ME, { how: 'chip' });
+    expect(heard(h)).toEqual([ruleOut('r-old'), { type: 'sharedChanged', kind: 'proposal' }]);
+  });
+
   it('an ordinary proposal turned down is still announced to the team', async () => {
     const h = await harness();
     const { id } = (await h.estate.tool('proposal.submit', { kind_type: 'memory', payload: { content: 'x' }, facets: {} })) as { id: string };

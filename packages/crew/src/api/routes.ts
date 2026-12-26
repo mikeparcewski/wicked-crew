@@ -12851,7 +12851,7 @@ export function registerRoutes(
       return landFailed(built.error);
     }
     // THE landing (probe, upsert, read-back, audit) — shared with the decision landing (DC-S4a).
-    const landing = await landPolicyRule({ adapter, audit }, built, actorOf(req), {
+    const landing = await landPolicyRule({ adapter, audit, onRetired: (rule) => announceShared({ type: 'sharedChanged', kind: 'rule', id: rule }) }, built, actorOf(req), {
       via: 'proposal-approve',
       proposalId: id,
     });
@@ -12916,7 +12916,7 @@ export function registerRoutes(
     recordProposalDecision(audit, actorOf(req), id.trim(), 'rejected');
     // A policy proposal's rule lands before its approval, so a still-pending proposal may already
     // have a live rule (a crash or an unconfirmed approve in between): rejecting it withdraws it.
-    const withdrawn = await withdrawLandedRule(adapter, id.trim());
+    const withdrawn = await withdrawLandedRule(adapter, id.trim(), (rule) => announceShared({ type: 'sharedChanged', kind: 'rule', id: rule }));
     if (withdrawn !== null) return reply.code(502).send({ error: withdrawn });
     return rejected;
   });

@@ -48,6 +48,7 @@ const PRIVATE_FRAMES: Array<[string, unknown]> = [
 const OPEN_FRAMES: Array<[string, unknown]> = [
   ['shared job teamEvent', team('plan.proposed', SHARED, { steps: [{ instructions: 'shared job text' }] })], ['shared job unit frame', { type: 'unitCompleted', session: SHARED }],
   ['campaign node run', team('path.started', CAMPAIGN)], ['org level project activity', { type: 'projectActivity', project_id: 'p1', payload: { note: 'org' } }],
+  ['a rule taken out of force, whoever\'s decision it came from', { type: 'sharedChanged', kind: 'rule', id: 'proposal:p1' }],
   ['presence / members without ids', { type: 'teamEvent', event: { event_type: 'wicked.team.member.joined', payload: { seat: 'claude' } } }], ['plain frame', { type: 'health' }],
 ];
 
