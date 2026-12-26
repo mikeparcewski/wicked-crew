@@ -3260,7 +3260,7 @@ export function registerRoutes(
         const shown = entries.filter((e) => {
           const rec = e as unknown as { runId?: unknown; detail?: Record<string, unknown> | null };
           if (typeof rec.runId === 'string' && runHiddenFrom(req, rec.runId)) return false;
-          for (const k of ['chatId', 'chat', 'chat_id']) {
+          for (const k of ['chatId', 'chat', 'chat_id', 'conversationId']) {
             const c = rec.detail?.[k];
             if (typeof c === 'string' && security.authMode === 'required' && !chatHistory?.ownedAt(c, actorOf(req).id, e.ts)) return false;
           }

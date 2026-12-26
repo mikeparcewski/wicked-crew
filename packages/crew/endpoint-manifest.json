@@ -824,6 +824,20 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/conversations/:id/advisories",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/conversations/:id/advisories",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": []
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/decisions",
       "requestType": null,
       "responseType": "ListDecisionsResponse",
@@ -2703,6 +2717,34 @@
         404,
         409
       ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/rigor",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/rigor/jobs/:id",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/rigor/jobs/:id/handoff",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/rigor/models/:seat",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": []
     },
     {
       "method": "GET",
