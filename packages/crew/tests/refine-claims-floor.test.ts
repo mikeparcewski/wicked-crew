@@ -205,3 +205,39 @@ it.skipIf(!REQUIRED && !garden)('a refused rewording of a carried citation says 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// The refusal said only "claims: 1 uncited-number", so the person could not tell which figure was meant. What is refused
+// stays the same: a figure that was already in the document, a changed one and a new one.
+it.skipIf(!REQUIRED && !garden)('a revision refused for figures without a source names them and says what the person can do', async () => {
+  if (!garden) throw new Error('WICKED_CLAIMS_FLOOR=required but WICKED_GARDEN_ROOT is missing (expected a wicked-garden checkout)');
+  const dir = mkdtempSync(join(tmpdir(), 'crew-refine-figures-'));
+  try {
+    const docsRoot = join(dir, 'docs');
+    mkdirSync(join(docsRoot, 'deck'), { recursive: true });
+    writeFileSync(join(docsRoot, 'deck', '_v0.html'), '<html><body><p>Launch 21 March</p></body></html>');
+    writeFileSync(join(docsRoot, 'deck', 'versions.json'), JSON.stringify({ head: 0, versions: [{ version: 0, parent: null, html_file: '_v0.html' }] }));
+    const out = join(dir, 'revised.html');
+    const notes = join(dir, 'notes.json');
+    writeFileSync(notes, JSON.stringify({ left_out: [], sources: [], assumptions: [] }));
+    const guard = async (...texts: string[]) => {
+      writeFileSync(out, `<html><body><h1>Plan</h1>${texts.map((t) => `<p>${t}</p>`).join('')}</body></html>`);
+      const result = await guardRefine({
+        outPath: out, notesPath: notes, runId: RUN, docsRoot, doc: 'deck', base: 0, allow: [], allowOf: () => [],
+        claims: { files: [], packetBytes: () => Buffer.alloc(0), repos: [] },
+      }, { floor: { gardenRoot: () => garden }, garden: { gardenRoot: () => garden } });
+      return result.ok ? 'lands' : result.reason;
+    };
+    const wayOut = (that: string, typed: string): string => `. Ask again with the source or without ${that}. If you typed ${typed} from the document by hand first`;
+    expect(await guard('Next steps follow')).toBe('lands');
+    expect(await guard('Launch 21 March')).toBe(`the changed document would have a figure without a source: 21 in “Launch 21 March”${wayOut('that figure', 'it yourself, remove it')}`);
+    expect(await guard('Launch 28 March')).toContain('28 in “Launch 28 March”');
+    expect(await guard('Launch 21 March', 'We need 45 seats', 'Budget $60', 'Top 3 risks', 'Doors open at 7 pm')).toBe(
+      `the changed document would have 5 figures without a source: 21 in “Launch 21 March”; 45 in “We need 45 seats”; 60 in “Budget $60” and 2 more${wayOut('those figures', 'any of them yourself, remove those')}`);
+    // With another breach the floor's own words stay, and the figure is still named.
+    const both = await guard('Owner: TBD', 'We need 45 seats');
+    expect(both).toContain('did not meet the document floor: claims: 1 placeholder, 1 uncited-number');
+    expect(both).toContain('Also, the changed document would have a figure without a source: 45 in “We need 45 seats”');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);

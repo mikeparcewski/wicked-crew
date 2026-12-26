@@ -178,6 +178,23 @@ function movedCitationsNote(revision: readonly ClaimFinding[], base: readonly Cl
     `repository as it is now.`;
 }
 
+/** The sentence that names the figures without a source a revision is refused for (three at most, then a count) and says
+ *  what the person can do. Empty when there are none. */
+function unsourcedFiguresNote(findings: readonly ClaimFinding[]): string {
+  const found = findings.filter((f) => f.kind === 'uncited-number');
+  if (found.length === 0) return '';
+  const named = found.slice(0, 3).map((f) => {
+    const figures = /^number\(s\) (.+?) with no /.exec(f.detail)?.[1];
+    return `${figures !== undefined ? `${figures} in ` : ''}“${oneLine(f.text, 80)}”`;
+  });
+  const [figures, that, it] = found.length === 1 ? ['a figure', 'that figure', 'it'] : [`${found.length} figures`, 'those figures', 'any of them'];
+  return (
+    `the changed document would have ${figures} without a source: ${named.join('; ')}` +
+    `${found.length > 3 ? ` and ${found.length - 3} more` : ''}. Ask again with the source or without ${that}. ` +
+    `If you typed ${it} yourself, remove ${it === 'it' ? 'it' : 'those'} from the document by hand first`
+  );
+}
+
 export type RefineGuardResult =
   | { ok: true; floor: DraftFloorVerdict; kept: number }
   | { ok: false; reason: string; floor?: DraftFloorVerdict };
@@ -244,7 +261,10 @@ export async function guardRefine(input: RefineGuardInput, io: RefineGuardIo = {
   if ('refused' in checked) return { ok: false, reason: checked.refused };
   const { floor, missing, base } = checked;
   if (floor.verdict === 'fail') {
-    const notes = `${missingReposNote(missing)}${movedCitationsNote(floor.claimFindings ?? [], base ?? [])}`;
+    const figures = unsourcedFiguresNote(floor.claimFindings ?? []);
+    // Nothing else is wrong: the sentence says it all, without the floor's own terms.
+    if (figures !== '' && floor.breaches.length === 1 && /^claims: \d+ uncited-number —/.test(floor.breaches[0]!)) return { ok: false, reason: figures, floor };
+    const notes = `${figures === '' ? '' : ` Also, ${figures}.`}${missingReposNote(missing)}${movedCitationsNote(floor.claimFindings ?? [], base ?? [])}`;
     const breaches = oneLine(floor.breaches.join(' '), 400);
     // A note is a sentence of its own: the breach before it ends with a full stop.
     const ended = notes !== '' && !/[.!?…]$/.test(breaches) ? `${breaches}.` : breaches;
