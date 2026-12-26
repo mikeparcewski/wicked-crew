@@ -109,6 +109,15 @@ describe('extractCitations — what is a citation, and what is prose', () => {
     expect(got[0]).toMatchObject({ kind: 'line', line: 2086, symbol: 'build_worker_command' });
   });
 
+  it('extracts full dotted filenames and their suffixes', () => {
+    const text = 'See test/math.test.js:6-8, `src/index.d.ts:Config`, and vite.config.ts.';
+    expect(extractCitations(text, roots)).toEqual([
+      { raw: 'test/math.test.js:6-8', kind: 'line', path: 'test/math.test.js', line: 6, lineEnd: 8 },
+      { raw: 'src/index.d.ts:Config', kind: 'symbol', path: 'src/index.d.ts', symbol: 'Config' },
+      { raw: 'vite.config.ts', kind: 'path', path: 'vite.config.ts' },
+    ]);
+  });
+
   it('is not fooled by prose, versions, dates or hex-looking words', () => {
     const text =
       'e.g. the crew 0.7.33 release of 20260929 effaced the old behaviour; i.e. nothing changed. ' +
