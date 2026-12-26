@@ -30,7 +30,7 @@ import { promises as fsp } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { videoPalette } from '../appearance/video-palette.js';
-import { CampaignsUnsupportedError, ChatUnsupportedError, CoreAdapter, DomainRulingUnsupportedError, MaintenanceDrainError, RepoSeatBaseUnsupportedError, RepoUnregisterUnsupportedError, TERMINAL_RUN_STATUSES, ElicitationUnsupportedError, GovernanceReplayUnsupportedError, PlanGateNoteUnsupportedError, PlanLaunchUnsupportedError, SteeringUnsupportedError, addonSupportsCommitBase, addonSupportsDomainScope, addonSupportsQeOverride, addonSupportsReducedAssurance, humanGatePhaseIds, readNewWorkSeats, settingsFilePath, type RunViewsSnapshot } from '../core/adapter.js';
+import { CampaignsUnsupportedError, ChatUnsupportedError, CoreAdapter, DomainRulingUnsupportedError, MaintenanceDrainError, RepoSeatBaseUnsupportedError, RepoUnregisterUnsupportedError, TERMINAL_RUN_STATUSES, ElicitationUnsupportedError, GovernanceReplayUnsupportedError, PlanGateNoteUnsupportedError, PlanLaunchUnsupportedError, SteeringUnsupportedError, addonSupportsCommitBase, addonSupportsDomainScope, addonSupportsHelperGates, addonSupportsQeOverride, addonSupportsReducedAssurance, addonSupportsRigorProfiles, humanGatePhaseIds, readNewWorkSeats, settingsFilePath, type RunViewsSnapshot } from '../core/adapter.js';
 import { codeGraphBuilt, codeGraphDb, confirmedMissingGraph, codeGraphErrorStatus, repoFolderMissing, repoFolderMissingBody, TeamGraphUnsupportedError, type TeamGraphProbe } from '../core/repoPaths.js';
 import type {
   ConformanceRule,
@@ -146,6 +146,7 @@ import {
 } from './seat-container-login.js';
 import { ChatTurnIndex, chatTurnBudgetSecs } from './chat-turns.js';
 import { registerManagedSeatRoutes, type ManagedSeats } from './managed-seats.js';
+import { readStandInReviewModels } from './model-catalog.js';
 import type { ChatRepoRoot, ChatTranscriptStore } from './chat-transcripts.js';
 import {
   CHAT_ID,
@@ -192,7 +193,7 @@ import { attachRepoToProject, createProjectRecorded, registerProjectRoutes, type
 import { registerProjectAggregateRoutes } from './project-aggregates.js';
 import { composeLaunch, composePreflight, registerProductRoutes, requirementsMapEvidence } from './product.js';
 import { registerProductPublishRoutes } from './product-publish.js';
-import { buildWorkflowCatalogV2, parseCommand, resolveOption } from '../workflow-catalog/build-v2.js';
+import { buildWorkflowCatalogV2, parseCommand, resolveOption, supportsHelperGateChoice } from '../workflow-catalog/build-v2.js';
 import { DEFAULT_PROJECT_ID } from '../projects/default-project.js';
 import { DETECT_MAX_CHARS, DETECT_TIMEOUT_MS, DetectService, shadowCheck } from '../workflow-catalog/detect-service.js';
 import { checkLaunchShape, LaunchShapeSchema, launchShapeOf, servedFor, withBriefLines, type LaunchTarget, type ShapeReads } from '../workflow-catalog/shape.js';
@@ -717,6 +718,8 @@ export interface LaunchContext {
   /** (api-types 0.196.0) A chat job's Start chose a power run: a launch that would run phased is refused (409
    *  `power_unavailable`) before the engine is called, never started phased with a notice. */
   powerRequired?: boolean;
+  helperGateSeats?: string[];
+  rigorProfile?: import('wicked-crew-api-types').RigorProfile;
   /** (DES-STANDIN-001 §4, K2a) This launcher asks the stand-in question: a short roster with no consent is answered
    *  `409 stand_in_choice` / `no_usable_helper` before anything is written (`POST /runs`; its callers draw the choice).
    *  Without it a launch takes stand-ins only on the consent a person already gave (the `standInReview` setting). */
@@ -4280,6 +4283,8 @@ export function registerRoutes(
     // wicked-core#850 EX-01/EX-02: forwarded only when the caller sent it — crew never waives
     // assurance on anyone's behalf (a one-CLI launch that did not is TOLD so in its answer, below).
     if (b.reducedAssurance === true) input.reducedAssurance = true;
+    if (ctx.rigorProfile !== undefined) input.rigorProfile = ctx.rigorProfile;
+    if (ctx.helperGateSeats !== undefined) input.helperGateSeats = ctx.helperGateSeats;
     const { powerNotice, humanConfirmNotice } = posture;
     // A chat job's power Start is never run phased in its place (the person chose no plan review for a power run).
     if (posture.powerRefusal !== null) {
@@ -4422,6 +4427,12 @@ export function registerRoutes(
         // Not short (or not asked): launched aware, so a short or lost seat holds at the stand-in gate instead of failing.
         input.standInAware = true;
       }
+    }
+    // An aware run can lose a real reviewer after starting. Keep the accessible models with the
+    // launch so retry and a daemon restart have the same alternate-model decision.
+    if (input.standInAware === true) {
+      const models = await readStandInReviewModels(input.clisJson);
+      if (Object.keys(models).length > 0) input.standInReviewModels = models;
     }
     // DES-L9 / crew#550 — REVISION: `revisesPr` names an OPEN same-repository pull request whose
     // head branch becomes the run's base (`baseRef`, crew-internal → the engine's
@@ -5116,7 +5127,16 @@ export function registerRoutes(
       // by name, never launched on a stale snapshot. A seat added meanwhile still doesn't join (narrowed to the card).
       await rosterWithStanding.ready?.();
       // crew#1590: every seat on the card is named, so an opt-in seat the person picked is on the roster too.
-      const { clisJson } = jobLaunchRoster(launchRosterNaming(rosterWithStanding({ launch: true }), p.seats?.lead ?? undefined, p.seats?.keys ?? []), p);
+      const helperGateSeats = p.helperGateSeats;
+      if (p.rigorProfile !== undefined && (!addonSupportsRigorProfiles() || selfSeated || !supportsHelperGateChoice(resolved, served))) {
+        throw new LaunchRefusal(409, { code: 'rigor_unavailable', error: 'This workflow does not offer a starting rigor choice.' });
+      }
+      if (helperGateSeats !== undefined && (!addonSupportsHelperGates() || selfSeated || !supportsHelperGateChoice(resolved, served))) {
+        throw new LaunchRefusal(409, { code: 'helper_gate_unavailable', error: 'This workflow cannot use Helpers as gates.' });
+      }
+      const named = [...new Set([...(p.seats?.keys ?? []), ...helperGateSeats ?? []])];
+      const proposal = p.seats === undefined ? p : { ...p, seats: { ...p.seats, keys: named } };
+      const { clisJson } = jobLaunchRoster(launchRosterNaming(rosterWithStanding({ launch: true }), p.seats?.lead ?? undefined, named), proposal);
       const common = jobLaunchCommon(p, { runId: d.identity.runId, chatId: d.chatId }, {
         ...(clisJson !== undefined ? { clisJson } : {}),
         selfSeated,
@@ -5174,7 +5194,7 @@ export function registerRoutes(
           // (crew#1884) A person's Start asks the stand-in choice, as studio's Start on POST /runs does: a short roster
           // with no consent reopens the card with the stand_in question. A reshape does not ask: its Start rejects the
           // held plan first, so the question would come after the plan it replaces was gone.
-          { ...ctx, fromProposal: d.pid, ...chatStartStandIns(p), ...(d.power === true ? { powerRequired: true } : {}), ...(p.revisesPr !== undefined ? { revisesPrUrl: p.revisesPr.url } : {}) },
+          { ...ctx, fromProposal: d.pid, ...chatStartStandIns(p), ...(p.rigorProfile !== undefined ? { rigorProfile: p.rigorProfile } : {}), ...(helperGateSeats !== undefined ? { helperGateSeats } : {}), ...(d.power === true ? { powerRequired: true } : {}), ...(p.revisesPr !== undefined ? { revisesPrUrl: p.revisesPr.url } : {}) },
         );
         if (out.statusCode !== 201) throw jobRefusal(out.statusCode, out.payload);
         return;
@@ -6513,6 +6533,7 @@ export function registerRoutes(
     turn: inFlight,
   });
 
+  const RigorProfileSchema = z.enum(['auto', 'low', 'medium', 'high']);
   const ChatMessageSchema = z.strictObject({
     text: z.string().min(1).max(65536),
     targets: z.array(z.string().min(1)).min(1).max(8).optional(),
@@ -6707,6 +6728,39 @@ export function registerRoutes(
       return { state: 'held', ord: held.gated.ord, planRev, reshapeable: !workPlanAccepted(rows), lead: typeof lead === 'string' ? lead : null };
     },
     preflight: async (p) => {
+      if (p.rigorProfile !== undefined) {
+        if (!addonSupportsRigorProfiles() || (p.launch !== undefined && p.launch !== 'run') || p.shape === undefined) return 'This workflow does not offer a starting rigor choice.';
+        const served = await servedFor(shapeReads, p.filedIn.projectId ?? undefined);
+        const resolved = resolveOption(p.shape.card, p.shape.option, served);
+        if (resolved === null || resolved.workflow === null || SELF_SEATED.has(resolved.workflow) || !supportsHelperGateChoice(resolved, served)) {
+          return 'This workflow does not offer a starting rigor choice.';
+        }
+      }
+      if (p.helperGateSeats !== undefined) {
+        if (!addonSupportsHelperGates() || (p.launch !== undefined && p.launch !== 'run') || p.shape === undefined) return 'This workflow cannot use Helpers as gates.';
+        const served = await servedFor(shapeReads, p.filedIn.projectId ?? undefined);
+        const resolved = resolveOption(p.shape.card, p.shape.option, served);
+        if (resolved === null || resolved.workflow === null || SELF_SEATED.has(resolved.workflow) || !supportsHelperGateChoice(resolved, served)) {
+          return 'This workflow cannot use Helpers as gates.';
+        }
+        await rosterWithStanding.ready?.();
+        const roster = rosterWithStanding({ launch: true });
+        const lead = roster.find((seat) => seat.key === p.seats?.lead);
+        const used = new Set<string>();
+        if (lead !== undefined) {
+          used.add(lead.key.split('#')[0]!);
+          if (typeof lead.binary === 'string') used.add(lead.binary);
+        }
+        for (const key of p.helperGateSeats) {
+          const seat = roster.find((row) => row.key === key);
+          if (seat === undefined || primaryRefusal(key, JSON.stringify(roster)) !== null) return `Selected reviewer ${key} is unavailable.`;
+          const family = key.split('#')[0]!;
+          const binary = typeof seat.binary === 'string' ? seat.binary : family;
+          if (used.has(family) || used.has(binary)) return `Choose a different CLI for ${key}; reviewers must be independent of the lead and each other.`;
+          used.add(family);
+          used.add(binary);
+        }
+      }
       // The project it files into still takes runs: an archived one refuses every new attachment (codex r6).
       if (p.filedIn.projectId !== null && p.filedIn.projectId !== DEFAULT_PROJECT_ID) {
         const project = await adapter.projectGet(p.filedIn.projectId).catch(() => null);
@@ -7395,6 +7449,8 @@ export function registerRoutes(
     // gate), `false` = it stops at its plan. Absent = it stops at its plan, as before.
     power: z.boolean().optional(),
     reducedAssurance: z.boolean().optional(),
+    helperGateSeats: z.array(z.string().trim().min(1).max(64)).min(1).max(8).optional(),
+    rigorProfile: RigorProfileSchema.optional(),
   });
   /** (api-types 0.192.0) `POST /chats/:id/proposals`: a person-made proposal, or a revision of the open one. */
   const PersonProposalSchema = z.union([
@@ -7476,6 +7532,8 @@ export function registerRoutes(
         ...(edits !== undefined ? { edits } : {}),
         ...(parsed.data.power !== undefined ? { power: parsed.data.power } : {}),
         ...(parsed.data.reducedAssurance !== undefined ? { reducedAssurance: parsed.data.reducedAssurance } : {}),
+        ...(parsed.data.helperGateSeats !== undefined ? { helperGateSeats: parsed.data.helperGateSeats } : {}),
+        ...(parsed.data.rigorProfile !== undefined ? { rigorProfile: parsed.data.rigorProfile } : {}),
       }, actor, instance);
       return reply.code(out.code).send(out.body);
     },

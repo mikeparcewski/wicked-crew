@@ -1085,6 +1085,16 @@ export function addonSupportsPowerModeStatic(): boolean {
 
 /** (J6 K1) Does the installed addon carry a `domain-extraction` run's scope (`LaunchOptions.scopeJson`,
  *  wicked-core#1922)? Asked of the addon, never inferred from its version. */
+export function addonSupportsHelperGates(): boolean {
+  const probe = (Core as unknown as { supportsHelperGates?: () => boolean }).supportsHelperGates;
+  return typeof probe === 'function' && probe.call(Core) === true;
+}
+
+export function addonSupportsRigorProfiles(): boolean {
+  const probe = (Core as unknown as { supportsRigorProfiles?: () => boolean }).supportsRigorProfiles;
+  return typeof probe === 'function' && probe.call(Core) === true;
+}
+
 export function addonSupportsDomainScope(): boolean {
   const probe = (Core as unknown as { supportsDomainScope?: () => boolean }).supportsDomainScope;
   return typeof probe === 'function' && probe() === true;
@@ -2522,6 +2532,14 @@ export class CoreAdapter {
       }
       opts.excludeSeats = input.excludeSeats;
     }
+    if (input.rigorProfile !== undefined) {
+      if (!addonSupportsRigorProfiles()) throw new Error('The installed engine does not support rigor profiles.');
+      (opts as typeof opts & { rigorProfile?: typeof input.rigorProfile }).rigorProfile = input.rigorProfile;
+    }
+    if (input.helperGateSeats !== undefined) {
+      if (!addonSupportsHelperGates()) throw new Error('The installed engine does not support helper gates.');
+      (opts as typeof opts & { helperGateSeats?: string[] }).helperGateSeats = input.helperGateSeats;
+    }
     if (input.reducedAssurance === true) {
       // Fail CLOSED on an old addon (napi ignores undeclared fields): an addon before the assurance
       // contract has no refusal to opt out of, so the caller's explicit waiver would be recorded
@@ -2540,9 +2558,10 @@ export class CoreAdapter {
       if (!this.supportsStandIns()) {
         throw new Error('stand-in checks need a wicked-core-ts that carries them (Core.independencePreflight and grantStandIns); upgrade the engine');
       }
-      const o = opts as LaunchOptions & { standInAware?: boolean; standInJson?: string };
+      const o = opts as LaunchOptions & { standInAware?: boolean; standInJson?: string; standInModelsJson?: string };
       o.standInAware = true;
       if (input.standIn !== undefined) o.standInJson = JSON.stringify(input.standIn);
+      if (input.standInReviewModels !== undefined) o.standInModelsJson = JSON.stringify(input.standInReviewModels);
     }
     // (program DES-POWER-MODE) Fail CLOSED on an addon without power mode (napi ignores an undeclared
     // field): the run would launch phased while its launcher reported power mode on.

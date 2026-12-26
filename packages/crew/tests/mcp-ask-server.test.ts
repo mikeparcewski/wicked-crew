@@ -248,6 +248,8 @@ describe('ask MCP over HTTP', () => {
 
   it.each([
     [{ question: '' }, 'question'],
+    [{ question: '   ' }, 'question'],
+    [{ question: ' Placeholder ', choices: ['a', 'b'] }, 'question'],
     [{ question: 'Which?', choices: ['A'] }, 'choices'],
     [{ question: 'Which?', recommended: -1 }, 'recommended'],
     [{ question: 'Which?', recommended: 0 }, 'recommended'],

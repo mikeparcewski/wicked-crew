@@ -252,6 +252,14 @@ export const RevisionEditsSchema = z.looseObject({
   revisesPr: z.int().positive().nullable().optional(),
 });
 
+/** A person can explicitly remove the final optional document in a swap.
+ * A seat cannot silently empty that list. Required inputs still hold Start. */
+export const PersonRevisionEditsSchema = RevisionEditsSchema.extend({
+  inputs: z.record(z.string().min(1).max(64), z.union([
+    InputValueSchema, z.strictObject({ kind: z.literal('documents'), tokens: z.tuple([]) }),
+  ])).optional(),
+});
+
 /** A seat's typed revision block: `{"revises":"<pid>","edits":{…}}`. `null` for anything else. */
 export function parseRevisionBlock(body: string): ProposalRevision | null {
   let raw: unknown;
@@ -1664,7 +1672,7 @@ export class ChatProposals {
    * instance those checks passed against: nothing is read for, or written to, a chat that reused the id since. One
    * lock per proposal: a second tab or a double click waits for the first and gets its result.
    */
-  decide(chatId: string, pid: string, body: { decision: 'go' | 'not_now'; edits?: ProposalEdits | undefined; power?: boolean | undefined; reducedAssurance?: boolean | undefined }, actor: Actor, instance: string | null): Promise<DecideResult> {
+  decide(chatId: string, pid: string, body: { decision: 'go' | 'not_now'; edits?: ProposalEdits | undefined; power?: boolean | undefined; reducedAssurance?: boolean | undefined; helperGateSeats?: string[] | undefined; rigorProfile?: ArtifactProposal['rigorProfile'] }, actor: Actor, instance: string | null): Promise<DecideResult> {
     // Keyed by the pid alone (it is unique: `<chat>:<turn uuid>`), so the same proposal answered through an ended chat's
     // archived alias still waits for an in-flight answer through its first name.
     return this.lock.run(`pid\u0000${pid}`, () => this.decideLocked(chatId, pid, body, actor, instance)).then((r) => this.served(r));
@@ -1674,7 +1682,7 @@ export class ChatProposals {
     return { code: 409, body: { code: 'chat_gone', error: CHAT_ENDED, ...(acceptingAt !== undefined ? { acceptingAt } : {}) } };
   }
 
-  private async decideLocked(chatId: string, pid: string, body: { decision: 'go' | 'not_now'; edits?: ProposalEdits | undefined; power?: boolean | undefined; reducedAssurance?: boolean | undefined }, actor: Actor, instance: string | null): Promise<DecideResult> {
+  private async decideLocked(chatId: string, pid: string, body: { decision: 'go' | 'not_now'; edits?: ProposalEdits | undefined; power?: boolean | undefined; reducedAssurance?: boolean | undefined; helperGateSeats?: string[] | undefined; rigorProfile?: ArtifactProposal['rigorProfile'] }, actor: Actor, instance: string | null): Promise<DecideResult> {
     if (this.deps.instanceOf(chatId) !== instance) return this.gone(chatId);
     const records = this.deps.records(chatId);
     const folded = foldProposals(records).get(pid);
@@ -1686,6 +1694,12 @@ export class ChatProposals {
     }
     if (body.reducedAssurance !== undefined && (kind !== 'job' || body.decision !== 'go')) {
       return { code: 400, body: { code: 'reduced_assurance_not_applicable', error: kind !== 'job' ? 'only a job can start with fewer checks' : 'choose fewer checks with Start' } };
+    }
+    if (body.rigorProfile !== undefined && (kind !== 'job' || body.decision !== 'go' || body.reducedAssurance === true)) {
+      return { code: 400, body: { code: 'rigor_unavailable', error: 'Choose rigor when starting a governed job.' } };
+    }
+    if (body.helperGateSeats !== undefined && (kind !== 'job' || body.decision !== 'go' || body.power === true || body.reducedAssurance === true)) {
+      return { code: 400, body: { code: 'helper_gate_unavailable', error: 'Helpers as gates is available on a job with plan review and independent reviewers.' } };
     }
     const reread = (): FoldedProposal => foldProposals(this.deps.records(chatId)).get(pid) ?? folded;
     const ok = (f: FoldedProposal): DecideResult => ({ code: 200, body: { view: viewOf(f) } });
@@ -1755,6 +1769,15 @@ export class ChatProposals {
       }
       // (crew#1884) Reduced assurance skips the checks a stand-in would fill: the person's Go in reduced mode drops the
       // card's stand-in choice (the two are exclusive on the launch).
+      if (body.rigorProfile !== undefined && body.rigorProfile !== again.rigorProfile) {
+        return { code: 409, body: { code: 'rigor_unavailable', error: 'Go again keeps the rigor chosen at Start.', view: viewOf(folded) } };
+      }
+      if (body.helperGateSeats !== undefined && JSON.stringify(body.helperGateSeats) !== JSON.stringify(again.helperGateSeats)) {
+        return { code: 409, body: { code: 'helper_gate_unavailable', error: 'Go again keeps the reviewers chosen at Start.', view: viewOf(folded) } };
+      }
+      if (again.helperGateSeats !== undefined && (body.reducedAssurance === true || body.power === true)) {
+        return { code: 409, body: { code: 'helper_gate_unavailable', error: 'Go again keeps the independent reviewers chosen at Start.', view: viewOf(folded) } };
+      }
       if (body.reducedAssurance === true) again = withoutStandIns({ ...again, reducedAssurance: true });
       return this.go(chatId, folded, again, again === acc.resolution ? acc.edits : { ...(acc.edits ?? {}), ...body.edits }, acc.identity, actor, instance, body.power);
     }
@@ -1812,6 +1835,8 @@ export class ChatProposals {
     if (effective.blocked !== null) {
       return { code: 409, body: { code: 'proposal_blocked', error: effective.blocked, view: viewOf(folded) } };
     }
+    if (body.rigorProfile !== undefined) effective = { ...effective, rigorProfile: body.rigorProfile };
+    if (body.helperGateSeats !== undefined) effective = { ...effective, helperGateSeats: body.helperGateSeats };
     if (body.reducedAssurance === true) effective = withoutStandIns({ ...effective, reducedAssurance: true });
     return this.go(chatId, folded, effective, body.edits ?? null, this.identityOf(effective), actor, instance, body.power);
   }
@@ -2029,6 +2054,8 @@ export class ChatProposals {
     // A Go-only opt-in belongs to that attempt; a reshape card keeps its own prior choice.
     if (folded.proposal.reducedAssurance === true) proposal.reducedAssurance = true;
     else delete proposal.reducedAssurance;
+    delete proposal.helperGateSeats;
+    delete proposal.rigorProfile;
     if (!this.write(chatId, { at: this.now(), turnId: folded.turnId, kind: 'proposal', proposal }, instance)) return null;
     if (ask === null) return foldProposals(this.deps.records(chatId)).get(resolution.pid) ?? null;
     // (crew#1884) The question comes as the job's next version, revising the refused one: a reader that keeps a card it

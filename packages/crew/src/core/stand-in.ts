@@ -184,6 +184,7 @@ export function preflightRefusal(p: IndependencePreflight, oneStep = false): Sta
       `${needsSentence(needed, conditional)} `
       + 'wicked can fill those roles with stand-ins (a fresh session that sees the work but none of the builder\'s reasoning), '
       + 'labelled on the job, every gate, the delivery and the pull request. They are not independent reviews. '
+      + 'Wicked uses a different model when it can select one for that helper. '
       + STAND_IN_CHOICE_ASK,
     preflight: p,
     choices: [
