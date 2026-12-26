@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { CoreAdapter, VIEWS_SNAPSHOT_MAX_AGE_MS } from '../src/core/adapter.js';
+import { registerAuthHooks } from '../src/api/auth.js';
 import { registerRoutes } from '../src/api/routes.js';
 import { GateCache } from '../src/api/gate-cache.js';
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
@@ -31,7 +32,7 @@ let holdFolds: boolean;
 let held: Array<() => void>;
 
 /** A parked run with a few units, about the size of a real one's view. */
-function parkedRun(id: string): unknown {
+function parkedRun(id: string) {
   return {
     session: {
       id, workflow_id: 'feature', problem: `problem ${id} `.repeat(20), status: 'awaiting_human', team_plan: { rev: 1 },
@@ -97,9 +98,9 @@ afterEach(async () => {
   removeScratch(dir);
 });
 
-async function routes(): Promise<FastifyInstance> {
+async function routes(gates = new GateCache(), requests = new ElicitationCache()): Promise<FastifyInstance> {
   app = Fastify({ logger: false });
-  registerRoutes(app, adapter, new GateCache(), new ElicitationCache(), undefined, {
+  registerRoutes(app, adapter, gates, requests, undefined, {
     audit: { record: vi.fn(() => Date.now()) } as unknown as AuditLog,
     authMode: 'off',
   });
@@ -141,6 +142,86 @@ describe('F35: run views are read through one shared snapshot', () => {
     await (core()['launchRun'] as () => Promise<string>)();
     const large = await pollGates(80);
     expect(large).toEqual(small);
+  });
+
+  it('lists decorated runs from a frozen snapshot without cloning the whole store or sharing edits', async () => {
+    const run = parkedRun('work');
+    store = [{
+      ...run,
+      units: run.units.map((u) => ({
+        ...u, assigned_cli: u.ord === 2 ? 'codex' : 'claude', stage: u.ord === 2 ? 'review' : 'build',
+      })),
+    }];
+    const server = await routes();
+    const snapshot = await adapter.runViewsSnapshot();
+    const copies = vi.spyOn(globalThis, 'structuredClone');
+    const [a, b] = await Promise.all([server.inject('/api/v1/runs'), server.inject('/api/v1/runs?limit=1')]);
+    expect(a.statusCode).toBe(200);
+    expect(b.body).toBe(a.body);
+    const served = a.json().runs[0];
+    expect(served.session).toMatchObject({ title: expect.any(String), team_plan: { rev: 1 } });
+    expect(served.units[2]).toMatchObject({ instructions: run.units[2]!.instructions, reassign_refused: ['claude'] });
+    expect(snapshot.views[0]!.session).not.toHaveProperty('title');
+    expect(snapshot.views[0]!.units[2]).not.toHaveProperty('reassign_refused');
+    expect(folds).toBe(1);
+    expect(copies.mock.calls.some(([value]) => value === snapshot.views)).toBe(false);
+  });
+
+  it('reconciles even unserved runs and observes decisions on the next fold', async () => {
+    const active = parkedRun('live');
+    const old = parkedRun('old');
+    const archived = { ...old, session: { ...old.session, status: 'completed', archived_at: 1 } };
+    store = [archived, active];
+    const gates = new GateCache();
+    const requests = new ElicitationCache();
+    const server = await routes(gates, requests);
+    for (const id of ['old', 'live']) {
+      gates.adopt(id, { ord: 2, prompt: 'Review?', lifecycle: 'open', receivedAt: '2026-01-01T00:00:00Z' });
+      requests.create({ runId: id, elicitationId: id, message: 'Continue?', options: null });
+    }
+    const taken = requests.take('old')!;
+    expect((await server.inject('/api/v1/runs?limit=0')).json()).toEqual({ runs: [] });
+    expect(gates.get('live')).toBeDefined();
+    expect(gates.get('old')).toBeUndefined();
+    expect(requests.get('live')).toBeDefined();
+    expect(requests.restoreIfUnchanged('old', taken.entry, taken.gen)).toBe(false);
+    const first = await server.inject('/api/v1/runs?include=archived&limit=1');
+    expect(first.json().runs[0].session.id).toBe('live');
+    expect((await server.inject('/api/v1/runs?limit=01')).statusCode).toBe(400);
+    store = [archived, { ...active, session: { ...active.session, status: 'completed' } }];
+    frame({ type: 'sessionCompleted', session: 'live' });
+    const updated = await server.inject('/api/v1/runs');
+    expect(updated.json().runs).toMatchObject([{ session: { id: 'live', status: 'completed' } }]);
+    expect(gates.get('live')).toBeUndefined();
+    expect(requests.get('live')).toBeUndefined();
+    expect((await server.inject('/api/v1/runs?include=archived')).json().runs).toHaveLength(2);
+  });
+
+  it('checks permission on every read, including a hot snapshot after the bearer is revoked', async () => {
+    app = Fastify({ logger: false });
+    let allowed = true;
+    registerAuthHooks(app, {
+      mode: 'required', allowedOrigins: null,
+      verifiers: [{ name: 'qa', verify: async (token) => allowed && token === 'reader'
+        ? { id: 'reader', kind: 'human', trust: 'observer' } : null }],
+    });
+    registerRoutes(app, adapter, new GateCache(), new ElicitationCache(), undefined, {
+      audit: { record: vi.fn(() => Date.now()) } as unknown as AuditLog,
+      authMode: 'required',
+    });
+    const headers = { authorization: 'Bearer reader' };
+    const url = '/api/v1/runs';
+    expect((await app.inject(url)).statusCode).toBe(401);
+    expect((await app.inject({ url, headers })).statusCode).toBe(200);
+    const decision = await app.inject({
+      method: 'POST', url: '/api/v1/runs/run-0/gate', headers, payload: { decision: 'approve' },
+    });
+    expect(decision.statusCode).toBe(403);
+    allowed = false;
+    const denied = await app.inject({ url, headers });
+    expect(denied.statusCode).toBe(401);
+    expect(denied.body).not.toContain('run-0');
+    expect(folds).toBe(1);
   });
 
   it('sessionsDetail hands each caller its own copy, so a caller decorating it leaves the snapshot and other callers untouched', async () => {

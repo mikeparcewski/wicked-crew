@@ -720,6 +720,8 @@ export interface ChatProposalDeps {
   newWorkSeats?(): Promise<readonly string[] | null | undefined>;
   /** Every run, decorated as `GET /runs` serves it (`project_id`, `document_id`, `run_identity`, times). */
   runs(): Promise<SessionView[]>;
+  /** Owner-only chat runs: whether the opener of `chatId` may not see the run (it is then no source of that chat). Absent = every run is visible. */
+  runHiddenFromChat?(runId: string, chatId: string): boolean;
   /** The chat a run was filed under, and whether it is a chat's own ask path. */
   chatOfRun(runId: string): string | undefined;
   isAskPath(runId: string): boolean;
@@ -1319,7 +1321,7 @@ export class ChatProposals {
         repos: [],
         helpers,
         ...(seatsUnread ? { seatsUnread: true } : {}),
-        time: await this.timeOf('refine', null, projectId),
+        time: await this.timeOf(chatId, 'refine', null, projectId),
         stops: STOPS.refine,
         filedIn: await filedIn(projectId),
         ...(target !== undefined ? { target } : {}),
@@ -1390,7 +1392,7 @@ export class ChatProposals {
       ...(repoRefs.length > 0 ? { repoRefs } : {}),
       helpers,
       ...(seatsUnread ? { seatsUnread: true } : {}),
-      time: await this.timeOf(kind, seed ?? null, chat.projectId),
+      time: await this.timeOf(chatId, kind, seed ?? null, chat.projectId),
       stops: STOPS[kind],
       filedIn: await filedIn(chat.projectId),
       ...(demo !== undefined ? { demo } : {}),
@@ -1422,13 +1424,18 @@ export class ChatProposals {
     return { seats, label: `${name(seats[0]!)} and ${name(seats[1]!)}: one writes, the other checks` };
   }
 
+  /** The runs this chat may use as sources or include in time and cost estimates. */
+  private async sourceRuns(chatId: string): Promise<SessionView[]> {
+    return (await this.deps.runs()).filter((v) => this.deps.runHiddenFromChat?.(v.session.id, chatId) !== true);
+  }
+
   /** Time and cost: the catalog's band, the workflow's steps, and medians over completed runs here. */
-  private async timeOf(kind: Exclude<ArtifactProposalKind, 'theme' | 'job' | 'onboard' | 'cut'>, seed: CatalogSeed | null, projectId: string | null): Promise<ProposalTime> {
+  private async timeOf(chatId: string, kind: Exclude<ArtifactProposalKind, 'theme' | 'job' | 'onboard' | 'cut'>, seed: CatalogSeed | null, projectId: string | null): Promise<ProposalTime> {
     const workflow = PROPOSAL_WORKFLOWS[kind];
     const minutes = seed?.typicalMinutes ?? null;
     const cost = seed?.cost ?? null;
     const steps = await this.deps.workflowSteps(workflow, projectId).catch(() => null);
-    const done = (await this.deps.runs())
+    const done = (await this.sourceRuns(chatId))
       .filter((v) => String(v.session.status) === 'completed' && workflowOf(v) === workflow)
       .map((v) => ({ v, start: secondsOf((v.session as { created_at?: unknown }).created_at), end: secondsOf((v.session as { ended_at?: unknown }).ended_at) }))
       .filter((r): r is { v: SessionView; start: number; end: number } => r.start !== null && r.end !== null && r.end >= r.start)
@@ -1497,7 +1504,7 @@ export class ChatProposals {
     const seen = new Set<string>();
     const mine = chatMount(ctx.chat.projectId);
     let runs: SessionView[] | null = null;
-    const allRuns = async (): Promise<SessionView[]> => (runs ??= await this.deps.runs());
+    const allRuns = async (): Promise<SessionView[]> => (runs ??= await this.sourceRuns(ctx.chatId));
     const canonical = new Set<string>();
     const push = (src: ProposalSource): void => {
       // Two spellings of one source (a prefix and the full id) are one chip.
@@ -2094,7 +2101,7 @@ export class ChatProposals {
     for (const s of [...p.sources, ...documents]) {
       if (s.status !== 'ok') continue;
       if (s.token.startsWith('run:')) {
-        runs ??= await this.deps.runs();
+        runs ??= await this.sourceRuns(chatId);
         const id = s.token.slice(4);
         const v = runs.find((x) => x.session.id === id);
         if (v === undefined) return `${s.label} is no longer on this daemon`;
@@ -2253,7 +2260,7 @@ export class ChatProposals {
       next = { ...next, repos, ...(repoRefs.length > 0 ? { repoRefs } : {}) };
       if (repoRefs.length === 0) delete (next as { repoRefs?: string[] }).repoRefs;
     }
-    if (recheck) next = await this.recheckProject(next, edits.repos !== undefined);
+    if (recheck) next = await this.recheckProject(chatId, next, edits.repos !== undefined);
     if (edits.sources !== undefined) {
       if (edits.sources.length > PROPOSAL_SOURCES_MAX) throw new EditRefusal(`at most ${PROPOSAL_SOURCES_MAX} sources`);
       const records = this.deps.records(chatId);
@@ -2273,7 +2280,7 @@ export class ChatProposals {
       next = { ...next, sources: resolved };
       // Re-checked whenever the document is filed outside the chat's own scope (a moved document, or a retry of one).
       const chatScope = this.deps.chat(chatId)?.projectId ?? this.deps.projectOf(chatId);
-      if (recheck || next.filedIn.projectId !== chatScope) next = await this.recheckProject(next, edits.repos !== undefined);
+      if (recheck || next.filedIn.projectId !== chatScope) next = await this.recheckProject(chatId, next, edits.repos !== undefined);
       // A source the person ADDED (not one the proposal already held) that cannot be used is said back, never silently
       // dropped from a launch; one it already held is struck with the reason, as the project change promises.
       const had = new Set(p.sources.map((s) => s.token));
@@ -2295,13 +2302,13 @@ export class ChatProposals {
    * keeps only what is in the project, at packet time); repositories outside the project's members are cut (or, when
    * the person chose them, refused).
    */
-  private async recheckProject(p: ArtifactProposal, personRepos: boolean): Promise<ArtifactProposal> {
+  private async recheckProject(chatId: string, p: ArtifactProposal, personRepos: boolean): Promise<ArtifactProposal> {
     const target = p.filedIn.projectId;
     const label = target === null ? 'Unfiled' : p.filedIn.label;
     const records = this.deps.records(p.chatId);
     let runs: SessionView[] | null = null;
     const runProject = async (id: string): Promise<string | null | undefined> => {
-      runs ??= await this.deps.runs();
+      runs ??= await this.sourceRuns(chatId);
       const v = runs.find((x) => x.session.id === id);
       return v === undefined ? undefined : projectOfMount(runMount(v));
     };

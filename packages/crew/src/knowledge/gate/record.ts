@@ -270,11 +270,11 @@ export class SourceReadLog {
     return next;
   }
 
-  /** The most recent `n` entries for `source`, newest first; `null` = the record cannot be read. */
-  async recent(source: string, n = 20): Promise<SourceAgentQueryEntry[] | null> {
+  /** The most recent `n` entries for `source` the reader may see (`hidden` drops a run's), newest first; `null` = the record cannot be read. */
+  async recent(source: string, n = 20, hidden: (runId: string) => boolean = () => false): Promise<SourceAgentQueryEntry[] | null> {
     const all = await this.all();
     if (all === null) return null;
-    return all.filter((e) => e.source === source).slice(-n).reverse();
+    return all.filter((e) => e.source === source && !hidden(e.runId)).slice(-n).reverse();
   }
 
   /** A run's data use, one line per source it queried, by name; `null` = the record cannot be read (unknown). */

@@ -22,12 +22,20 @@ import { CoreAdapter } from '../../src/core/adapter.js';
 import { emitOnBus } from '../../src/core/bus.js';
 import { createServer } from '../../src/api/server.js';
 import { tokenHash } from '../../src/api/auth.js';
+import { ChatHistoryStore } from '../../src/api/chat-history.js';
 import type { CrewSystemSettings } from '../../src/core/types.js';
 import { WATCH_FINDING_RAISED } from '../../src/watch/events.js';
 import { watchIdOf } from '../../src/watch/keys.js';
 import { removeScratch } from '../setup/scratch.js';
 
 const TOKENS = { person: 'person-admin-1', worker: 'worker-admin-1', operator: 'person-op-1' } as const;
+
+/** Findings on the bus before the daemon starts: an older one on a shared run, then two on root-op's private chat run. */
+const FINDINGS = [
+  { run_id: 'run-shared', watch_id: `w-${'1'.repeat(32)}`, at: 1_000 },
+  { run_id: 'run-private', watch_id: `w-${'2'.repeat(32)}`, at: 2_000 },
+  { run_id: 'run-private', watch_id: `w-${'3'.repeat(32)}`, at: 3_000 },
+];
 
 let dir: string;
 let busPath: string;
@@ -64,6 +72,19 @@ beforeAll(async () => {
     return settings;
   };
   adapter.sessionsDetail = async () => [];
+  const chats = new ChatHistoryStore({ pathOf: () => null }, null);
+  chats.opened('root-chat', { cli: 'claude', actorId: 'root-op' });
+  chats.markPrivateRun('run-private', 'root-chat');
+  for (const f of FINDINGS) {
+    await emitOnBus(busPath, {
+      event_type: WATCH_FINDING_RAISED,
+      domain: 'wicked-crew',
+      subdomain: 'watch',
+      producer_id: 'wicked-crew',
+      idempotency_key: f.watch_id.slice(2),
+      payload: { ...f, entry_id: 'claim-vs-evidence', watch_kind: 'problem', project_id: null, sentence: `A finding on ${f.run_id}.`, facts: {} },
+    });
+  }
   app = await createServer(adapter, {
     auth: { mode: 'required', tokensPath: join(dir, 'tokens.json') },
     auditPath: join(dir, 'audit.log'),
@@ -189,6 +210,24 @@ describe('the watch registry on the daemon', () => {
         { entry_id: 'what-catches', state: 'not_checked', reason: 'the run has not ended yet' },
       ],
     });
+  });
+
+  it('a finding on another person\'s private run is not listed, does not take a place under the limit, and cannot be dismissed; its opener sees it', async () => {
+    const ids = async (query: string, token: string) =>
+      ((await (await call('GET', `/api/v1/watch${query}`, token)).json()) as { findings: Array<{ watch_id: string }> }).findings.map((f) => f.watch_id);
+    const [shared, older, newest] = FINDINGS.map((f) => f.watch_id) as [string, string, string];
+    expect(await ids('', TOKENS.person)).toEqual([newest, older, shared]);
+    expect(await ids('', TOKENS.operator)).toEqual([shared]);
+    expect(await ids('?limit=1', TOKENS.operator)).toEqual([shared]);
+    expect(await ids('?run=run-private', TOKENS.person)).toEqual([newest, older]);
+    const body = async (run: string) => (await call('GET', `/api/v1/watch?run=${run}`, TOKENS.operator)).text();
+    expect(await body('run-private')).toBe(await body('no-such-run'));
+    const dismiss = async (id: string, token: string) => {
+      const res = await call('POST', `/api/v1/watch/${id}/dismiss`, token);
+      return { status: res.status, body: (await res.text()).replace(id, 'X') };
+    };
+    expect(await dismiss(older, TOKENS.operator)).toEqual(await dismiss(`w-${'a'.repeat(32)}`, TOKENS.operator));
+    expect((await dismiss(older, TOKENS.person)).status).toBe(200);
   });
 
   it('/ws carries a watchEvent frame for a watch row the engine took on its bus', async () => {

@@ -435,14 +435,19 @@ export class ChatHistoryStore {
   private readonly markCache = new Map<string, { chatId: string; instance?: string } | null>();
 
   /** Backfill pre-mark team conversations before serving reads or running Learn. Only a server-authored
-   *  answer.runId belongs to the chat. Proposal, artifact and quoted job references are never adopted. */
+   *  answer.runId belongs to the chat. Proposal, artifact and quoted job references are never adopted.
+   *  A run with no proven owner gets a durable `unresolved` mark: it is hidden from everyone even after the audit
+   *  trail rotates, and only such a mark is judged again on a later start. Any other mark stays as it is. */
   recoverPrivateRuns(index: Pick<import('./run-timing-index.js').RunTimingIndex,
-    'privateLaunchCandidates' | 'principalFor' | 'createdAtFor' | 'chatIdFor' | 'markLaunchHistoryUnreadable'>): void {
+    'privateLaunchCandidates' | 'principalFor' | 'launchedAtMsFor' | 'chatIdFor' | 'markLaunchHistoryUnreadable'>): void {
     const recover = (run: string, chat: string): void => {
-      if (this.markPath(run) === null || this.privateRunMark(run) !== 'none') return;
+      if (this.markPath(run) === null) return;
+      const unresolved = this.hasUnresolvedMark(run);
+      if (unresolved ? chat === '' : this.privateRunMark(run) !== 'none') return;
       try {
-        this.markPrivateRun(run, chat);
+        this.writeMark(run, chat, chat === '');
       } catch {
+        if (unresolved) return; // its mark on disk still hides it
         // Read-only store: keep the run hidden for this boot and retry on the next.
         this.markCache.set(run, { chatId: '' });
         index.markLaunchHistoryUnreadable();
@@ -455,7 +460,10 @@ export class ChatHistoryStore {
           if (!file.endsWith('.json')) continue;
           const id = file.slice(0, -5);
           for (const m of this.messages(id) ?? []) {
-            if (m?.kind === 'user' && typeof m.answer?.runId === 'string') recover(m.answer.runId, id);
+            if (m?.kind !== 'user' || typeof m.answer?.runId !== 'string') continue;
+            const run = m.answer.runId;
+            if (this.hasUnresolvedMark(run) && index.principalFor(run) !== this.read(id)?.actorId) continue;
+            recover(run, id);
           }
         }
       } catch {
@@ -464,11 +472,12 @@ export class ChatHistoryStore {
     }
     // A deleted or newer chat is never enough to claim an older run.
     for (const run of index.privateLaunchCandidates()) {
-      if (this.privateRunMark(run) !== 'none') continue;
       const id = index.chatIdFor(run);
       const entry = id === undefined ? null : this.read(id);
-      const matches = entry !== null && entry.actorId === index.principalFor(run)
-        && entry.createdAt <= (index.createdAtFor(run) ?? 0);
+      const launchedAt = index.launchedAtMsFor(run);
+      // Both times are unix millis, never rounded: a chat opened later in the launch's own second may be a reuse of the id.
+      const matches = entry !== null && entry.actorId !== null && entry.actorId === index.principalFor(run)
+        && launchedAt !== undefined && entry.createdAt < launchedAt;
       recover(run, matches ? entry.id : '');
     }
   }
@@ -478,16 +487,26 @@ export class ChatHistoryStore {
   }
 
   /** The original recovery pass wrote an empty mark for daemon-launched document drafts.
-   *  Only that exact file is repairable. The read path deliberately also returns an empty
-   *  chat id for corrupt marks, which must stay closed. */
+   *  Only that exact file, or an exact `unresolved` one, is repairable by a document's own proof. The read path
+   *  deliberately also returns an empty chat id for corrupt marks, which must stay closed. */
   hasEmptyRecoveryMark(sessionId: string): boolean {
+    return this.isExactMark(sessionId, {}) || this.hasUnresolvedMark(sessionId);
+  }
+
+  /** The mark of a run whose owner no start has proven yet: `unresolved: true` beside the empty chat id. A daemon that
+   *  does not know the field reads an empty mark, so it hides the run too and never rewrites the file. */
+  private hasUnresolvedMark(sessionId: string): boolean {
+    return this.isExactMark(sessionId, { unresolved: true });
+  }
+
+  private isExactMark(sessionId: string, extra: { unresolved?: true }): boolean {
     const path = this.markPath(sessionId);
     if (path === null) return false;
     try {
       if (!lstatSync(path).isFile()) return false;
       const raw = readFileSync(path, 'utf8');
       const { at } = JSON.parse(raw) as { at?: number };
-      return typeof at === 'number' && Number.isSafeInteger(at) && at > 0 && raw === JSON.stringify({ sessionId, chatId: '', at });
+      return typeof at === 'number' && Number.isSafeInteger(at) && at > 0 && raw === JSON.stringify({ sessionId, chatId: '', ...extra, at });
     } catch {
       return false;
     }
@@ -513,6 +532,10 @@ export class ChatHistoryStore {
   /** Write (atomic: temp file, fsync, rename, fsync of the directory) the private mark for a run about to launch. Throws when it
    *  cannot be made durable: the caller must then NOT launch the run. */
   markPrivateRun(sessionId: string, chatId: string): void {
+    this.writeMark(sessionId, chatId, false);
+  }
+
+  private writeMark(sessionId: string, chatId: string, unresolved: boolean): void {
     const path = this.markPath(sessionId);
     if (path === null) throw new Error(`session id ${JSON.stringify(sessionId)} cannot carry a private mark`);
     const dir = join(this.dir, 'private-runs');
@@ -523,7 +546,7 @@ export class ChatHistoryStore {
     const tmp = `${path}.${randomUUID()}.tmp`;
     const fd = openSync(tmp, 'w', 0o600);
     try {
-      writeSync(fd, JSON.stringify({ sessionId, ...mark, at: this.now() }));
+      writeSync(fd, JSON.stringify({ sessionId, ...mark, ...(unresolved ? { unresolved } : {}), at: this.now() }));
       fsyncSync(fd);
     } finally {
       closeSync(fd);

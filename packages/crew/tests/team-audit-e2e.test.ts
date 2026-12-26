@@ -28,7 +28,12 @@ describe.skipIf(!run)('audit shipper -> engine -> Postgres -> prove -> read', ()
   it('lands every real line once, proves it by id, and reads each kind back by its own date field', async () => {
     const addon = createRequire(import.meta.url)(nodeFile as string) as { Core: Record<string, unknown> };
     const { Core } = createRequire(import.meta.url)('wicked-core-ts') as { Core: Record<string, unknown> };
-    for (const k of ['appendTeamRecords', 'listTeamRecords', 'teamRecordIds', 'countTeamRecords']) Core[k] = addon.Core[k];
+    // Native methods are read-only when testing against the already installed addon.
+    // Preserve the injection hook for older bindings that do not yet provide the methods.
+    for (const k of ['appendTeamRecords', 'listTeamRecords', 'teamRecordIds', 'countTeamRecords']) {
+      if (Core[k] !== addon.Core[k]) Core[k] = addon.Core[k];
+      expect(typeof Core[k]).toBe('function');
+    }
 
     const schema = `e2e_${Date.now().toString(36)}`;
     const spec = deriveTeamDomainSpec(`${(pg as string).split('?')[0]}?schema=${schema}`, 'audit') as string;

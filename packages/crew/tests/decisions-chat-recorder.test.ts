@@ -208,7 +208,7 @@ describe('ChatDecisionRecorder', () => {
   it('records the recorder seat\'s matched quote with its labels, keeps the other seat\'s block as a vote, broadcasts chatDecisions and writes the transcript record', async () => {
     const h = harness();
     h.transcripts.appendUser('c1', 't1', words, ['codex', 'claude']);
-    h.recorder.noteSend('c1', 't1', HUMAN, words, ['codex', 'claude']);
+    h.recorder.noteSend('c1', 't1', HUMAN, words, ['codex', 'claude'], undefined, 'instance-c1');
     await h.recorder.onReply({ chat: 'c1', cliKey: 'codex', turnId: 't1', ok: true, block: JSON.stringify({ items: [{ quote: words, type: 'rule', codify: true, steering_type: 'testing' }] }) });
     // Not every seat has answered: nothing is recorded yet.
     expect(h.ledger.list()).toHaveLength(0);
@@ -232,6 +232,8 @@ describe('ChatDecisionRecorder', () => {
     expect(v.derived.steering_type).toBe('testing');
     expect(v.route).toBe('offer'); // auth=off: never auto
     const record = h.ledger.record(v.id)!;
+    expect(record.origin.chat_instance).toBe('instance-c1');
+    expect(v.origin).not.toHaveProperty('chat_instance');
     expect(record.labels.model).toMatchObject({ is_decision: true, type: 'rule', codify: true, recorder: 'claude' });
     expect(record.labels.votes).toEqual([{ cli_key: 'codex', type: 'rule', codify: true }]);
     const frame = h.frames.find((f) => f.type === 'chatDecisions') as unknown as { chat: string; turn_id: string; items: Array<{ id: string }>; project_id?: string };

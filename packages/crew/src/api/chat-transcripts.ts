@@ -184,13 +184,17 @@ export class ChatTranscriptStore {
   }
 
   /** The operator's message a send delivered, with the seats the engine reached (the 202's `seats`). */
-  appendUser(chatId: string, turnId: string, text: string, seats: readonly string[], attachments?: readonly ChatAttachment[], owner = false): void {
+  appendUser(
+    chatId: string, turnId: string, text: string, seats: readonly string[], attachments?: readonly ChatAttachment[], owner = false,
+    answer?: Extract<ChatTranscriptRecord, { kind: 'user' }>['answer'],
+  ): void {
     this.append(chatId, {
       at: this.now(),
       turnId,
       kind: 'user',
       text,
       seats: [...seats],
+      ...(answer !== undefined ? { answer } : {}),
       ...(attachments !== undefined && attachments.length > 0 ? { attachments: [...attachments] } : {}),
       // A2: the chat's owner, a person, sent it — only these words count as the person's for a proposal.
       ...(owner ? { owner: true as const } : {}),

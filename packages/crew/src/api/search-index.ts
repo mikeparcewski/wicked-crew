@@ -64,6 +64,8 @@ export interface QueryOptions {
   /** Hard wall-clock budget for the scan, ms. */
   budgetMs: number;
   signal?: AbortSignal;
+  /** Leaves out an entry the reader may not see (owner-only chats and their runs): checked before scoring, so totals and pages count only what is shown. */
+  allow?: (doc: { id: string; target: unknown }) => boolean;
   /** Clock (tests). */
   now?: () => number;
   /** The recency bonus's "now" (tests), unix millis. */
@@ -360,6 +362,7 @@ export class SearchIndex {
           }
         }
         const s = entries[i]!;
+        if (opts.allow !== undefined && !opts.allow(s.doc)) continue;
         const score = scoreOf(s, q.terms, at);
         if (score > 0) matches.push({ s, score });
       }

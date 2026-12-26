@@ -28,6 +28,7 @@ const armedStateHome = crewStateHome();
 const RUN_A = '29bbbfb1-1111-4000-8000-000000000001';
 const RUN_B = '679ca85b-2222-4000-8000-000000000002';
 const RUN_OTHER = '0bad0bad-4444-4000-8000-000000000004';
+const RUN_PRIVATE = '5ec4e700-5555-4000-8000-000000000005'; // a chat's own run (team mode), listed once its mark is on disk
 const DECK = '<html><head><title>Coverage deck</title></head><body><section class="wi-slide" data-wid="section-0"><h2 data-wid="h">Intro</h2></section></body></html>';
 
 function runView(id: string): SessionView {
@@ -45,6 +46,7 @@ describe('chat proposals (server, A2)', () => {
   let prod: FastifyInstance;
   const launches: LaunchRunInput[] = [];
   const pathRuns: string[] = [];
+  const lateRuns: string[] = [];
 
   const makeAdapter = (mine: Array<(e: CoreEvent) => void>): CoreAdapter => ({
     dbPath: join(home, 'core.db'),
@@ -74,6 +76,7 @@ describe('chat proposals (server, A2)', () => {
       runView(RUN_A),
       runView(RUN_B),
       runView(RUN_OTHER),
+      ...lateRuns.map(runView),
       // A3: a chat proposal's attempt that failed (its retry is the path, never a cursor resume).
       { ...runView('bound-failed'), session: { ...runView('bound-failed').session, status: 'failed' } },
     ],
@@ -554,6 +557,31 @@ describe('chat proposals (server, A2)', () => {
       what: { title: 'Edited', label: 'Slides · Edited' },
       sources: [{ token: 'chat', status: 'ok' }, { token: `run:${RUN_A}`, status: 'ok', projectId: 'mikes' }],
     });
+  });
+
+  it('another person’s private run is no source: its id and its 8-character prefix answer as an unknown run; the opener’s other chat may use it', async () => {
+    await turn(authed, authedListeners, 'priv-1', 'What did we decide?', null, { token: 'owner-token' });
+    new ChatHistoryStore({ pathOf: () => null }, null).markPrivateRun(RUN_PRIVATE, 'priv-1');
+    lateRuns.push(RUN_PRIVATE);
+    await turn(authed, authedListeners, 'priv-sam', 'Make a deck', { entry: 'presentation', title: 'Sam', sources: ['chat'] }, { token: 'other-token' });
+    const sam = await proposalOf(authed, 'priv-sam', 'other-token');
+    const add = (id: string) => decide(authed, 'priv-sam', sam.pid, { decision: 'go', edits: { sources: ['chat', `run:${id}`] } }, 'other-token');
+    const unknown = await add('abcdef00-5555-4000-8000-000000000005');
+    expect(unknown.statusCode).toBe(400);
+    expect(unknown.json()).toMatchObject({ code: 'edits_invalid', error: 'run abcdef00: no such run on this daemon' });
+    for (const id of [RUN_PRIVATE, RUN_PRIVATE.slice(0, 8), RUN_PRIVATE.toUpperCase()]) {
+      const res = await add(id);
+      expect(res.statusCode, id).toBe(400);
+      expect(res.body.toLowerCase(), id).toBe(unknown.body.toLowerCase().replaceAll('abcdef00', '5ec4e700'));
+    }
+    expect((await add(RUN_B.slice(0, 8))).statusCode).toBe(200); // a shared run is still a source
+    // The opener, from another of her chats, by the prefix.
+    await turn(authed, authedListeners, 'priv-2', 'Make a deck', { entry: 'presentation', title: 'Mine', sources: ['chat'] }, { token: 'owner-token' });
+    const mine = await proposalOf(authed, 'priv-2', 'owner-token');
+    const go = await decide(authed, 'priv-2', mine.pid, { decision: 'go', edits: { sources: ['chat', `run:${RUN_PRIVATE.slice(0, 8)}`] } }, 'owner-token');
+    expect(go.statusCode, go.body).toBe(200);
+    const accepted = (await records(authed, 'priv-2', 'owner-token')).find((r) => r.kind === 'proposal_accepting');
+    expect(accepted?.kind === 'proposal_accepting' ? accepted.resolution.sources : null).toMatchObject([{ token: 'chat', status: 'ok' }, { token: `run:${RUN_PRIVATE}`, status: 'ok' }]);
   });
 
   it('only a person and only the chat’s owner: a worker gets 403 even on an accepting proposal; another person 404', async () => {

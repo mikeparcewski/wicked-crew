@@ -11,7 +11,7 @@
  * `orderMayApprove`), so a preview counts exactly the gates an order would have matched.
  */
 
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { API_PREFIX } from '../api/api-prefix.js';
 import type { AuditLog } from '../api/audit.js';
 import type { AuditEntry, SessionView } from '../core/types.js';
@@ -44,14 +44,19 @@ export interface DecidedGateRow {
 }
 
 export interface GateHistoryDeps {
-  audit: Pick<AuditLog, 'read'>;
+  audit: Pick<AuditLog, 'readAll'>;
   views: () => Promise<SessionView[]>;
   /** Every engine gate row (any status); `null`/`[]` when the engine cannot say. */
   gateRows: () => Promise<GateRowFact[] | null>;
   projectOf: (runId: string) => string | undefined;
   /** Approving this run's gate would land doctrine (a steering-author run). */
   landsDoctrine: (view: SessionView) => boolean;
+  /** Owner-only chat runs: a run the requester may not see has no row. Absent = every run is visible. */
+  runHiddenFrom?: (req: FastifyRequest, runId: string) => boolean;
 }
+
+/** The most rows one read answers. */
+const DECIDED_MAX = 1000;
 
 /** The band the run's accepted plan landed in (`team_plan.accepted.band`), or undefined. */
 export function runBand(view: SessionView): string | undefined {
@@ -100,12 +105,10 @@ export function decisionOf(detail: Record<string, unknown>): DecidedGateRow['dec
   return detail['approve'] === true ? 'approve' : 'reject';
 }
 
-export async function decidedGates(deps: GateHistoryDeps, since: number | undefined): Promise<DecidedGateRow[]> {
-  const entries: AuditEntry[] = await deps.audit.read({
-    action: 'gate.decided',
-    limit: 1000,
-    ...(since !== undefined ? { since } : {}),
-  });
+export async function decidedGates(deps: GateHistoryDeps, since: number | undefined, hidden: (runId: string) => boolean = () => false): Promise<DecidedGateRow[]> {
+  const decided: AuditEntry[] = await deps.audit.readAll({ action: 'gate.decided', ...(since !== undefined ? { since } : {}) });
+  // Hidden runs go before the cut, so they never shorten what the requester may see.
+  const entries = decided.filter((e) => typeof e.runId !== 'string' || !hidden(e.runId)).slice(0, DECIDED_MAX);
   if (entries.length === 0) return [];
   const [views, rows] = await Promise.all([deps.views(), deps.gateRows().catch(() => null)]);
   const byRun = new Map(views.map((v) => [v.session.id, v]));
@@ -169,7 +172,7 @@ export function registerGateHistoryRoute(app: FastifyInstance, deps: GateHistory
         return reply.code(400).send({ error: '`since` must be a non-negative integer (unix millis)' });
       }
       try {
-        return { gates: await decidedGates(deps, since) };
+        return { gates: await decidedGates(deps, since, (runId) => deps.runHiddenFrom?.(req, runId) === true) };
       } catch (err) {
         return reply.code(500).send({ error: err instanceof Error ? err.message : String(err) });
       }

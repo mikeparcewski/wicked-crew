@@ -13,6 +13,7 @@ import { API_PREFIX } from '../api/api-prefix.js';
 import type { Actor, ListDecisionsResponse } from '../core/types.js';
 import { DecisionError, type DecisionService, type RememberEdits } from './land.js';
 import type { DecisionFilter } from './ledger.js';
+import type { DecisionRecord } from './types.js';
 
 const V = API_PREFIX;
 const STEERING = z.enum(['architecture', 'development', 'security', 'testing', 'operations', 'compliance', 'design-ux']);
@@ -25,7 +26,10 @@ const DismissSchema = z.strictObject({ reason: z.enum(['not-a-rule', 'one-off', 
 const SameSchema = z.strictObject({ same: z.boolean() });
 const STATES = new Set(['recorded', 'offered', 'remembered', 'undone', 'dismissed', 'restated', 'widened', 'landing_failed']);
 
-export function registerDecisionRoutes(app: FastifyInstance, service: DecisionService): void {
+/** Owner-only chats: false hides a decision whose words came from a chat (or a run) the requester may not see. */
+export type DecisionVisible = (req: FastifyRequest, record: DecisionRecord) => boolean;
+
+export function registerDecisionRoutes(app: FastifyInstance, service: DecisionService, visible?: DecisionVisible, teamMode: () => boolean = () => false): void {
   const actorOf = (req: { actor?: Actor }): Actor => req.actor ?? LOCAL_ACTOR;
   const refuse = (reply: FastifyReply, err: unknown): FastifyReply => {
     if (err instanceof DecisionError) return reply.code(err.status).send({ error: err.message });
@@ -38,6 +42,20 @@ export function registerDecisionRoutes(app: FastifyInstance, service: DecisionSe
     return false;
   };
   const idOf = (req: FastifyRequest): string => (req.params as { id: string }).id.trim();
+
+  // Owner-only chats: a write on a decision taken in someone else's chat (or run) answers exactly as an unknown decision.
+  // (The role check of the auth hook ran first: an observer's write is still its 403.)
+  if (visible !== undefined) {
+    app.addHook('preHandler', async (req, reply) => {
+      // The matched route, never the raw URL: the router also takes an encoded path or a full-URL request target.
+      if (req.method === 'GET' || req.method === 'HEAD' || req.routeOptions.url?.startsWith(`${V}/decisions/:id/`) !== true) return;
+      const id = idOf(req);
+      const record = id === '' ? null : service.deps.ledger.record(id);
+      // In team mode an id the ledger does not hold answers the same 404 as a foreign one, before the body is read: an invalid
+      // body cannot tell the two apart.
+      if ((record === null && teamMode()) || (record !== null && !visible(req, record))) return reply.code(404).send({ error: `decision ${id} is not in the ledger` });
+    });
+  }
 
   app.get(
     `${V}/decisions`,
@@ -69,7 +87,11 @@ export function registerDecisionRoutes(app: FastifyInstance, service: DecisionSe
       if (state !== undefined) filter.state = state as NonNullable<DecisionFilter['state']>;
       if (since !== undefined) filter.since = since;
       const body: ListDecisionsResponse = {
-        decisions: service.deps.ledger.list(filter),
+        decisions: service.deps.ledger.list(filter).filter((d) => {
+          if (visible === undefined) return true;
+          const record = service.deps.ledger.record(d.id);
+          return record !== null && visible(req, record);
+        }),
         mode: service.mode,
       };
       return body;

@@ -134,7 +134,9 @@ export interface PacketInput {
 }
 
 export interface PacketDeps {
-  runs(): Promise<SessionView[]>;
+  /** The runs the opener of `chatId` (where the chat is kept now) may see. `undefined` = the chat is gone, so no person is
+   *  known: only runs everyone may see. */
+  runs(chatId: string | undefined): Promise<SessionView[]>;
   /** A1's run brief (`buildRunBrief`). */
   brief(view: SessionView): Promise<RunBrief>;
   docsRoot(projectId: string): Promise<string | null>;
@@ -501,7 +503,7 @@ export async function buildSourcePacket(input: PacketInput, deps: PacketDeps): P
   /** The files' own bytes (`total` also books each manifest entry's estimated cost). */
   let fileBytes = 0;
   let views: SessionView[] | null = null;
-  const allRuns = async (): Promise<SessionView[]> => (views ??= await deps.runs());
+  const allRuns = async (): Promise<SessionView[]> => (views ??= await deps.runs(input.storageChatId));
   /** Current briefs, by run id (built once per packet). */
   const current = new Map<string, PacketFile>();
 

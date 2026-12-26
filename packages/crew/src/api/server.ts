@@ -29,7 +29,7 @@ import { ErrorRing, teeStreamWithErrorRing } from './diagnostics.js';
 import { GateCache } from './gate-cache.js';
 import { ElicitationCache } from './elicitation-cache.js';
 import { AskServer } from '../mcp/ask-server.js';
-import { bearerHashOf, registerAuthHooks, resolveAuth, selectWsProtocol, type AuthOptions } from './auth.js';
+import { bearerHashOf, LOCAL_ACTOR, registerAuthHooks, resolveAuth, selectWsProtocol, type AuthOptions } from './auth.js';
 import type { BoundSocket } from './auth-tokens.js';
 import { InstallConsent, installUnitResolver } from './install-consent.js';
 import { corsAllowed, refuseRequest } from './origin-guard.js';
@@ -44,6 +44,7 @@ import { DefaultEvalStore } from '../evals/store.js';
 import { RetryIndex } from './retry-index.js';
 import { GroupIndex } from './group-index.js';
 import { RunTimingIndex, recordRunLaunched } from './run-timing-index.js';
+import { frameHiddenFrom, isPrivateChatRun, plainChatRunHidden, type ChatRunPrivacyDeps } from './chat-run-privacy.js';
 import { recordBaseUnfetched } from './run-base-notice.js';
 import { OnboardingCaptureChain } from './onboarding-capture.js';
 import { INSPECT_WORKFLOW, InspectService, defaultInspectionsDir, loadInspectWorkflow } from '../inspect/service.js';
@@ -165,7 +166,7 @@ import { installEndpointManifestHook } from './endpoint-manifest.js';
 import { WorkerStallWatchdog } from './stall-watchdog.js';
 import { ChatAttachmentStore } from './chat-attachments.js';
 import { ChatHistoryStore } from './chat-history.js';
-import { canRecordHeldLaunch, markDocumentRun } from './document-run-owner.js';
+import { canRecordHeldLaunch, markDocumentRun, recoverDocumentRuns } from './document-run-owner.js';
 import { RunLivenessSampler } from './run-liveness.js';
 import { resumeRunningCampaigns } from '../campaign/boot-resume.js';
 import { resumeOrphanedRuns } from '../core/run-boot-resume.js';
@@ -939,6 +940,7 @@ export async function createServer(
   // ASK-C1/C2: the daemon's record of each chat's ask path (which run answers which chat, the PA,
   // the reviewer, the helpers) — written by the routes, read by the relay below. In-memory.
   const askPaths = new AskPathIndex();
+  const chatTurns = new ChatTurnIndex();
   // Retry lineage (CREW-UX-3) + ad-hoc group attach (wicked-studio#27): both durable records
   // live in the trail's `run.launched` entries, so ONE exhaustive scan feeds both indexes —
   // boot stays at three full-file trail scans, not four (the crew#321 consolidation note).
@@ -1461,6 +1463,7 @@ export async function createServer(
       const events = await adapter.runEvents(runId).catch(() => null);
       return { ended, events: events === null ? null : events.length };
     },
+    hiddenFrom: (req, record) => frameHiddenFrom(chatRunPrivacy, record, (req.actor ?? LOCAL_ACTOR).id),
   });
 
   /** The post-commit half of a project-FILED launch, shared with the launch route (§2.2/§4):
@@ -1541,6 +1544,8 @@ export async function createServer(
   let decorateRun: ((view: SessionView) => SessionView) | null = null;
   // crew#1744: the daemon's one `git_url` reader (GET /repos, the repo search, the review's issue link).
   const repoOrigins = new RepoOrigins();
+  // Owner-only plain-chat runs (api/chat-run-privacy.ts). `chatHistory` is built further down: read lazily.
+  const chatRunPrivacy: ChatRunPrivacyDeps = { authMode: () => auth.mode, runTimingIndex, chatHistory: () => chatHistory };
   const reviewService = new ReviewService({
     store: insightsStore,
     adapter: {
@@ -1558,6 +1563,8 @@ export async function createServer(
     newWorkSeats: readNewWorkSeats,
     estateTool: callEstateTool,
     log: (m) => app.log.warn(m),
+    // Owner-only chat runs: a Recent Work review (it is a shared job) samples no chat-path run, whoever launches it.
+    chatRunHidden: (runId, actorId) => plainChatRunHidden(chatRunPrivacy, runId, actorId),
   });
   if (typeof (adapter as Partial<CoreAdapter>).registerWorkflow === 'function') {
     try {
@@ -1573,9 +1580,12 @@ export async function createServer(
   const workingDocsMade = new Promise<WorkingDocService>((resolve) => { workingDocsReady = resolve; });
   const runLearnings = new RunLearningsService({
     adapter: {
-      sessionsDetail: () => adapter.sessionsDetail(),
-      runView: (id) => adapter.runView(id),
-      runEvents: (id) => adapter.runEvents(id),
+      // Owner-only chat runs: run learnings never see a private chat run (no title, steer, ruling or context text can reach a
+      // distil run, a handoff or the approve queue), and startup recovery cannot re-end one. No owner is asked: a private run
+      // is not learned from for anyone (an unknown or null owner fails closed the same way).
+      sessionsDetail: async () => (await adapter.sessionsDetail()).filter((v) => !isPrivateChatRun(chatRunPrivacy, v.session.id)),
+      runView: async (id) => (isPrivateChatRun(chatRunPrivacy, id) ? undefined : adapter.runView(id)),
+      runEvents: async (id) => (isPrivateChatRun(chatRunPrivacy, id) ? null : adapter.runEvents(id)),
       seatsForWorkflow: (id) => adapter.seatsForWorkflow(id),
       launchRun: (input) => adapter.launchRun(input),
       // A distil run that stops at a gate is crew's to end, never the operator's: on the record as run-learnings.
@@ -1797,7 +1807,8 @@ export async function createServer(
               if (resolve === null) return Promise.reject(new Error('no resolver'));
               return resolve(req);
             }, () => adapter.sessionsDetail()),
-            collect: (opts, nowMs) => reviewService.collect(opts, nowMs),
+            // The run-cost facts are a shared report: no chat-path run is counted in them.
+            collect: (opts, nowMs) => reviewService.collect({ ...opts, excludeRun: (id) => plainChatRunHidden(chatRunPrivacy, id, undefined) }, nowMs),
           },
         }
       : {}),
@@ -2231,7 +2242,6 @@ export async function createServer(
   // Chat turns (F-RECON-017): which seats are mid-turn in which chat, folded from the same
   // CoreEvent stream below; `POST /chats/:id/messages` refuses a send to a busy seat and the
   // chat frames leave here stamped with the `turn_id` they answer.
-  const chatTurns = new ChatTurnIndex();
   /** DES-VOICE: the notes said by voice (the inject route remembers, the event path and the events read stamp). */
   const voiceInputs = new VoiceInjectInputs();
   // ASK-C2 (DES-ASK-TEAM-CHAT-001 §5.2): the ask relay — the answer unit's deltas as chatDelta, the
@@ -2266,6 +2276,11 @@ export async function createServer(
   // chat attachments, both under `<state home>/chats/`. Only DELETE /chats/:id removes either.
   const chatAttachments = new ChatAttachmentStore();
   const chatHistory = new ChatHistoryStore(chatTranscripts, chatAttachments);
+  if (auth.mode === 'required') {
+    const { repaired, unresolved } = recoverDocumentRuns(chatHistory, runTimingIndex, docBindings);
+    if (repaired || unresolved) app.log.info({ repaired, unresolved }, 'Document run ownership recovery');
+    chatHistory.recoverPrivateRuns(runTimingIndex);
+  }
   // Chat citations (crew#561, F-RC1-117): what the seat CITED, checked against the very read roots
   // the daemon handed it. Runs off the reply's own path — after the broadcast below — and publishes
   // one `chatCitations` frame per reply; the seat's text is never edited.
@@ -2604,7 +2619,8 @@ export async function createServer(
     // off the hot path, logged. Only runs THIS daemon launched are known here, by design.
     // crew#552: an onboarding completion queues its capture; a chained capture's end frees the slot.
     onboardingCapture.onEvent(event);
-    runLearnings.onEvent(event);
+    // Owner-only chat runs are no input to run learnings (the service's adapter hides them too).
+    if (session === undefined || !isPrivateChatRun(chatRunPrivacy, session)) runLearnings.onEvent(event);
     recordBaseUnfetched(event, audit, DAEMON_ACTOR, (message) => app.log.warn(message));
     // crew-0183: a run resolved its base, so its D8 re-indexes its repo's graph at that base; the repo watcher brings
     // the graph back to the checkout once nothing holds it. Any launch, crew's or the engine's own (campaign nodes).
@@ -2705,6 +2721,7 @@ export async function createServer(
   // `skillsSnapshotHanded` report or the terminal frame (live-generations.ts). Unregistered on
   // close like the event listener.
   const offLaunch = adapter.onLaunch((notice) => {
+    membershipIndex.onLaunch(notice);
     skillsRuntime?.launched(notice);
   });
   app.addHook('onClose', async () => {
@@ -2806,7 +2823,12 @@ export async function createServer(
     const bearer = bearerHashOf(req);
     if (bearer !== null) auth.tokens?.bind(bearer, socket as unknown as BoundSocket);
     // Late-join gets no replay; the studio reconciles with a one-shot GET /runs.
-    registerClient(socket as unknown as WebSocket);
+    // Owner-only plain-chat runs: frames about such a run reach only its opener's sockets (the actor is pinned at upgrade).
+    const wsActorId = (req as { actor?: { id: string | null } }).actor?.id ?? null;
+    // Output boundary (G17): the audience of EVERY frame is derived here, at the last point before the socket write, from all the
+    // run and chat ids it names at any depth (team rows, interactive and project relays, tool records, chained runs), not only
+    // the top-level `session` or `chat` (api/chat-run-privacy.ts `frameHiddenFrom`; fail closed, local mode untouched).
+    registerClient(socket as unknown as WebSocket, (frame) => !frameHiddenFrom(chatRunPrivacy, frame, wsActorId));
   });
 
   // One dedicated WS channel per PTY: /ws/terminals/:id (DES-TERMINAL-001 §6).
@@ -3206,9 +3228,11 @@ export async function createServer(
       // wicked-core#411 / crew#497: the live state-home classification the routes report and gate on.
       stateHome: stateHomeWatch,
       repoWatch: repoWatcher,
-      // DES-RUNS-REVIEW-001 §3: a hand launch of the review is prepared like a scheduled one (its coverage = the schedule's).
-      reviewLaunch: async (input: LaunchRunInput) => {
-        await reviewService.prepareLaunch(input, { trigger: 'manual', scheduleId: null, projectIds: reviewProjects() });
+      // A manual Retro may scope its snapshot to the project selected in the catalog.
+      reviewLaunch: async (input: LaunchRunInput, projectScope?: string) => {
+        await reviewService.prepareLaunch(input, {
+          trigger: 'manual', scheduleId: null, projectIds: projectScope === undefined ? reviewProjects() : [projectScope],
+        });
       },
       reviewLaunchRefused: (runId: string, reason: string) => reviewService.launchRefused(runId, reason),
       runLearnings,
@@ -3339,6 +3363,7 @@ export async function createServer(
       typeof adapter.interactionRequests === 'function' ? ((await adapter.interactionRequests(undefined, undefined)) ?? []) : [],
     projectOf: (id) => membershipIndex.projectOf(id),
     landsDoctrine: isSteeringAuthorRun,
+    runHiddenFrom: (req, runId) => plainChatRunHidden(chatRunPrivacy, runId, (req.actor ?? LOCAL_ACTOR).id),
   });
   // Program DES-POWER-MODE §8.3/§9 (spike 3): the run's working document — a wicked-interactive document of kind
   // `phase-report` — and the steering notes a person's edits of it become. Steering rides the engine's operator

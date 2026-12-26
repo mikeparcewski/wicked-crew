@@ -8,9 +8,12 @@ import type { CoreEvent } from '../core/types.js';
 // directly on the CoreEvent discriminant.
 
 const clients: Set<WebSocket> = new Set();
+/** Per-socket frame filter (owner-only plain-chat runs): a frame it refuses is not sent to that socket. */
+const filters: WeakMap<WebSocket, (event: CoreEvent) => boolean> = new WeakMap();
 
-export function registerClient(ws: WebSocket): void {
+export function registerClient(ws: WebSocket, allow?: (event: CoreEvent) => boolean): void {
   clients.add(ws);
+  if (allow !== undefined) filters.set(ws, allow);
   ws.on('close', () => clients.delete(ws));
   ws.on('error', () => {
     clients.delete(ws);
@@ -25,6 +28,12 @@ export function broadcast(event: CoreEvent): void {
     if (client.readyState !== WebSocket.OPEN) {
       clients.delete(client);
       continue;
+    }
+    const allow = filters.get(client);
+    if (allow !== undefined) {
+      let ok = false;
+      try { ok = allow(event); } catch { ok = false; }
+      if (!ok) continue;
     }
     client.send(msg, (err?: Error) => {
       if (err) {

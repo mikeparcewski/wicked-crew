@@ -1,7 +1,7 @@
 /**
  * A run's SHORT JOB TITLE (`AgentSession.title`; api-types 0.113.0, operator ruling 2026-10-12: crew
  * derives the title, every skin shows the same one). Pure and deterministic, derived at DTO assembly
- * from what the run already records (`problem`), so it costs nothing on `GET /runs`, survives a
+ * from the recorded problem and launch envelope, so it costs nothing on `GET /runs`, survives a
  * restart and never needs a model call.
  *
  * The rules, in order:
@@ -19,6 +19,9 @@
  * The full problem stays on the run (`problem`); a skin shows it on hover.
  */
 
+import type { LaunchEnvelope } from '../core/types.js';
+import { FRAMING_LINES } from '../workflow-catalog/framing-lines.js';
+
 /** The longest title, in characters (a headline that fits one or two lines of a list row). */
 export const JOB_TITLE_MAX = 60;
 
@@ -31,6 +34,23 @@ const ONBOARD = /^Onboard repository:\s+(\S+)/;
 
 /** Asides that end a headline, earliest first. */
 const ASIDES = [' — ', ' – ', ' - ', ', meaning ', ', so that ', ', so ', ', which ', ', because ', ' because ', ' so that ', ' when ', ' (', ', '];
+
+// A shaped run stores the person's words before withBriefLines prepends the catalog heading.
+// Only remove that exact block if the visible problem confirms it. Never display hidden envelope text.
+export function runJobTitle(problem: string | null | undefined, envelope?: LaunchEnvelope): string {
+  if (problem && envelope?.shape?.card && typeof envelope.words === 'string' && envelope.words.trim() !== '') {
+    const split = problem.indexOf('\n\n');
+    if (split > 0) {
+      const head = problem.slice(0, split);
+      const request = problem.slice(split + 2);
+      const lines = head.split('\n', 3);
+      if (lines.length <= 2 && lines.every((line) => FRAMING_LINES.has(line))
+          && !envelope.words.startsWith(head)
+          && (request === envelope.words || request.startsWith(envelope.words + '\n'))) return jobTitle(request);
+    }
+  }
+  return jobTitle(problem);
+}
 
 export function jobTitle(problem: string | null | undefined): string {
   const raw = (problem ?? '').replace(CONTEXT_PACK, '');

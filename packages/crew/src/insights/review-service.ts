@@ -18,7 +18,7 @@ import { join } from 'node:path';
 import type { SessionStatus, SessionView } from 'wicked-crew-api-types';
 import type { LaunchRunInput } from '../core/types.js';
 import type { Confidence, Facts, Snapshot, Window } from './analyze.js';
-import { MAX_RECOMMENDATIONS, analyze } from './analyze.js';
+import { MAX_RECOMMENDATIONS, analyze, inWindow } from './analyze.js';
 import { FACTS_FILE, REPORT_FILE, SNAPSHOT_FILE } from './analyze-cli.js';
 import { runFactOf, type LooseEvent, type RunFact } from './run-facts.js';
 import type { InsightsStore, Recommendation, Review } from './store.js';
@@ -68,6 +68,9 @@ export interface ReviewServiceDeps {
   estateTool: (tool: string, args: Record<string, unknown>) => Promise<unknown>;
   log: (msg: string) => void;
   now?: () => Date;
+  /** Owner-only plain-chat runs: true when `runId` is a plain chat's run `actorId` may not read (`undefined` = no person).
+   *  Absent = nothing is private (a caller with no chat store). */
+  chatRunHidden?: (runId: string, actorId: string | null | undefined) => boolean;
 }
 
 export interface PrepareOptions {
@@ -155,7 +158,11 @@ export class ReviewService {
   async snapshot(projectIds: readonly string[], nowMs: number): Promise<Snapshot> {
     const { window, baselineWindows } = this.windowFor(nowMs, projectIds);
     const earliest = Math.min(...baselineWindows.map((w) => w.startMs), window.startMs);
-    const runs = await this.collect({ startMs: earliest, endMs: window.endMs, projectIds, skipWorkflows: [REVIEW_WORKFLOW] }, nowMs);
+    const hidden = this.deps.chatRunHidden;
+    const runs = await this.collect({
+      startMs: earliest, endMs: window.endMs, projectIds, skipWorkflows: [REVIEW_WORKFLOW],
+      ...(hidden !== undefined ? { excludeRun: (id: string) => hidden(id, undefined) } : {}),
+    }, nowMs);
     return { version: 1, generatedAtMs: nowMs, window, baselineWindows, projectIds: [...projectIds], runs };
   }
 
@@ -193,7 +200,8 @@ export class ReviewService {
     const snap = await this.snapshot(projectIds, now.getTime());
     // (crew#1375, R≠) The seat interprets work it ran none of: the seats that ran a run in the window are left out. With
     // none left, the person's explicit reduced assurance lets one of them interpret it, said in the brief.
-    const ran = seatsThatRan(snap.runs.filter((r) => r.createdAtMs >= snap.window.startMs && r.createdAtMs < snap.window.endMs));
+    const currentRuns = snap.runs.filter(inWindow(snap.window));
+    const ran = seatsThatRan(currentRuns);
     let seat = pickSeat(rosterWithout(pool, ran));
     let selfReview = false;
     if (seat === null && pickSeat(pool) !== null) {
@@ -233,8 +241,14 @@ export class ReviewService {
     writeFileSync(handoffPath, JSON.stringify({ facts_path: factsPath, report_path: reportPath, max_recommendations: MAX_RECOMMENDATIONS }, null, 2), 'utf8');
     const asked = input.problem.trim();
     input.problem =
-      `Review recent work: interpret the run review computed for ${snap.runs.length} runs ` +
+      `Review recent work. Interpret the results for ${currentRuns.length} ${currentRuns.length === 1 ? 'run' : 'runs'} in this period ` +
       `(${new Date(snap.window.startMs).toISOString()} to ${new Date(snap.window.endMs).toISOString()}). ` +
+      'Use earlier runs only for comparison. ' +
+      'Quote each metric with its unit and sample size. Only a ratio is a rate. ' +
+      'In particular, wait_on_people is the median wait in minutes, never a percentage. ' +
+      (currentRuns.some((r) => r.answerBeforeCancellation === true)
+        ? 'Mention totals.cancelledAfterAnswer in the summary. This subset of cancelled chat runs recorded an answer first. Leave delivery and the reason for cancellation unspecified. '
+        : '') +
       `Read the handoff file at ${handoffPath}. It names facts_path (the numbers, computed by a script) and ` +
       `report_path (the one file you write).` +
       (asked !== '' && asked !== REVIEW_WORKFLOW ? `\n\nThe person also asked: ${asked.slice(0, 2000)}` : '') +
@@ -440,6 +454,8 @@ export interface CollectOptions {
   projectIds?: readonly string[];
   /** Runs whose `workflow_id` is one of these are left out without reading their events. */
   skipWorkflows?: readonly string[];
+  /** Runs this predicate names are left out without reading their events (a plain chat's run the reader may not see). */
+  excludeRun?: (runId: string) => boolean;
 }
 
 /**
@@ -463,6 +479,7 @@ export async function collectRunFacts(
     const s = view.session as unknown as Record<string, unknown>;
     if (typeof s['workflow_id'] === 'string' && skip.has(s['workflow_id'])) continue;
     if (projectIds.length > 0 && !projectIds.includes(String(s['project_id'] ?? ''))) continue;
+    if (opts.excludeRun?.(String(s['id'])) === true) continue;
     const dated = typeof s['created_at'] === 'number' ? (s['created_at'] < 1e12 ? s['created_at'] * 1000 : s['created_at']) : null;
     if (dated !== null && (dated < opts.startMs || dated >= opts.endMs)) continue;
     let events: LooseEvent[] = [];
@@ -522,6 +539,32 @@ export function githubNewIssueUrl(gitUrl: string | undefined, title: string, bod
 }
 
 /**
+ * A review quotes measured rates. A duration like 0.735 minutes must never become 73.5% of a run.
+ * Reject unsupported percentages while keeping the original measurements and Crew's recommendations.
+ */
+function reviewWords(facts: Facts, value: unknown, max: number): string | null {
+  const text = line(value, max);
+  if (text === null) return null;
+  const percentages = text.matchAll(/\b(\d+(?:\.\d+)?)\s*(?:%|percent\b)/giu);
+  for (const match of percentages) {
+    const [raw, number] = match;
+    const decimals = number?.split('.')[1]?.length ?? 0;
+    const measured = facts.metrics.some((m) =>
+      m.unit === 'ratio' && [m.window, m.baseline].some((s) =>
+        s.value !== null && Math.abs(s.value * 100 - Number(number)) <= 0.5 * 10 ** -decimals + 1e-9,
+      ),
+    );
+    if (!measured) return null;
+    // Even if another metric coincidentally matches the number, a wait is a duration.
+    const before = text.slice(0, match.index);
+    if (/\b(?:wait_on_people|wait(?:ing)? (?:time|on people))(?: (?:was|of|at|is|took))?[:= ]*$/iu.test(before)) return null;
+    const following = text.slice(match.index + raw.length);
+    if (/^\s*(?:wait(?:ing)?\s+(?:time|on|for)|of\s+(?:its\s+|the\s+)?(?:run\s+)?(?:duration|time)\s+(?:was\s+)?(?:spent\s+)?wait)/iu.test(following)) return null;
+  }
+  return text;
+}
+
+/**
  * Crew's candidates, worded by the seat where its report says so. Crew decides WHICH recommendations (its top five
  * by impact) and their evidence; the seat may only retitle, describe the effect, say what would change its mind,
  * and LOWER the confidence. A report entry naming no recommended candidate is dropped.
@@ -535,7 +578,7 @@ export function mergeReport(runId: string, facts: Facts, report: Record<string, 
     const cand = (e as Record<string, unknown>)['candidate'];
     if (typeof cand === 'string' && facts.recommended.includes(cand) && !words.has(cand)) words.set(cand, e as Record<string, unknown>);
   }
-  const summary = line(report?.['summary'], 1200);
+  const summary = reviewWords(facts, report?.['summary'], 1200);
   const interpreted = report !== null && summary !== null;
   const recommendations: Recommendation[] = facts.recommended.flatMap((cid) => {
     const c = byId.get(cid);
@@ -548,11 +591,11 @@ export function mergeReport(runId: string, facts: Facts, report: Record<string, 
       id: `${runId}:${c.id}`,
       candidate: c.id,
       kind: c.kind,
-      title: line(w?.['title'], 90) ?? c.title,
+      title: reviewWords(facts, w?.['title'], 90) ?? c.title,
       evidence: c.evidence,
-      expectedEffect: line(w?.['expectedEffect'], 300) ?? c.expectedEffect,
+      expectedEffect: reviewWords(facts, w?.['expectedEffect'], 300) ?? c.expectedEffect,
       confidence,
-      changeMind: line(w?.['changeMind'], 300) ?? c.changeMind,
+      changeMind: reviewWords(facts, w?.['changeMind'], 300) ?? c.changeMind,
       impact: c.impact,
       basis: c.basis,
       action: c.action,

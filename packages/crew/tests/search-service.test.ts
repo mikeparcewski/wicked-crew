@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import { SearchService, parseTypes, type SearchServiceDeps } from '../src/api/search-routes.js';
 import type { CoreEvent, SessionView } from '../src/core/types.js';
+import { DEPTH_LINES, withBriefLines } from '../src/workflow-catalog/shape.js';
 import { removeScratch } from './setup/scratch.js';
 
 const ALL = ['run', 'project', 'repo', 'transcript', 'rule', 'memory', 'doc'] as const;
@@ -68,6 +69,23 @@ function make(over: Record<string, unknown> = {}): { svc: SearchService; deps: R
   services.push(svc);
   return { svc, deps: deps as unknown as Record<"sessionsDetail" | "workOutput" | "projectList" | "listRepos" | "listRules" | "memories" | "docs", Mock> & Record<string, Mock>, runs, chats };
 }
+
+it('names the run and its step from the same original catalog request', async () => {
+  const words = 'Trace the upload failure';
+  const shape = { card: 'reconstruct', option: null, by: 'person', catalogRev: 'v1', depth: 'standard' } as const;
+  const { svc, runs } = make({
+    runFacts: {
+      chatIdFor: () => undefined, createdAtFor: () => undefined, endedAtFor: () => undefined,
+      envelopeOf: (id: string) => id === 'r-upload' ? { words, shape, deliver: 'none' } : undefined,
+    } satisfies SearchServiceDeps['runFacts'],
+  });
+  runs[0]!.session.problem = withBriefLines(words, [DEPTH_LINES.standard]);
+  const query = () => svc.search('upload', { types: ['run', 'transcript'], limit: 5, offset: 0 });
+  await query();
+  await waitFor(() => svc.index.count('transcript') > 0, 'the unit output');
+  const { groups } = await query();
+  expect(groups.flatMap((g) => g.hits.map((h) => h.title))).toEqual([words, words + ' · Build']);
+});
 
 describe('lazy', () => {
   it('reads nothing until the first search; frames and writes before it cost nothing', async () => {
@@ -179,6 +197,35 @@ describe('keeping current', () => {
     runs.splice(0, runs.length);
     svc.ingest(frame({ type: 'sessionCompleted', session: 'r-upload' }));
     await waitFor(() => !svc.index.has('transcript', 'unit:r-upload:0'), 'the output to leave');
+  });
+
+  it('refuses stale transcript hits when the same route id is assigned to another chat', async () => {
+    let instance: string | null = 'original';
+    const { svc, chats } = make({ chatInstance: () => instance });
+    const file = join(chats, 'c1.jsonl');
+    writeFileSync(file, JSON.stringify({ at: 1, turnId: 't', kind: 'user', text: 'zebraretained', seats: [] }) + '\n');
+    const hits = async (term: string) => (await svc.search(term, {
+      types: ['transcript'], limit: 5, offset: 0,
+      allow: ({ target }) => typeof target === 'object' && target !== null && svc.currentChatHit('c1', target),
+    })).groups;
+    expect(await hits('zebraretained')).toHaveLength(1);
+    instance = null;
+    expect(await hits('zebraretained')).toHaveLength(0);
+    instance = 'replacement';
+    expect(await hits('zebraretained')).toHaveLength(0);
+    writeFileSync(file, JSON.stringify({ at: 2, turnId: 't', kind: 'user', text: 'lemurreplacement', seats: [] }) + '\n');
+    svc.ingest(frame({ type: 'chatReply', chat: 'c1', cliKey: 'codex', text: 'ok' }));
+    await waitFor(async () => (await hits('lemurreplacement')).length === 1, 'the new transcript');
+    expect(await hits('zebraretained')).toHaveLength(0);
+  });
+
+  it('does not index a transcript whose conversation changed during the read', async () => {
+    const chatInstance = vi.fn().mockReturnValueOnce('original').mockReturnValue('replacement');
+    const { svc, chats } = make({ chatInstance });
+    writeFileSync(join(chats, 'c1.jsonl'), JSON.stringify({ at: 1, turnId: 't', kind: 'user', text: 'zebrainflight', seats: [] }) + '\n');
+    await svc.search('zebrainflight', { types: ['transcript'], limit: 5, offset: 0 });
+    expect(chatInstance).toHaveBeenCalledTimes(2);
+    expect(svc.index.has('transcript', 'chat:c1')).toBe(false);
   });
 
   it('a chat reply re-reads that chat transcript; chatClosed drops it', async () => {

@@ -242,6 +242,7 @@ export function pickRecorder(seats: ReadonlyArray<string>): string | undefined {
 
 interface TurnState {
   chat: string;
+  instance?: string;
   turnId: string;
   at: number;
   actor: Actor;
@@ -328,7 +329,7 @@ export class ChatDecisionRecorder {
   /** The route recorded a send: who said it (the actor), to whom (the audience the engine reached). */
   /** `turnBudgetSecs`: the budget the route read once for this message and gave its answer step, so the
    *  turn's stale window is that message's own even if the setting is saved during the launch (R-B). */
-  noteSend(chat: string, turnId: string, actor: Actor, text: string, seats: ReadonlyArray<string>, turnBudgetSecs?: number): void {
+  noteSend(chat: string, turnId: string, actor: Actor, text: string, seats: ReadonlyArray<string>, turnBudgetSecs?: number, instance?: string): void {
     // codex r1: a send sweeps too, so a chat whose seat went quiet does not keep its stale turns
     // until some reply happens to arrive. Tracked, never awaited on the route.
     this.track(this.sweep());
@@ -336,6 +337,7 @@ export class ChatDecisionRecorder {
     const key = ChatDecisionRecorder.key(chat, turnId);
     this.turns.set(key, {
       chat,
+      ...(instance !== undefined ? { instance } : {}),
       turnId,
       at: this.now(),
       actor,
@@ -527,6 +529,7 @@ export class ChatDecisionRecorder {
           words: quote,
           projectId,
           chatId: turn.chat,
+          ...(turn.instance !== undefined ? { chatInstance: turn.instance } : {}),
           turnId: turn.turnId,
           labels,
           votes,
@@ -548,6 +551,7 @@ export class ChatDecisionRecorder {
         words: turn.text,
         projectId,
         chatId: turn.chat,
+        ...(turn.instance !== undefined ? { chatInstance: turn.instance } : {}),
         turnId: turn.turnId,
       });
       if (record !== null) records.push(record);

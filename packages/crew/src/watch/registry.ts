@@ -607,16 +607,18 @@ export class WatchRegistry {
   /**
    * `GET /watch`: the feed, newest first; with `run`, the run's coverage too. `runFacts` (crew#828):
    * what the route read about the run — whether it has ENDED, and how many events it recorded
-   * (`null` = unknown) — so an ended run's coverage never reads "not yet".
+   * (`null` = unknown) — so an ended run's coverage never reads "not yet". `hidden`: findings the reader may not see,
+   * dropped before the limit.
    */
-  feed(q: { project?: string; kind?: WatchKind; run?: string; since?: number; limit?: number; runFacts?: WatchRunFacts | null }): WatchFeedResponse {
+  feed(q: { hidden?: (finding: WatchFinding) => boolean; project?: string; kind?: WatchKind; run?: string; since?: number; limit?: number; runFacts?: WatchRunFacts | null }): WatchFeedResponse {
     const limit = Math.min(Math.max(1, q.limit ?? FEED_LIMIT_DEFAULT), FEED_LIMIT_MAX);
     const rows = [...(this.emitter?.feed.rows.values() ?? [])]
       .filter(({ raised }) =>
         (q.project === undefined || raised.project_id === q.project)
         && (q.kind === undefined || raised.watch_kind === q.kind)
         && (q.run === undefined || raised.run_id === q.run)
-        && (q.since === undefined || raised.at >= q.since))
+        && (q.since === undefined || raised.at >= q.since)
+        && q.hidden?.(raised) !== true)
       .sort((a, b) => b.raised.at - a.raised.at)
       .slice(0, limit);
     const findings: WatchFinding[] = rows.map((r) => r.raised);
@@ -672,12 +674,13 @@ export class WatchRegistry {
     return out;
   }
 
-  /** "Seen, not a problem": publishes `cleared{reason:"dismissed"}` for the row. */
-  async dismiss(watchId: string, actorId: string): Promise<DismissResult> {
+  /** "Seen, not a problem": publishes `cleared{reason:"dismissed"}` for the row. A finding the person may not see (`hidden`)
+   *  answers as an unknown one. */
+  async dismiss(watchId: string, actorId: string, hidden?: (finding: WatchFinding) => boolean): Promise<DismissResult> {
     const emitter = this.emitter;
     if (emitter === null) return 'not_found';
     const row = emitter.feed.get(watchId);
-    if (row === undefined) return 'not_found';
+    if (row === undefined || hidden?.(row.raised) === true) return 'not_found';
     if (row.cleared !== null) return 'already_cleared';
     if (!emitter.clearById(watchId, { reason: 'dismissed', dismissed_by: actorId }, 'dismissed')) return 'already_cleared';
     await emitter.flush();

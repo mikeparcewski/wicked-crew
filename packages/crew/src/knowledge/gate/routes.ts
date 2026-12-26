@@ -37,6 +37,8 @@ export interface GateRouteDeps {
   record?: Pick<SourceReadLog, 'recent' | 'dataUse'>;
   audit: { record(action: string, actor: Actor, fields?: { runId?: string; detail?: Record<string, unknown> }): unknown };
   actorOf: (req: FastifyRequest) => Actor;
+  /** Owner-only chat runs: a read made by a run the requester may not see is not listed. Absent = every run is visible. */
+  runHiddenFrom?: (req: FastifyRequest, runId: string) => boolean;
 }
 
 function isHumanOperator(actor: Actor): boolean {
@@ -99,7 +101,7 @@ export function registerGateRoutes(app: FastifyInstance, deps: GateRouteDeps): v
     async (req, reply) => {
       if (!MCP_SERVER_NAME_RE.test(req.params.name)) return reply.code(400).send({ error: 'not a source name', code: 'bad_name' });
       if (deps.record === undefined) return reply.code(503).send({ error: 'this daemon keeps no agent-query record', code: 'record_unavailable' });
-      const recent = await deps.record.recent(req.params.name, 20);
+      const recent = await deps.record.recent(req.params.name, 20, (runId) => deps.runHiddenFrom?.(req, runId) === true);
       const body: SourceAgentQueriesResponse = recent === null ? { name: req.params.name, known: false, queries: [] } : { name: req.params.name, known: true, queries: recent };
       return body;
     },

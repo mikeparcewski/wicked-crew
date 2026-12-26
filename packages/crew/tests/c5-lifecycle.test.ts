@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GateDecision, PowerPauseRequest } from 'wicked-crew-api-types';
+import { MembershipIndex } from '../src/projects/membership-index.js';
 import { CoreAdapter } from '../src/core/adapter.js';
 import type { CampaignDef, LaunchPlan, RepoEntry, SessionView } from '../src/core/types.js';
 import { registerRoutes } from '../src/api/routes.js';
@@ -59,6 +60,45 @@ async function serve(views: SessionView[] = []) {
 }
 
 const drainError = { name: 'MaintenanceDrainError', code: 'maintenance_drain' };
+describe('live project filing for launches outside POST /runs', () => {
+  it('makes an accepted App run visible immediately, and never re-files a detached run on resume', async () => {
+    core['projectCreate'] = vi.fn();
+    const index = new MembershipIndex();
+    const observations: (string | undefined)[] = [];
+    adapter.onLaunch((notice) => {
+      index.onLaunch(notice);
+      observations.push(index.projectOf(notice.id));
+    });
+    const projectId = 'proj_workshop';
+    await adapter.launchRun({ ...input, projectId, workflow: 'apps-turn', repoRef: 'workshop' });
+    expect(observations).toEqual([undefined, projectId]);
+    expect(index.runsOf(projectId)).toEqual([input.sessionId]);
+    expect(calls['launchRun']).toHaveBeenCalledWith(expect.objectContaining({ projectId }));
+    index.delete(input.sessionId);
+    await adapter.resumeRun(input.sessionId);
+    expect(index.runsOf(projectId)).toEqual([]);
+  });
+
+  it('never files a refused launch or an unscoped run', async () => {
+    core['projectCreate'] = vi.fn();
+    const index = new MembershipIndex();
+    const accept = vi.fn();
+    const observed: (string | undefined)[] = [];
+    adapter.onLaunch((notice) => {
+      index.onLaunch(notice);
+      if (notice.status === 'accepted') accept(notice);
+      observed.push(index.projectOf(notice.id));
+    });
+    calls['launchRun']!.mockRejectedValueOnce(new Error('project archived'));
+    await expect(adapter.launchRun({ ...input, projectId: 'archived' })).rejects.toThrow('project archived');
+    expect(index.runsOf('archived')).toEqual([]);
+    await adapter.launchRun(input);
+    expect(accept).toHaveBeenCalledTimes(1);
+    expect(observed).toEqual([undefined, undefined, undefined, undefined]);
+    expect(index.projectOf(input.sessionId)).toBeUndefined();
+  });
+});
+
 describe('drain fence', () => {
   it.each(['launchRun', 'resumeRun', 'launchCampaign', 'resumeCampaign'] as const)('%s is refused before notices and the core, then passes when drain clears', async (method) => {
     adapter.setDraining(true);

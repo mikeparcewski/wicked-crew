@@ -43,6 +43,8 @@ function isRecoveredLaunch(entry: Pick<AuditEntry, 'detail'>): boolean {
 
 export class RunTimingIndex {
   private readonly runToCreatedAt = new Map<string, number>();
+  /** Owner-only chat runs: runId → the launch entry's own instant, unix MILLIS. Absent for a boot re-record (its `ts` is the boot's). */
+  private readonly runToLaunchedAtMs = new Map<string, number>();
   /** runId → terminal instant, unix SECONDS (`AgentSession.ended_at`; api-types 0.38.0, crew#496). */
   private readonly runToEndedAt = new Map<string, number>();
   /** crew#985: runId → terminal instant DERIVED from the engine event log (unix SECONDS), for runs
@@ -138,6 +140,7 @@ export class RunTimingIndex {
     const previousFrom = this.runToChainedFrom.get(runId);
     if (previousFrom !== undefined && this.chainedRun.get(previousFrom) === runId) this.chainedRun.delete(previousFrom);
     this.runToCreatedAt.delete(runId);
+    this.runToLaunchedAtMs.delete(runId);
     this.runToChannel.delete(runId);
     this.runToLaunchActor.delete(runId);
     this.runToChatSeatCount.delete(runId);
@@ -160,7 +163,10 @@ export class RunTimingIndex {
     // A boot re-record of a run no real launch entry names: its pick is unknown, whatever the boot read did.
     if (recovered && !knownBefore) this.unknownPickRuns.add(runId);
     else this.unknownPickRuns.delete(runId);
-    if (typeof entry.ts === 'number' && entry.ts > 0) this.set(runId, entry.ts);
+    if (typeof entry.ts === 'number' && entry.ts > 0) {
+      this.set(runId, entry.ts);
+      if (!recovered) this.runToLaunchedAtMs.set(runId, entry.ts);
+    }
     const launcher = entry.actor;
     if (typeof launcher?.id === 'string' && launcher.kind !== 'system') this.setPrincipal(runId, launcher.id);
     const detail = entry.detail as Record<string, unknown> | undefined;
@@ -333,6 +339,11 @@ export class RunTimingIndex {
   /** The run's launch time in unix SECONDS, or `undefined` (the DTO spells that as an ABSENT field). */
   createdAtFor(runId: string): number | undefined {
     return this.runToCreatedAt.get(runId);
+  }
+
+  /** Owner-only chat runs: when the run's launch was recorded, unix MILLIS, or `undefined` when no launch entry says. */
+  launchedAtMsFor(runId: string): number | undefined {
+    return this.runToLaunchedAtMs.get(runId);
   }
 
   /** Record the launch channel for a run (crew#632). */
