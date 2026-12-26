@@ -26,7 +26,7 @@ import {
   resolvePullRequest,
   type GhExec,
 } from '../src/core/deliver.js';
-import { addonSupportsQeOverride } from '../src/core/adapter.js';
+import { addonSupportsHelperGates, addonSupportsQeOverride } from '../src/core/adapter.js';
 import { BUG_FIX_SWEEP_INSTRUCTIONS, BUILTIN_WORKFLOWS } from './support/builtin-fixtures.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import type { AuditEntry, LaunchRunInput } from '../src/core/types.js';
@@ -221,7 +221,7 @@ describe('POST /runs {revisesPr} — resolved at the boundary, refused by name, 
     apps.push(app);
     await app.ready();
     const health = (await app.inject({ method: 'GET', url: '/api/v1/health' })).json() as { capabilities: Record<string, boolean> };
-    expect(health.capabilities).toEqual({ deliverGate: true, revisesPr: true, runChatId: true, linkedIssuesExclude: true, trackerLinks: true, walkthroughRoots: false, reducedAssurance: true, standIns: false, qeAcceptanceOverride: addonSupportsQeOverride(), qeAcceptance: 'required', launchPrimary: true, system: true, attentionRanked: true, chatList: false, chatAttachments: true, chatWorkflows: [], chatAnswerContext: true, studioUsage: false, defaultEvals: true, insights: false, schedules: false, workingDoc: false, powerMode: false, gateActions: false, planGateNote: false, voice: true, workflowCatalog: true, workflowCatalogV2: true, launchShape: true, detectShape: true, chatJobProposals: true, chatJobPower: true, reshapeRun: true, memoryRestore: true, knowledgeForget: true, chatArtifacts: { context: true, instructions: true, proposals: true, create: false, refine: false, theme: true, demo: false, onboard: true, cutInView: true, cut: true } });
+    expect(health.capabilities).toEqual({ deliverGate: true, revisesPr: true, runChatId: true, linkedIssuesExclude: true, trackerLinks: true, walkthroughRoots: false, reducedAssurance: true, standIns: false, qeAcceptanceOverride: addonSupportsQeOverride(), qeAcceptance: 'required', launchPrimary: true, system: true, attentionRanked: true, chatList: false, chatAttachments: true, chatWorkflows: [], chatAnswerContext: true, studioUsage: false, defaultEvals: true, insights: false, schedules: false, workingDoc: false, powerMode: false, gateActions: false, planGateNote: false, voice: true, workflowCatalog: true, workflowCatalogV2: true, launchShape: true, detectShape: true, chatJobProposals: true, chatJobPower: true, chatHelperGates: addonSupportsHelperGates(), reshapeRun: true, memoryRestore: true, knowledgeForget: true, chatArtifacts: { context: true, instructions: true, proposals: true, create: false, refine: false, theme: true, demo: false, onboard: true, cutInView: true, cut: true } });
   });
 });
 

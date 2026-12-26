@@ -3045,6 +3045,8 @@ export function registerRoutes(
       chatJobProposals: chatJobProposalsOn,
       chatAnswerContext: chatJobProposalsOn,
       chatJobPower: chatJobProposalsOn,
+      // Helpers as gates: asked of the engine itself, never inferred from its version. `false` on one without it.
+      chatHelperGates: chatJobProposalsOn && addonSupportsHelperGates(),
       reshapeRun: chatJobProposalsOn,
       // crew#1697: soft retire + restore on the Memory page, forget on the Knowledge page.
       memoryRestore: app.hasRoute({ method: 'POST', url: `${V}/memory/unretire` }),
@@ -6884,7 +6886,8 @@ export function registerRoutes(
     return true;
   };
 
-  const advisoryStore = process.env['WICKED_CHAT_ADVISORY_PREVIEW'] === '1' && chatHistory !== null
+  // On unless the operator turns it off with `0`: a person asks for each opinion, nothing is sent on its own.
+  const advisoryStore = process.env['WICKED_CHAT_ADVISORY_PREVIEW'] !== '0' && chatHistory !== null
     ? new ChatAdvisories(join(crewStateHome(), CHAT_ADVISORIES_FILENAME)) : null;
   if (advisoryStore !== null && chatHistory !== null) {
     registerChatAdvisories(app, {
@@ -6927,7 +6930,8 @@ export function registerRoutes(
   }
 
   const RigorProfileSchema = z.enum(['auto', 'low', 'medium', 'high']);
-  const leadChanges = process.env['WICKED_CHAT_SWITCH_PREVIEW'] === '1' && chatHistory !== null
+  // On unless the operator turns it off with `0`: a person chooses each change of helper.
+  const leadChanges = process.env['WICKED_CHAT_SWITCH_PREVIEW'] !== '0' && chatHistory !== null
     ? new ChatLeadChanges(join(crewStateHome(), CHAT_LEAD_CHANGES_FILENAME)) : null;
   function leadOwner(req: FastifyRequest, id: string) {
     if (!CHAT_ID.test(id)) return null;

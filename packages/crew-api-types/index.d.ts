@@ -441,8 +441,9 @@ export interface HealthCapabilities {
    * older daemon: send no `power` (the strict body refuses it); a chat job then always stops at its first plan.
    */
   chatJobPower?: boolean;
-  /** (api-types next) Optional daemon signal for helper gates. If absent, support is unconfirmed. Also check
-   *  `helperGateChoice` on each proposal, which says whether the workflow allows them. */
+  /** (api-types next) `true` only when job proposals are on and the installed engine says it supports helper gates.
+   *  `false` when either is missing; ABSENT on an older daemon, where support is unconfirmed: offer them only on
+   *  `true`. Also check `helperGateChoice` on each proposal, which says whether the workflow allows them. */
   chatHelperGates?: boolean;
   /**
    * (api-types 0.169.0, DES-CHAT-ARTIFACTS-001 §14) What a chat can do with artifacts, one flag per operation, each
