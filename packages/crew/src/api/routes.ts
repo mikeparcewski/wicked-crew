@@ -4156,6 +4156,17 @@ export function registerRoutes(
     if (b.standIns === true && !isHumanOperator(req.actor)) {
       return reply.code(403).send({ code: 'human_operator_only', error: `only a person can consent to stand-in checks (standIns); you are ${req.actor.kind}/${req.actor.trust}` });
     }
+    // Taking a check off a job is a person's, as it is at a gate (`skip_qe`). `ctx.actor` is who asked: a chat job's or a
+    // reshape's Start is launched as the person who pressed it, so a check they waived is carried on for them.
+    const waives = b.skipQeAcceptance !== undefined ? 'skipQeAcceptance' : b.reducedAssurance === true ? 'reducedAssurance' : null;
+    if (waives !== null && !isHumanOperator(req.actor)) {
+      audit.record('run.launch_refused', req.actor, { detail: { reason: 'human_operator_only', field: waives, ...(b.workflow !== undefined ? { workflow: b.workflow } : {}) } });
+      const what = waives === 'skipQeAcceptance' ? 'skip QE acceptance' : 'start a job without an independent reviewer';
+      return reply.code(403).send({
+        code: 'human_operator_only',
+        error: `only a person can ${what} (${waives}); you are ${req.actor.kind}/${req.actor.trust}. Nothing was started. Leave ${waives} out to start the job with its checks, or ask a person to start it.`,
+      });
+    }
     // (crew#1323) Only a person names a program to run on this host: a step's own command is refused, and a seat record
     // is the daemon's (whatever the caller sent under that key).
     const program = b.plan !== undefined ? planProgramRefusal(req.actor, b.plan.steps) : null;
@@ -5061,7 +5072,7 @@ export function registerRoutes(
           // wicked-core#461 — see the catch below); 400: zod reject or a retryOf naming no
           // existing run; 422: the base-skill intake refusal (`base_skill_refused`, crew#554);
           // 501: campaignId attach on an engine addon without the campaign bindings ("upgrade
-          // the engine"); 403: `standIns` from a worker's bearer; 409 `stand_in_choice` / `no_usable_helper`: the
+          // the engine"); 403: `standIns`, `skipQeAcceptance` or `reducedAssurance` from an actor that is not a person; 409 `stand_in_choice` / `no_usable_helper`: the
           // stand-in question (DES-STANDIN-001 §4).
           statusCodes: [201, 400, 403, 404, 409, 422, 501, 503],
         },

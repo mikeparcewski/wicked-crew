@@ -196,6 +196,7 @@ seat and holds a gate whose judge has no distinct seat, so the run waits for a s
 answer says so (`assuranceNotice`). To proceed with one CLI, opt in explicitly:
 `"reducedAssurance": true` on `POST /runs`, or `wicked-crew start --reduced-assurance`. The creator's
 seat then evaluates its own work, and every receipt says `reduced`. crew never turns it on for you.
+On a daemon that requires sign-in, only a person can send it.
 On an engine with stand-ins (`GET /health` `capabilities.standIns`), a launch whose helpers can't check the job
 answers `409 stand_in_choice` before anything is created. A person consents for this job with `"standIns": true`
 (`wicked-crew start --stand-ins`), or for every job with the `standInReview: "always"` setting. A stand-in is a
@@ -220,6 +221,7 @@ reason: `"skipQeAcceptance": {"reason": "…"}` on `POST /runs`, or
 `wicked-crew start --skip-qe-acceptance "<reason>"`. It is labelled "QE acceptance skipped by
 operator: <reason>" everywhere. To require it even when the score would waive it, send
 `"forceQeAcceptance": true` (`--force-qe-acceptance`). crew never sends either for you.
+On a daemon that requires sign-in, only a person can skip it.
 
 ### Start on login
 
