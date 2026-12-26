@@ -3549,6 +3549,11 @@ export async function createServer(
       // We own every Cache-Control value via setHeaders (§4.3) — disable the
       // plugin's automatic header so it can't override us.
       cacheControl: false,
+      // Reproducible archives normalize timestamps. Two different shells can have
+      // the same size and mtime, so neither metadata validator can rule out an
+      // update. Always send the small HTML shell. Hashed assets stay immutable.
+      etag: false,
+      lastModified: false,
       index: ['index.html'],
       // `@fastify/static` v10 hands this callback a FastifyReply; v9 handed it the raw
       // ServerResponse. That is a genuine breaking change, not a typings correction — v10's
@@ -3556,7 +3561,7 @@ export async function createServer(
       setHeaders: (reply, pathName) => {
         const p = pathName.replace(/\\/g, '/');
         if (p.endsWith('/index.html')) {
-          // HTML must revalidate so a redeploy's new asset hashes are picked up.
+          // Browsers must request the document to discover the active bundle.
           reply.header('Cache-Control', 'no-cache');
           // EP-C1 (§8.2): the shell says what any frame in it may point at — crew's editors route,
           // crew's interactive proxy, blob: and data:. A self-navigating plugin can reach nothing else.
