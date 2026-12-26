@@ -7,18 +7,25 @@ process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import type { ChatProposalView } from 'wicked-crew-api-types';
 
 import { createServer } from '../src/api/server.js';
 import { crewStateHome, setCrewStateHome } from '../src/projects/state-home.js';
-import type { CoreAdapter } from '../src/core/adapter.js';
+import { CoreAdapter } from '../src/core/adapter.js';
 import type { CoreEvent, LaunchRunInput } from '../src/core/types.js';
 import { removeScratch } from './setup/scratch.js';
 import { BUILTIN_WORKFLOWS } from './support/builtin-fixtures.js';
 import { STAND_IN_CHECKS_CHANGED_NOTE, STAND_IN_CONSENT_NOTE } from '../src/api/chat-proposals.js';
 import { STAND_IN_PENDING_NOTE, chatStartStandIns } from '../src/api/chat-jobs.js';
+
+/** What the engine says of helper reviewers. `undefined`: ask the installed one. */
+const engine = vi.hoisted(() => ({ helperGates: undefined as boolean | undefined }));
+vi.mock('../src/core/adapter.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../src/core/adapter.js')>();
+  return { ...real, addonSupportsHelperGates: () => engine.helperGates ?? real.addonSupportsHelperGates() };
+});
 
 /** The engine's own preflight for a one-CLI roster (`tests/fixtures/stand-in-preflight-one-helper.json`, written by
  *  wicked-core `src/independence.rs` `t_r2_one_signed_in_cli_is_short_for_every_independent_role`). */
@@ -72,7 +79,7 @@ describe('a chat job Start asks the stand-in choice (crew#1884, server, real job
     getWorkflow: (id: string) => BUILTIN_WORKFLOWS.find((w) => w.id === id),
     catalog: async () => [],
     listPresets: async () => [
-      { name: 'bug', scope: 'global', steps: [{ id: 'fix' }], created_by: 'builtin', updated_at: 1 },
+      { name: 'bug', scope: 'global', steps: [{ id: 'fix', ...(engine.helperGates === true ? { role: 'creator' } : {}) }], created_by: 'builtin', updated_at: 1 },
       ...(extraPreset ? [{ name: 'tidy-docs', scope: 'global', steps: [{ id: 'tidy' }], created_by: 'operator', updated_at: 2 }] : []),
     ],
     supportsPowerMode: () => false,
@@ -192,6 +199,40 @@ describe('a chat job Start asks the stand-in choice (crew#1884, server, real job
     const input = launches.at(-1)!;
     expect(input.standInAware).toBe(true);
     expect(input.standIn).toMatchObject({ scope: 'job', via: 'launch' });
+  });
+
+  // The card's own seats are one per CLI already; a reviewer picked at Start can still share one with a seat on it.
+  it('a named reviewer picked at Start displaces the base helper of its CLI: the started card says who is not on the job', async () => {
+    const PROFILE = `codex#studio_${'a'.repeat(32)}`;
+    const why = 'Codex runs the same CLI as Codex review, so Crew does not count it as an independent reviewer and it is not on this job.';
+    const roster = CoreAdapter.roster() as Array<Record<string, unknown>>;
+    const codex = roster.find((s) => s['key'] === 'codex')!;
+    const spy = vi.spyOn(CoreAdapter, 'roster').mockImplementation(() => [
+      ...roster.map((s) => (s['key'] === 'codex' ? { ...s, display_name: 'Codex' } : s)), { ...codex, key: PROFILE, display_name: 'Codex review' },
+    ]);
+    engine.helperGates = true;
+    short = false;
+    try {
+      const { chatId, pid } = await proposed();
+      const go = await start(chatId, pid, { edits: { seats: ['claude', 'codex'] }, helperGateSeats: [PROFILE] });
+      expect(go.statusCode, go.body).toBe(200);
+      expect((JSON.parse(launches.at(-1)!.clisJson) as Array<{ key: string }>).map((x) => x.key)).toEqual(['claude', PROFILE]);
+      const { view } = go.json() as { view: ChatProposalView };
+      expect(view.result).toMatchObject({ adopted: false, leftOut: [{ seat: 'codex', sharesWith: PROFILE, why }] });
+      expect(view.proposal.sentence?.notes.filter((n) => n === why)).toHaveLength(1);
+      // The transcript keeps it: a later read, and a second press, say the same.
+      const again = await start(chatId, pid, { edits: undefined });
+      expect((again.json() as { view: ChatProposalView }).view).toEqual(view);
+
+      // Nobody left out: nothing said.
+      const other = await proposed();
+      const plain = await start(other.chatId, other.pid, { edits: { seats: ['claude', 'codex'] } });
+      expect(plain.statusCode, plain.body).toBe(200);
+      expect((plain.json() as { view: ChatProposalView }).view.result).not.toHaveProperty('leftOut');
+    } finally {
+      engine.helperGates = undefined;
+      spy.mockRestore();
+    }
   });
 
   it('standIns on a card wicked did not ask it on changes nothing, said in a note; its Start still asks', async () => {

@@ -6,6 +6,7 @@
  */
 import { createHash } from 'node:crypto';
 import type { ChatTranscriptRecord, SessionView } from '../core/types.js';
+import { shareLogin } from '../core/seat-login.js';
 import { fenced } from './run-brief.js';
 
 /** Who wrote the words: the person (never paraphrased, kept whole first), a seat or a proposal (generated, condensed
@@ -99,6 +100,8 @@ async function completedSource(
     const receipt = review?.assurance;
     const independent = review?.catalog === 'critique' && review.ord > answer.ord &&
       review.phase_status === 'approved' && receipt?.independence === 'independent' &&
+      // An older run's receipt could call a second name for the author's own CLI independent.
+      typeof review.assigned_cli === 'string' && !shareLogin(review.assigned_cli, answer.assigned_cli) &&
       receipt.ran?.includes('distinct_evaluator') && receipt.roles?.some(role =>
         role.role === 'evaluator' && role.filled === 'real' && role.state === 'answered' &&
         role.ord === review.ord && role.seat === review.assigned_cli && role.standIn == null &&

@@ -448,9 +448,34 @@ describe('two-seat jobs disclose the validator author as judge (crew#1587/#1588)
 
     r.setStanding([seat('claude', 'Claude'), seat('codex', 'Codex'), seat('codex#2', 'Codex review')]);
     expect((await r.swap({ addSeats: ['codex#2'] })).code).toBe(201);
-    expect(r.open().seats!.keys).toEqual(['claude', 'codex', 'codex#2']);
+    expect(r.open().seats!.keys).toEqual(['claude', 'codex']);
+    expect(r.open().sentence!.notes.join(' ')).toContain('Codex review runs the same CLI as Codex');
     expect(r.open().sentence!.notes.join(' ')).not.toContain('an independent judge');
     expect(r.launcher.launched).toHaveLength(0);
+  });
+
+  it('a second name for a CLI adds no helper: the card keeps one, says why, and offers the other only as the lead', async () => {
+    const profile = `claude#studio_${'a'.repeat(32)}`;
+    const r = rig('Claude+Codex', 'Pi off', 'admitted');
+    r.setStanding([seat('claude', 'Claude'), seat('codex', 'Codex'), seat(profile, 'Claude review')]);
+    expect((await r.pick('bug')).code).toBe(201);
+    const choices = r.open().sentence!.tokens.find((t) => t.id === 'seats')!.swap!.choices;
+    expect(choices.map((c) => c.label)).toContain('Claude review leads');
+    expect(choices.map((c) => c.label)).not.toContain('Add Claude review');
+    expect((await r.swap({ addSeats: [profile] })).code).toBe(201);
+    expect(r.open().seats!.keys).toEqual(['claude', 'codex']);
+    expect(r.open().sentence!.notes.join(' ')).toContain("Claude review runs the same CLI as Claude, so Crew does not count it as an independent reviewer and it is not on this job.");
+    expect((await r.swap({ lead: profile })).code).toBe(201);
+    expect(r.open().seats!.keys).toEqual([profile, 'codex']);
+    expect(r.engineRoster(r.open())).toEqual(['codex', profile]);
+  });
+
+  it('two names for one CLI do not make up the two seats a job needs', async () => {
+    const r = rig('Claude alone', 'null', 'admitted');
+    r.setStanding([seat('claude', 'Claude'), seat(`claude#studio_${'a'.repeat(32)}`, 'Claude review')]);
+    expect((await r.pick('bug')).code).toBe(201);
+    await r.swap({ addSeats: [`claude#studio_${'a'.repeat(32)}`] });
+    expect(r.open().blocked).toBe(NEEDS_TWO);
   });
 
   it('removing Pi from a three-seat bug leaves two seats and discloses the judge', async () => {

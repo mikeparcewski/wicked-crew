@@ -3190,7 +3190,7 @@ export async function createServer(
       log: (m) => app.log.warn(m),
       settings: projectSettings,
     },
-    { audit, authMode: auth.mode, tokens: auth.tokens ?? null },
+    { audit, authMode: auth.mode, tokens: auth.tokens ?? null, ...(auth.terminals !== undefined ? { terminals: auth.terminals } : {}) },
     {
       seatHealth,
       deliveryFreeze,

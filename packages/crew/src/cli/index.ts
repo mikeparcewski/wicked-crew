@@ -810,10 +810,11 @@ async function main(): Promise<void> {
       console.error(startLaunchFailure(launchRes.status, errBody, launchRes.statusText));
       process.exit(1);
     }
-    const { runId, freeText, assuranceNotice } = (await launchRes.json()) as {
+    const { runId, freeText, assuranceNotice, leftOut } = (await launchRes.json()) as {
       runId: string;
       freeText?: { notice: string };
       assuranceNotice?: { message: string };
+      leftOut?: Array<{ why: string }>;
     };
     // crew#755: say on stderr what a launch with no --workflow ran (stdout stays the ready line).
     if (freeText !== undefined) console.warn(`[crew] ${freeText.notice}`);
@@ -821,6 +822,7 @@ async function main(): Promise<void> {
     if (assuranceNotice !== undefined) {
       console.warn(`[crew] ${assuranceNotice.message} (wicked-crew start --reduced-assurance …)`);
     }
+    for (const seat of leftOut ?? []) console.warn(`[crew] ${seat.why}`);
     printReady({ mode: 'start', port, db: opts.dbPath, run: runId, startupMs: Math.round(performance.now() - t0) });
   } else if (command === 'resume') {
     const sessionId = flag(argv, '--session');

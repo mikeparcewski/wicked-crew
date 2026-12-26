@@ -807,6 +807,13 @@ describe('codex/pi r1 folds', () => {
     expect(open(r).sentence!.notes).toContain("Claude left off: authors of this change don't review it");
   });
 
+  it('a seat that runs an author\'s CLI under another name is left off too, and the card says that rather than calling it an author', async () => {
+    const r = rig({ repos: [{ id: 'r-pay', name: 'payments-service' }], reviewAuthors: async () => ({ seats: ['claude'], sameCli: ['claude', 'pi'] }) });
+    await pick(r, 'review-change', { words: 'review pull request 9' });
+    expect(open(r).seats?.keys).toEqual(['codex']);
+    expect(open(r).sentence!.notes).toContain("Claude left off: authors of this change don't review it. pi left off: a seat that runs the same CLI as an author doesn't review the change");
+  });
+
   it('a review whose authors crew cannot read names the recent seats it left off and why (crew#1803)', async () => {
     const r = rig({ repos: [{ id: 'r-pay', name: 'payments-service' }], reviewAuthors: async () => ({ seats: ['claude', 'pi'], unknown: 'could not read PR #9' }) });
     await pick(r, 'review-change', { words: 'review pull request 9' });

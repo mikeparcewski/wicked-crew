@@ -72,6 +72,7 @@
 // with the remaining budget.
 
 import type { CoreEvent, WorkerStallEscalatedFrame, WorkerStalledFrame } from '../core/types.js';
+import { shareLogin } from '../core/seat-login.js';
 import { BUSY_UNKNOWN_PREFIX } from './run-liveness.js';
 import {
   DEFAULT_WORKER_STALL_ESCALATE_ACTION,
@@ -1027,8 +1028,8 @@ export class WorkerStallWatchdog {
     // in this run, so it is named under `benched` even when the avoid list would also exclude it.
     const eligible = candidates.filter((s) => !bench.has(s));
     return {
-      target: eligible.find((s) => !avoid.includes(s)),
-      avoided: eligible.filter((s) => avoid.includes(s)),
+      target: eligible.find((s) => !avoid.some((a) => shareLogin(a, s))),
+      avoided: eligible.filter((s) => avoid.some((a) => shareLogin(a, s))),
       benched: candidates.filter((s) => bench.has(s)),
     };
   }

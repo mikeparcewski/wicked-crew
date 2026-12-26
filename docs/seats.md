@@ -15,7 +15,8 @@ response have been verified together. Other builds keep their existing roster by
 Agents → **Sign in**, which opens that CLI's own login. Claude Code and GitHub Copilot sign in in a
 disposable login container. Codex, Pi and OpenCode sign in with the host's own CLI and a throwaway
 home under the gateway directory, because their browser logins call back to a loopback port that
-only a host-side login can receive (wicked-core `src/seat_login.rs`, `host_login`). Either way the
+only a host-side login can receive (wicked-core `src/seat_login.rs`, `host_login`). On a daemon that requires
+sign-in, Pi's needs a human admin by default ([Terminals](auth.md#terminals)). Either way the
 credential goes to the gateway's broker and every governed seat gets a placeholder, with one
 exception: a Claude Code seat on a Claude subscription receives its sign-in token, and a guard fails
 the step or refuses the delivery that contains it (wicked-core `src/seat_secret_guard.rs`). Nothing below

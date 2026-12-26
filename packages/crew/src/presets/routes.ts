@@ -26,6 +26,7 @@ import type { Actor, Preset, PresetListResponse, PresetResponse, PresetStep } fr
 import { API_PREFIX } from '../api/api-prefix.js';
 import { AuditLog } from '../api/audit.js';
 import { LOCAL_ACTOR } from '../api/auth.js';
+import { planProgramRefusal } from '../api/host-program.js';
 
 const V = API_PREFIX;
 
@@ -97,6 +98,9 @@ export function registerPresetRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ error: 'Invalid request body', details: parsed.error.issues });
     }
+    // (crew#1323) A saved step's command runs on this host at every launch by name: only a person saves one.
+    const program = planProgramRefusal(actorOf(req), parsed.data.steps);
+    if (program !== null) return reply.code(403).send(program);
     // DES-CATALOG-002 §2.3: a fenced system run's name (crew's detection turn) is crew's; a saved preset under it would
     // run in that turn's place (codex r5 on Lane D).
     if (FENCED_WORKFLOWS.has(req.params.name)) {

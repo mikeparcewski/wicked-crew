@@ -30,7 +30,8 @@ import { RuleChangedError, ruleRevision } from '../src/governance/rule-revision.
 import { createServer } from '../src/api/server.js';
 import { steeringInboxDir } from '../src/api/governance-steering.js';
 import { steeringLandedRecordPath, steeringProposalPath } from '../src/api/steering-landing.js';
-import type { ConformanceRule, SessionView } from '../src/core/types.js';
+import type { Actor, ConformanceRule, SessionView } from '../src/core/types.js';
+import { baseSkillOff } from './setup/base-skill-off.js';
 import { removeScratch } from './setup/scratch.js';
 import { withRunViews } from './support/run-views.js';
 
@@ -833,4 +834,126 @@ describe('a drafted id already in force (crew#1846)', () => {
     expect(upserted).toHaveLength(0);
     expect(await auditEntries(RUN, 'governance.steering.landing_failed')).toHaveLength(1);
   });
+});
+
+// Landing a drafted rule is approving it, so with sign-in required it is a person's act on both routes that confirm
+// the gate; an automated account must not change the rules it is judged by.
+describe('with sign-in required only a person approves the drafted rules', () => {
+  const actors: Record<string, Actor> = {
+    bot: { id: 'bot', kind: 'agent', trust: 'operator' },
+    root: { id: 'root', kind: 'system', trust: 'admin' },
+    maria: { id: 'maria', kind: 'human', trust: 'operator' },
+  };
+  const auth = { mode: 'required' as const, verifiers: [{ name: 'test', verify: async (t: string) => actors[t] ?? null }] };
+  let guarded: Awaited<ReturnType<typeof createServer>>;
+  /** The open gate row of the parked run. The engine names the kind on every row it writes (the last test here drives it). */
+  let openGate: { ord: number; gate_kind?: string };
+  const noRows = async () => [];
+  beforeAll(async () => {
+    adapter.interactionRequests = async (runId) => [{
+      id: 'ir_1', session_id: runId, kind: 'gate', status: 'open', reviewing_ord: null, prompt: 'go on?', answer: null, created_at: 1, resolved_at: null, gate_seq: 1, ...openGate,
+    }] as never;
+    guarded = await createServer(withRunViews(adapter), { auditPath: join(dir, 'audit-guarded.log'), auth });
+    await guarded.ready();
+  });
+  afterAll(async () => {
+    adapter.interactionRequests = noRows;
+    await guarded.close();
+  });
+  /** Park a steering-author run as the engine does: at its plan (before anything is drafted), or at its propose gate. */
+  const park = (id: string, at: 'plan' | 'propose'): SessionView => {
+    const run = steeringRun(id);
+    const step = (name: string, ord: number, gate: unknown) =>
+      ({ id: `${id}:${name}`, ord, session_id: id, status: ord <= run.session.unit_ix ? 'done' : 'distributed', gate });
+    run.session.unit_ix = at === 'plan' ? 1 : 3;
+    run.units = [
+      step('pa-scope', 1, 'auto'), step('analyze', 2, 'auto'), step('propose', 3, { human_confirm: { unconditional: true } }), step('critique', 4, 'auto'),
+    ] as unknown as SessionView['units'];
+    openGate = at === 'plan' ? { ord: 2, gate_kind: 'plan_approval' } : { ord: 4, gate_kind: 'def' };
+    views = [run];
+    return run;
+  };
+  const as = async (who: string, path: string, payload: object, server = guarded) => {
+    const r = await server.inject({ method: 'POST', url: `/api/v1${path}`, headers: { authorization: `Bearer ${who}` }, payload });
+    return { status: r.statusCode, body: r.json() as Record<string, unknown> };
+  };
+
+  it.each([
+    ['gate', { approve: true }],
+    ['gate', { approve: true, keepRules: ['POL-0001'] }],
+    ['gate', { approve: true, amend: 'go on' }],
+    ['resume', {}],
+  ])('POST /runs/:id/%s %j: an agent or a system actor is refused, the gate stays open and no rule lands', async (route, answer) => {
+    for (const who of ['bot', 'root']) {
+      const RUN = `guarded-${who}-${route}`;
+      park(RUN, 'propose');
+      writeProposalFile(RUN);
+      const r = await as(who, `/runs/${RUN}/${route}`, answer);
+      expect(r.status, JSON.stringify(r.body)).toBe(403);
+      expect(r.body['code']).toBe('proposal_approve_human_only');
+      expect(confirmCalls).toEqual([]);
+      expect(upserted).toEqual([]);
+    }
+  });
+
+  it.each([['gate', { approve: true }], ['resume', {}]])('POST /runs/:id/%s: a human operator still lands them', async (route, answer) => {
+    const RUN = `guarded-maria-${route}`;
+    park(RUN, 'propose');
+    writeProposalFile(RUN);
+    const r = await as('maria', `/runs/${RUN}/${route}`, answer);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body['landing']).toMatchObject({ outcome: 'landed', ruleIds: ['POL-0001'] });
+  });
+
+  it('an agent may still decline or send back a draft, approve the plan before propose ran, and answer other runs', async () => {
+    park('guarded-reject', 'propose');
+    expect((await as('bot', '/runs/guarded-reject/gate', { approve: false })).status).toBe(200);
+    park('guarded-back', 'propose');
+    expect((await as('bot', '/runs/guarded-back/gate', { approve: false, action: 'request_changes', amend: 'shorter' })).status).toBe(200);
+    park('guarded-plan', 'plan');
+    expect((await as('bot', '/runs/guarded-plan/gate', { approve: true })).status).toBe(200);
+    views = [featureRun('guarded-feature')];
+    openGate = { ord: 1, gate_kind: 'run_level' };
+    expect((await as('bot', '/runs/guarded-feature/gate', { approve: true })).status).toBe(200);
+    expect(upserted).toEqual([]);
+  });
+
+  it.each([['gate', { approve: true }], ['resume', {}]])('POST /runs/:id/%s: an install consent, or a gate that may be one, in a run of this name stays a person\'s', async (route, answer) => {
+    // A project preset may shadow `steering-author` with other steps, so the run's name does not rule an install out.
+    const install = park(`guarded-install-${route}`, 'plan');
+    openGate = { ord: 2, gate_kind: 'consent' };
+    expect(await as('bot', `/runs/${install.session.id}/${route}`, answer)).toMatchObject({ status: 403, body: { code: 'host_program_human_only' } });
+
+    const unread = park(`guarded-unread-${route}`, 'plan');
+    openGate = { ord: 2 };
+    unread.units.forEach((u) => delete (u as { gate?: unknown }).gate);
+    expect(await as('bot', `/runs/${unread.session.id}/${route}`, answer)).toMatchObject({ status: 403, body: { code: 'host_program_human_only' } });
+    expect(confirmCalls).toEqual([]);
+  });
+
+  it('over the real engine: it names the kind of both gates, an agent approves the plan, and only a person approves the draft', async () => {
+    baseSkillOff(); // run mechanics, not grounding (tests/setup/base-skill-off.ts)
+    const engine = new CoreAdapter({ dbPath: join(dir, 'engine.db'), stub: true });
+    const server = await createServer(engine, { auditPath: join(dir, 'audit-engine.log'), auth, projectEvents: { disabled: true } });
+    try {
+      await server.ready();
+      const RUN = 'steering-real';
+      await engine.launchRun({
+        problem: PROBLEM, sessionId: RUN, workflow: 'steering-author', reducedAssurance: true,
+        clisJson: JSON.stringify([{ key: 'a', display_name: 'a', binary: 'a', headless_invocation: 'a {PROMPT}' }]),
+      });
+      const openGateKind = async () => (await engine.interactionRequests(RUN, 'open'))?.map((r) => r['gate_kind']);
+      await expect.poll(openGateKind, { timeout: 20_000 }).toEqual(['plan_approval']);
+      expect((await as('bot', `/runs/${RUN}/gate`, { approve: true }, server)).status).toBe(200);
+      await expect.poll(openGateKind, { timeout: 20_000 }).toEqual(['def']);
+      for (const [route, answer] of [['gate', { approve: true }], ['resume', {}]] as const) {
+        expect(await as('bot', `/runs/${RUN}/${route}`, answer, server)).toMatchObject({ status: 403, body: { code: 'proposal_approve_human_only' } });
+      }
+      expect(await openGateKind()).toEqual(['def']);
+      expect((await as('maria', `/runs/${RUN}/gate`, { approve: true }, server)).status).toBe(200);
+    } finally {
+      await server.close();
+      engine.close();
+    }
+  }, 60_000);
 });

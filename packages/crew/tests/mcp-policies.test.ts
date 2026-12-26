@@ -17,10 +17,12 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AuditLog } from '../src/api/audit.js';
-import { LOCAL_ACTOR } from '../src/api/auth.js';
+import { LOCAL_ACTOR, registerAuthHooks } from '../src/api/auth.js';
 import { registerMcpRoutes } from '../src/api/mcp.js';
 import { CoreAdapter } from '../src/core/adapter.js';
 import type {
+  Actor,
+  AuditEntry,
   ConformanceRule,
   McpApprovalResponse,
   McpApprovalsResponse,
@@ -322,6 +324,63 @@ describe('approvals are audited edits of the ledger rules', () => {
     expect(trail).toContain('mcp.approval.granted');
     expect(trail).toContain('mcp.approval.revoked');
     expect(trail).toContain('governance.rule.upserted');
+  });
+
+  it('any operator account, person or agent, may grant and revoke and the audit names it; an observer and a unit token may not', async () => {
+    await register();
+    const accounts: Record<string, Actor> = {
+      'op-token': { id: 'maria', kind: 'human', trust: 'operator' },
+      'agent-token': { id: 'ci-runner', kind: 'agent', trust: 'operator' },
+      'observer-token': { id: 'watcher', kind: 'human', trust: 'observer' },
+      'agent-observer-token': { id: 'watcher-bot', kind: 'agent', trust: 'observer' },
+    };
+    const guarded = Fastify();
+    registerAuthHooks(guarded, { mode: 'required', verifiers: [{ name: 'test', verify: async (t) => accounts[t] ?? null }], allowedOrigins: null });
+    registerMcpRoutes(guarded, {
+      registry, audit, actorOf: (req) => req.actor ?? LOCAL_ACTOR,
+      policies: new McpPolicies(registry, { listRules: () => adapter.listConformanceRules(), upsertRule: (r) => adapter.upsertConformanceRule(r), previewCalls: (j) => adapter.previewMcpCalls(j) }),
+    });
+    await guarded.ready();
+    const UNIT = 'wmt_unit_token';
+    const subject = 'mcp:fx/wt_plain';
+    const headers = (bearer?: string) => (bearer === undefined ? {} : { authorization: `Bearer ${bearer}` });
+    const grant = (bearer?: string, extra: object = {}) =>
+      guarded.inject({ method: 'POST', url: '/api/v1/mcp/approvals', headers: headers(bearer), payload: { subject, ...extra } });
+    const revoke = (bearer?: string) =>
+      guarded.inject({ method: 'DELETE', url: `/api/v1/mcp/approvals/${encodeURIComponent(subject)}`, headers: headers(bearer) });
+    const ledgers = async () => [await ledger(FIRST_USE_LEDGER), await ledger(WRITE_LEDGER)];
+    /** Every refused caller, on both routes: the status, and the approvals as they were. */
+    const refusedLeaving = async (expected: string[][]) => {
+      for (const bearer of ['observer-token', 'agent-observer-token']) {
+        expect((await grant(bearer)).statusCode, `grant ${bearer}`).toBe(403);
+        expect((await revoke(bearer)).statusCode, `revoke ${bearer}`).toBe(403);
+      }
+      expect((await grant(UNIT)).statusCode, 'grant, unit token as bearer').toBe(401);
+      expect((await grant(undefined, { token: UNIT })).statusCode, 'grant, unit token in the body').toBe(401);
+      expect((await revoke(UNIT)).statusCode, 'revoke, unit token as bearer').toBe(401);
+      expect(await ledgers()).toEqual(expected);
+    };
+    try {
+      await refusedLeaving([[], []]);
+      for (const bearer of ['op-token', 'agent-token']) {
+        const granted = await grant(bearer);
+        expect(granted.statusCode, granted.body).toBe(200);
+        await refusedLeaving([[subject], [subject]]);
+        const revoked = await revoke(bearer);
+        expect(revoked.statusCode, revoked.body).toBe(200);
+        expect(await ledgers()).toEqual([[], []]);
+      }
+      await audit.flush();
+      const trail = readFileSync(auditPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as AuditEntry);
+      expect(trail.filter((e) => e.action.startsWith('mcp.approval.')).map((e) => [e.action, e.actor])).toEqual([
+        ['mcp.approval.granted', accounts['op-token']],
+        ['mcp.approval.revoked', accounts['op-token']],
+        ['mcp.approval.granted', accounts['agent-token']],
+        ['mcp.approval.revoked', accounts['agent-token']],
+      ]);
+    } finally {
+      await guarded.close();
+    }
   });
 
   it('a ledger write that fails part-way is rolled back, and what it left changed is audited', async () => {

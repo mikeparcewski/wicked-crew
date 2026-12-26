@@ -20,7 +20,7 @@ import type { Actor, CoreEvent } from '../src/core/types.js';
 import { withRunViews } from './support/run-views.js';
 import { removeScratch } from './setup/scratch.js';
 
-const HUMAN: Actor = { id: 'priya', kind: 'human', trust: 'operator' };
+const HUMAN: Actor = { id: 'priya', kind: 'human', trust: 'admin' };
 const AGENT: Actor = { id: 'seat-codex', kind: 'agent', trust: 'operator' };
 const TOKENS: Record<string, Actor> = { human: HUMAN, agent: AGENT };
 

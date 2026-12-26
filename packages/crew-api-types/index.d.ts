@@ -47,9 +47,9 @@ export type ActorKind = 'human' | 'agent' | 'system' | 'plugin';
  *
  * - `observer` — read-only: every GET, and the `/ws` event stream.
  * - `operator` — does the work: launch/steer/cancel runs, answer gates and
- *   elicitations, open chats and terminals, register repos and workflows.
+ *   elicitations, open chats, register repos and workflows.
  * - `admin` — governs the system: governance writes (policies/rules),
- *   settings writes, and project archive/restore.
+ *   settings writes, project archive/restore and (a person) terminals on the daemon host.
  *
  * Deliberately minimal and enumerated here rather than per-route: unknown
  * mutating routes default to `operator`, reads to `observer` (docs/auth.md).
@@ -211,6 +211,12 @@ export interface HealthResponse {
    *  (crew#471): the daemon serves while the engine is occupied — a large launch is planning. */
   ping: string;
   capabilities?: HealthCapabilities;
+  /**
+   * (api-types 0.248.0) Whether the person asking may open a terminal (`POST /terminals`), and why not in words for them.
+   * With sign-in required that is a human admin, unless the server sets `WICKED_CREW_TERMINAL_TRUST=operator`. A helper's
+   * sign-in and sign-out do not need it, except pi's sign-in. ABSENT on an older daemon.
+   */
+  terminal?: { allowed: boolean; reason?: string };
   /**
    * Blockers the daemon reports while it still SERVES (additive; wicked-core#411 / wicked-crew#497).
    * One kind today — `state-home.unregistered`: the daemon's state home holds an entry the worker
@@ -2733,7 +2739,8 @@ export interface GateAction {
   rules?: string[];
   /** A plan gate's answer names the held plan revision it answers (`planRev`) — every one, reject included. */
   needsPlanRev?: true;
-  /** (crew) Only a human operator may take it: any other actor is answered 403 `human_operator_only`. */
+  /** (crew) Only a human operator may take it: any other actor is answered 403 `human_operator_only`, or (api-types 0.248.0)
+   *  `proposal_approve_human_only` where approving lands a steering-author run's drafted rules. */
   humanOnly?: true;
 }
 
@@ -3919,6 +3926,16 @@ export interface IndependencePreflight {
   };
 }
 
+/** (api-types 0.248.0) A seat a full-assurance launch left out because it runs the same CLI as one that stays: the two are
+ *  one helper for every check, whichever accounts they use. A configured second instance (`claude#2`) is one of these. */
+export interface SeatLeftOut {
+  seat: string;
+  /** The seat of the same CLI that is on the job. */
+  sharesWith: string;
+  /** One sentence to show as is. */
+  why: string;
+}
+
 /** (api-types 0.231.0, §4, §5.2) `409 stand_in_choice`: the roster is short and nobody consented. Nothing was
  *  created. Re-send the SAME request merged with `retryWith` for this job; `always` is the `standInReview` setting
  *  (`PUT /settings`, human only) and then the same request again. */
@@ -3928,6 +3945,8 @@ export interface StandInChoiceRefusal {
   preflight: IndependencePreflight;
   choices: Array<{ id: 'job' | 'always' | 'sign_in' | 'cancel'; label: string }>;
   retryWith: { standIns: true };
+  /** (api-types 0.248.0) The seats left out for running the same CLI as another; `error` already says so. Absent when there are none. */
+  leftOut?: SeatLeftOut[];
 }
 
 /** (api-types 0.231.0, §2.5, §4) `409 no_usable_helper`: no signed-in helper can fill a role, even as a stand-in.
@@ -3936,6 +3955,8 @@ export interface NoUsableHelperRefusal {
   code: 'no_usable_helper';
   error: string;
   preflight: IndependencePreflight;
+  /** (api-types 0.248.0) As {@link StandInChoiceRefusal.leftOut}. */
+  leftOut?: SeatLeftOut[];
 }
 
 /** (api-types 0.135.0) The label an overridden floor carries on the run, the gate and the delivery. */
@@ -7232,6 +7253,9 @@ export interface LaunchRunResponse {
   /** (crew ≥ 0.9.0; wicked-core#850) PRESENT when a full-assurance launch's usable seats are all one
    *  CLI: the run will wait at a gate for a distinct seat. ABSENT otherwise. */
   assuranceNotice?: LaunchAssuranceNotice;
+  /** (api-types 0.248.0) The seats this launch left out for running the same CLI as one that is on the job. Absent when
+   *  there are none, and on a reduced-assurance launch, which leaves none out. */
+  leftOut?: SeatLeftOut[];
   /** (api-types 0.149.0) PRESENT (`true`) when the run launched in power mode; absent means phased. */
   power?: boolean | undefined;
   /** (api-types 0.149.0) Power mode was wanted (the launch or the setting) but the run is phased: why, in one line. */
@@ -7702,6 +7726,8 @@ export type SeatSignInFailureCode =
   | 'cli_not_installed'
   | 'signin_already_open'
   | 'signin_superseded'
+  /** (api-types 0.248.0, 403) This sign-in can run shell commands on the daemon host, so it is a human admin's. */
+  | 'terminal_admin_only'
   | 'signin_failed';
 
 /** The body of a refused sign-in. */
@@ -11231,6 +11257,10 @@ export interface ProposalResult {
   /** (api-types 0.225.0) cut: the video's version Go made (or a retry found it had made). ABSENT for every other kind;
    *  `runId` is then only the Go's identity (a cut starts no run). */
   version?: number;
+  /** (api-types 0.248.0) job: the seats the launch left out, as {@link LaunchRunResponse.leftOut}. The view's
+   *  `proposal.sentence.notes` carry each `why` too, so draw one of the two. ABSENT when there are none, and on an
+   *  `adopted` run, whose launch answer was lost. */
+  leftOut?: SeatLeftOut[];
 }
 
 export interface ProposalAccepting {
@@ -13783,6 +13813,8 @@ export type ApproveProposalResponse =
  * edited copy to the same queue (`payload.edited_from = <id>`), approves it, then rejects the
  * original. `content` is for memory proposals only (400 otherwise; 404 when `id` is not pending;
  * 409 while another accept of the same `id` is in flight); a policy proposal takes `reach` alone.
+ * Approving is a person's: any other actor gets 403 `proposal_approve_human_only` (`knowledge_review_human_only`
+ * for a data shape).
  */
 export interface ApproveProposalBody {
   /** The edited memory text (replaces `payload.content`). */
@@ -14451,7 +14483,8 @@ export interface ForgetKnowledgeResponse {
  * tier, scope and facets (`memory.capture`), then erases the old one by id. Erase-by-id is checked
  * before anything is written. When a later step does not answer as expected, crew re-reads the store:
  * a replacement that landed is a 200; a new copy beside a surviving old memory is taken back out.
- * 400: empty or unchanged `content`; 404: no memory has that id; 409: an edit of the same memory is in
+ * 400: empty or unchanged `content`; 403 `proposal_approve_human_only`: an actor that is not a person named an
+ * approved memory (`proposal:` id); 404: no memory has that id; 409: an edit of the same memory is in
  * flight; 501 `estate_upgrade_required`: the estate cannot erase by id (nothing was written); 502: an
  * estate step failed, and the error says what the store holds now (nothing changed, or which ids remain).
  */
@@ -19061,7 +19094,8 @@ export type McpInspectTarget =
       address?: McpAddressPolicy;
     };
 
-/** `POST /mcp-inspect/sessions` */
+/** `POST /mcp-inspect/sessions`. A typed `command` runs on the daemon host, so with sign-in required it needs a person
+ *  who may open a terminal (`HealthResponse.terminal`): anyone else gets 403 `terminal_admin_only`. */
 export interface McpInspectStartBody {
   target: McpInspectTarget;
 }

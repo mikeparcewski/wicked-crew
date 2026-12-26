@@ -44,6 +44,7 @@ import { recordRunLaunched, type RunTimingIndex } from './run-timing-index.js';
 import type { EvalRunStore } from './eval-store.js';
 import { ruleStoreReader } from './eval-rule-store.js';
 import { API_PREFIX } from './api-prefix.js';
+import { rosterForActor } from './host-program.js';
 import { STEERING_TYPE_VALUES, STEERING_TYPES } from './governance-steering.js';
 import { resolveScopeRepos } from './multiscope.js';
 import { buildReconCampaign, RECON_INTAKE_GATE_TOKEN } from '../campaigns/plan.js';
@@ -394,9 +395,15 @@ export function registerTestingRoutes(
       if (!parsed.success) {
         return reply.code(400).send(invalidBody(parsed.error, 'Invalid recon body'));
       }
-      const b = parsed.data;
+      const b = { ...parsed.data };
       const seatError = validateClisJson(b.clisJson, deps.roster());
       if (seatError !== null) return reply.code(400).send({ error: seatError });
+      // (crew#1323) A seat record names the program the engine launches: a non-human's is the daemon's own record.
+      if (b.clisJson !== undefined) {
+        const seats = rosterForActor(actorOf(req), b.clisJson, deps.roster);
+        if ('refusal' in seats) return reply.code(400).send(seats.refusal);
+        b.clisJson = seats.clisJson;
+      }
       let scope;
       try {
         scope = await resolveScopeRepos(adapter, {
@@ -675,9 +682,15 @@ export function registerTestingRoutes(
       if (!parsed.success) {
         return reply.code(400).send(invalidBody(parsed.error, 'Invalid author body'));
       }
-      const b = parsed.data;
+      const b = { ...parsed.data };
       const seatError = validateClisJson(b.clisJson, deps.roster());
       if (seatError !== null) return reply.code(400).send({ error: seatError });
+      // (crew#1323) A seat record names the program the engine launches: a non-human's is the daemon's own record.
+      if (b.clisJson !== undefined) {
+        const seats = rosterForActor(actorOf(req), b.clisJson, deps.roster);
+        if ('refusal' in seats) return reply.code(400).send(seats.refusal);
+        b.clisJson = seats.clisJson;
+      }
       // NARROWED project scope (studio #263 review, F-4): with BOTH fields, `repoRefs` is the
       // SCOPE and `projectId` is the FILING — unlike the recon body, where both are unioned. The
       // studio's project-scoped "New test" with repo chips would otherwise have to fan one

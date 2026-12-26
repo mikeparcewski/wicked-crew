@@ -150,8 +150,8 @@ Minimal by design: three rungs, `admin` > `operator` > `observer`.
 | Trust | May do |
 |---|---|
 | `observer` | The reads: GETs, the `/ws` event stream, the audit trail. A few reads need a human operator (`GET /knowledge/map`, `GET /mcp/registry/generations`, an app's action record), and a non-human actor gets some reads in an agent-safe view (see [Non-human actors](#non-human-actors)). |
-| `operator` | The work: launch/steer/cancel runs, answer gates and elicitations, open chats and terminals, register repos and workflows, project CRUD and membership. |
-| `admin` | The governance surface: policy/rule writes and retirements, `PUT /settings`, project **archive/restore**. |
+| `operator` | The work: launch/steer/cancel runs, answer gates and elicitations, open chats, register repos and save workflows, project CRUD and membership, and signing a helper in or out (see [Terminals](#terminals)). See [Non-human actors](#non-human-actors) for what is a person's only. |
+| `admin` | The governance surface: policy/rule writes and retirements, `PUT /settings`, project **archive/restore**. For a human admin: tokens, and terminals on the daemon host. |
 
 Unlisted routes follow the default rule — reads need `observer`, mutations
 need `operator` — so there is no per-route registry to drift. One rule is
@@ -201,6 +201,13 @@ the exception: they answer `human_only` at any trust.
   `restore_human_only`);
 - `GET /knowledge/map` (`knowledge_map_human_only`), and approving or declining a `knowledge` proposal
   (`knowledge_review_human_only`);
+- approving a rule or memory proposal (`POST /proposals/:id/approve`), and `POST /memory/edit` on a memory that came
+  from an approved proposal, because that approves the new words (`proposal_approve_human_only`). Filing a proposal
+  and rejecting a rule or memory proposal stay open to an `operator` token of any kind (a proposal filed from a captured decision needs a person here too);
+- approving a steering-author run once it has drafted its rules, with `POST /runs/:id/gate` or `POST /runs/:id/resume`,
+  because that puts the rules in force (`proposal_approve_human_only`). Starting such a run, approving its plan,
+  rejecting its draft and sending the draft back stay open;
+- terminals (`human_only`), and starting, driving or closing an MCP inspector session (no code), see [Terminals](#terminals);
 - trackers: `GET`, `POST` and `DELETE /tracker-links`, `GET /tracker-links/issues` and
   `GET /sources/:name/trackers` (`tracker_links_human_only`); `GET` and `POST /runs/:id/tracker-actions`
   (`tracker_actions_human_only`); registering a GitHub Issues or Jira source (`pm_source_human_only`);
@@ -214,19 +221,103 @@ the exception: they answer `human_only` at any trust.
 - `GET /runs/:id/files` and `GET /runs/:id/diff` when the run works in an app's repository
   (`app_files_human_only`).
 
+**Open to an operator account of any kind, agents included: MCP approvals.** A person, an agent or another automated
+account with `operator` trust or above may grant an approval (`POST /mcp/approvals`) and revoke it (`DELETE /mcp/approvals/:subject`). Approving a server
+lifts the first-use rule for it, and its write tools still ask in balanced mode. Approving a tool lifts the first-use
+rule and the write rule for that tool, so governed workers can then call it without the question those rules ask. An
+approval never lifts an engine gate or an explicit deny rule. Every grant and revocation is in the audit trail with the
+account that made it (`mcp.approval.granted`, `mcp.approval.revoked`). In required mode an `observer` gets
+403, and a worker's unit token gets 401.
+
 **Answered in the agent-safe view.** `GET /mcp/servers` (and `?view=agent` for anyone), the answers of a save,
 `PATCH /mcp/servers/:name` and a test, `GET /audit` and `GET /apps/:app` give a non-human actor no host, port,
 database, login, URL, command, path, address, secret reference or connection descriptor. The audit lines of
 the `mcp.*`, `apps.source.*`, `apps.action.*` and `knowledge.source.*` families keep only an allowlist of
 their fields. The trail on disk is unchanged, and a person reads every line whole.
 
-**Known open risk (crew#1323).** In required mode, a non-human token with `operator` trust can make crew run a
-program it chooses on the daemon host. An `mcp-stdio` preview (`POST /mcp/servers/preview` with
-`kind: "mcp-stdio"`) starts the command it names as the daemon's user, before any MCP handshake, and
-`/ws/terminals` opens a terminal at `operator` trust. Either can read that user's files and keychain and reach
-the network. Until the fix lands, give agent and CI tokens `observer` trust unless they need operator work,
-and treat an `operator` token as host access. Local mode is not affected: every caller is the local person, and
-governed workers hold unit tokens, not bearers.
+**Programs on the daemon host (crew#1323).** Only a person may name a command that runs on the daemon host, or
+approve an install there. In required mode every other actor is refused these, whatever its trust. It can still launch
+work that runs code on the host; see "What an `operator` token can still do" below.
+
+Whole requests refused with `human_only`:
+
+- terminals: `/terminals` and `/ws/terminals`;
+- saving a script (`POST /scripts`), and opening a file with the host's default application (`POST /open`);
+- signing a seat in or out: `POST /seats/:cli/logout`, `POST` and `DELETE /seats/:cli/container-login`, and
+  `POST /seats/:cli/container-logout`.
+
+Requests refused with `host_program_human_only`:
+
+- previewing or testing an `mcp-stdio` server, or switching one on (switching one off is allowed);
+- a plan step or a preset step that carries an `executor` (its own command): `POST /runs`, `POST /runs/:id/plan`,
+  `POST /runs/:id/gate` and `PUT /presets/:name`;
+- approving a consent gate, the one before a job installs an MCP server or an editor plugin or publishes an app. A plain
+  approve counts, and so does every request that approves a gate: `POST /runs/:id/gate`, `resume`, `reassign` and `plan`,
+  a chat message that continues a paused run, and a standing order. A gate whose kind crew cannot read is refused too.
+  Declining stays allowed, and each refusal is audited as `gate.consent_refused`;
+- a campaign with a `tool` scenario (`POST /campaigns`);
+- changing `worker_config_root` in `PUT /settings`, because a worker's CLI can run hooks from that folder.
+
+A `clisJson` from a non-human actor only picks seats. Crew looks up each seat by its `key` and uses its own record, so
+a changed command, model or other field is ignored; a role the caller turned off stays off. A seat that is not on the
+roster is a 400.
+
+**What an `operator` token can still do.** It can launch governed work: crew's own seats, workflows that are already
+saved, and an agent campaign. It can also register the repository that work runs on. **Treat an `operator` token as able
+to run code on the daemon host**, because repository code can run there on any seat floor:
+
+- The repository's checks run in a host sandbox on Linux, and on macOS when the checks container cannot start. Setting
+  `WICKED_FLOOR_RUNNER=container` keeps them off the host: they run in the container or not at all.
+- The test step of the `qe-author-tests` workflow runs the repository's tests on the host without a sandbox.
+  `WICKED_FLOOR_RUNNER` does not change that step.
+
+Give `operator` only to a token you trust with that; a token that only watches needs `observer`.
+
+**Upgrading.** A workflow, campaign, paused run or document that a non-human token saved with its own command before
+this rule keeps that command. Review the `preset.saved`, `campaign.launched` and `run.launched` audit entries whose
+actor is not `human`, and delete or cancel what you do not recognise. A non-human token could also approve an install:
+look for `gate.decided` entries whose actor is not `human` and whose run is an `mcp-server` or `editor-plugin` job. A
+`choice` that starts with `consent:` names one, but a plain `approve` or a `via` of `resume` or `reassign` could be one
+too. Then remove any MCP server, plugin or CLI configuration entry that you do not recognise. A pipeline that needs a command can use a
+workflow that a person saved once: the token launches it by name.
+
+Local mode is not affected, because every caller is the local person. Governed workers are not affected either: they
+hold unit tokens, not bearers.
+
+### Terminals
+
+A terminal (`POST /terminals`, then `/ws/terminals/:id`) is a shell on the daemon host, running as the daemon's user.
+Whoever has one can read that user's files, including `tokens.json`, the audit log and other people's private chat
+files, and can reach the network. In required mode:
+
+- Only a **human admin** may open, attach to, resize or close a terminal. Another person gets 403
+  `terminal_admin_only`. An actor that is not a person gets 403 `human_only`, whatever its trust.
+- `WICKED_CREW_TERMINAL_TRUST=operator` in the daemon's environment also allows human operators. Set it only if you
+  trust every operator with the daemon's own account. Any value other than `admin` or `operator` fails the boot.
+- **Signing a helper in or out needs no shell.** Crew opens a terminal for that one command, and the human operator who
+  started it may attach to, resize and close that terminal. Pi is the exception: its container-seat sign-in runs Pi's
+  own interactive program on the daemon host, which accepts shell commands, so starting it needs the same person as a
+  terminal.
+- **A command typed into the MCP inspector follows the terminal rule** (`POST /mcp-inspect/sessions` with a `command`),
+  because it starts any program with any arguments and shows what the program prints. Another person gets 403
+  `terminal_admin_only`. Connecting the inspector to a registered server or a URL stays open to human operators.
+- `GET /health` answers `terminal: { allowed, reason? }` for the person asking.
+
+**Upgrading.** Before this rule every human operator could open a terminal. **After the upgrade human operators lose
+terminals, unless the server sets `WICKED_CREW_TERMINAL_TRUST=operator`.** Restart the daemon after you set it. No setting
+gives a terminal to an actor that is not a person. Who may approve an MCP server or tool does not change: accounts with
+`operator` trust or above, agents included.
+
+In local mode nothing changes: the caller is the implicit local admin.
+
+**An operator token is still a way onto the host.** The terminal rule closes the direct shell. It does not make a human
+`operator` harmless. A human operator can still preview, save and test an `mcp-stdio` server, which starts the command
+they name on the daemon host as the daemon's user, and can then connect the MCP inspector to that saved server and read
+what it prints. An actor that is not a person is refused those starts (`host_program_human_only` for a preview or a
+test). Give `operator` only to people you trust with that account.
+
+**An admin token of any kind writes rules directly.** `POST /governance/rules` and the other governance writes ask for
+`admin` trust and do not look at the actor's kind. Do not give an automated account `admin`.
 
 ### Deny semantics
 
@@ -454,7 +545,7 @@ request header, so it is in no URL (crew's own logger never records request head
 `new WebSocket(url, ['wicked.bearer', 'wicked.token.' + base64url(token)])`.
 The server agrees to `wicked.bearer` only. Order: `Authorization` header,
 subprotocol, query; the subprotocol and query forms are accepted **only** on
-the WS paths. `/ws/terminals/:id` stays a human operator's route whichever way the token arrives. A missing/bad token fails the upgrade with
+the WS paths. `/ws/terminals/:id` follows the same rule ([Terminals](#terminals)) whichever way the token arrives. A missing/bad token fails the upgrade with
 HTTP 401.
 
 ## Env reference
@@ -466,6 +557,7 @@ HTTP 401.
 | `WICKED_CREW_TOKENS` | **Daemon side.** Token file path (default `~/.config/wicked-crew/tokens.json`) — who may call this daemon. Grants a client nothing. |
 | `WICKED_CREW_TOKEN` | **Client side.** The bearer the `wicked-crew` CLI sends as `Authorization: Bearer <token>` on every daemon call, `start` and the `mcp` verbs included. One character from the plural above, opposite meaning — see below. |
 | `WICKED_CREW_AUTH_CONFIG` | auth.json path (default `~/.config/wicked-crew/auth.json`). |
+| `WICKED_CREW_TERMINAL_TRUST` | Required mode only: the trust a person needs to open a terminal on the daemon host, `admin` (default) or `operator`. Any other value fails the boot. See [Terminals](#terminals). |
 | `WICKED_CREW_ALLOWED_ORIGINS` | Comma-separated CORS allowlist for required mode (default: any origin). |
 | `WICKED_CREW_AUDIT_LOG` | Audit trail path (default `~/.wicked-crew/audit.log`). |
 

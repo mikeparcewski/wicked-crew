@@ -583,6 +583,60 @@ export function createOidcVerifier(config: OidcConfig, deps: { dial?: DialOption
   };
 }
 
+// ── Terminals ────────────────────────────────────────────────────────────────
+
+/** The human trust that opens a terminal in required mode: `admin`, unless the server's operator set
+ *  `WICKED_CREW_TERMINAL_TRUST=operator`. An unknown value fails the boot, like {@link resolveAuthMode}. */
+function resolveTerminalTrust(env: NodeJS.ProcessEnv = process.env): 'admin' | 'operator' {
+  const set = env['WICKED_CREW_TERMINAL_TRUST']?.trim().toLowerCase();
+  if (set === undefined || set === '' || set === 'admin') return 'admin';
+  if (set === 'operator') return 'operator';
+  throw new Error(`WICKED_CREW_TERMINAL_TRUST must be 'admin' or 'operator' (got '${set}')`);
+}
+
+/** How many sign-in and sign-out terminals crew remembers the starter of (the oldest is forgotten first). */
+const MAX_COMMAND_TERMINALS = 1000;
+
+/**
+ * Who may use a terminal. A terminal is a shell on the daemon host as the daemon's user, so it reads whatever that user
+ * can: a human admin's only (see {@link resolveTerminalTrust}). A seat's sign-in or sign-out runs one fixed command in a
+ * terminal the daemon opened, so the human operator who started it may attach to, resize and close that one.
+ */
+export class TerminalAccess {
+  /** Command terminal id -> the actor id that started it. Kept past its exit: a short command ends before its socket attaches. */
+  private readonly startedBy = new Map<string, string>();
+
+  constructor(private readonly trust: 'admin' | 'operator' = 'admin') {}
+
+  /** Whether `actor` may open a terminal of their own choosing (and so use any). */
+  mayOpen(actor: Actor): boolean {
+    return actor.kind === 'human' && trustAtLeast(actor, this.trust);
+  }
+
+  /** The daemon opened terminal `id` to run one seat command for `actor`. */
+  started(id: string, actor: Actor): void {
+    this.startedBy.set(id, actor.id);
+    if (this.startedBy.size > MAX_COMMAND_TERMINALS) this.startedBy.delete(this.startedBy.keys().next().value!);
+  }
+
+  /** Whether `actor` may attach to, resize or close terminal `id`. */
+  mayUse(id: string | undefined, actor: Actor): boolean {
+    if (this.mayOpen(actor)) return true;
+    return id !== undefined && actor.kind === 'human' && trustAtLeast(actor, 'operator') && this.startedBy.get(id) === actor.id;
+  }
+
+  /** Why `actor` may not open a terminal, in words for that person. */
+  reason(actor: Actor): string {
+    const who = this.trust === 'admin' ? 'a human admin' : 'a human operator or admin';
+    return `a terminal runs programs on the daemon host as the daemon's user: only ${who} may open one (you are ${actor.kind === 'human' ? '' : `${actor.kind}/`}'${actor.trust}')`;
+  }
+}
+
+/** The code of a terminal refused to a person ({@link TerminalAccess}). */
+export const TERMINAL_ADMIN_ONLY = 'terminal_admin_only';
+
+const isTerminalPath = (path: string): boolean => /^(?:\/api\/v1|\/ws)\/terminals(?:\/|$)/.test(path);
+
 // ── Resolution + hook installation ───────────────────────────────────────────
 
 /** `createServer`'s auth options — everything defaults to env/file resolution. */
@@ -615,6 +669,8 @@ export interface ResolvedAuth {
   allowedOrigins: string[] | null;
   /** The token file's owner (null when the embedder replaced the verifiers). Idle in local mode: no file is read or created. */
   tokens?: TokenStore | null;
+  /** Who may use a terminal; the seat routes record the terminals they open here. Absent (an embedder) = a human admin's. */
+  terminals?: TerminalAccess;
 }
 
 /** Resolve mode + verifier chain. Reads files ONLY in required mode. */
@@ -628,10 +684,11 @@ export function resolveAuth(options: AuthOptions | undefined, warn: (msg: string
       : null);
   if (mode === 'off') {
     // Local default: no verifier exists, no file is read, no request is denied.
-    return { mode, verifiers: [], allowedOrigins, tokens: new TokenStore(options?.tokensPath ?? defaultTokensPath(), warn) };
+    return { mode, verifiers: [], allowedOrigins, tokens: new TokenStore(options?.tokensPath ?? defaultTokensPath(), warn), terminals: new TerminalAccess() };
   }
+  const terminals = new TerminalAccess(resolveTerminalTrust());
   if (options?.verifiers !== undefined) {
-    return { mode, verifiers: options.verifiers, allowedOrigins, tokens: null };
+    return { mode, verifiers: options.verifiers, allowedOrigins, tokens: null, terminals };
   }
   const tokens = new TokenStore(options?.tokensPath ?? defaultTokensPath(), warn);
   tokens.loadAtBoot();
@@ -666,7 +723,7 @@ export function resolveAuth(options: AuthOptions | undefined, warn: (msg: string
       verifiers.push(createOidcVerifier(parsed.oidc)); // throws only on a malformed config
     }
   }
-  return { mode, verifiers, allowedOrigins, tokens };
+  return { mode, verifiers, allowedOrigins, tokens, terminals };
 }
 
 // ── The trust ladder over routes ─────────────────────────────────────────────
@@ -693,7 +750,8 @@ const PROJECT_DETAIL_PATH = new RegExp(`^${API_PREFIX}/projects/[^/]+$`);
 const SOURCE_MANAGEMENT_READ = new RegExp(`^${API_PREFIX}/sources/[^/]+/(?:catalog|describe|privileges|check|safety|test)$`);
 const SOURCE_MANAGEMENT_ROUTES: ReadonlySet<string> = new Set(['catalog', 'describe', 'privileges', 'check', 'safety', 'test'].map((r) => `${API_PREFIX}/sources/:name/${r}`));
 
-const HUMAN_ONLY_RULES = [
+/** `methods` narrows a rule to those verbs (another verb on the same path stays as it was); absent = every verb. */
+const HUMAN_ONLY_RULES: ReadonlyArray<{ routes: ReadonlySet<string>; path: RegExp; reason: string; methods?: ReadonlySet<string> }> = [
   {
     routes: new Set([`${API_PREFIX}/system/restart`, `${API_PREFIX}/system/cluster/install`, `${API_PREFIX}/system/cluster/inspect`, `${API_PREFIX}/system/cluster/setup`]),
     path: new RegExp(`^${API_PREFIX}/system/(?:restart|cluster/(?:install|inspect|setup))$`),
@@ -719,7 +777,7 @@ const HUMAN_ONLY_RULES = [
   {
     routes: new Set([`${API_PREFIX}/terminals`, `${API_PREFIX}/terminals/:id/resize`, `${API_PREFIX}/terminals/:id/close`, '/ws/terminals/:id']),
     path: new RegExp(`^(?:${API_PREFIX}/terminals|/ws/terminals)(?:/|$)`),
-    reason: "a terminal runs programs on the daemon host: a human operator's only",
+    reason: "a terminal runs programs on the daemon host: a person's only",
   },
   {
     // (core#2202 PR2, codex r1) A pasted sign-in address completes a host sign-in with whatever account authorized it:
@@ -728,6 +786,25 @@ const HUMAN_ONLY_RULES = [
     path: new RegExp(`^${API_PREFIX}/seats/[^/]+/login-callback$`),
     reason: "a pasted sign-in address completes a seat's sign-in: a human operator's only",
   },
+  // (crew#1323) The other routes that put a program on the daemon host or start one there. Fields that name a program
+  // inside a wider request (a plan step's executor, a campaign tool, a seat record) are judged by `host-program.ts`.
+  {
+    routes: new Set([`${API_PREFIX}/scripts`]),
+    path: new RegExp(`^${API_PREFIX}/scripts$`),
+    reason: "saving a script puts a program on the daemon host: a human operator's only",
+  },
+  {
+    routes: new Set([`${API_PREFIX}/open`]),
+    path: new RegExp(`^${API_PREFIX}/open$`),
+    reason: "opening a file starts a program on the daemon host: a human operator's only",
+  },
+  {
+    // The outcome read (`GET …/container-login`) starts nothing and stays an observer's.
+    methods: new Set(['POST', 'DELETE']),
+    routes: new Set(['logout', 'container-login', 'container-logout'].map((r) => `${API_PREFIX}/seats/:cli/${r}`)),
+    path: new RegExp(`^${API_PREFIX}/seats/[^/]+/(?:logout|container-login|container-logout)$`),
+    reason: "signing a seat in or out runs a program on the daemon host: a human operator's only",
+  },
 ];
 
 /**
@@ -735,8 +812,8 @@ const HUMAN_ONLY_RULES = [
  * Judged on the route the router MATCHED (`routeUrl`, the registered pattern), so another spelling of the same path
  * (percent-encoding the router decodes) cannot slip past, and on the raw path as well.
  */
-export function humanOnlyReason(routeUrl: string | undefined, path: string): string | null {
-  return HUMAN_ONLY_RULES.find((rule) => (routeUrl !== undefined && rule.routes.has(routeUrl)) || rule.path.test(path))?.reason ?? null;
+export function humanOnlyReason(routeUrl: string | undefined, path: string, method?: string): string | null {
+  return HUMAN_ONLY_RULES.find((rule) => (rule.methods === undefined || (method !== undefined && rule.methods.has(method))) && ((routeUrl !== undefined && rule.routes.has(routeUrl)) || rule.path.test(path)))?.reason ?? null;
 }
 
 /**
@@ -753,12 +830,12 @@ export function viewOf(actor: Actor | null | undefined): 'full' | 'agent' {
  * Minimum trust for a request. Minimal by design (the task's rule: no
  * deny-by-default registry over unknown routes):
  *
- * - terminals are a human operator's only (kind checked separately).
- *   `/ws/terminals` and any sub-path → `operator` (write-capable WS channel;
- *   inbound frames are raw PTY stdin regardless of the GET upgrade method)
+ * - terminals (`/terminals`, `/ws/terminals` and any sub-path, whatever the method: the socket's
+ *   inbound frames are raw PTY stdin) → `admin`. The hook asks {@link TerminalAccess} instead, which
+ *   knows the server's setting and the sign-in terminals a human operator may drive
  * - reads (GET/HEAD), the main `/ws` stream and `POST /apps/:app/query` (a named read) → `observer`
  * - governance writes, settings writes, project archive/restore → `admin`
- * - every other mutation (launch, gate, cancel, chats, terminals, repos,
+ * - every other mutation (launch, gate, cancel, chats, repos,
  *   workflows, project CRUD/membership) → `operator`
  *
  * `body` is consulted for exactly one rule: `PATCH /projects/:id` is an
@@ -766,10 +843,7 @@ export function viewOf(actor: Actor | null | undefined): 'full' | 'agent' {
  * restore), which changes what the whole team can attach work to — `admin`.
  */
 export function requiredTrust(method: string, path: string, body: unknown): TrustLevel {
-  // /ws/terminals and any sub-path (e.g. /ws/terminals/:id) are write-capable WS
-  // channels — inbound frames are raw PTY stdin. The HTTP upgrade uses GET but the
-  // socket carries operator-level writes. Guard both with and without trailing slash.
-  if (path === '/ws/terminals' || path.startsWith('/ws/terminals/')) return 'operator';
+  if (isTerminalPath(path)) return 'admin';
   // Token management (a list names who may sign in): admin for every verb, GET included.
   if (path === `${API_PREFIX}/auth/tokens` || path.startsWith(`${API_PREFIX}/auth/tokens/`)) return 'admin';
   // The team audit read (who did what, the decisions, the broker's calls): admin for every verb, GET included (crew#2155).
@@ -941,12 +1015,13 @@ async function deny401(reply: FastifyReply, error: string): Promise<void> {
  * `@fastify/websocket`) before the upgrade completes, so a bad token is an
  * HTTP 401 on the wire for REST and WS alike. Trust runs at `preHandler`,
  * where the parsed body exists (the one body-dependent rule is the project
- * archive); terminals are a human operator's only. Both scope to
+ * archive); terminals go to {@link TerminalAccess}. Both scope to
  * {@link isProtectedPath}; the SPA shell and its assets stay public so a hosted
  * skin can load and ASK for a token.
  */
 export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, consent?: InstallConsent, bridge?: BridgeGate): void {
   app.decorateRequest('actor', null as unknown as Actor);
+  const terminals = auth.terminals ?? new TerminalAccess();
 
   app.addHook('onRequest', async (req, reply) => {
     const { guarded, path } = boundaryOf(req);
@@ -1038,9 +1113,13 @@ export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, cons
       const kind = (req.body as { kind?: unknown } | null | undefined)?.kind;
       if (kind !== 'interactive.doc') return reply.code(403).send({ error: 'the interactive bridge may only attach interactive.doc members' });
     }
-    const humanOnly = humanOnlyReason(req.routeOptions?.url, path);
+    const humanOnly = humanOnlyReason(req.routeOptions?.url, path, req.method);
     if (humanOnly !== null && req.actor?.kind !== 'human') {
       return reply.code(403).send({ error: `${humanOnly}; you are ${req.actor?.kind ?? 'unknown'}/${req.actor?.trust ?? 'none'}`, code: 'human_only' });
+    }
+    if (isTerminalPath(path)) {
+      if (terminals.mayUse((req.params as { id?: string } | undefined)?.id, req.actor)) return;
+      return reply.code(403).send({ error: terminals.reason(req.actor), code: TERMINAL_ADMIN_ONLY });
     }
     const need = requiredTrust(req.method, path, req.body);
     if (!trustAtLeast(req.actor, need)) {

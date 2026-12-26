@@ -93,7 +93,8 @@ function runView(id: string) {
       archived_at: null,
       archive_note: null,
     },
-    units: [],
+    // The engine writes each unit's gate; an agent's approve is judged by it (crew#1323).
+    units: [{ id: 'u0', ord: 0, status: 'pending', role: 'neutral', phase: 'x', task: 't', cli_key: 'claude', depends_on: [], gate: 'auto' }],
   };
 }
 

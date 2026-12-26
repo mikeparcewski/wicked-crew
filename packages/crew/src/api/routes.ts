@@ -83,7 +83,7 @@ function turnReadRoots(scratchRoot: string): string[] {
 type RecordedOpenGate =
   | { state: 'none' }
   | { state: 'ambiguous'; ords: number[] }
-  | { state: 'open'; ord: number; row: InteractionRequest };
+  | { state: 'open'; ord: number; row: InteractionRequest; gateKind: string | undefined };
 import { GateReadTimer, untimed, type TimePart } from './gate-timing.js';
 import { SharedGateReads } from './gate-actions-shared.js';
 import { detectRefusal, gateSeqOf, isOpenGate, offeredChoices, replayOpenGate, type GateCache, type GateRead, type GateResolution } from './gate-cache.js';
@@ -211,9 +211,9 @@ import {
   STEERING_TYPES,
   registerGovernanceSteeringRoutes,
 } from './governance-steering.js';
-import { atProposeGate, draftedSteeringRules, isSteeringAuthorRun, landSteeringProposal, type SteeringProposalSnapshot } from './steering-landing.js';
+import { atProposeGate, draftedSteeringRules, isSteeringAuthorRun, landSteeringProposal, proposeUnitOf, type SteeringProposalSnapshot } from './steering-landing.js';
 import { inventoryComplete, parseInventoryClaims, type InventoryClaim } from '../core/inventory-claim.js';
-import type { DomainRulingBody, DomainScopeCard, GateAction, LaunchPreviewPosture, LaunchPreviewResponse, MaintenanceRequest, RejudgeOffer, RunInventoryResponse, RunLearningsResponse, SeatRecordResponse, SetRepoSeatBaseRequest, SkipQeOffer, UnregisterRepoResponse } from 'wicked-crew-api-types';
+import type { DomainRulingBody, DomainScopeCard, GateAction, LaunchPreviewPosture, LaunchPreviewResponse, MaintenanceRequest, RejudgeOffer, RunInventoryResponse, RunLearningsResponse, SeatLeftOut, SeatRecordResponse, SetRepoSeatBaseRequest, SkipQeOffer, UnregisterRepoResponse } from 'wicked-crew-api-types';
 import { ApproveEditSchema, approveEdited, captureLaunchRoots, editInFlight, FileProposalSchema, registerCaptureRoutes } from './capture.js';
 import { registerTestingRoutes } from './testing.js';
 import { registerDefaultEvalRoutes, runAndRecord, type DefaultEvalDeps } from '../evals/routes.js';
@@ -282,6 +282,7 @@ import {
 import { ProjectSettingsStore } from '../projects/settings.js';
 import type { WatchRegistry } from '../watch/registry.js';
 import { isHumanOperator } from './watch-routes.js';
+import { consentRefusal, hostProgramRefusal, openGateKind, planProgramRefusal, rosterForActor } from './host-program.js';
 import type { DeliverReportFact } from '../core/deliver-text.js';
 import { boundOrigin, InteractiveBridgePool } from '../interactive/bridge-pool.js';
 import { defaultInteractiveRoot } from '../interactive/bridge-root.js';
@@ -486,6 +487,7 @@ import { deliverTextAllowed, postHocDeliverText } from '../core/deliver-grants.j
 import { REVIEW_CHANGE_WORKFLOW, reviewChangeExclusion, type ReviewChangeDeps } from './review-change.js';
 import { noStandInsKind } from './stand-in-scope.js';
 import { rosterWithout } from '../interactive/review-events.js';
+import { leftOutWords, loginKey, oneSeatPerLoginJson, programOf, sameCliKeys, unknownCliAuthors } from '../core/seat-login.js';
 import { DeliveryDerivationCache } from './delivery-cache.js';
 import {
   gitReprovisionWorktree,
@@ -494,7 +496,7 @@ import {
   type DeliverScriptResult,
   type WorktreeReprovisioner,
 } from './post-hoc-deliver.js';
-import { LOCAL_ACTOR, type AuthMode, trustAtLeast, viewOf } from './auth.js';
+import { LOCAL_ACTOR, TerminalAccess, type AuthMode, trustAtLeast, viewOf } from './auth.js';
 // Re-exported so existing `import { API_PREFIX } from './routes.js'` callers keep working; the
 // value lives in the leaf module api-prefix.ts to keep unit-output.ts out of this file's cycle.
 export { API_PREFIX } from './api-prefix.js';
@@ -968,10 +970,15 @@ const ExcludeLinkedIssuesSchema = z
  * is the only one left) applies where nobody chose, the pool work is drawn from (`jobSeatPool`).
  */
 export function proposalRoster(
-  standing: ReadonlyArray<{ key?: unknown; display_name?: string; enabled_for_council?: boolean; seat_eligible_for_work?: boolean; auth?: string }>,
-): Array<{ key: string; name: string }> {
+  standing: ReadonlyArray<{ key?: unknown; display_name?: string; enabled_for_council?: boolean; seat_eligible_for_work?: boolean; auth?: string; headless_invocation?: unknown }>,
+): Array<{ key: string; name: string; runs?: string }> {
   const canWork = standing.filter((s) => s.enabled_for_council && s.seat_eligible_for_work !== false && s.auth !== 'signed_out');
-  return canWork.map((s) => ({ key: String(s.key), name: s.display_name || String(s.key) }));
+  return canWork.map((s) => {
+    const key = String(s.key);
+    // Said only for a record that runs another CLI's program: it is that CLI under another name (`core/seat-login.ts`).
+    const runs = programOf(s);
+    return { key, name: s.display_name || key, ...(runs !== undefined && runs !== loginKey(key) ? { runs } : {}) };
+  });
 }
 
 /**
@@ -1524,6 +1531,8 @@ export interface SecurityDeps {
   authMode: AuthMode;
   /** The token file's owner (`auth.tokens`); absent for an embedder that brings its own identity source. */
   tokens?: import('./auth-tokens.js').TokenStore | null;
+  /** Who may use a terminal (`auth.terminals`); absent for a route set booted without the auth hooks. */
+  terminals?: TerminalAccess;
 }
 
 /**
@@ -2962,7 +2971,8 @@ export function registerRoutes(
     return chatWorkflowsRead;
   };
   void chatWorkflowsLoad();
-  app.get(`${V}/health`, { config: { manifest: { statusCodes: [200] } } }, async () => {
+  const terminals = security.terminals ?? new TerminalAccess();
+  app.get(`${V}/health`, { config: { manifest: { statusCodes: [200] } } }, async (req) => {
     const deadline = performance.now() + HEALTH_PING_WAIT_MS;
     const workflowsRead = chatWorkflowsLoad();
     const ping = await enginePing();
@@ -3092,6 +3102,8 @@ export function registerRoutes(
       version: PKG_VERSION,
       ping,
       capabilities,
+      // Whether THIS person may open a terminal, and why not, so a skin can say so before they try.
+      terminal: terminals.mayOpen(actorOf(req)) ? { allowed: true } : { allowed: false, reason: terminals.reason(actorOf(req)) },
       baseSkill,
       ...(warnings.length > 0 ? { warnings } : {}),
     };
@@ -4144,6 +4156,16 @@ export function registerRoutes(
     if (b.standIns === true && !isHumanOperator(req.actor)) {
       return reply.code(403).send({ code: 'human_operator_only', error: `only a person can consent to stand-in checks (standIns); you are ${req.actor.kind}/${req.actor.trust}` });
     }
+    // (crew#1323) Only a person names a program to run on this host: a step's own command is refused, and a seat record
+    // is the daemon's (whatever the caller sent under that key).
+    const program = b.plan !== undefined ? planProgramRefusal(req.actor, b.plan.steps) : null;
+    if (program !== null) return reply.code(403).send(program);
+    if (b.clisJson !== undefined && !isHumanOperator(req.actor)) {
+      await rosterWithStanding.ready?.();
+      const seats = rosterForActor(req.actor, b.clisJson, () => rosterWithStanding({ launch: true }));
+      if ('refusal' in seats) return reply.code(400).send(seats.refusal);
+      b.clisJson = seats.clisJson;
+    }
     // DES-CATALOG-002 §4.4: the words as the person gave them, before crew's framing line (the envelope's `words`, which
     // a reshape relaunches from), with any block an earlier launch appended taken out.
     const envelopeWords = stripLinkedIssues(stripRulesBrief(b.problem));
@@ -4231,6 +4253,25 @@ export function registerRoutes(
       const refusal = primaryRefusal(b.primary, input.clisJson);
       if (refusal !== null) return reply.code(400).send({ error: refusal });
       input.primary = b.primary;
+    }
+    // Two seats of one CLI are one helper for every check (`core/seat-login.ts`): the question below is asked of, and the
+    // run launched on, one seat per CLI. A reduced launch waived the check, so its roster stays as sent. A review of a
+    // change cuts its roster after the change's authors are off it: the seat cut here could be the author's own record.
+    let leftOut: SeatLeftOut[] = [];
+    const oneSeatPerCli = (): Record<string, unknown> | null => {
+      if (b.reducedAssurance === true) return null;
+      const one = oneSeatPerLoginJson(input.clisJson, [b.primary, ...(ctx.helperGateSeats ?? [])]);
+      const chosen = one.leftOut.find((s) => ctx.helperGateSeats?.includes(s.seat) === true);
+      if (chosen !== undefined) {
+        return { code: 'helper_gate_unavailable', error: `${chosen.why} Choose a reviewer that runs a different CLI.`, leftOut: one.leftOut };
+      }
+      input.clisJson = one.clisJson;
+      leftOut = one.leftOut;
+      return null;
+    };
+    if (b.workflow !== REVIEW_CHANGE_WORKFLOW) {
+      const refusal = oneSeatPerCli();
+      if (refusal !== null) return reply.code(409).send(refusal);
     }
     const captureRoot = captureLaunchRoots.get(input.sessionId);
     if (captureRoot !== undefined) input.extraWriteRoots = [captureRoot];
@@ -4355,7 +4396,9 @@ export function registerRoutes(
         let parsed: unknown;
         try { parsed = JSON.parse(input.clisJson); } catch { parsed = null; }
         if (!Array.isArray(parsed)) return reply.code(400).send({ error: 'review-change needs clisJson to be a roster array' });
-        const roster = rosterWithout(parsed, excluded);
+        // What an author runs is read from this launch's seats and from every installed one.
+        const known = [...(parsed as unknown[]), ...rosterWithStanding()];
+        const roster = rosterWithout(parsed, excluded, known);
         const canWork = roster.some((seat) => {
           if (typeof seat !== 'object' || seat === null) return false;
           const s = seat as Record<string, unknown>;
@@ -4371,12 +4414,23 @@ export function registerRoutes(
             retryWith: { reducedAssurance: true },
           });
         }
+        const unknown = unknownCliAuthors(excluded, known);
+        if (unknown.length > 0) {
+          return reply.code(409).send({
+            code: 'no_independent_reviewer',
+            error: `Crew no longer has a record of ${unknown.join(', ')}, which wrote part of this change, so it can't tell whether a remaining seat runs the same CLI. Add that seat back, or start it again in reduced assurance (the review is labelled as not independent on the run and every gate). ${noStandInsWhy('review')}`,
+            excluded: ex.excludeSeats,
+            retryWith: { reducedAssurance: true },
+          });
+        }
         input.clisJson = JSON.stringify(roster);
-        input.excludeSeats = [...new Set([...(input.excludeSeats ?? []), ...excluded])];
+        input.excludeSeats = sameCliKeys([...new Set([...(input.excludeSeats ?? []), ...excluded])], known);
         if (input.primary !== undefined) {
           const refusal = primaryRefusal(input.primary, input.clisJson);
           if (refusal !== null) return reply.code(400).send({ error: refusal });
         }
+        const refusal = oneSeatPerCli();
+        if (refusal !== null) return reply.code(409).send(refusal);
       }
       const lines = ex.briefLines.map((line) => b.reducedAssurance === true && line === ex.label
         ? "reduced assurance: the change's authors may review it" : line);
@@ -4434,7 +4488,9 @@ export function registerRoutes(
         // (None, None)), so the launch asks nothing; a check the work calls for still holds at the aware run's gate.
         const oneStep = input.plan === undefined && input.workflow === undefined && input.power !== true;
         const refusal = preflight === null || preflight.signedIn.length === 0 ? null : preflightRefusal(preflight, oneStep);
-        if (refusal !== null && (consent === null || refusal.code === 'no_usable_helper')) return reply.code(409).send(refusal);
+        if (refusal !== null && (consent === null || refusal.code === 'no_usable_helper')) {
+          return reply.code(409).send(leftOut.length === 0 ? refusal : { ...refusal, error: `${leftOutWords(leftOut)} ${refusal.error}`, leftOut });
+        }
         // (crew#2230, crew#2245) The question was asked of the roster without its unverified logins. When that roster is NOT
         // short, the run launches on it: those seats are benched (as a signed-out one is), so no unit is planned on a seat
         // that is not a verified checker (it was planned as the distinct evaluator, or on a unit needing skills it cannot
@@ -4924,7 +4980,7 @@ export function registerRoutes(
       const assuranceNotice = notice === null ? {} : { assuranceNotice: notice };
       // (program DES-POWER-MODE) Whether the run is in power mode, and why not when it was wanted.
       const power = { ...(input.power === true ? { power: true } : {}), ...(powerNotice !== null ? { powerNotice } : {}), ...(humanConfirmNotice !== null ? { humanConfirmNotice } : {}) };
-      return reply.code(201).send({ runId, ...(linkedIssues !== undefined ? { linkedIssues } : {}), ...freeText, ...skillsWarning, ...assuranceNotice, ...power });
+      return reply.code(201).send({ runId, ...(linkedIssues !== undefined ? { linkedIssues } : {}), ...freeText, ...skillsWarning, ...assuranceNotice, ...(leftOut.length > 0 ? { leftOut } : {}), ...power });
     } catch (err) {
       if (!launched && staged?.published === true) freeStagedDocuments(input.sessionId, false);
       const msg = message(err);
@@ -5139,6 +5195,14 @@ export function registerRoutes(
       const p = d.resolution;
       if (p.shape === undefined || p.catalogRev === undefined) throw new Error('this proposal has no shape to launch');
       const ctx = { actor: d.actor, log: app.log };
+      // Who the launch left off the job (`POST /runs` answers it as `leftOut`), for the started card to say.
+      let leftOut: SeatLeftOut[] | undefined;
+      const launchJob: typeof launchRun = async (...args) => {
+        const out = await launchRun(...args);
+        if (out.statusCode === 201) leftOut = (out.payload as { leftOut?: SeatLeftOut[] }).leftOut;
+        return out;
+      };
+      const started = (): { leftOut?: SeatLeftOut[] } => (leftOut !== undefined ? { leftOut } : {});
       const projectId = p.filedIn.projectId;
       const words = (p.brief ?? p.words ?? '').trim();
       const served = await servedFor(shapeReads, projectId ?? undefined);
@@ -5188,7 +5252,7 @@ export function registerRoutes(
           if (repo === undefined) throw new Error('Pick a repository to map');
           mapEvidence = await requirementsMapEvidence(adapter, repo, requirementInput.refs);
         }
-        const out = await launchRun(
+        const out = await launchJob(
           {
             problem: [
               words === '' ? p.what.label : words,
@@ -5222,12 +5286,12 @@ export function registerRoutes(
           { ...ctx, fromProposal: d.pid, ...chatStartStandIns(p), ...(p.rigorProfile !== undefined ? { rigorProfile: p.rigorProfile } : {}), ...(helperGateSeats !== undefined ? { helperGateSeats } : {}), ...(d.power === true ? { powerRequired: true } : {}), ...(p.revisesPr !== undefined ? { revisesPrUrl: p.revisesPr.url } : {}) },
         );
         if (out.statusCode !== 201) throw jobRefusal(out.statusCode, out.payload);
-        return;
+        return started();
       }
       if (p.launch === 'compose') {
         const req = p.inputs?.['requirements'];
         if (projectId === null || req === undefined || req.kind !== 'requirements') throw new Error('Backlog needs a project and the requirements you pick');
-        const out = await composeLaunch(adapter, launchRun, projectId, { requirements: req.refs, ...(words !== '' ? { instructions: words } : {}), shape: common['shape'] }, ctx, {
+        const out = await composeLaunch(adapter, launchJob, projectId, { requirements: req.refs, ...(words !== '' ? { instructions: words } : {}), shape: common['shape'] }, ctx, {
           fromProposal: d.pid,
           humanConfirm: 'before:1',
           common,
@@ -5235,7 +5299,7 @@ export function registerRoutes(
           standIns: chatStartStandIns(p),
         });
         if (out.code !== 202) throw jobRefusal(out.code, out.body);
-        return;
+        return started();
       }
       if (p.launch === 'demo') {
         const v = (id: string): string | undefined => {
@@ -5246,12 +5310,12 @@ export function registerRoutes(
         // What to show: the person's first words, their show field and the corrections, together (codex r3); its length
         // was checked before Start was offered (codex r4), never clipped here.
         const show = demoShowOf(p);
-        const out = await demoLaunch(launchRun, projectId ?? DEFAULT_PROJECT_ID, { url: v('url') ?? '', audience: v('audience') ?? '', show, shape: common['shape'] }, ctx, {
+        const out = await demoLaunch(launchJob, projectId ?? DEFAULT_PROJECT_ID, { url: v('url') ?? '', audience: v('audience') ?? '', show, shape: common['shape'] }, ctx, {
           fromProposal: d.pid,
           common,
         }, demoDeps);
         if (out.code !== 201) throw jobRefusal(out.code, out.body);
-        return;
+        return started();
       }
       throw new Error(`a ${p.launch} job does not start from a chat`);
     },
@@ -6844,7 +6908,7 @@ export function registerRoutes(
       const root = await repoRootOf(repoRef);
       if (root === undefined) return null;
       const ex = await reviewChangeExclusion(words, reviewChangeDeps(repoRef, root));
-      return ex.ok ? { seats: ex.excludeSeats, ...(ex.provenance === 'unknown' && ex.why !== undefined ? { unknown: ex.why } : {}) } : null;
+      return ex.ok ? { seats: ex.excludeSeats, sameCli: sameCliKeys(ex.excludeSeats, rosterWithStanding()), ...(ex.provenance === 'unknown' && ex.why !== undefined ? { unknown: ex.why } : {}) } : null;
     },
     powerPresets: async (projectId) => {
       if (!powerSupported() || ((await adapter.getSettings()).powerModeDefault ?? true) === false || typeof adapter.listPresets !== 'function') return null;
@@ -7736,7 +7800,7 @@ export function registerRoutes(
             runId: pathRunId,
           } };
         }
-        const decided = await gateForDecision(view, undefined);
+        const decided = await gateForDecision(view, undefined, actorOf(req));
         if ('refusal' in decided) return decided.refusal;
         await adapter.proposePlan(pathRunId, { steps: [turnStep(stepId, instructions, turnBudgetSecs)] }, turnId);
         await adapter.confirmGate(pathRunId, true);
@@ -8859,7 +8923,7 @@ export function registerRoutes(
     if (ords.length > 1) return { state: 'ambiguous', ords };
     const at = (r: InteractionRequest): number => new Date(r.created_at as string | number).getTime() || 0;
     const row = gates.reduce((a, b) => (at(b) >= at(a) ? b : a));
-    return { state: 'open', ord: ords[0]!, row };
+    return { state: 'open', ord: ords[0]!, row, gateKind: openGateKind(gates.map((r) => r['gate_kind']), row['gate_kind']) };
   }
 
   /**
@@ -8880,9 +8944,23 @@ export function registerRoutes(
   async function gateForDecision(
     run: SessionView,
     namedOrd: number | undefined,
+    actor: import('../core/types.js').Actor,
     opts: { declining?: boolean; versioned?: boolean; gateSeq?: number } = {},
   ): Promise<{ refusal: { code: number; body: unknown } } | { ord: number | undefined; gated: WorkUnit | undefined; prompt: string | undefined; gateKind: string | undefined; gateSeq?: number }> {
     const decided = await gateOfRecord(run, namedOrd, opts.gateSeq);
+    // (crew#1323) Every APPROVING path is judged here, so none lets a non-human approve an install on this host.
+    // Declining stays open.
+    if (!('refusal' in decided) && opts.declining !== true) {
+      const consent = consentRefusal(actor, decided.gateKind, decided.gated?.['gate']);
+      if (consent !== null) {
+        const ord = decided.ord ?? decided.gated?.ord;
+        audit.record('gate.consent_refused', actor, {
+          runId: run.session.id,
+          detail: { reason: 'human_operator_only', ...(ord !== undefined ? { ord } : {}), gateKind: decided.gateKind ?? null },
+        });
+        return { refusal: { code: 403, body: consent } };
+      }
+    }
     // DES-CATALOG-002 §4.6 (codex r1): a plan held for a run launched from a chat proposal is approved only by an
     // answer bound to its version (`POST /runs/:id/gate` with `planRev`); every other approving path (a gated resume or
     // reassign, a plan edit at the gate, a standing order) is refused there. Declining stays open.
@@ -8926,7 +9004,6 @@ export function registerRoutes(
           openOrd: recorded.ord,
         } } };
       }
-      const kind = recorded.row['gate_kind'];
       // (core#1808) Which opening of the gate the record shows: a `use_stand_ins` answer names it to the engine.
       const seq = recorded.row['gate_seq'];
       const openSeq = typeof seq === 'number' && Number.isInteger(seq) && seq > 0 ? seq : undefined;
@@ -8945,7 +9022,7 @@ export function registerRoutes(
         ord: recorded.ord,
         gated: unitAt(recorded.ord),
         prompt: recorded.row.prompt,
-        gateKind: typeof kind === 'string' && kind !== '' ? kind : undefined,
+        gateKind: recorded.gateKind,
         ...(openSeq !== undefined ? { gateSeq: openSeq } : {}),
         recorded: true,
       };
@@ -9076,6 +9153,18 @@ export function registerRoutes(
     }
   }
 
+  /** Approving a rule or a memory is a person's act: an automated account must not change the rules it is judged by.
+   *  Null for a person (local mode included). Filing and rejecting stay open; crew's own landings do not come this way. */
+  function proposalApproveRefused(actor: Actor): { error: string; code: string } | null {
+    return actor.kind === 'human' ? null
+      : { error: `a rule or a memory is approved by a person; you are ${actor.kind}/${actor.trust}`, code: 'proposal_approve_human_only' };
+  }
+
+  /** Whether approving `run`'s open gate lands its drafted rules (`landSteeringProposal`'s own test: propose has run). */
+  function approveLandsRules(run: SessionView): boolean {
+    return isSteeringAuthorRun(run) && proposeUnitOf(run) !== null;
+  }
+
   /**
    * THE gate decision path. `POST /runs/:id/gate` answers with it, and so does a standing order
    * (behaviour 10) — the same awaiting check, the same ord check and 409 `gate_changed` /
@@ -9093,6 +9182,9 @@ export function registerRoutes(
     if (!parsed.success) {
       return { code: 400, body: invalidBody(parsed.error, 'Invalid request body') };
     }
+    // (crew#1323) An edited plan may not name a program to run on this host unless a person sends it.
+    const program = parsed.data.plan !== undefined ? planProgramRefusal(actor, parsed.data.plan.steps) : null;
+    if (program !== null) return { code: 403, body: program };
     // (studio#923) Skipping QE acceptance is the human operator's call alone: a seat's token, a
     // standing order or any other non-human actor is refused before anything is read, and the
     // attempt is audited. The engine records WHO skipped it from the same actor (recordGateActor).
@@ -9143,11 +9235,14 @@ export function registerRoutes(
       // Decision integrity (api-types 0.44.0; crew#1083 rounds 3–5): the gate this decision answers
       // is the RECORD's — read first thing inside the lock, so the gated unit and its delivery
       // checks below are the ones the record confirms ({@link gateForDecision}).
-      const decided = await gateForDecision(run, parsed.data.ord, { declining: !parsed.data.approve, versioned: true, ...(parsed.data.gateSeq !== undefined ? { gateSeq: parsed.data.gateSeq } : {}) });
+      const decided = await gateForDecision(run, parsed.data.ord, actor, { declining: !parsed.data.approve, versioned: true, ...(parsed.data.gateSeq !== undefined ? { gateSeq: parsed.data.gateSeq } : {}) });
       if ('refusal' in decided) {
         const r = decided.refusal.body as { code?: unknown } | undefined;
         return r?.code === 'gate_changed' ? { code: decided.refusal.code, body: { ...(await currentPlanOf(id, false)), ...(r as object) } } : decided.refusal;
       }
+      // Approving a draft of rules is approving the rules.
+      const draftRefused = parsed.data.approve && approveLandsRules(run) ? proposalApproveRefused(actor) : null;
+      if (draftRefused !== null) return { code: 403, body: draftRefused };
       if (parsed.data.action === USE_STAND_INS_ACTION) {
         return useStandInsAtGate(id, decided, parsed.data.scope ?? 'job', actor, parsed.data.input, extraDetail);
       }
@@ -9468,7 +9563,8 @@ export function registerRoutes(
           responseType: 'GateDecisionResult',
           // 409 twice over: a run not awaiting a human gate, and an engine refusal at confirm.
           // 501: an edited plan on an addon without the plan approval gate (DES-TEAMING-002 T3).
-          statusCodes: [200, 400, 404, 409, 501, 503],
+          // 403: an answer that is a person's (a skip, stand-ins, approving drafted rules, a command, an install) from another actor.
+          statusCodes: [200, 400, 403, 404, 409, 501, 503],
         },
       },
     },
@@ -9601,7 +9697,7 @@ export function registerRoutes(
 
   // Advance semantics (§11.8): a gated run advances via confirmGate; otherwise
   // resumeRun re-enters the cursor. Never resumeRun a gated run (it would re-pause).
-  app.post(`${V}/runs/:id/resume`, { config: { manifest: { requestType: 'ResumeRequest', statusCodes: [200, 400, 404, 409, 503] } } }, async (req, reply) => {
+  app.post(`${V}/runs/:id/resume`, { config: { manifest: { requestType: 'ResumeRequest', statusCodes: [200, 400, 403, 404, 409, 503] } } }, async (req, reply) => {
     const parsed = ResumeSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(400).send(invalidBody(parsed.error, 'Invalid request body'));
     const { id } = req.params as { id: string };
@@ -9663,8 +9759,10 @@ export function registerRoutes(
       // A gated resume IS an approve, so it is judged by the record like every decision, passes the
       // same delivery checks (freeze, EX-03) — no side door around the deliver gate — and answers
       // with the gated unit's receipt.
-      const decided = gated ? await gateForDecision(run, parsed.data.ord, parsed.data.gateSeq !== undefined ? { gateSeq: parsed.data.gateSeq } : {}) : undefined;
+      const decided = gated ? await gateForDecision(run, parsed.data.ord, actorOf(req), parsed.data.gateSeq !== undefined ? { gateSeq: parsed.data.gateSeq } : {}) : undefined;
       if (decided !== undefined && 'refusal' in decided) return reply.code(decided.refusal.code).send(decided.refusal.body);
+      const draftRefused = gated && approveLandsRules(run) ? proposalApproveRefused(actorOf(req)) : null;
+      if (draftRefused !== null) return reply.code(403).send(draftRefused);
       const steeringPropose =
         gated && isSteeringAuthorRun(run);
       const gatePrompt = steeringPropose ? decided?.prompt : undefined;
@@ -10022,7 +10120,8 @@ export function registerRoutes(
    * the delivery checks refuse (the freeze; QE acceptance with no attributed PASS) — the in-place `skip_qe` kept
    * when the checks take it — every one on an analysis run's held plan change (crew#1157), and a reassign on a
    * steering-author run (its approve lands the proposal). Marks
-   * `humanOnly` where crew answers a non-human actor 403 `human_operator_only`.
+   * `humanOnly` where crew answers a non-human actor 403 (`human_operator_only`, or `proposal_approve_human_only`
+   * where the approve lands drafted rules).
    */
   async function crewGateActions(
     run: SessionView,
@@ -10041,11 +10140,12 @@ export function registerRoutes(
       skipRefused = 'refusal' in (await deliverApprovalRefusal(run, gated, 'skip', qeCheck));
     }
     const steering = isSteeringAuthorRun(run);
+    const landsRules = approveLandsRules(run);
     return actions
       .filter((a) => declines(a) || !(a.action === SKIP_QE_ACTION ? skipRefused : approveRefused))
       .filter((a) => !(steering && a.action === 'reassign'))
       .map((a) => (a.action === SKIP_QE_ACTION || a.action === SKIP_RULES_ACTION || a.action === USE_STAND_INS_ACTION
-        || (a.action === 'approve' && a.noteIntent === 'skip_rules')
+        || (a.action === 'approve' && a.noteIntent === 'skip_rules') || (landsRules && !declines(a))
         ? { ...a, humanOnly: true as const } : a));
   }
 
@@ -10074,7 +10174,7 @@ export function registerRoutes(
   // executing run has a cursor unit to reassign.
   app.post(
     `${V}/runs/:id/reassign`,
-    { config: { manifest: { requestType: 'ReassignRequest', statusCodes: [200, 400, 404, 409, 503] } } },
+    { config: { manifest: { requestType: 'ReassignRequest', statusCodes: [200, 400, 403, 404, 409, 503] } } },
     async (req, reply) => {
     const { id } = req.params as { id: string };
     const parsed = ReassignSchema.safeParse(req.body ?? {});
@@ -10159,7 +10259,7 @@ export function registerRoutes(
     // A gated reassign APPROVES the gate, so it is judged by the record like every decision and passes
     // the same delivery checks (freeze, wicked-core#850 EX-03) when the gate holds the deliver unit
     // (codex r1 on the EX-03 PR).
-    const decided = gated ? await gateForDecision(run, parsed.data.ord, parsed.data.gateSeq !== undefined ? { gateSeq: parsed.data.gateSeq } : {}) : undefined;
+    const decided = gated ? await gateForDecision(run, parsed.data.ord, actorOf(req), parsed.data.gateSeq !== undefined ? { gateSeq: parsed.data.gateSeq } : {}) : undefined;
     if (decided !== undefined && 'refusal' in decided) return reply.code(decided.refusal.code).send(decided.refusal.body);
     if (decided !== undefined) {
       const gatedUnit = decided.gated;
@@ -12050,7 +12150,7 @@ export function registerRoutes(
   for (const action of ['logout'] as const) {
     app.post(
       `${V}/seats/:cli/${action}`,
-      { config: { manifest: { requestType: 'SeatSessionBody', responseType: 'SeatSessionResponse', statusCodes: [201, 400, 404] } } },
+      { config: { manifest: { requestType: 'SeatSessionBody', responseType: 'SeatSessionResponse', statusCodes: [201, 400, 403, 404] } } },
       async (req, reply) => {
         const { cli } = req.params as { cli: string };
         const parsed = SeatSessionSchema.safeParse(req.body ?? {});
@@ -12085,6 +12185,7 @@ export function registerRoutes(
           stop();
           return reply.code(400).send({ error: message(err) });
         }
+        terminals.started(termId, actorOf(req));
         if (exitedEarly.has(termId)) done();
         return reply.code(201).send({ terminalId: termId, cli, action });
       },
@@ -12092,7 +12193,7 @@ export function registerRoutes(
   }
 
   registerSeatContainerLoginRoutes(app, {
-    adapter, rosterWithStanding, containerStatus, seatHealth, seatLoginDeps, parseSession: (body) => SeatSessionSchema.safeParse(body),
+    adapter, rosterWithStanding, containerStatus, seatHealth, seatLoginDeps, terminals, parseSession: (body) => SeatSessionSchema.safeParse(body),
   });
 
   // Resize a live terminal's PTY.
@@ -12200,6 +12301,9 @@ export function registerRoutes(
           error: 'worker_config_root must be an absolute path, or "" for the default (~/.wicked-worker)',
         });
       }
+      // (crew#1323) A worker's CLI runs the hooks its config folder names, so choosing that folder is a person's.
+      const refused = hostProgramRefusal(actorOf(req), "choose the folder the workers' CLIs read their configuration from (worker_config_root)");
+      if (refused !== null) return reply.code(403).send(refused);
     }
     // There is NO skills setting (skills keystone, codex round 5): the skills root is
     // `<state home>/skills`, full stop — `skills_root` is retired (a configurable root let a PUT
@@ -12688,6 +12792,8 @@ export function registerRoutes(
     } catch (err) {
       return estateUpstreamError(reply, err);
     }
+    const refused = proposalApproveRefused(actorOf(req));
+    if (refused !== null) return reply.code(403).send(refused);
     // An accept WITH an edit (capture review, api-types 0.49.0): the edited copy replaces the
     // original in the same queue — see `approveEdited`. No body / `{}` is the plain approve below.
     const edit = ApproveEditSchema.safeParse(req.body ?? {});
@@ -13305,7 +13411,7 @@ export function registerRoutes(
         manifest: {
           requestType: 'EditMemoryBody',
           responseType: 'EditMemoryResponse',
-          statusCodes: [200, 400, 404, 409, 501, 502],
+          statusCodes: [200, 400, 403, 404, 409, 501, 502],
         },
       },
     },
@@ -13318,6 +13424,9 @@ export function registerRoutes(
       const content = parsed.data.content.trim();
       if (memoryId === '') return reply.code(400).send({ error: '`memory_id` must not be empty' });
       if (content === '') return reply.code(400).send({ error: '`content` must not be empty' });
+      // Rewording an approved memory files AND approves the new words (`reapproveMemory`), so it is a person's as well.
+      const refused = memoryId.startsWith(APPROVED_MEMORY_PREFIX) ? proposalApproveRefused(actorOf(req)) : null;
+      if (refused !== null) return reply.code(403).send(refused);
       if (memoryEditsInFlight.has(memoryId)) {
         return reply.code(409).send({ error: `memory ${memoryId} is already being edited or retired` });
       }
@@ -13772,6 +13881,7 @@ export function registerRoutes(
   // The MCP inspector bridge (DES-MCP-INSPECTOR-001): live sessions to MCP servers for studio's
   // `mcp-server` editor host; registry servers resolve through the same registry and secrets.
   registerMcpInspectRoutes(app, {
+    terminals,
     ...(runtime.mcp !== undefined ? { registry: runtime.mcp } : {}),
     log: (m) => app.log.info(m),
   });
@@ -14649,6 +14759,7 @@ export function registerRoutes(
     roster: () => rosterWithStanding(),
     proposalGrant,
     actorOf: (req) => actorOf(req).id,
+    callerOf: actorOf,
     log: (m) => app.log.warn(m),
   });
   const sourceDecisionLedger = runtime.decisionLedger;

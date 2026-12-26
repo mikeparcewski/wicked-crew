@@ -54,6 +54,7 @@ const signedInClaude = {
   key: 'claude',
   display_name: 'Claude',
   binary: 'claude',
+  headless_invocation: 'claude {PROMPT}',
   health: { status: 'active', since: '2026-09-11T00:00:00Z' },
   signed_in: true,
   auth: 'signed_in',
@@ -64,6 +65,7 @@ const benchedPi = {
   key: 'pi',
   display_name: 'Pi',
   binary: 'pi',
+  headless_invocation: 'pi {PROMPT}',
   health: { status: 'active', since: '2026-09-11T00:00:00Z' },
   signed_in: true,
   auth: 'signed_in',
@@ -72,7 +74,7 @@ const benchedPi = {
   council_bench: { failures: 2, last_kind: 'timed_out', last_at: '2026-09-11T00:00:00Z', window_ms: 60_000 },
 };
 /** A seat with NO standing at all (a raw registry seat, the pre-F-086 `POST /campaigns` roster). */
-const plainOpencode = { ...registrySeat, key: 'opencode', display_name: 'OpenCode', binary: 'opencode' };
+const plainOpencode = { ...registrySeat, key: 'opencode', display_name: 'OpenCode', binary: 'opencode', headless_invocation: 'opencode {PROMPT}' };
 
 /** A recon-shaped def: two agent nodes, each with its own seat list, plus every non-roster field. */
 function decoratedDef(): CampaignDef {
