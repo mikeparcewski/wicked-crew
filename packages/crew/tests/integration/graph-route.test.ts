@@ -8,11 +8,12 @@
 process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 
 import { afterAll, beforeAll, expect, describe, it } from 'vitest';
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CoreAdapter } from '../../src/core/adapter.js';
 import { createServer } from '../../src/api/server.js';
+import type { BlastRadius } from 'wicked-crew-api-types';
 import type { GraphKind } from '../../src/core/types.js';
 import { removeScratch } from '../setup/scratch.js';
 
@@ -121,6 +122,78 @@ process.stdout.write(JSON.stringify(pages[process.argv.includes('--cursor') ? 1 
       expect(res.body).toMatchObject({ resolved: true, dependents: [{ depth: 2, stale: 'modified' }], freshness: {
         stale_files: [{ file: 'a.ts', status: 'modified' }], stale_files_total: 1, checked_files: 3,
       } });
+    } finally {
+      adapter.listRepos = priorList;
+      if (priorPath === undefined) delete process.env['PATH'];
+      else process.env['PATH'] = priorPath;
+    }
+  });
+
+  const path = '/api/v1/repos/blast/graph/blast-radius';
+  it.each([
+    '', '?name=', '?id=missing-name', '?name=a&name=b', '?name=f&id=', '?name=f&id=%20',
+    '?name=f&id=%20padded', '?name=f&id=x%00y', '?name=f&id=x%0Ay', '?name=f&id=--db', '?name=f&id=a&id=b',
+  ])('rejects malformed selectors before any graph lookup (%s)', async (query) => {
+    expect((await get(path + query)).status).toBe(400);
+  });
+
+  it('disambiguates names on every page, keeps legacy name searches and never retries a missing id by name', async () => {
+    const priorPath = process.env['PATH'];
+    const priorList = adapter.listRepos;
+    const db = join(dir, 'blast.db');
+    const exe = join(dir, 'wicked-estate');
+    const log = join(dir, 'blast-argv.jsonl');
+    const left = 'ts-javascript . . . left/measure().';
+    const right = 'ts-javascript . . . right/measure().';
+    const confidence: BlastRadius['confidence'] = { avg: 0.75, edge_count: 2, min: 0.6 };
+    const unscored: BlastRadius['confidence'] = { avg: null, edge_count: 0, min: null };
+    writeFileSync(db, '');
+    writeFileSync(exe, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+const target = args[1] === '--id' && args[2] !== 'ignored' ? args[2] : 'measure';
+const exact = target === ${JSON.stringify(right)};
+const scored = exact || target === 'measure';
+const both = [${JSON.stringify(left)}, ${JSON.stringify(right)}];
+const next = args.includes('--cursor');
+const hit = (id, name) => ({ id, name, kind: 'function', file: name + '.js', line: 1 });
+const dependents = exact ? [hit(next ? 'second' : 'first', 'right')] :
+  target === 'measure' ? [hit(both[0], 'left'), hit(both[1], 'right')] :
+  target === 'unscored' ? [hit('other', 'other')] : [];
+process.stdout.write(JSON.stringify({
+  target, resolved: scored || target === 'unscored', dependents, unresolved: 0,
+  confidence: scored ? ${JSON.stringify(confidence)} : ${JSON.stringify(unscored)},
+  next_cursor: exact && !next ? 'p1' : null,
+}));
+`);
+    chmodSync(exe, 0o755);
+    process.env['PATH'] = `${dir}:${priorPath ?? ''}`;
+    adapter.listRepos = async () => [{ id: 'blast', name: 'blast', root_path: dir, default_branch: 'main', registered_at: 0, code_graph_db: db }];
+    try {
+      const old = await get(path + '?name=%20measure%20');
+      expect(old.status).toBe(200);
+      expect(old.body).toMatchObject({ target: 'measure', dependents: [{ id: left }, { id: right }] });
+      const exact = await get(path + '?name=measure&id=' + encodeURIComponent(right));
+      expect(exact.status).toBe(200);
+      expect(exact.body).toMatchObject({ target: right, resolved: true, dependents: [{ id: 'first', file: 'right.js' }, { id: 'second', file: 'right.js' }], confidence });
+      const found = await get(path + '?name=other&id=unscored');
+      expect(found.status).toBe(200);
+      expect(found.body).toMatchObject({ resolved: true, dependents: [{ id: 'other' }], confidence: unscored });
+      const missing = await get(path + '?name=measure&id=gone');
+      expect(missing.status).toBe(200);
+      expect(missing.body).toMatchObject({ target: 'gone', resolved: false, dependents: [], confidence: unscored });
+      // Fail closed if an older tool ignores the selector and gives the name-wide answer.
+      const mismatch = await get(path + '?name=measure&id=ignored');
+      expect(mismatch.status).toBe(500);
+      const dbArgs = ['--db', db, '--json'];
+      expect(readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))).toEqual([
+        ['blast-radius', 'measure', ...dbArgs],
+        ['blast-radius', '--id', right, ...dbArgs],
+        ['blast-radius', '--id', right, ...dbArgs, '--cursor', 'p1'],
+        ['blast-radius', '--id', 'unscored', ...dbArgs],
+        ['blast-radius', '--id', 'gone', ...dbArgs],
+        ['blast-radius', '--id', 'ignored', ...dbArgs],
+      ]);
     } finally {
       adapter.listRepos = priorList;
       if (priorPath === undefined) delete process.env['PATH'];

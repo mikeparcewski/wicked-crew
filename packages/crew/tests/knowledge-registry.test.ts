@@ -721,13 +721,12 @@ for (const target of PG_TARGETS) {
 
     it('open_tickets (escalations) and pending_total (refund-approvals) lock to K1 hash and read, before and after the rewrite; a re-save is v2', async () => {
       const k1 = k1Hash(legacy(db.port, db.database) as unknown as { url: null; auth: { ref: string }; sql: Record<string, unknown>; address: unknown });
-      // Describe (as the person's Test would): the first write after the upgrade, which persists the mapped entry.
+      // Describe writes only the catalog. The first registry mutation persists the upgrade (crew#1299).
       const d = await h.call('POST', '/sources/support-pg/describe', {});
       expect(d.status, JSON.stringify(d.body)).toBe(200);
       expect(d.body['descriptorHash']).toBe(k1);
-      const disk = JSON.parse(readFileSync(join(h.dir, 'mcp', 'registry.json'), 'utf8')) as McpRegistryFile;
-      expect(disk.servers[0]).toMatchObject({ kind: 'toolbox-source', runtime: 'native', descriptorVersion: 1, id: expect.any(String) });
-      expect(disk.servers[0]!.sql).toBeUndefined();
+      const before = JSON.parse(readFileSync(join(h.dir, 'mcp', 'registry.json'), 'utf8')) as McpRegistryFile;
+      expect(before.servers[0]).toEqual(legacy(db.port, db.database));
       for (const [slug, q, text, out] of [['escalations', 'open_tickets', OPEN_TICKETS, 'open'], ['refund-approvals', 'pending_total', PENDING_TOTAL, 'pending']] as const) {
         await h.newApp(slug);
         const landed = await h.land(slug, specWith([queryOf(q, out)]), { [q]: text });
@@ -739,12 +738,16 @@ for (const target of PG_TARGETS) {
         expect(r.status, JSON.stringify(r.body)).toBe(200);
         expect((r.body as unknown as AppQueryResponse).rows).toEqual([[100]]);
       }
-      // Another write (the entry is already in its new form): the locks still verify.
+      // The first registry write persists the normalized entry without invalidating either lock.
       await h.registry.setServerEnabled('support-pg', true);
+      const disk = JSON.parse(readFileSync(join(h.dir, 'mcp', 'registry.json'), 'utf8')) as McpRegistryFile;
+      expect(disk.servers[0]).toMatchObject({ kind: 'toolbox-source', runtime: 'native', descriptorVersion: 1, id: expect.any(String) });
+      expect(disk.servers[0]!.sql).toBeUndefined();
       for (const [slug, q] of [['escalations', 'open_tickets'], ['refund-approvals', 'pending_total']] as const) {
         const version = (await h.store.detail(slug)).head.version;
         const r = await h.call('POST', `/apps/${slug}/query`, { version, query: q });
         expect(r.status, JSON.stringify(r.body)).toBe(200);
+        expect((r.body as unknown as AppQueryResponse).rows).toEqual([[100]]);
       }
       // A person's re-save, with the SAME settings, writes descriptor version 2 (§5.4): a descriptor change, so the
       // old pins no longer hold (the design's stated cost of a re-save).

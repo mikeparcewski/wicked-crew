@@ -15,6 +15,7 @@
  * Never throws; a slow sweep never stacks (`sweeping`).
  */
 
+import { backgroundSeatPool, type NewWorkSeatsReader } from '../core/background-seats.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { SessionStatus } from 'wicked-crew-api-types';
@@ -69,6 +70,8 @@ export interface LearnSchedulerDeps {
   env?: NodeJS.ProcessEnv;
   /** The live garden plugin root (tests inject it); default: the skills runtime's discovery. */
   gardenRoot?: () => string | null;
+  /** The `newWorkSeats` pick, read strictly (a throw fails closed: the refresh is refused with the reason). Absent = no pick. */
+  newWorkSeats?: NewWorkSeatsReader;
 }
 
 /** The garden root the indexer runs from: `$WICKED_GARDEN_ROOT`, else the live plugin the daemon's
@@ -205,7 +208,11 @@ export class LearnScheduler {
     if (due === undefined) return;
     let runId: string;
     try {
-      const clisJson = JSON.stringify(await this.deps.adapter.seatsForWorkflow(LEARN_WORKFLOW));
+      // The seats the refresh may use: what new work may use (core/background-seats.ts), never the raw roster. None = refused
+      // below with the reason (the row's `lastError`, the activity trail), never launched on an excluded seat.
+      const pool = await backgroundSeatPool(await this.deps.adapter.seatsForWorkflow(LEARN_WORKFLOW), this.deps.newWorkSeats);
+      if (pool.seats.length === 0) throw new Error(`no seat may run this refresh: ${pool.why ?? 'none is available'}`);
+      const clisJson = JSON.stringify(pool.seats);
       runId = await this.deps.adapter.launchRun({
         problem: refreshProblem(due),
         sessionId: randomUUID(),

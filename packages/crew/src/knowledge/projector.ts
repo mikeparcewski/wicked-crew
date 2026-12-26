@@ -150,7 +150,6 @@ export function relationKey(schema: string | null, name: string): string {
       : `"${x
           .replace(/\\/g, '\\\\')
           .replace(/"/g, '""')
-          // eslint-disable-next-line no-control-regex
           .replace(/[\u0000-\u001f\u007f-\u009f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)}"`;
   const key = schema === null ? part(name) : `${part(schema)}.${part(name)}`;
   return Buffer.byteLength(key, 'utf8') <= NAME_MAX_BYTES ? key : `relation:${createHash('sha256').update(JSON.stringify([schema, name])).digest('hex').slice(0, 32)}`;

@@ -12,6 +12,8 @@ import { parseAllDocuments } from 'yaml';
 
 import { DataGate } from '../src/knowledge/gate/gate.js';
 import type { GateSource } from '../src/knowledge/gate/sources.js';
+import type { McpRegistry } from '../src/mcp/registry.js';
+import { testConnection } from '../src/sources/connection-test.js';
 import { McpRegistryStore } from '../src/mcp/registry-store.js';
 import { SourceCatalogStore } from '../src/sources/store.js';
 import { readRules } from '../src/sources/policy/rules.js';
@@ -29,6 +31,51 @@ import { platformKey, TOOLBOX_PINS, toolboxPath, toolboxUrl, ToolboxBinary } fro
 import { type PolicyCatalog, relKey } from '../src/sources/policy/types.js';
 
 const LOOPBACK = { allow: ['127.0.0.0/8'], plaintext: false };
+
+describe('saved source credentials', () => {
+  const ref = 'keychain:wicked-mcp/support-pg';
+  const source = {
+    id: 'src-locked', name: 'support-pg', enabled: true, queryable: true,
+    access: agentAccessOf({ agents: { see: true, query: true, projects: ['proj_a'] } }),
+    description: { catalog: builderCatalog(), descriptorHash: 'h' }, descriptorHash: 'h',
+    viewsAllowed: [], dialect: 'postgres', runtime: 'native', address: LOOPBACK,
+    config: { name: 'support-pg', kind: 'sql', command: null, args: [], url: null, auth: { ref } },
+    tools: [{ name: 'execute_sql', disclosure: 'rows', description: 'query' }],
+  } satisfies GateSource;
+
+  it('reports an inaccessible saved credential in a connection test', async () => {
+    const hasSavedSecret = vi.fn(async () => true);
+    const registry = {
+      source: async () => source,
+      callSecret: async () => ({ secret: null, missing: true }),
+      hasSavedSecret,
+    } as unknown as McpRegistry;
+    expect(await testConnection({ registry, dial: {} }, source.name, true)).toMatchObject({
+      ok: false, code: 'secret_unavailable', error: expect.stringContaining('system credential store'),
+    });
+    expect(hasSavedSecret).toHaveBeenCalledWith(ref);
+  });
+
+  it('holds the agent query before connecting when the saved credential cannot be read', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gate-saved-credential-'));
+    const append = vi.fn(async () => undefined);
+    const gate = new DataGate({
+      store: new McpRegistryStore(join(dir, 'mcp')), catalogs: new SourceCatalogStore(join(dir, 'catalogs')),
+      secret: async () => null, hasSavedSecret: async () => true, record: { append },
+      audit: { record: () => undefined }, resolver: () => null, lister: () => null,
+    });
+    vi.spyOn(gate, 'sources').mockResolvedValue([source]);
+    try {
+      const scope = { projectId: 'proj_a', unit: { runId: 'r', ord: 1, attempt: 1, phase: 'build', seat: 'codex' } };
+      const result = await gate.unitCall(scope, source.name, 'execute_sql', { sql: 'SELECT count(*) FROM work.cases' }, 'locked');
+      expect(result).toMatchObject({ ok: true, isError: true, answer: { refused: 'secret_unavailable', reason: expect.stringContaining('saved credential') } });
+      expect(append).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'secret_unavailable', rows: 0, released: false }));
+    } finally {
+      vi.restoreAllMocks();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('list_tables on a large catalog', () => {
   it('selects named tables before the detail cut and carries the read rules', async () => {

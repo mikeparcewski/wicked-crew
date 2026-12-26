@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   callEstateTool,
   EstateMcpError,
+  EstateStartupTimeout,
   estateMcpExe,
   memoryStoreIsolationNotice,
   estateStoresEnv,
@@ -100,6 +101,23 @@ describe('callEstateTool', () => {
   const dirs: string[] = [];
   afterEach(() => {
     for (const d of dirs.splice(0)) removeScratch(d);
+  });
+
+  it('ends a stalled handshake and omits the child diagnostics', async () => {
+    const stalled = spawn(process.execPath, ['-e', 'console.error("private test detail");setInterval(()=>{}, 10000)'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const call = callEstateTool('memory.list', {}, { spawn: () => stalled, startupTimeoutMs: 200 });
+    await expect(call).rejects.toBeInstanceOf(EstateStartupTimeout);
+    await expect(call).rejects.not.toThrow(/private test detail/);
+    expect(stalled.killed).toBe(true);
+  });
+
+  it('leaves the full tool deadline intact once the handshake succeeds', async () => {
+    const program = [
+      'console.log(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { capabilities: {} } }));',
+      'setTimeout(() => console.log(JSON.stringify({ jsonrpc: "2.0", id: 2, result: { content: [{ type: "text", text: "[]" }] } })), 1200);',
+    ].join('\n');
+    const io = { spawn: () => spawn(process.execPath, ['-e', program], { stdio: 'pipe' }), startupTimeoutMs: 1000, timeoutMs: 4000 };
+    await expect(callEstateTool('memory.list', {}, io)).resolves.toEqual([]);
   });
 
   it('performs the initialize→initialized→tools/call handshake and returns the unwrapped tool result', async () => {

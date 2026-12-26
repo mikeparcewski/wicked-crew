@@ -160,6 +160,25 @@ export async function codeGraphBuilt(
   return withTeamDeadline(repo.id, probe.repoGraphIndexed(repo.id), undefined, deadlineMs);
 }
 
+/** After an engine read fails, a missing file is evidence of an unindexed
+ * repository only when the engine also reported an open failure. A missing
+ * team graph must be confirmed by its engine, never by a filesystem check. */
+export async function confirmedMissingGraph(repo: RepoEntry, reason: string, probe: TeamGraphProbe): Promise<boolean> {
+  const db = repo.code_graph_db;
+  if (typeof db !== 'string' || !db) return false;
+  if (isPostgresStore(db)) {
+    try { return !(await codeGraphBuilt(repo, db, probe)); } catch { return false; }
+  }
+  if (!/unable to open database file/i.test(reason)) return false;
+  try {
+    await stat(db);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
+  }
+}
+
+
 /**
  * The ONE HTTP mapping every code-graph consumer shares for a `codeGraphDb()` failure this daemon
  * can classify: **503** for {@link CodeGraphRootUnresolvableError} — a CURRENT engine resolved no

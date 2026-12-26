@@ -459,6 +459,91 @@ describe('RunLearningsService: proposals, never writes', () => {
     expect(JSON.parse(readFileSync(join(silent.dir, 'run-1', FILED_FILE), 'utf8'))).toMatchObject({ distilled: true, filed: 0, noUsableReport: true });
   });
 
+  it('keeps global history in Crew and removes known evidence before handing this run to the reviewer', async () => {
+    const material = extractLearnings(runView(), events).filter((c) => c.form === 'material');
+    const variant = (text: string) => '  ' + text.toUpperCase().replaceAll(' ', '\n  ') + '  ';
+    const h = harness({
+      proposals: [
+        { id: 'other', kind_type: 'memory', state: 'pending', payload: { content: 'SENTINEL_PROPOSAL from a different project must remain private.' }, facets: { project: 'proj-b' }, provenance: { run_id: 'run-0' } },
+        { id: 'rejected', kind_type: 'memory', state: 'rejected', payload: { content: variant(material[0]!.content) }, facets: {}, provenance: {} },
+      ],
+      memories: ['SENTINEL_MEMORY from unscoped history must remain private.', variant(material[1]!.content)],
+    });
+    await h.svc.sweep('run-1', 'end');
+    const dir = join(h.dir, 'run-1');
+    const raw = readFileSync(join(dir, HANDOFF_FILE), 'utf8');
+    expect(raw + JSON.stringify(h.launches)).not.toMatch(/sentinel_proposal|sentinel_memory/i);
+    expect(JSON.parse(raw)).toEqual({
+      source_run: 'run-1', title: 'Fix acme-core issue #1166', repository: 'acme-core', status: 'completed',
+      evidence: material.slice(2).map((c, i) => ({ id: 'e' + (i + 1), kind: c.kind, source: c.source, text: c.content })),
+      already_proposed: [], report_path: join(dir, OUT_DIR, REPORT_FILE), max_learnings: MAX_END_LEARNINGS,
+    });
+    expect(h.submitted).toHaveLength(0);
+  });
+
+  it('directs one read of the exact handoff, keeps the existing grants and records an unavailable report honestly', async () => {
+    const h = harness();
+    await h.svc.sweep('run-1', 'end');
+    const dir = join(h.dir, 'run-1');
+    const report = join(dir, OUT_DIR, REPORT_FILE);
+    expect(h.launches).toEqual([{
+      problem: expect.any(String), sessionId: 'distill-1', workflow: DISTILL_WORKFLOW, projectId: 'proj-a',
+      clisJson: JSON.stringify([{ key: 'codex', council_eligible: true }]),
+      extraReadRoots: [dir], extraWriteRoots: [join(dir, OUT_DIR)], requireDeliverables: [report],
+    }]);
+    const problem = h.launches[0]!.problem;
+    expect(problem).toContain('one approved direct read-only operation on ' + JSON.stringify(join(dir, HANDOFF_FILE)));
+    expect(problem).toContain('Write only ' + JSON.stringify(report));
+    expect(problem).toContain('denied or unavailable');
+    expect(problem).toContain('leave the report absent');
+    expect(problem).toContain('Never retry or ask for pasted evidence or expanded permissions.');
+    await h.svc.sweep('distill-1', 'end');
+    expect(h.submitted).toHaveLength(0);
+    expect(existsSync(report)).toBe(false);
+    const filed = JSON.parse(readFileSync(join(dir, FILED_FILE), 'utf8'));
+    expect(filed).toMatchObject({ noUsableReport: true, filed: 0 });
+    expect(filed).not.toHaveProperty('noneFound');
+  });
+
+  it('requires a blocker-only reply on denied writes and recovers no result from a failed reviewer without its file', async () => {
+    const h = harness();
+    await h.svc.sweep('run-1', 'end');
+    const problem = h.launches[0]!.problem;
+    expect(problem).toContain('If the read or write fails, is denied or unavailable, stop.');
+    expect(problem).toContain('Reply with only the blocker and leave the report absent.');
+    expect(problem).toContain('Never paste or print the report in chat or ask anyone to copy it.');
+    expect(problem).toContain('Never invent a report or claim zero findings when blocked.');
+    h.views.push(runView({ id: 'distill-1', workflow: DISTILL_WORKFLOW, status: 'failed' }));
+    await h.svc.recover();
+    expect(h.launches).toHaveLength(1);
+    expect(h.submitted).toHaveLength(0);
+    const dir = join(h.dir, 'run-1');
+    expect(existsSync(join(dir, OUT_DIR, REPORT_FILE))).toBe(false);
+    const filed = JSON.parse(readFileSync(join(dir, FILED_FILE), 'utf8'));
+    expect(filed).toMatchObject({ noUsableReport: true, filed: 0 });
+    expect(filed).not.toHaveProperty('noneFound');
+  });
+
+  it('rechecks normalized duplicates added during review and recovers only the new pending proposal', async () => {
+    const memories: string[] = [];
+    const h = harness({ memories });
+    await h.svc.sweep('run-1', 'end');
+    const queued = 'The separate project already proposed this durable rule during review.';
+    const stored = 'A stored memory from another run now covers this candidate too.';
+    const fresh = 'Check the report before marking this specific review as completed.';
+    h.queue.push({ id: 'prior', kind_type: 'memory', state: 'pending', payload: { content: queued.toUpperCase() }, facets: {}, provenance: { run_id: 'other' } });
+    memories.push(stored.toUpperCase().replaceAll(' ', '\t  '));
+    writeFileSync(join(h.dir, 'run-1', OUT_DIR, REPORT_FILE), JSON.stringify({
+      learnings: [queued, stored, fresh, fresh.toUpperCase()].map((content) => ({ kind: 'decision', content })),
+    }));
+    await h.svc.recover();
+    await h.svc.recover();
+    expect(h.submitted).toHaveLength(1);
+    expect(h.submitted[0]).toMatchObject({ runId: 'run-1', agent: 'codex', args: { kind_type: 'memory', payload: { content: fresh } } });
+    expect(await h.svc.view('run-1')).toMatchObject({ proposed: 1, pending: 1, approved: 0 });
+    expect(memories).toHaveLength(1);
+  });
+
   it('never proposes what the queue or the memory store already holds, whichever run filed it', async () => {
     const content = 'In acme-core, CHANGELOG.md is owned by release tooling; never edit it by hand.';
     for (const opts of [

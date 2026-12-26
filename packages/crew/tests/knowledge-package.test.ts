@@ -555,7 +555,6 @@ describe('the describe -> knowledge.replace_source projection (§4.1): value-fre
   it('a legal name with a control character, a quote or a backslash is a distinct, control-free key and title; a long one is hashed (codex r2)', () => {
     const names = ['a\nb', 'a\\u000ab', 'q"x', 'Δ'.repeat(260)];
     const keys = names.map((n) => relationKey('s', n));
-    // eslint-disable-next-line no-control-regex
     for (const k of keys) expect(k).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
     expect(new Set(keys).size).toBe(names.length);
     expect(keys[0]).toBe('s."a\\u000ab"');
@@ -563,7 +562,6 @@ describe('the describe -> knowledge.replace_source projection (§4.1): value-fre
     expect(keys[2]).toBe('s."q""x"');
     expect(keys[3]).toMatch(/^relation:[0-9a-f]{32}$/);
     const gen = sourceGeneration(source('pg', SUPPORT_ID, {}, { description: { catalog: catalog([rel('s', 'a\nb')]), descriptorHash: 'h' } }), 1)!;
-    // eslint-disable-next-line no-control-regex
     expect(gen.docs[0]!.title).not.toMatch(/[\u0000-\u001f]/);
     expect(gen.docs[0]!.entry['name']).toBe('a\nb');
   });

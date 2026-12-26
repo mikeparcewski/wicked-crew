@@ -97,6 +97,7 @@ export interface DataGateDeps {
   catalogs: SourceCatalogStore;
   /** A secret reference resolved now (`keychain:…`, `env:…`); `null` = it resolves to nothing. */
   secret: (ref: string) => Promise<string | null>;
+  hasSavedSecret?: (ref: string) => Promise<boolean>;
   /** (DES-MCP-OAUTH) The PM gate's sent value for a signed-in entry (see `PmGateDeps.signedIn`). */
   signedIn?: PmGateDeps['signedIn'];
   record: Pick<SourceReadLog, 'append'>;
@@ -595,6 +596,17 @@ export class DataGate {
     };
   }
 
+  private async sourceSecretRefusal(name: string, ref: string | undefined): Promise<GateRefused> {
+    if (ref !== undefined && await this.deps.hasSavedSecret?.(ref)) {
+      return {
+        refused: 'secret_unavailable',
+        reason: `Crew could not read the saved credential for ${name}`,
+        remedy: 'a person checks access to the system credential store and tests the source on its sheet',
+      };
+    }
+    return { refused: 'secret_missing', reason: `${name} needs a source credential`, remedy: 'a person sets it on the source sheet' };
+  }
+
   /** A read on the native Postgres adapter, under the unit caps. */
   private async nativeUnitRead(
     s: Extract<GateSource, { runtime: 'native' }>,
@@ -605,7 +617,7 @@ export class DataGate {
   ): Promise<{ columns: EnvelopeColumn[]; rows: unknown[][]; truncated: boolean; ms: number; secrets: string[] } | GateRefused> {
     const ref = s.config.auth?.ref ?? null;
     const secret = ref === null ? null : await this.deps.secret(ref);
-    if (ref !== null && secret === null) return { refused: 'secret_missing', reason: `${s.name}'s secret is not set, so crew does not connect`, remedy: 'a person sets it on the source sheet' };
+    if (ref !== null && secret === null) return this.sourceSecretRefusal(s.name, ref);
     let res: SqlReadResult;
     try {
       res = await nativePgRead({
@@ -645,7 +657,7 @@ export class DataGate {
     if (doc.secretVar !== null) {
       const ref = s.secretRefs[doc.secretVar];
       secret = ref === undefined ? null : await this.deps.secret(ref);
-      if (secret === null) return { refused: 'secret_missing', reason: `${s.name}'s secret is not set, so crew does not start its adapter`, remedy: 'a person sets it on the source sheet' };
+      if (secret === null) return this.sourceSecretRefusal(s.name, ref);
     }
     try {
       return { proc: await sup.get(s.id, doc, secret), doc, secret };
