@@ -322,6 +322,8 @@ async function runDeliver(
         env: {
           ...process.env,
           HOME: home,
+          // The throwaway home's file is the global git config, also when the shell names another one.
+          GIT_CONFIG_GLOBAL: join(home, '.gitconfig'),
           GH_STUB_RECORD: record,
           // The operator's own account guard must not leak into the fixture.
           GH_ACCOUNT: '',

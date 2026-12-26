@@ -213,7 +213,7 @@ async function fixture(opts: { lfs?: boolean; lfsRefuse?: boolean; lfsconfig?: s
   const home = join(root, 'home');
   mkdirSync(home, { recursive: true });
   // No Azure DevOps credential in it: a test hands its own.
-  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: '1', XDG_CONFIG_HOME: home };
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, GIT_CONFIG_GLOBAL: join(home, '.gitconfig'), GIT_CONFIG_NOSYSTEM: '1', XDG_CONFIG_HOME: home };
   for (const n of ENV) delete env[n];
   return { root, url, gitUrl: `${url}/org/proj/_git/repo`, auths, paths, env, lfsBatchAuths, lfsDownloadAuths };
 }
@@ -429,7 +429,7 @@ describe('crew#1839 From a URL on Azure DevOps', () => {
     const repo = join(root, 'repo');
     mkdirSync(home);
     execFileSync('git', ['init', '-q', repo]);
-    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: '1' };
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, GIT_CONFIG_GLOBAL: join(home, '.gitconfig'), XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: '1' };
     for (const k of Object.keys(env)) if (/^GIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)$/.test(k)) delete env[k];
     // `.lfsconfig` names its exclusion through an include, which git-lfs follows (`config --includes`).
     writeFileSync(join(repo, '.lfsconfig'), '[include]\n\tpath = lfs-extra.config\n[lfs]\n\tfetchinclude = assets/**\n');

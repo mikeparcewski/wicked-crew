@@ -267,6 +267,8 @@ describe('POST /chats — scope lifecycle over a fake engine', () => {
       { key: 'agy', enabled_for_council: false, seat_eligible_for_work: false },
       { key: 'worker', enabled_for_council: false, seat_eligible_for_work: true },
     ]);
+    // A shell that pauses agy would take the seat out of the roster before it can be refused by name.
+    vi.stubEnv('WICKED_AGY_PAUSED', undefined);
     try {
       const scopedRes = await open({ chatId: 'dflt-scoped', repoRefs: ['alpha'] });
       expect(scopedRes.statusCode).toBe(201);
@@ -276,6 +278,7 @@ describe('POST /chats — scope lifecycle over a fake engine', () => {
       expect(scopedBody.refused[0]!.reason).toMatch(/disabled for the council and for work/);
       expect(broadcast).toEqual([{ type: 'chatSeatRefused', chat: 'dflt-scoped', cliKey: 'agy', reason: scopedBody.refused[0]!.reason, source: 'scope' }]);
     } finally {
+      vi.unstubAllEnvs();
       spy.mockRestore();
     }
   });
