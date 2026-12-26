@@ -2,7 +2,7 @@
 // engine gives it work on this floor (a host-floor bench is not work).
 
 import { describe, expect, it } from 'vitest';
-import type { SessionView, SystemRun } from 'wicked-crew-api-types';
+import type { SessionView, SystemInfraRow, SystemRun } from 'wicked-crew-api-types';
 
 import { buildNeeds } from '../src/api/needs.js';
 import { HOST_FLOOR_BENCH_COPY, HOST_FLOOR_POLICY_COPY, HOST_FLOOR_SYSTEM_POLICY_COPY, HOST_FLOOR_UNKNOWN_COPY } from '../src/api/seat-standing.js';
@@ -45,6 +45,32 @@ describe('crew#1564: which seats can take work, on the host floor', () => {
   it('claude and codex signed in: neither item', () => {
     const a = attention([signedIn('claude'), signedIn('codex'), signedIn('opencode', BENCH)]);
     expect(a.map((i) => i.id)).toEqual([]);
+  });
+});
+
+describe('crew#2170: no sign-in could be read', () => {
+  const clisOf = (roster: RosterSeatLike[]) => buildClis({ roster, acp: {}, seatGovernance: [], containerFloor: true, hostBoundary: null, week: null });
+  const silent = (key: string) => unanswered(key, { work_eligible: false, council_eligible: false });
+  const row = (key: SystemInfraRow['key'], label: string, state: SystemInfraRow['state']): SystemInfraRow =>
+    ({ key, label, state, reason: 'did not answer within 4 s', remedy: null, checkedAt: '2026-11-15T12:00:00Z', durationMs: 1, details: {} });
+  const none = (roster: RosterSeatLike[], infra: SystemInfraRow[]) =>
+    buildNeeds({ now: NOW, views: [], runs: [], infra, clis: clisOf(roster), gaps: [], infraHoldsLive: () => false }).attention.find((i) => i.id === 'cli:none')!;
+
+  it('a cluster that does not answer: the remedy never says to sign in, and names the cluster', () => {
+    const item = none([silent('claude'), silent('codex')], [row('broker', 'Credential broker', 'unknown'), row('cluster', 'Cluster', 'down')]);
+    expect(item.reason).toBe('No helper’s sign-in can be confirmed right now');
+    expect(item.remedy).toBe('Crew could not check the helpers, which does not mean they are signed out. Wait, then re-check; see Cluster for what is not answering.');
+    expect(item.action).toBeNull();
+  });
+
+  it('nothing else is known to be silent: the remedy names no component', () => {
+    expect(none([silent('claude')], [row('cluster', 'Cluster', 'off'), row('broker', 'Credential broker', 'ok')]).remedy)
+      .toBe('Crew could not check the helpers, which does not mean they are signed out. Wait, then re-check.');
+  });
+
+  it('one helper that reads signed out keeps the sign-in remedy', () => {
+    const item = none([silent('claude'), out('codex')], [row('cluster', 'Cluster', 'down')]);
+    expect(item).toMatchObject({ remedy: 'Sign a CLI in, or wait for a bench to lift.', action: { kind: 'sign_in' }, target: { cli: 'codex' } });
   });
 });
 

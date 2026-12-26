@@ -30,6 +30,7 @@ import { constants as fsConstants } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { devNull, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { deflateSync } from 'node:zlib';
 
 import { gitChildEnv } from '../core/exec.js';
@@ -39,6 +40,8 @@ export const SHA_RE = /^[0-9a-f]{40}$/;
 
 const OUTPUT_CAP = 16 * 1024 * 1024;
 const TIMEOUT_MS = 30_000;
+const CONFIG_LOCK_TRIES = 10;
+const CONFIG_LOCK_WAIT_MS = 200;
 const IDENTITY = { name: 'wicked-crew', email: 'apps@wicked-crew.invalid' };
 
 export class AppGitError extends Error {
@@ -269,13 +272,48 @@ export class AppGit {
    * (crew#2138) Set `values` (`section.key` -> value) in the repo's own `.git/config`, the way crew writes refs: never
    * THROUGH the existing file. The current file is opened without following a link and must be a regular file (a link
    * an agent planted must neither be written through nor have its target copied into the repo); git edits a private
-   * copy outside the repo; the result is placed by a temp file renamed over `.git/config`, which replaces whatever entry
-   * is there (a link swapped in meanwhile is replaced, never followed). A missing config is started empty.
-   * Residuals, as for every crew write here (refs, objects): `.git` itself is checked once, not held open, and the
-   * edit does not take git's `config.lock`; both need a live writer racing crew inside one turn start.
+   * copy outside the repo; the result is written to git's own `.git/config.lock` and renamed over `.git/config`, which
+   * replaces whatever entry is there (a link swapped in meanwhile is replaced, never followed). A missing config is
+   * started empty.
+   * The lock is held from before the read to the rename, as `git config` holds it (crew#2141), so an edit by a person or
+   * another run is never overwritten: it lands before crew reads, or git refuses it while crew holds the lock. A key the
+   * file already has a value for by then is left alone. Answers the keys written.
+   * Residual, as for every crew write here (refs, objects): `.git` itself is checked once, not held open, so a live
+   * writer that swaps it for a link inside one turn start can redirect the write.
    */
-  async setConfig(values: ReadonlyArray<readonly [string, string]>): Promise<void> {
+  async setMissingConfig(values: ReadonlyArray<readonly [string, string]>): Promise<string[]> {
     await this.ensureDirs([this.gitDir], { create: false });
+    const lock = join(this.gitDir, 'config.lock');
+    let held: Awaited<ReturnType<typeof open>> | undefined;
+    // Another git command holds the lock for a moment: wait for it, about two seconds in all.
+    for (let tries = 0; held === undefined; tries++) {
+      try {
+        held = await open(lock, 'wx', 0o600);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        if (tries === CONFIG_LOCK_TRIES) throw new AppGitError(`${lock} is still there after two seconds, so another git command is changing this repository's config or one stopped half-way; once no git command is running in this repository it is safe to delete that file, then try again`);
+        await sleep(CONFIG_LOCK_WAIT_MS);
+      }
+    }
+    let placed = false;
+    try {
+      const { content, mode, written } = await this.editedConfig(values);
+      if (written.length > 0) {
+        await held.chmod(mode);
+        await held.writeFile(content);
+        await held.close();
+        await rename(lock, join(this.gitDir, 'config'));
+        placed = true;
+      }
+      return written;
+    } finally {
+      await held.close().catch(() => undefined);
+      if (!placed) await unlink(lock).catch(() => undefined);
+    }
+  }
+
+  /** `.git/config` with each of `values` it holds no value for added, its permissions, and the keys added. */
+  private async editedConfig(values: ReadonlyArray<readonly [string, string]>): Promise<{ content: Buffer; mode: number; written: string[] }> {
     const file = join(this.gitDir, 'config');
     const cap = 1024 * 1024;
     let current: Buffer = Buffer.alloc(0);
@@ -310,8 +348,14 @@ export class AppGit {
     try {
       const copy = join(scratch, 'config');
       await writeFile(copy, current, { flag: 'wx', mode: 0o600 });
-      for (const [key, value] of values) await runGit(this.gitDir, ['config', '--file', copy, key, value]);
-      await this.place(this.gitDir, 'config', await readFile(copy), mode);
+      const written: string[] = [];
+      for (const [key, value] of values) {
+        const has = await runGit(this.gitDir, ['config', '--file', copy, '--get', key]).then((v) => v.toString('utf8').trim() !== '', () => false);
+        if (has) continue;
+        await runGit(this.gitDir, ['config', '--file', copy, key, value]);
+        written.push(key);
+      }
+      return { content: await readFile(copy), mode, written };
     } finally {
       await rm(scratch, { recursive: true, force: true });
     }

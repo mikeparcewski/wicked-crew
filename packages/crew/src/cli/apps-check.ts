@@ -213,6 +213,10 @@ interface PublishAnswer {
   error?: string;
 }
 
+/** (crew#2250, crew#2257) A `render_unavailable` finding ends with the commands that fix it, after the installer's own
+ *  error and its long paths: it is printed whole up to this many characters. Any other finding is cut at 300. */
+const RENDER_FINDING_CHARS = 4_000;
+
 /** `wicked-crew apps-check --publish`: the publish run's `check` unit. Posts `{token, tree}` as the turn check does. */
 async function runPublishCheck(io: AppsCheckIo): Promise<number> {
   const token = io.env['WICKED_MCP_TOKEN'] ?? '';
@@ -253,7 +257,7 @@ async function runPublishCheck(io: AppsCheckIo): Promise<number> {
   if (body.ok !== true) {
     const findings = Array.isArray(body.findings) ? body.findings : [];
     io.out(`apps_check: publish check refused: ${body.code ?? 'check_failed'} (${findings.length} finding${findings.length === 1 ? '' : 's'})`);
-    for (const f of findings.slice(0, 20)) io.out(`- ${f.code ?? '?'} ${f.path ?? ''}: ${(f.message ?? '').slice(0, 300)}`);
+    for (const f of findings.slice(0, 20)) io.out(`- ${f.code ?? '?'} ${f.path ?? ''}: ${(f.message ?? '').slice(0, f.code === 'render_unavailable' ? RENDER_FINDING_CHARS : 300)}`);
     return 1;
   }
   const digest = (body.digest ?? '').toLowerCase();

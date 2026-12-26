@@ -3956,8 +3956,16 @@ export class SkillsStore {
     }
     this.flipCurrent(gen);
     this.live.published(gen);
-    for (const g of retiredGens) await removeTreeForcePaced(this.snapshotDir(g), pacer); // locked read-only at publish
-    for (const dir of prune.dirs) await removeTreeForcePaced(dir, pacer);
+    // The publish stands once `current` is flipped (crew#1918): a retired directory that cannot be removed is said and
+    // left for the next publish's reap (both reaps read the disk). A throw here would lose the caller's export of the
+    // new generation, and the next publish of the same tree is `unchanged`, so nothing would export it again.
+    for (const dir of [...retiredGens.map((g) => this.snapshotDir(g)), ...prune.dirs]) {
+      try {
+        await removeTreeForcePaced(dir, pacer); // locked read-only at publish
+      } catch (err) {
+        this.warn(`[skills] generation ${gen} is published, but the retired ${dir} could not be removed: ${err instanceof Error ? err.message : String(err)}; left for the next publish`);
+      }
+    }
     t.stage = performance.now() - tStage;
     timing(venvLabel, ` · gen ${gen}`);
     return {

@@ -274,6 +274,14 @@ function seatsOut(v: SessionView | undefined, clis: readonly SystemCli[]): strin
     .map((c) => `${c.cli} ${c.state === 'benched' ? `benched${c.benchedUntil !== undefined ? ` until ${c.benchedUntil.slice(11, 16)} UTC` : ''}` : 'signed out'}`);
 }
 
+/** No helper's sign-in could be read at all (the cluster or the broker did not answer), and no seat has a host-floor reason. */
+function noneChecked(clis: readonly SystemCli[]): boolean {
+  return clis.every((c) => c.state === 'unknown' && !isHostFloorBenchCopy(c.stateReason) && c.stateReason !== HOST_FLOOR_UNKNOWN_COPY);
+}
+
+/** The components a sign-in check goes through, the likeliest cause first. */
+const SIGN_IN_CHECK_PATH: readonly SystemInfraKey[] = ['cluster', 'gateway', 'broker'];
+
 /**
  * Why no helper can take work (first-run-2 N4), true for every roster that reaches it: with Docker down
  * every seat reads "unknown" (there is no one to name, never "()"); a roster that mixes states names
@@ -282,7 +290,7 @@ function seatsOut(v: SessionView | undefined, clis: readonly SystemCli[]): strin
 function noneReason(clis: readonly SystemCli[]): string {
   // A seat the engine gives no work on this floor keeps its real reason: the shortcuts below would lose it.
   const hostReason = clis.some((c) => isHostFloorBenchCopy(c.stateReason) || c.stateReason === HOST_FLOOR_UNKNOWN_COPY);
-  if (!hostReason && clis.every((c) => c.state === 'unknown')) return 'No helper’s sign-in can be confirmed right now';
+  if (noneChecked(clis)) return 'No helper’s sign-in can be confirmed right now';
   const out = seatsOut(undefined, clis);
   if (!hostReason && out.length === clis.length) return `Every helper is signed out or benched (${out.join(', ')})`;
   const words = clis.map((c) => {
@@ -304,9 +312,14 @@ function noneReason(clis: readonly SystemCli[]): string {
 /**
  * crew#1818: what can bring a helper back when none can take work: a sign-in (a signable seat), a bench that lifts by
  * itself (any bench but the host floor's), both, or neither: then the reason above is the remedy. A roster with no
- * host-floor reason keeps the one sentence it always had.
+ * host-floor reason keeps the one sentence it always had. When no sign-in could be read (crew#2170), a sign-in is not
+ * the fix: the remedy says so and names the component that is not answering, when one is.
  */
-function noneRemedy(clis: readonly SystemCli[], signable: boolean): string {
+function noneRemedy(clis: readonly SystemCli[], signable: boolean, infra: readonly SystemInfraRow[]): string {
+  if (noneChecked(clis)) {
+    const cause = SIGN_IN_CHECK_PATH.map((k) => infra.find((r) => r.key === k)).find((r) => r !== undefined && r.state !== 'ok' && r.state !== 'off');
+    return `Crew could not check the helpers, which does not mean they are signed out. Wait, then re-check${cause !== undefined ? `; see ${cause.label} for what is not answering` : ''}.`;
+  }
   const hostFloor = clis.some((c) => isHostFloorBenchCopy(c.stateReason) || c.stateReason === HOST_FLOOR_UNKNOWN_COPY);
   const lifts = clis.some((c) => c.state === 'benched' && !isHostFloorBenchCopy(c.stateReason) && c.stateReason !== HOST_FLOOR_UNKNOWN_COPY);
   if (!hostFloor || (signable && lifts)) return 'Sign a CLI in, or wait for a bench to lift.';
@@ -605,7 +618,7 @@ export function buildNeeds(input: NeedsInput): Needs {
         kind: 'prevents',
         title: 'No helper can take work',
         reason: noneReason(input.clis),
-        remedy: noneRemedy(input.clis, signable !== undefined),
+        remedy: noneRemedy(input.clis, signable !== undefined, input.infra),
         target: { kind: 'cli', cli: (signable ?? input.clis[0]!).cli },
         action: signable !== undefined ? { kind: 'sign_in', label: 'Sign in' } : null,
       }),

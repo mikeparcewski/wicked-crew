@@ -41,6 +41,17 @@ describe('redactLogLine', () => {
     expect(JSON.parse(out).msg).toContain('access_token=%5Bredacted%5D not found');
   });
 
+  it('crew#2199: masks a percent-encoded name and every name redactUrl masks, inside another value too', () => {
+    for (const name of ['access%5Ftoken', '%61ccess_token', 'ACCESS%5ftoken', 'api-key', 'bearer', 'key', 'sig', 'signature', 'authorization', 'csrf-token']) {
+      const out = redactLogLine(`{"msg":"Route GET:/nowhere?a=1&${name}=${TOKEN}&b=2 not found"}`);
+      expect(out, name).toBe(`{"msg":"Route GET:/nowhere?a=1&${name}=%5Bredacted%5D&b=2 not found"}`);
+    }
+    expect(redactLogLine(`url=/ws?access%5Ftoken=${TOKEN} next=/x?token=${TOKEN}`)).toBe('url=/ws?access%5Ftoken=%5Bredacted%5D next=/x?token=%5Bredacted%5D');
+    expect(redactLogLine(`%zz=1&%zztoken=${TOKEN}`)).not.toContain('%zz=%5B');
+    expect(redactLogLine('token= token')).toBe('token= token');
+    expect(redactLogLine(`%C3%access_token=${TOKEN}`)).toBe('%C3%access_token=%5Bredacted%5D');
+  });
+
   it('leaves an ordinary line and a lookalike word alone', () => {
     const line = '{"msg":"tokenizer=fast rate_limit=10 keyboard=us"}';
     expect(redactLogLine(line)).toBe(line);
@@ -72,7 +83,7 @@ describe('the daemon request log', () => {
   });
 
   it('a request carrying ?access_token= (accepted or refused) leaves no token in any log line', async () => {
-    for (const url of [`/ws?access_token=${TOKEN}`, `/api/v1/ws?access_token=${TOKEN}`, `/api/v1/health?access_token=${TOKEN}`]) {
+    for (const url of [`/ws?access_token=${TOKEN}`, `/api/v1/ws?access_token=${TOKEN}`, `/api/v1/health?access_token=${TOKEN}`, `/no/such/route?access%5Ftoken=${TOKEN}`]) {
       await app.inject({ method: 'GET', url });
     }
     const logged = lines.join('');

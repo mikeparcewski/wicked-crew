@@ -14,20 +14,21 @@ import type { DomainScopeCard } from 'wicked-crew-api-types';
 import { childEnvWithBootEstateDb } from '../core/governance-store.js';
 import { gardenLauncher, unmarkedEnv } from '../learn/scheduler.js';
 
-/** How the scope's process ended: its exit code, killed at the time limit, or never started. */
+/** How the scope's process ended: its exit code, killed at the time limit or because the asker went away, or never started. */
 export type ScopeExit =
   | { outcome: 'exit'; code: number; stderr: string }
   | { outcome: 'timeout'; stderr: string }
+  | { outcome: 'aborted' }
   | { outcome: 'spawn'; error: string };
 
 /** Runs `cmd args` to its end (tests inject it). */
-export type ScopeExec = (cmd: string, args: string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number }) => Promise<ScopeExit>;
+export type ScopeExec = (cmd: string, args: string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal }) => Promise<ScopeExit>;
 
 const STDERR_CAP = 64 * 1024;
 
 /**
- * Runs the launcher in its own process group, so the time limit ends the whole tree (the launcher runs Python, maybe
- * through uv, as children of its own): it stops the group, then kills it, so a parent runs no next command once its
+ * Runs the launcher in its own process group, so the time limit, or `signal` (crew#1939), ends the whole tree (the
+ * launcher runs Python, maybe through uv, as children of its own): it stops the group, then kills it, so a parent runs no next command once its
  * child has died. A descendant that leaves the group (setsid) is out of the kill's reach.
  * Resolves once every process holding its output has closed, so such a descendant that still holds stderr keeps the
  * answer waiting until it ends (a known limit).
@@ -36,18 +37,22 @@ export const execScope: ScopeExec = (cmd, args, opts) =>
   new Promise((resolve) => {
     const group = process.platform !== 'win32';
     let stderr = '';
-    let timedOut = false;
+    // Why the tree was ended, when it was. It is ended once, whichever comes first.
+    let ended: 'timeout' | 'aborted' | null = null;
     let settled = false;
     const done = (r: ScopeExit): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onAbort);
       resolve(r);
     };
     // childEnvWithBootEstateDb: no daemon governance store and no raw credential reach garden (crew#495, crew#1843).
     const child = spawn(cmd, args, { env: childEnvWithBootEstateDb(opts.env), stdio: ['ignore', 'ignore', 'pipe'], detached: group });
-    const timer = setTimeout(() => {
-      timedOut = true;
+    const stopped = (): ScopeExit => (ended === 'aborted' ? { outcome: 'aborted' } : { outcome: 'timeout', stderr });
+    const end = (cause: 'timeout' | 'aborted'): void => {
+      if (ended !== null) return;
+      ended = cause;
       const pid = child.pid;
       if (group && pid !== undefined) {
         // Stop the whole group, then kill it. One SIGKILL to a group is not atomic (macOS signals its members one at a
@@ -76,19 +81,23 @@ export const execScope: ScopeExec = (cmd, args, opts) =>
         if (pid !== undefined) {
           // Windows has no process groups: taskkill ends the tree, and the limit answers when it is done, whether or
           // not a descendant still holds stderr.
-          spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { env: childEnvWithBootEstateDb(process.env), stdio: 'ignore' }).on('close', () => done({ outcome: 'timeout', stderr }));
+          spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { env: childEnvWithBootEstateDb(process.env), stdio: 'ignore' }).on('close', () => done(stopped()));
         }
       } catch {
         // already gone
       }
-    }, opts.timeoutMs);
+    };
+    const onAbort = (): void => end('aborted');
+    const timer = setTimeout(() => end('timeout'), opts.timeoutMs);
+    if (opts.signal?.aborted === true) onAbort();
+    else opts.signal?.addEventListener('abort', onAbort, { once: true });
     // The last 64 KiB: the failure line a script prints last is the one the preview shows.
     child.stderr?.on('data', (b: Buffer) => {
       stderr += b.toString('utf8');
       if (stderr.length > STDERR_CAP) stderr = stderr.slice(-STDERR_CAP);
     });
     child.on('error', (err) => done({ outcome: 'spawn', error: err.message }));
-    child.on('close', (code) => done(timedOut ? { outcome: 'timeout', stderr } : { outcome: 'exit', code: code ?? 1, stderr }));
+    child.on('close', (code) => done(ended !== null ? stopped() : { outcome: 'exit', code: code ?? 1, stderr }));
   });
 
 /** CardDemo's card takes under 5 s and crew's about 31 s (DES-j6-build S2); past this the preview says so. */
@@ -188,10 +197,11 @@ export async function scopeCardFor(opts: {
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   maxCardBytes?: number;
-  /** The asker went away (its request closed): a read still waiting for its turn never starts. */
+  /** The asker went away (its request closed): a read still waiting for its turn never starts, and one that is running
+   *  is ended, so its turn goes to the next (crew#1939). */
   signal?: AbortSignal;
 }): Promise<{ card: DomainScopeCard } | { error: string }> {
-  if (!(await scopeTurn(opts.signal))) return { error: 'the scope was not read: the request ended first' };
+  if (!(await scopeTurn(opts.signal))) return ASKER_GONE;
   try {
     let dir: string;
     try {
@@ -212,6 +222,8 @@ export async function scopeCardFor(opts: {
   }
 }
 
+const ASKER_GONE = { error: 'the scope was not read: the request ended first' };
+
 async function runScope(dir: string, opts: Parameters<typeof scopeCardFor>[0]): Promise<{ card: DomainScopeCard } | { error: string }> {
   const input = join(dir, 'scope-in.json');
   const out = join(dir, 'scope.json');
@@ -220,8 +232,9 @@ async function runScope(dir: string, opts: Parameters<typeof scopeCardFor>[0]): 
   const r = await (opts.exec ?? execScope)(
     gardenLauncher(opts.gardenRoot),
     ['run', 'scripts/domain/scope.py', '--root', opts.root, '--db', opts.db, '--scope', input, '--out', out],
-    { env: unmarkedEnv(opts.env ?? process.env, opts.gardenRoot), timeoutMs },
+    { env: unmarkedEnv(opts.env ?? process.env, opts.gardenRoot), timeoutMs, ...(opts.signal !== undefined ? { signal: opts.signal } : {}) },
   );
+  if (r.outcome === 'aborted') return ASKER_GONE;
   if (r.outcome === 'spawn') return { error: `the scope could not start garden: ${r.error}` };
   const why = lastLine(r.stderr);
   if (r.outcome === 'timeout') return { error: `the scope did not finish in ${Math.round(timeoutMs / 1000)} s${why !== '' ? ` (${why})` : ''}` };

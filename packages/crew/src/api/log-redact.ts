@@ -15,6 +15,8 @@ const CREDENTIAL_PARAMS = new Set(['accesstoken', 'token', 'idtoken', 'refreshto
 
 const MASK = '%5Bredacted%5D';
 
+const isCredentialParam = (name: string): boolean => CREDENTIAL_PARAMS.has(name.replace(/[_-]/g, '').toLowerCase());
+
 /** `url` with the value of every credential-named query parameter masked, and any fragment dropped. Never throws. */
 export function redactUrl(url: string): string {
   const hash = url.indexOf('#');
@@ -34,8 +36,7 @@ export function redactUrl(url: string): string {
       } catch {
         /* a malformed name is compared as written */
       }
-      const norm = name.replace(/[_-]/g, '').toLowerCase();
-      return CREDENTIAL_PARAMS.has(norm) && eq < pair.length - 1 ? `${pair.slice(0, eq)}=${MASK}` : pair;
+      return isCredentialParam(name) && eq < pair.length - 1 ? `${pair.slice(0, eq)}=${MASK}` : pair;
     })
     .join('&');
   return `${path}?${query}`;
@@ -58,10 +59,38 @@ export const requestLogSerializers = {
  * A log line with every `<credential name>=<value>` pair masked, wherever it sits: Fastify's own lines (the default 404
  * handler logs `Route GET:/ws?access_token=... not found` as plain message text, which no serializer sees), an error
  * message, a URL inside any field. The value ends at `&`, a quote, whitespace or a backslash (JSON escaping).
+ * The names are {@link redactUrl}'s, percent-decoded as the request serializer decodes them (crew#2199: a request to an
+ * unrouted path may spell one `access%5Ftoken`). A name's last word counts too, so `csrf-token` is a `token`.
  */
-const PAIR = /\b(access_token|grant|id_token|refresh_token|token|api_key|apikey|password|secret)=([^&\s"\\]+)/gi;
 export function redactLogLine(line: string): string {
-  return scrubBridgeKey(line.replace(PAIR, (_m, name: string) => `${name}=${MASK}`));
+  let out = '';
+  let from = 0;
+  for (let eq = line.indexOf('='); eq >= 0; eq = line.indexOf('=', Math.max(from, eq + 1))) {
+    // Read back from the `=`, a bounded stretch: a line is scanned once, however long its words are.
+    const name = NAME_BEFORE.exec(line.slice(Math.max(from, eq - NAME_MAX_CHARS), eq))?.[0];
+    if (name === undefined || !isCredentialWord(name)) continue;
+    VALUE_AT.lastIndex = eq + 1;
+    const value = VALUE_AT.exec(line)?.[0];
+    if (value === undefined) continue;
+    out += line.slice(from, eq + 1) + MASK;
+    from = eq + 1 + value.length;
+  }
+  return scrubBridgeKey(out + line.slice(from));
+}
+
+const NAME_MAX_CHARS = 64;
+const NAME_BEFORE = /[A-Za-z0-9_.~%-]+$/;
+const VALUE_AT = /[^&\s"\\]+/y;
+
+function isCredentialWord(raw: string): boolean {
+  let name = raw;
+  try {
+    name = decodeURIComponent(raw);
+  } catch {
+    /* a malformed name is compared as written */
+  }
+  // As written too: decoding can swallow a name's first letters (`%C3%access_token` holds the escape `%C3%ac`).
+  return isCredentialParam(name) || [name, raw].some((n) => isCredentialParam(/\w*$/.exec(n)![0]));
 }
 
 /** The daemon's log destination with {@link redactLogLine} applied to every chunk before it reaches `inner`. */
