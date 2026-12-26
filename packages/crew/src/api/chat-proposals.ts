@@ -411,10 +411,14 @@ export function foldProposals(records: readonly ChatTranscriptRecord[]): Map<str
   return out;
 }
 
-/** The wire view of a folded proposal (no internal fields): once accepted, the card shows what was accepted. */
+/** The wire view of a folded proposal (no internal fields): once accepted, the card shows what was accepted. A started
+ *  job's notes also say which seats its launch left out: a client that draws the notes needs nothing new. */
 export function viewOf(f: FoldedProposal): ChatProposalView {
+  const shown = f.accepting !== undefined && (f.state === 'accepting' || (f.state === 'decided' && f.decision === 'go')) ? f.accepting.resolution : f.proposal;
+  const sentence = shown.sentence;
+  const leftOut = (f.result?.leftOut ?? []).map((s) => s.why).filter((why) => sentence?.notes.includes(why) === false);
   return {
-    proposal: f.accepting !== undefined && (f.state === 'accepting' || (f.state === 'decided' && f.decision === 'go')) ? f.accepting.resolution : f.proposal,
+    proposal: sentence !== undefined && leftOut.length > 0 ? { ...shown, sentence: { ...sentence, notes: [...sentence.notes, ...leftOut] } } : shown,
     state: f.state,
     ...(f.hold !== undefined ? { revisingTurn: f.hold } : {}),
     ...(f.note !== undefined ? { note: f.note } : {}),
@@ -456,8 +460,8 @@ export interface ProposalDispatcher {
    *  answers with the version its Go made (studio#1140 (a)). */
   find(identity: ProposalIdentity): Promise<boolean | { version: number }>;
   /** Start it, with `identity.runId` as the launch's `sessionId`. Called only when {@link find} said no, under the
-   *  run id's lock. A `cut` launcher answers with the version it made. */
-  launch(dispatch: ProposalDispatch): Promise<void | { version: number }>;
+   *  run id's lock. A `cut` launcher answers with the version it made, a job's with the seats its launch left out. */
+  launch(dispatch: ProposalDispatch): Promise<void | Pick<ProposalResult, 'version' | 'leftOut'>>;
   /** Whether a run it started is still live (the one-live-job-per-chat rule). `runs` is the run list the check reads
    *  (crew#1779: one list for every job a check looks at, never one engine read per job), read only when called. */
   live?(runId: string, runs: RunsOnce): Promise<boolean>;
@@ -550,7 +554,7 @@ export class LaunchOnceRegistry {
       const ref = dispatch.identity.artifactRef;
       // A cut starts no run: nothing of it is live after its launch (its version is its outcome).
       if (ref !== null && dispatch.kind !== 'cut') this.byArtifact.set(ref, [...(this.byArtifact.get(ref) ?? []).slice(-15), { kind: dispatch.kind, runId: dispatch.identity.runId }]);
-      return { ...base, adopted: false, ...(made !== undefined && made !== null ? { version: made.version } : {}) };
+      return { ...base, adopted: false, ...(made?.version !== undefined ? { version: made.version } : {}), ...(made?.leftOut !== undefined ? { leftOut: made.leftOut } : {}) };
     });
   }
 }

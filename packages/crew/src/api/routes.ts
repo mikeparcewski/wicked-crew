@@ -5195,6 +5195,14 @@ export function registerRoutes(
       const p = d.resolution;
       if (p.shape === undefined || p.catalogRev === undefined) throw new Error('this proposal has no shape to launch');
       const ctx = { actor: d.actor, log: app.log };
+      // Who the launch left off the job (`POST /runs` answers it as `leftOut`), for the started card to say.
+      let leftOut: SeatLeftOut[] | undefined;
+      const launchJob: typeof launchRun = async (...args) => {
+        const out = await launchRun(...args);
+        if (out.statusCode === 201) leftOut = (out.payload as { leftOut?: SeatLeftOut[] }).leftOut;
+        return out;
+      };
+      const started = (): { leftOut?: SeatLeftOut[] } => (leftOut !== undefined ? { leftOut } : {});
       const projectId = p.filedIn.projectId;
       const words = (p.brief ?? p.words ?? '').trim();
       const served = await servedFor(shapeReads, projectId ?? undefined);
@@ -5244,7 +5252,7 @@ export function registerRoutes(
           if (repo === undefined) throw new Error('Pick a repository to map');
           mapEvidence = await requirementsMapEvidence(adapter, repo, requirementInput.refs);
         }
-        const out = await launchRun(
+        const out = await launchJob(
           {
             problem: [
               words === '' ? p.what.label : words,
@@ -5278,12 +5286,12 @@ export function registerRoutes(
           { ...ctx, fromProposal: d.pid, ...chatStartStandIns(p), ...(p.rigorProfile !== undefined ? { rigorProfile: p.rigorProfile } : {}), ...(helperGateSeats !== undefined ? { helperGateSeats } : {}), ...(d.power === true ? { powerRequired: true } : {}), ...(p.revisesPr !== undefined ? { revisesPrUrl: p.revisesPr.url } : {}) },
         );
         if (out.statusCode !== 201) throw jobRefusal(out.statusCode, out.payload);
-        return;
+        return started();
       }
       if (p.launch === 'compose') {
         const req = p.inputs?.['requirements'];
         if (projectId === null || req === undefined || req.kind !== 'requirements') throw new Error('Backlog needs a project and the requirements you pick');
-        const out = await composeLaunch(adapter, launchRun, projectId, { requirements: req.refs, ...(words !== '' ? { instructions: words } : {}), shape: common['shape'] }, ctx, {
+        const out = await composeLaunch(adapter, launchJob, projectId, { requirements: req.refs, ...(words !== '' ? { instructions: words } : {}), shape: common['shape'] }, ctx, {
           fromProposal: d.pid,
           humanConfirm: 'before:1',
           common,
@@ -5291,7 +5299,7 @@ export function registerRoutes(
           standIns: chatStartStandIns(p),
         });
         if (out.code !== 202) throw jobRefusal(out.code, out.body);
-        return;
+        return started();
       }
       if (p.launch === 'demo') {
         const v = (id: string): string | undefined => {
@@ -5302,12 +5310,12 @@ export function registerRoutes(
         // What to show: the person's first words, their show field and the corrections, together (codex r3); its length
         // was checked before Start was offered (codex r4), never clipped here.
         const show = demoShowOf(p);
-        const out = await demoLaunch(launchRun, projectId ?? DEFAULT_PROJECT_ID, { url: v('url') ?? '', audience: v('audience') ?? '', show, shape: common['shape'] }, ctx, {
+        const out = await demoLaunch(launchJob, projectId ?? DEFAULT_PROJECT_ID, { url: v('url') ?? '', audience: v('audience') ?? '', show, shape: common['shape'] }, ctx, {
           fromProposal: d.pid,
           common,
         }, demoDeps);
         if (out.code !== 201) throw jobRefusal(out.code, out.body);
-        return;
+        return started();
       }
       throw new Error(`a ${p.launch} job does not start from a chat`);
     },
