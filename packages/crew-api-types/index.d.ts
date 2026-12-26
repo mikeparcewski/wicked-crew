@@ -13537,8 +13537,11 @@ export interface SystemRun {
   quietAfterMs: number;
   stallAfterMs: number;
   /** The open gate or question, when the run waits on one. `receivedAt` (api-types 0.140.0): ISO-8601
-   *  of the gate's arrival; `null`/ABSENT when unknown. */
-  gate?: { interactionId: string | null; ord: number | null; kind: string | null; prompt: string | null; receivedAt?: string | null };
+   *  of the gate's arrival; `null`/ABSENT when unknown. `gateSeq` (api-types next): which OPENING of the gate this is, the
+   *  number {@link GateInfo.gateSeq} names, from the same record as the rest of this row. An `attention[]` item about this
+   *  run's gate is a projection of this row, so its opening is this one. ABSENT when the engine did not number it, on a
+   *  question, and on an older daemon. */
+  gate?: { interactionId: string | null; ord: number | null; kind: string | null; prompt: string | null; receivedAt?: string | null; gateSeq?: number };
   /** ISO-8601 the run was launched, when known. */
   createdAt: string | null;
   /** (api-types 0.237.0, wicked-crew#2007) `true` while the run's seat prints nothing but its CLI's reconnect line
@@ -17982,13 +17985,29 @@ export interface SameDecisionBody {
   same: boolean;
 }
 
-/** `/ws` frame: a decision's state changed (no words). */
+/** `/ws` frame: a decision was recorded or its state changed (no words). Sent only to people who may read it. */
 export interface DecisionChangedFrame {
   type: 'decisionChanged';
   id: string;
   state: DecisionState;
   rule_id?: string;
   project_id: string | null;
+}
+
+/**
+ * `/ws` frame (api-types next): one shared record was added, changed or removed. It says which list to read again and never carries a
+ * name, a text or a count. A record of a private chat's run or chat reaches only the person who opened that chat.
+ */
+export interface SharedChangedFrame {
+  type: 'sharedChanged';
+  kind: 'run' | 'project' | 'member' | 'schedule' | 'learn_schedule' | 'rule' | 'app' | 'proposal' | 'memory' | 'knowledge';
+  /** The record's id, when the change names one record. */
+  id?: string;
+  /** The job the record belongs to (`run`, and a `proposal` a job filed). */
+  run_id?: string;
+  /** `member` only: what was filed in, or removed from, the project. */
+  member?: { kind: string; ref: string };
+  project_id?: string;
 }
 
 /**
