@@ -1993,7 +1993,9 @@ describe('apps turns: the one-seat turn (explicit choice, person acceptance, no 
       const r = await s.call('GET', `/apps/escalations/turns/${runId}/preview`, undefined, 'human');
       expect(r.status, JSON.stringify(r.body)).toBe(200);
       const p = r.body as unknown as { state: string; base: number; head: number; acceptable: boolean; candidate: { spec: { name: string; queries: Array<{ id: string }> }; queryText: Record<string, string>; digest: string; tree: string }; lands: unknown; builder: string };
-      expect(p).toMatchObject({ state: 'awaiting_acceptance', base: 2, head: 2, acceptable: true, builder: 'claude', lands: { receipt: 'accepted', reviewer: null, label: 'accepted by the person, no independent review' } });
+      expect(p).toMatchObject({ state: 'awaiting_acceptance', base: 2, head: 2, acceptable: true, builder: 'claude', lands: { receipt: 'accepted', reviewer: null, label: 'if you accept: recorded as accepted by the person, with no independent review' } });
+      // Shown before acceptance: it must not say the person already accepted.
+      expect((p as { lands: { label: string } }).lands.label).not.toBe('accepted by the person, no independent review');
       expect(p.candidate.spec.name).toBe('Escalations by priority');
       expect(p.candidate.spec.queries.map((q) => q.id)).toEqual(['open_count', 'breaches_by_priority']);
       expect(Object.keys(p.candidate.queryText).sort()).toEqual(['breaches_by_priority', 'open_count']);

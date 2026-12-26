@@ -143,6 +143,7 @@ describe('the Demo experience routes', () => {
     expect(brief).toContain('Launch a run and approve its plan');
     expect(brief).toMatch(/Read-only against the app/);
     expect(brief).toMatch(/synthetic/i);
+    expect(brief).not.toContain('Only the app frame is recorded');
   });
 
   it('a demo from Unfiled (the `default` mount) launches unfiled, never into the synthesized project', async () => {
@@ -180,6 +181,11 @@ describe('the Demo experience routes', () => {
       // No apps store on this daemon: the safe reading (the rows stay out of model context).
       expect(input.workflow).toBe('demo-human-review');
       expect(input.extraReadRoots).toEqual([join(root, 'probe')]);
+      const brief = readFileSync(join(root, 'plan', 'BRIEF.md'), 'utf8');
+      expect(brief).toContain('Only the app frame is recorded');
+      expect(brief).toContain('"in":"content"');
+      expect(brief).toContain('Versions');
+      expect(brief).toContain('Read-only against the app');
       expect(JSON.parse(readFileSync(join(root, 'launch.json'), 'utf8'))).toMatchObject({
         target: { kind: 'crew_app', id: 'escalations' },
         live_data_to_models: false,
