@@ -122,6 +122,18 @@ describe('local usage', () => {
     expect((await app.inject(path)).statusCode).toBe(503);
     expect(readdirSync(dir)).toEqual([]);
   });
+  it.each(['off', 'on'])('removes daily totals older than 30 days at start with counting %s, and nothing else (crew#2372)', async (setting) => {
+    vi.stubEnv('WICKED_STUDIO_USAGE', setting);
+    const kept = ['daemon-studio-usage-2026-11-02.browser.json', 'daemon-studio-usage-notes.json', 'other-2026-10-01.browser.json'];
+    for (const f of ['daemon-studio-usage-2026-11-01.browser.json', 'daemon-studio-usage-2026-10-01.automated.json', ...kept]) writeFileSync(join(dir, f), '{}');
+    registerStudioUsage(app, catalog, store);
+    expect(readdirSync(dir).sort()).toEqual(kept);
+  });
+  it('starts when the clean-up fails (crew#2372)', () => {
+    const file = join(dir, 'not-a-folder');
+    writeFileSync(file, 'x');
+    expect(() => registerStudioUsage(app, catalog, new StudioUsage(file, () => time))).not.toThrow();
+  });
   it('keeps a corrupt total file intact and reports unavailability', async () => {
     registerStudioUsage(app, catalog, store);
     const f = join(dir, 'daemon-studio-usage-2026-12-01.browser.json');

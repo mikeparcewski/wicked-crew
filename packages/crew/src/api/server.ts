@@ -192,6 +192,7 @@ import { WorkingDocStore } from '../working-doc/store.js';
 import { isWorkingDoc as isWorkingDocAt } from '../interactive/chat-events.js';
 import { DocBindingStore } from '../interactive/doc-binding.js';
 import { LandingRecordStore } from '../interactive/landing-record.js';
+import { InteractiveHandoffLedger } from '../interactive/ledger.js';
 import { docVersionsOf, reconcileBoundAttempts, recoveredLaunchDetail } from '../interactive/proposal-create.js';
 import type { BoundOutcome } from '../interactive/draft-events.js';
 import { bridgeBackend } from '../working-doc/bridge-backend.js';
@@ -1235,12 +1236,35 @@ export async function createServer(
   const floorEngineRender = async (runId: string): Promise<Record<string, unknown> | null> =>
     latestDraftRender((await adapter.runView(runId))?.units);
   const draftFloorIo = { chrome: floorChrome, engineRender: floorEngineRender };
+  // (crew#2366, #2367) Jobs that waited for a decision over the restart and whose document can no longer be saved. Continuing
+  // one is refused with the reason, before the engine sees the answer; a person can still reject or stop it.
+  const unsavedHolds = new Set<string>();
+  // The same for a job started inside the document editor. It has no binding, only its open handoff row; what it needs to
+  // save its result was in memory, so no job whose row was open at this start can save it.
+  const openHandoffs = new Set<string>();
+  let heldRunsChecked = (): void => {};
+  const heldRunCheck = new Promise<void>((resolve) => { heldRunsChecked = resolve; });
+  if (typeof (adapter as { setHeldRunCheck?: unknown }).setHeldRunCheck === 'function') {
+    adapter.setHeldRunCheck(async (runId) => {
+      if (!docBindings.isBound(runId)) {
+        // Only a waiting job is refused: the start sweep still resumes one that was working.
+        return openHandoffs.has(runId) && (await adapter.runView(runId))?.session.status === 'awaiting_human'
+          ? 'Crew was restarted before this job finished, and it can no longer save its result. Stop the job, then ask for the work again.'
+          : null;
+      }
+      await heldRunCheck; // an answer that arrives while the start still checks this job waits for the result
+      return unsavedHolds.has(runId)
+        ? 'Crew was restarted while this job waited, and it can no longer save this document. Stop the job. Then choose Try again if it is offered, or ask again.'
+        : null;
+    });
+  }
   /**
    * A3 (§6.2): a proposal-bound attempt's outcome was recorded. A failure is said on the run (`run.landing_failed`, the
    * DTO's `landing_failed` and a `landingFailed` frame), releases the chat and the document (their busy checks read the
    * recorded outcome), and appends the retry proposal: Try again fills the same document.
    */
   const onBoundOutcome = (ref: string, runId: string, outcome: BoundOutcome): void => {
+    unsavedHolds.delete(runId);
     const hit = docBindings.attemptOf(runId);
     if (outcome.kind === 'landed') {
       audit.record('chat.proposal.landed', DAEMON_ACTOR, { runId, detail: { artifactRef: ref, version: outcome.version } });
@@ -1306,6 +1330,12 @@ export async function createServer(
         join(crewStateDir, 'interactive-chat-ledger.json'),
     },
   ];
+  // Read here, before any seam can launch: every open row is from before this start.
+  for (const { path } of docLedgerSources()) {
+    for (const [, row] of new InteractiveHandoffLedger(path).rows()) {
+      if (row.emittedAt === undefined && row.failedAt === undefined) openHandoffs.add(row.runId);
+    }
+  }
   /** Where the interactive-review seam records every document's reviews (EP-C2): under the edit
    *  seam's handoff root, so no new state-home entry exists. */
   const docReviewsDir = (): string =>
@@ -3508,7 +3538,10 @@ export async function createServer(
   // only then are the chat and the document released and Try again offered. Never a redispatch.
   void reconcileProposalRuns()
     .catch((err: unknown) => app.log.warn(`[proposals] boot reconcile failed: ${err instanceof Error ? err.message : String(err)}`))
-    .finally(() => void resumeOrphanedRuns(adapter, audit, DAEMON_ACTOR, (m) => app.log.warn(m), (runId) => docBindings.isBound(runId)));
+    .finally(() => {
+      heldRunsChecked();
+      void resumeOrphanedRuns(adapter, audit, DAEMON_ACTOR, (m) => app.log.warn(m), (runId) => docBindings.isBound(runId));
+    });
   // crew#1960: a chat's answer run left at its turn gate by the restart can no longer be continued or closed from its
   // chat (ask paths are in memory), so it is ended once, as a chat close ends it, and audited run.cancelled {via: boot}.
   void endOrphanedAskTurns(adapter, {
@@ -3546,6 +3579,8 @@ export async function createServer(
         draftSub?.clearFinishedSnapshots(id);
         onBoundOutcome(ref, id, outcome);
       },
+      onUnsaved: (runId) => unsavedHolds.add(runId),
+      onHeldChecked: () => heldRunsChecked(),
       log: (m) => app.log.warn(m),
     });
   }

@@ -221,8 +221,8 @@ the exception: they answer `human_only` at any trust.
 - `GET /runs/:id/files` and `GET /runs/:id/diff` when the run works in an app's repository
   (`app_files_human_only`).
 
-**Open to an operator account of any kind: MCP approvals.** A person or an automated account with `operator` trust or
-above may grant an approval (`POST /mcp/approvals`) and revoke it (`DELETE /mcp/approvals/:subject`). Approving a server
+**Open to an operator account of any kind, agents included: MCP approvals.** A person, an agent or another automated
+account with `operator` trust or above may grant an approval (`POST /mcp/approvals`) and revoke it (`DELETE /mcp/approvals/:subject`). Approving a server
 lifts the first-use rule for it, and its write tools still ask in balanced mode. Approving a tool lifts the first-use
 rule and the write rule for that tool, so governed workers can then call it without the question those rules ask. An
 approval never lifts an engine gate or an explicit deny rule. Every grant and revocation is in the audit trail with the
@@ -302,6 +302,11 @@ files, and can reach the network. In required mode:
   because it starts any program with any arguments and shows what the program prints. Another person gets 403
   `terminal_admin_only`. Connecting the inspector to a registered server or a URL stays open to human operators.
 - `GET /health` answers `terminal: { allowed, reason? }` for the person asking.
+
+**Upgrading.** Before this rule every human operator could open a terminal. **After the upgrade human operators lose
+terminals, unless the server sets `WICKED_CREW_TERMINAL_TRUST=operator`.** Restart the daemon after you set it. No setting
+gives a terminal to an actor that is not a person. Who may approve an MCP server or tool does not change: accounts with
+`operator` trust or above, agents included.
 
 In local mode nothing changes: the caller is the implicit local admin.
 

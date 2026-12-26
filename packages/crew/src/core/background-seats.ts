@@ -8,7 +8,8 @@
  *   2. The base pool: with no pick, the DEFAULT launch rule (`defaultLaunchRoster`: no opt-in seat such as OpenCode unless it
  *      is the only seat that can work); with a pick, exactly the picked seats (naming an opt-in seat is the opt-in).
  *   3. Exclusions and standing, per seat: a seat the person excluded or that cannot work now is dropped
- *      (`council_eligible: false`, `work_eligible: false`, a health status other than `active`, an unnamed or non-string key).
+ *      (`work_eligible: false`, a health status other than `active`, an unnamed or non-string key). The right to vote
+ *      (`council_eligible`) decides only for a seat whose reading does not say if it may work (crew#2369).
  *   The distil adds a governance rule on top (the distil seat must not be a builder of the run it reads); that rule belongs
  *   to the caller, which knows the run.
  * An empty pool is a REASON, not a fallback: callers park or refuse the work with it; an excluded seat is never launched.
@@ -29,8 +30,11 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 /** Why one seat cannot take background work, or `null` when it can. */
 export function seatExclusion(seat: Record<string, unknown>): string | null {
   if (typeof seat['key'] !== 'string' || seat['key'] === '') return 'no seat key';
-  if (seat['council_eligible'] === false) return 'not eligible (signed out, turned off or benched)';
-  if (seat['work_eligible'] === false) return 'not eligible for work';
+  const told = (reason: unknown, fallback: string): string => (typeof reason === 'string' && reason !== '' ? reason : fallback);
+  if (seat['work_eligible'] === false) return told(seat['work_ineligible_reason'], 'not eligible for work');
+  if (seat['work_eligible'] === undefined && seat['council_eligible'] === false) {
+    return told(seat['council_ineligible_reason'], 'not eligible (signed out, turned off or benched)');
+  }
   const health = seat['health'];
   if (isRecord(health) && typeof health['status'] === 'string' && health['status'] !== 'active') return `health ${health['status']}`;
   return null;

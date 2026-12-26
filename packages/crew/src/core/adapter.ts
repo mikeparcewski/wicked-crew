@@ -1577,6 +1577,8 @@ export class CoreAdapter {
   private readonly launchListeners = new Set<LaunchListener>();
   /** crew#1145: what each engine launch awaits first (`setLaunchGate`); `null` = nothing. */
   private launchGate: (() => Promise<void>) | null = null;
+  /** (crew#2366, #2367) Why a waiting run must not go on (`setHeldRunCheck`); `null` = nothing is checked. */
+  private heldRunCheck: ((runId: string) => Promise<string | null>) | null = null;
   private closed = false;
   private drainSince: number | null = null;
 
@@ -2105,6 +2107,19 @@ export class CoreAdapter {
     this.launchGate = gate;
   }
 
+  /**
+   * (crew#2366, #2367) Asked before a run that already exists goes on: a reason refuses the answer before the engine
+   * sees it, so the run keeps waiting. Rejecting, cancelling and a new launch are never asked.
+   */
+  setHeldRunCheck(check: ((runId: string) => Promise<string | null>) | null): void {
+    this.heldRunCheck = check;
+  }
+
+  private async refuseHeldRun(runId: string): Promise<void> {
+    const why = this.heldRunCheck === null ? null : await this.heldRunCheck(runId);
+    if (why !== null) throw new Error(why);
+  }
+
   /** Register a launch listener (`LaunchNotice`). Returns an unsubscribe function. */
   onLaunch(listener: LaunchListener): () => void {
     this.launchListeners.add(listener);
@@ -2173,6 +2188,7 @@ export class CoreAdapter {
     const { workflow, projectId } = launch ?? {};
     // No gate, no extra turn: a launch without one is handed exactly as before.
     if (this.launchGate !== null) await this.launchGate();
+    if (kind === 'run' && resumesWork && launch === undefined && this.heldRunCheck !== null) await this.refuseHeldRun(id);
     if (resumesWork && this.drainSince !== null) throw new MaintenanceDrainError();
     try {
       this.notifyLaunch({ kind, id, status: 'handed', ...(workflow !== undefined ? { workflow } : {}) });
@@ -3256,6 +3272,7 @@ export class CoreAdapter {
    */
   async reassignUnit(runId: string, ord: number, newCli?: string | null): Promise<void> {
     if (this.launchGate !== null) await this.launchGate(); // crew#1145: a reassigned unit spawns a worker — same gate
+    await this.refuseHeldRun(runId); // before the seat changes: the approval that follows would be refused
     if (typeof this.core.reassignUnit !== 'function') {
       throw new Error('Unit reassignment needs wicked-core-ts >= 0.7.6; this build does not support it');
     }

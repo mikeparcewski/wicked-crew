@@ -327,6 +327,10 @@ export interface ReconcileDeps {
   hasLandingFailed(runId: string): boolean;
   /** Every attempt's document, every boot (a recovered run keeps its document link across restarts). */
   linkDocument(runId: string, doc: string): void;
+  /** (crew#2366, #2367) This waiting run's document can no longer be saved, so continuing it would lose the work. */
+  onUnsaved?(runId: string): void;
+  /** Every run that waited at the start has been checked (also when the check failed). */
+  onHeldChecked?(): void;
   log(msg: string): void;
   /** How long a cancelled run is waited for, ms (default 30 s). */
   waitMs?: number;
@@ -355,9 +359,17 @@ export async function reconcileBoundAttempts(deps: ReconcileDeps): Promise<void>
     }
   }
   const pending = all.flatMap((b) => b.attempts.filter((a) => a.outcome === undefined).map((a) => ({ b, a })));
-  if (pending.length === 0) return;
+  if (pending.length === 0) {
+    deps.onHeldChecked?.();
+    return;
+  }
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  const views = new Map((await deps.sessions()).map((v) => [v.session.id, v] as const));
+  const views = new Map((await deps.sessions().catch((err: unknown) => {
+    // Nothing follows any of them now.
+    for (const { a } of pending) if (a.emittedAt === undefined) deps.onUnsaved?.(a.runId);
+    deps.onHeldChecked?.();
+    throw err;
+  })).map((v) => [v.session.id, v] as const));
   // Arm held creates before waiting for ANY other run to stop. The engine persists the decision, not our
   // completion observer. Recover only a person's existing Go receipt, never decide the job's open gate.
   async function preserve(b: DocBinding, a: DocBindingAttempt, view: SessionView): Promise<void> {
@@ -396,12 +408,15 @@ export async function reconcileBoundAttempts(deps: ReconcileDeps): Promise<void>
     } catch {
       // A missing transcript, unreadable source or disabled seam must never turn into a cancellation.
     }
+    // An announced draft is already on its way to the document; nothing is lost by continuing.
+    if (a.emittedAt === undefined) deps.onUnsaved?.(a.runId);
     deps.log(`[proposals] boot: run ${a.runId} is waiting for a human decision. Its draft could not be verified after restart. Review the job before deciding. If no draft lands, use Try again after the run ends. If the draft service is offline, restart with it enabled first.`);
   }
   await Promise.all(pending.map(({ b, a }) => {
     const view = views.get(a.runId);
     return view?.session.status === 'awaiting_human' ? preserve(b, a, view) : undefined;
   }));
+  deps.onHeldChecked?.();
   for (const { b, a } of pending) {
     const view = views.get(a.runId);
     if (view === undefined) {

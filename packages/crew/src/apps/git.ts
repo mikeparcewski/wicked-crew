@@ -291,7 +291,7 @@ export class AppGit {
         held = await open(lock, 'wx', 0o600);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-        if (tries === CONFIG_LOCK_TRIES) throw new AppGitError(`${lock} is still there after two seconds, so another git command is changing this repository's config or one stopped half-way; once no git command is running in this repository it is safe to delete that file, then try again`);
+        if (tries === CONFIG_LOCK_TRIES) throw new AppGitError(`${lock} is still there after two seconds. Another Crew job or a git command may be using it: wait a moment and try again. Delete the file only when no Crew job, app turn or git command is active in this repository.`);
         await sleep(CONFIG_LOCK_WAIT_MS);
       }
     }

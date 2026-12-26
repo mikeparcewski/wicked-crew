@@ -212,7 +212,7 @@ export interface HealthResponse {
   ping: string;
   capabilities?: HealthCapabilities;
   /**
-   * (api-types next) Whether the person asking may open a terminal (`POST /terminals`), and why not in words for them.
+   * (api-types 0.248.0) Whether the person asking may open a terminal (`POST /terminals`), and why not in words for them.
    * With sign-in required that is a human admin, unless the server sets `WICKED_CREW_TERMINAL_TRUST=operator`. A helper's
    * sign-in and sign-out do not need it, except pi's sign-in. ABSENT on an older daemon.
    */
@@ -2739,7 +2739,7 @@ export interface GateAction {
   rules?: string[];
   /** A plan gate's answer names the held plan revision it answers (`planRev`) — every one, reject included. */
   needsPlanRev?: true;
-  /** (crew) Only a human operator may take it: any other actor is answered 403 `human_operator_only`, or (api-types next)
+  /** (crew) Only a human operator may take it: any other actor is answered 403 `human_operator_only`, or (api-types 0.248.0)
    *  `proposal_approve_human_only` where approving lands a steering-author run's drafted rules. */
   humanOnly?: true;
 }
@@ -3926,7 +3926,7 @@ export interface IndependencePreflight {
   };
 }
 
-/** (api-types next) A seat a full-assurance launch left out because it runs the same CLI as one that stays: the two are
+/** (api-types 0.248.0) A seat a full-assurance launch left out because it runs the same CLI as one that stays: the two are
  *  one helper for every check, whichever accounts they use. A configured second instance (`claude#2`) is one of these. */
 export interface SeatLeftOut {
   seat: string;
@@ -3945,7 +3945,7 @@ export interface StandInChoiceRefusal {
   preflight: IndependencePreflight;
   choices: Array<{ id: 'job' | 'always' | 'sign_in' | 'cancel'; label: string }>;
   retryWith: { standIns: true };
-  /** (api-types next) The seats left out for running the same CLI as another; `error` already says so. Absent when there are none. */
+  /** (api-types 0.248.0) The seats left out for running the same CLI as another; `error` already says so. Absent when there are none. */
   leftOut?: SeatLeftOut[];
 }
 
@@ -3955,7 +3955,7 @@ export interface NoUsableHelperRefusal {
   code: 'no_usable_helper';
   error: string;
   preflight: IndependencePreflight;
-  /** (api-types next) As {@link StandInChoiceRefusal.leftOut}. */
+  /** (api-types 0.248.0) As {@link StandInChoiceRefusal.leftOut}. */
   leftOut?: SeatLeftOut[];
 }
 
@@ -7253,7 +7253,7 @@ export interface LaunchRunResponse {
   /** (crew ≥ 0.9.0; wicked-core#850) PRESENT when a full-assurance launch's usable seats are all one
    *  CLI: the run will wait at a gate for a distinct seat. ABSENT otherwise. */
   assuranceNotice?: LaunchAssuranceNotice;
-  /** (api-types next) The seats this launch left out for running the same CLI as one that is on the job. Absent when
+  /** (api-types 0.248.0) The seats this launch left out for running the same CLI as one that is on the job. Absent when
    *  there are none, and on a reduced-assurance launch, which leaves none out. */
   leftOut?: SeatLeftOut[];
   /** (api-types 0.149.0) PRESENT (`true`) when the run launched in power mode; absent means phased. */
@@ -7726,7 +7726,7 @@ export type SeatSignInFailureCode =
   | 'cli_not_installed'
   | 'signin_already_open'
   | 'signin_superseded'
-  /** (api-types next, 403) This sign-in can run shell commands on the daemon host, so it is a human admin's. */
+  /** (api-types 0.248.0, 403) This sign-in can run shell commands on the daemon host, so it is a human admin's. */
   | 'terminal_admin_only'
   | 'signin_failed';
 
@@ -11257,7 +11257,7 @@ export interface ProposalResult {
   /** (api-types 0.225.0) cut: the video's version Go made (or a retry found it had made). ABSENT for every other kind;
    *  `runId` is then only the Go's identity (a cut starts no run). */
   version?: number;
-  /** (api-types next) job: the seats the launch left out, as {@link LaunchRunResponse.leftOut}. The view's
+  /** (api-types 0.248.0) job: the seats the launch left out, as {@link LaunchRunResponse.leftOut}. The view's
    *  `proposal.sentence.notes` carry each `why` too, so draw one of the two. ABSENT when there are none, and on an
    *  `adopted` run, whose launch answer was lost. */
   leftOut?: SeatLeftOut[];
