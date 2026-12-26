@@ -58,10 +58,10 @@ it('a lock another git command lets go of is waited for, and its edit is kept', 
   expect(git('config', '--local', '--get', 'user.name').stdout.trim()).toBe('wicked apps');
 });
 
-it('a lock that stays is refused, naming the file and when to delete it; the config and the lock are left as they are', async () => {
+it('a lock that stays is refused, naming the file and advising to wait first; the config and the lock are left as they are', async () => {
   const before = readFileSync(join(root, '.git', 'config'), 'utf8');
   writeFileSync(lock(), 'theirs');
-  await expect(new AppGit(root).setMissingConfig([['user.name', 'wicked apps']])).rejects.toThrow(/\.git\/config\.lock is still there .*once no git command is running in this repository it is safe to delete that file/);
+  await expect(new AppGit(root).setMissingConfig([['user.name', 'wicked apps']])).rejects.toThrow(/\.git\/config\.lock is still there after two seconds\. Another Crew job or a git command may be using it: wait a moment and try again\. Delete the file only when no Crew job, app turn or git command is active in this repository\.$/);
   expect(readFileSync(join(root, '.git', 'config'), 'utf8')).toBe(before);
   expect(readFileSync(lock(), 'utf8')).toBe('theirs');
 });
