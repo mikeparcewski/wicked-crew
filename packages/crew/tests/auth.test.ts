@@ -238,22 +238,22 @@ describe('trust ladder', () => {
     expect(requiredTrust('GET', '/api/v1/governance/policies', undefined)).toBe('observer');
     expect(requiredTrust('POST', '/api/v1/runs', {})).toBe('operator');
     expect(requiredTrust('POST', '/api/v1/runs/r1/gate', { approve: true })).toBe('operator');
-    expect(requiredTrust('POST', '/api/v1/terminals', {})).toBe('operator');
+    expect(requiredTrust('POST', '/api/v1/terminals', {})).toBe('admin');
     expect(requiredTrust('POST', '/api/v1/governance/policies', {})).toBe('admin');
     expect(requiredTrust('DELETE', '/api/v1/governance/rules/r-1', undefined)).toBe('admin');
     expect(requiredTrust('PUT', '/api/v1/settings', {})).toBe('admin');
   });
 
-  it('/ws/terminals/:id requires operator (WS upgrade is GET but socket is stdin-write)', () => {
-    expect(requiredTrust('GET', '/ws/terminals/abc123', undefined)).toBe('operator');
+  it('/ws/terminals/:id requires admin (WS upgrade is GET but socket is stdin-write)', () => {
+    expect(requiredTrust('GET', '/ws/terminals/abc123', undefined)).toBe('admin');
   });
 
-  it('/ws/terminals sub-paths require operator', () => {
-    expect(requiredTrust('GET', '/ws/terminals/abc123/stdin', undefined)).toBe('operator');
+  it('/ws/terminals sub-paths require admin', () => {
+    expect(requiredTrust('GET', '/ws/terminals/abc123/stdin', undefined)).toBe('admin');
   });
 
-  it('/ws/terminals exact path (no trailing slash) requires operator', () => {
-    expect(requiredTrust('GET', '/ws/terminals', undefined)).toBe('operator');
+  it('/ws/terminals exact path (no trailing slash) requires admin', () => {
+    expect(requiredTrust('GET', '/ws/terminals', undefined)).toBe('admin');
   });
 
   it('/ws and /ws/events (read-only CoreEvent fan-out) remain observer', () => {

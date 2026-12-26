@@ -211,7 +211,7 @@ import {
   STEERING_TYPES,
   registerGovernanceSteeringRoutes,
 } from './governance-steering.js';
-import { atProposeGate, draftedSteeringRules, isSteeringAuthorRun, landSteeringProposal, type SteeringProposalSnapshot } from './steering-landing.js';
+import { atProposeGate, draftedSteeringRules, isSteeringAuthorRun, landSteeringProposal, proposeUnitOf, type SteeringProposalSnapshot } from './steering-landing.js';
 import { inventoryComplete, parseInventoryClaims, type InventoryClaim } from '../core/inventory-claim.js';
 import type { DomainRulingBody, DomainScopeCard, GateAction, LaunchPreviewPosture, LaunchPreviewResponse, MaintenanceRequest, RejudgeOffer, RunInventoryResponse, RunLearningsResponse, SeatRecordResponse, SetRepoSeatBaseRequest, SkipQeOffer, UnregisterRepoResponse } from 'wicked-crew-api-types';
 import { ApproveEditSchema, approveEdited, captureLaunchRoots, editInFlight, FileProposalSchema, registerCaptureRoutes } from './capture.js';
@@ -494,7 +494,7 @@ import {
   type DeliverScriptResult,
   type WorktreeReprovisioner,
 } from './post-hoc-deliver.js';
-import { LOCAL_ACTOR, type AuthMode, trustAtLeast, viewOf } from './auth.js';
+import { LOCAL_ACTOR, TerminalAccess, type AuthMode, trustAtLeast, viewOf } from './auth.js';
 // Re-exported so existing `import { API_PREFIX } from './routes.js'` callers keep working; the
 // value lives in the leaf module api-prefix.ts to keep unit-output.ts out of this file's cycle.
 export { API_PREFIX } from './api-prefix.js';
@@ -1524,6 +1524,8 @@ export interface SecurityDeps {
   authMode: AuthMode;
   /** The token file's owner (`auth.tokens`); absent for an embedder that brings its own identity source. */
   tokens?: import('./auth-tokens.js').TokenStore | null;
+  /** Who may use a terminal (`auth.terminals`); absent for a route set booted without the auth hooks. */
+  terminals?: TerminalAccess;
 }
 
 /**
@@ -2962,7 +2964,8 @@ export function registerRoutes(
     return chatWorkflowsRead;
   };
   void chatWorkflowsLoad();
-  app.get(`${V}/health`, { config: { manifest: { statusCodes: [200] } } }, async () => {
+  const terminals = security.terminals ?? new TerminalAccess();
+  app.get(`${V}/health`, { config: { manifest: { statusCodes: [200] } } }, async (req) => {
     const deadline = performance.now() + HEALTH_PING_WAIT_MS;
     const workflowsRead = chatWorkflowsLoad();
     const ping = await enginePing();
@@ -3092,6 +3095,8 @@ export function registerRoutes(
       version: PKG_VERSION,
       ping,
       capabilities,
+      // Whether THIS person may open a terminal, and why not, so a skin can say so before they try.
+      terminal: terminals.mayOpen(actorOf(req)) ? { allowed: true } : { allowed: false, reason: terminals.reason(actorOf(req)) },
       baseSkill,
       ...(warnings.length > 0 ? { warnings } : {}),
     };
@@ -9076,6 +9081,18 @@ export function registerRoutes(
     }
   }
 
+  /** Approving a rule or a memory is a person's act: an automated account must not change the rules it is judged by.
+   *  Null for a person (local mode included). Filing and rejecting stay open; crew's own landings do not come this way. */
+  function proposalApproveRefused(actor: Actor): { error: string; code: string } | null {
+    return actor.kind === 'human' ? null
+      : { error: `a rule or a memory is approved by a person; you are ${actor.kind}/${actor.trust}`, code: 'proposal_approve_human_only' };
+  }
+
+  /** Whether approving `run`'s open gate lands its drafted rules (`landSteeringProposal`'s own test: propose has run). */
+  function approveLandsRules(run: SessionView): boolean {
+    return isSteeringAuthorRun(run) && proposeUnitOf(run) !== null;
+  }
+
   /**
    * THE gate decision path. `POST /runs/:id/gate` answers with it, and so does a standing order
    * (behaviour 10) — the same awaiting check, the same ord check and 409 `gate_changed` /
@@ -9148,6 +9165,9 @@ export function registerRoutes(
         const r = decided.refusal.body as { code?: unknown } | undefined;
         return r?.code === 'gate_changed' ? { code: decided.refusal.code, body: { ...(await currentPlanOf(id, false)), ...(r as object) } } : decided.refusal;
       }
+      // Approving a draft of rules is approving the rules.
+      const draftRefused = parsed.data.approve && approveLandsRules(run) ? proposalApproveRefused(actor) : null;
+      if (draftRefused !== null) return { code: 403, body: draftRefused };
       if (parsed.data.action === USE_STAND_INS_ACTION) {
         return useStandInsAtGate(id, decided, parsed.data.scope ?? 'job', actor, parsed.data.input, extraDetail);
       }
@@ -9468,7 +9488,8 @@ export function registerRoutes(
           responseType: 'GateDecisionResult',
           // 409 twice over: a run not awaiting a human gate, and an engine refusal at confirm.
           // 501: an edited plan on an addon without the plan approval gate (DES-TEAMING-002 T3).
-          statusCodes: [200, 400, 404, 409, 501, 503],
+          // 403: an answer that is a person's (a skip, stand-ins, approving drafted rules) from another actor.
+          statusCodes: [200, 400, 403, 404, 409, 501, 503],
         },
       },
     },
@@ -9601,7 +9622,7 @@ export function registerRoutes(
 
   // Advance semantics (§11.8): a gated run advances via confirmGate; otherwise
   // resumeRun re-enters the cursor. Never resumeRun a gated run (it would re-pause).
-  app.post(`${V}/runs/:id/resume`, { config: { manifest: { requestType: 'ResumeRequest', statusCodes: [200, 400, 404, 409, 503] } } }, async (req, reply) => {
+  app.post(`${V}/runs/:id/resume`, { config: { manifest: { requestType: 'ResumeRequest', statusCodes: [200, 400, 403, 404, 409, 503] } } }, async (req, reply) => {
     const parsed = ResumeSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(400).send(invalidBody(parsed.error, 'Invalid request body'));
     const { id } = req.params as { id: string };
@@ -9665,6 +9686,8 @@ export function registerRoutes(
       // with the gated unit's receipt.
       const decided = gated ? await gateForDecision(run, parsed.data.ord, parsed.data.gateSeq !== undefined ? { gateSeq: parsed.data.gateSeq } : {}) : undefined;
       if (decided !== undefined && 'refusal' in decided) return reply.code(decided.refusal.code).send(decided.refusal.body);
+      const draftRefused = gated && approveLandsRules(run) ? proposalApproveRefused(actorOf(req)) : null;
+      if (draftRefused !== null) return reply.code(403).send(draftRefused);
       const steeringPropose =
         gated && isSteeringAuthorRun(run);
       const gatePrompt = steeringPropose ? decided?.prompt : undefined;
@@ -10022,7 +10045,8 @@ export function registerRoutes(
    * the delivery checks refuse (the freeze; QE acceptance with no attributed PASS) — the in-place `skip_qe` kept
    * when the checks take it — every one on an analysis run's held plan change (crew#1157), and a reassign on a
    * steering-author run (its approve lands the proposal). Marks
-   * `humanOnly` where crew answers a non-human actor 403 `human_operator_only`.
+   * `humanOnly` where crew answers a non-human actor 403 (`human_operator_only`, or `proposal_approve_human_only`
+   * where the approve lands drafted rules).
    */
   async function crewGateActions(
     run: SessionView,
@@ -10041,11 +10065,12 @@ export function registerRoutes(
       skipRefused = 'refusal' in (await deliverApprovalRefusal(run, gated, 'skip', qeCheck));
     }
     const steering = isSteeringAuthorRun(run);
+    const landsRules = approveLandsRules(run);
     return actions
       .filter((a) => declines(a) || !(a.action === SKIP_QE_ACTION ? skipRefused : approveRefused))
       .filter((a) => !(steering && a.action === 'reassign'))
       .map((a) => (a.action === SKIP_QE_ACTION || a.action === SKIP_RULES_ACTION || a.action === USE_STAND_INS_ACTION
-        || (a.action === 'approve' && a.noteIntent === 'skip_rules')
+        || (a.action === 'approve' && a.noteIntent === 'skip_rules') || (landsRules && !declines(a))
         ? { ...a, humanOnly: true as const } : a));
   }
 
@@ -12085,6 +12110,7 @@ export function registerRoutes(
           stop();
           return reply.code(400).send({ error: message(err) });
         }
+        terminals.started(termId, actorOf(req));
         if (exitedEarly.has(termId)) done();
         return reply.code(201).send({ terminalId: termId, cli, action });
       },
@@ -12092,7 +12118,7 @@ export function registerRoutes(
   }
 
   registerSeatContainerLoginRoutes(app, {
-    adapter, rosterWithStanding, containerStatus, seatHealth, seatLoginDeps, parseSession: (body) => SeatSessionSchema.safeParse(body),
+    adapter, rosterWithStanding, containerStatus, seatHealth, seatLoginDeps, terminals, parseSession: (body) => SeatSessionSchema.safeParse(body),
   });
 
   // Resize a live terminal's PTY.
@@ -12688,6 +12714,8 @@ export function registerRoutes(
     } catch (err) {
       return estateUpstreamError(reply, err);
     }
+    const refused = proposalApproveRefused(actorOf(req));
+    if (refused !== null) return reply.code(403).send(refused);
     // An accept WITH an edit (capture review, api-types 0.49.0): the edited copy replaces the
     // original in the same queue — see `approveEdited`. No body / `{}` is the plain approve below.
     const edit = ApproveEditSchema.safeParse(req.body ?? {});
@@ -13305,7 +13333,7 @@ export function registerRoutes(
         manifest: {
           requestType: 'EditMemoryBody',
           responseType: 'EditMemoryResponse',
-          statusCodes: [200, 400, 404, 409, 501, 502],
+          statusCodes: [200, 400, 403, 404, 409, 501, 502],
         },
       },
     },
@@ -13318,6 +13346,9 @@ export function registerRoutes(
       const content = parsed.data.content.trim();
       if (memoryId === '') return reply.code(400).send({ error: '`memory_id` must not be empty' });
       if (content === '') return reply.code(400).send({ error: '`content` must not be empty' });
+      // Rewording an approved memory files AND approves the new words (`reapproveMemory`), so it is a person's as well.
+      const refused = memoryId.startsWith(APPROVED_MEMORY_PREFIX) ? proposalApproveRefused(actorOf(req)) : null;
+      if (refused !== null) return reply.code(403).send(refused);
       if (memoryEditsInFlight.has(memoryId)) {
         return reply.code(409).send({ error: `memory ${memoryId} is already being edited or retired` });
       }
@@ -13772,6 +13803,7 @@ export function registerRoutes(
   // The MCP inspector bridge (DES-MCP-INSPECTOR-001): live sessions to MCP servers for studio's
   // `mcp-server` editor host; registry servers resolve through the same registry and secrets.
   registerMcpInspectRoutes(app, {
+    terminals,
     ...(runtime.mcp !== undefined ? { registry: runtime.mcp } : {}),
     log: (m) => app.log.info(m),
   });

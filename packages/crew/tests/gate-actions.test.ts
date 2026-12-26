@@ -50,11 +50,11 @@ const DELIVER: EngineGateActions = {
   actions: [a('approve', 'deliver', 'optional'), a('skip_qe', 'skip_qe', 'required'), a('reject', 'stop', 'optional')],
 };
 
-function view(id: string, ord: number, phase: string, workflowId = 'bug') {
+function view(id: string, ord: number, phase: string, workflowId = 'bug', unitIx = 0) {
   return {
     session: {
       id, workflow_id: workflowId, problem: 'p', entity_mode: 'shared', collection_scope: null,
-      clis: ['claude', 'codex'], status: 'awaiting_human', human_confirm: 'none', unit_ix: 0, attempt: 0,
+      clis: ['claude', 'codex'], status: 'awaiting_human', human_confirm: 'none', unit_ix: unitIx, attempt: 0,
       workdir: null, repo_ref: null, extra_write_roots: [], archived_at: null, archive_note: null,
     },
     units: [
@@ -79,6 +79,7 @@ describe('GET /runs/:id/gate — the engine\'s legal actions (crew#1512)', () =>
         view('run-adj', 4, 'review'),
         view('run-deliver', 5, 'deliver'),
         view('run-steering', 4, 'review', 'steering-author'),
+        view('run-drafted', 4, 'propose', 'steering-author', 1),
         view('run-cached', 4, 'review'),
         view('run-rowless', 4, 'review'),
         view('run-race', 4, 'review'),
@@ -116,6 +117,7 @@ describe('GET /runs/:id/gate — the engine\'s legal actions (crew#1512)', () =>
     lists.set('run-adj', ADJUDICATION);
     lists.set('run-deliver', DELIVER);
     lists.set('run-steering', RETRY);
+    lists.set('run-drafted', RETRY);
     lists.set('run-cached', RETRY);
     lists.set('run-rowless', { ...RETRY, ord: 0 });
     lists.set('run-race', { ...RETRY, ord: 5 });
@@ -167,6 +169,11 @@ describe('GET /runs/:id/gate — the engine\'s legal actions (crew#1512)', () =>
 
   it('a steering-author run drops reassign (its approve lands the proposal)', async () => {
     expect(tokens(await gate('run-steering'))).toEqual(['approve', 'skip_rules', 'request_changes', 'reject']);
+  });
+
+  it('marks every approving answer humanOnly once a steering-author run has its draft: it lands the rules', async () => {
+    const { actions } = await gate('run-drafted');
+    expect(actions?.map((x) => [x.action, x.humanOnly === true])).toEqual([['approve', true], ['skip_rules', true], ['request_changes', false], ['reject', false]]);
   });
 
   it('a deliver gate the freeze refuses keeps only the answers that decline it', async () => {

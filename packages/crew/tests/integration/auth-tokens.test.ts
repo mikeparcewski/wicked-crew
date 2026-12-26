@@ -301,15 +301,16 @@ describe('a revoked token ends its live sockets', () => {
     await wsApp.close();
     removeScratch(dirname(wsFile));
   });
-  const mintOp = async (label: string): Promise<{ token: string; id: string }> => {
-    const b = (await (await call('POST', '/api/v1/auth/tokens', T.admin, { label, trust: 'operator' }, wsUrl)).json()) as { token: string; entry: { id: string } };
+  // Admins: a terminal is a human admin's.
+  const mintAdmin = async (label: string): Promise<{ token: string; id: string }> => {
+    const b = (await (await call('POST', '/api/v1/auth/tokens', T.admin, { label, trust: 'admin' }, wsUrl)).json()) as { token: string; entry: { id: string } };
     return { token: b.token, id: b.entry.id };
   };
 
   it('DELETE closes the /ws and the terminal sockets that token opened (1008), and leaves another token\'s open', async () => {
     adapter.writeTerminal = async () => 'ok';
-    const a = await mintOp('leaked');
-    const b = await mintOp('innocent');
+    const a = await mintAdmin('leaked');
+    const b = await mintAdmin('innocent');
     const evs = await openWs(wsUrl, '/ws', a.token);
     const term = await openWs(wsUrl, '/ws/terminals/term-1', a.token);
     const other = await openWs(wsUrl, '/ws', b.token);
@@ -323,7 +324,7 @@ describe('a revoked token ends its live sockets', () => {
   });
 
   it('a hand edit that removes the token closes its sockets at the next reload', async () => {
-    const a = await mintOp('hand-removed');
+    const a = await mintAdmin('hand-removed');
     const evs = await openWs(wsUrl, '/ws', a.token);
     const raw = JSON.parse(readFileSync(wsFile, 'utf8')) as { tokens: Array<{ sha256: string }> };
     raw.tokens = raw.tokens.filter((t) => t.sha256 !== tokenHash(a.token));
@@ -338,7 +339,7 @@ describe('a revoked token ends its live sockets', () => {
       if (data.length > 0) written.push(data.toString());
       return 'ok';
     };
-    const a = await mintOp('raw-client');
+    const a = await mintAdmin('raw-client');
     const port = new URL(wsUrl).port;
     const sock = net.connect(Number(port), '127.0.0.1');
     await new Promise<void>((r) => sock.once('connect', () => r()));
@@ -367,8 +368,8 @@ describe('a revoked token ends its live sockets', () => {
 
   it('another token cannot take over a terminal; the owner can reattach', async () => {
     adapter.writeTerminal = async () => 'ok';
-    const a = await mintOp('owner');
-    const b = await mintOp('intruder');
+    const a = await mintAdmin('owner');
+    const b = await mintAdmin('intruder');
     const first = await openWs(wsUrl, '/ws/terminals/term-2', a.token);
     const intruder = await openWs(wsUrl, '/ws/terminals/term-2', b.token);
     expect(await within(intruder.closed, 3000)).toBe(1008);
