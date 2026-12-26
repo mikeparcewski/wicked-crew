@@ -188,12 +188,14 @@ function message(err: unknown): string {
 export async function withdrawLandedRule(
   adapter: Pick<CoreAdapter, 'readConformanceRule' | 'retireConformanceRule'>,
   proposalId: string,
+  /** Called once the rule, live until now, is out of force: the team's pages still show it as active. */
+  onRetired?: (ruleId: string) => void,
 ): Promise<string | null> {
   const id = `proposal:${proposalId}`;
   try {
     const stored = await adapter.readConformanceRule(id);
     if (stored === null || stored.retired === true) return null;
-    await adapter.retireConformanceRule(id);
+    if ((await adapter.retireConformanceRule(id)) !== false) onRetired?.(id);
     return null;
   } catch (err) {
     return `the proposal is rejected but its landed rule ${id} could not be retired (${message(err)}); retire it by hand via DELETE ${V}/governance/rules/${id}`;
@@ -203,6 +205,8 @@ export async function withdrawLandedRule(
 export interface PolicyLandingDeps {
   adapter: Pick<CoreAdapter, 'projectRulesSupported' | 'upsertConformanceRule' | 'readConformanceRule' | 'retireConformanceRule'>;
   audit: AuditLog;
+  /** Called when a rule this landing put in force was taken out again (the engine did not keep it as written). */
+  onRetired?: (ruleId: string) => void;
 }
 
 export async function landPolicyRule(
@@ -254,7 +258,7 @@ export async function landPolicyRule(
   if (lost !== null) {
     let retired: string;
     try {
-      await adapter.retireConformanceRule(built.rule.id);
+      if ((await adapter.retireConformanceRule(built.rule.id)) !== false) deps.onRetired?.(built.rule.id);
       retired = `rule ${built.rule.id} was retired`;
     } catch (err) {
       retired = `retiring rule ${built.rule.id} FAILED (${message(err)}); retire it by hand via DELETE ${V}/governance/rules/${built.rule.id}`;

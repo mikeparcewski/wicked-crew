@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { registerRoutes } from '../src/api/routes.js';
+import { AuditLog } from '../src/api/audit.js';
 import { GateCache } from '../src/api/gate-cache.js';
 import { ElicitationCache } from '../src/api/elicitation-cache.js';
 import { MembershipIndex } from '../src/projects/membership-index.js';
@@ -200,6 +201,41 @@ describe('GET /interactive/docs — daemon-wide, non-spawning', () => {
       }
     } finally {
       store.remove(p1Root, 'brief');
+    }
+  });
+
+  it('a private chat\'s run is named only to its opener; the document stays listed for the team', async () => {
+    const app3 = Fastify({ logger: false });
+    app3.addHook('onRequest', async (req) => {
+      (req as { actor?: unknown }).actor = { id: String(req.headers['x-who']), kind: 'human', trust: ({ watcher: 'observer', root: 'admin' } as Record<string, string>)[String(req.headers['x-who'])] ?? 'operator' };
+    });
+    registerRoutes(
+      app3,
+      { sessionsDetail: vi.fn().mockResolvedValue([]), listRepos: vi.fn().mockResolvedValue([]), projectList } as unknown as CoreAdapter,
+      new GateCache(),
+      new ElicitationCache(),
+      { bus: null, index: new MembershipIndex(), log: () => undefined, settings },
+      { audit: AuditLog.noop(), authMode: 'required' },
+      {
+        docRuns,
+        chatHistory: {
+          dir: join(base, 'chat-history'),
+          ownedBy: (id: string, who: string | null) => id === 'c1' && who === 'maria', has: () => false,
+          idOfInstance: (id: string) => id, privateRunMark: (id: string) => (id === 'run-o2' ? { chatId: 'c1', instance: 'i1' } : 'none'),
+        } as never,
+      },
+    );
+    await app3.ready();
+    try {
+      const runsFor = async (who: string): Promise<string[]> => {
+        const res = await app3.inject({ method: 'GET', url: '/api/v1/interactive/docs', headers: { 'x-who': who } });
+        expect(res.statusCode, res.body).toBe(200);
+        return (res.json() as Body).docs.find((d) => d.name === 'overview')!.runs;
+      };
+      expect(await runsFor('maria')).toEqual(['run-o1', 'run-o2']);
+      for (const who of ['sam', 'watcher', 'root']) expect(await runsFor(who), who).toEqual(['run-o1']);
+    } finally {
+      await app3.close();
     }
   });
 

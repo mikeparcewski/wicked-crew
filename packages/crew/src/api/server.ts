@@ -96,6 +96,9 @@ import { CodebaseArchiveStore, archiveKey, deliverDispatchKey } from './codebase
 import { DeliveryFreeze } from './delivery-freeze.js';
 import { DeliveryDerivationCache } from './delivery-cache.js';
 import { registerClient, broadcast } from '../events/bus.js';
+import { decisionVisibleTo } from '../decisions/visibility.js';
+import type { DecisionRecord } from '../decisions/types.js';
+import { announcingEstate, announcingProjectBus, decisionFrameHidden, sharedChangeOfAudit } from './shared-changes.js';
 import { TerminalHub, registerTerminalWs } from '../events/terminals.js';
 import { startInteractiveDraftSubscriber, isAnotherProjectsDraftKey } from '../interactive/draft-events.js';
 import { startInteractiveEditSubscriber } from '../interactive/edit-events.js';
@@ -147,7 +150,7 @@ import { MembershipIndex } from '../projects/membership-index.js';
 import { writeRunEvidencePointer } from '../projects/charter.js';
 import {
   engineBenchesUnclassifiedSeats, CoreAdapter, readNewWorkSeats, type McpEngineGate } from '../core/adapter.js';
-import type { Actor, CoreEvent, LaunchRunInput, SessionView } from '../core/types.js';
+import type { Actor, CoreEvent, LaunchRunInput, SessionView, SharedChangedFrame } from '../core/types.js';
 import { resolveCursorUnit } from '../core/cursor.js';
 import {
   STALL_DETECTED_ACTION,
@@ -1172,7 +1175,9 @@ export async function createServer(
     const bus = dbPath ?? engineBusDb;
     return bus !== undefined ? { dbPath: bus } : {};
   };
-  const projectBus =
+  const announceShared = (frame: SharedChangedFrame): void => broadcast(frame as unknown as CoreEvent);
+  audit.onRecord((entry) => { const frame = sharedChangeOfAudit(entry); if (frame !== null) announceShared(frame); });
+  const plainProjectBus =
     options?.projectEvents?.disabled === true
       ? null
       : await startProjectBus({
@@ -1183,6 +1188,8 @@ export async function createServer(
           log: (m) => app.log.warn(m),
           logError: (m) => app.log.error(m),
         });
+  // A teammate's open page hears of project and membership changes (shared-changes.ts).
+  const projectBus = plainProjectBus === null ? null : announcingProjectBus(plainProjectBus, announceShared);
   if (projectBus !== null) {
     app.log.info('project bus seam armed (wicked.crew.project.* + /ws activity bridge)');
     app.addHook('onClose', async () => {
@@ -1572,7 +1579,7 @@ export async function createServer(
     reviewsDir: defaultReviewsDir(),
     // crew#1592: the review's seat comes from the seats new work may use (the strict reader: a bad setting refuses).
     newWorkSeats: readNewWorkSeats,
-    estateTool: callEstateTool,
+    estateTool: announcingEstate(callEstateTool, announceShared),
     log: (m) => app.log.warn(m),
     // Owner-only chat runs: a Recent Work review (it is a shared job) samples no chat-path run, whoever launches it.
     chatRunHidden: (runId, actorId) => plainChatRunHidden(chatRunPrivacy, runId, actorId),
@@ -1606,7 +1613,11 @@ export async function createServer(
         return status;
       },
     },
-    submit: submitLearning,
+    submit: async (runId, agent, args) => {
+      const id = await submitLearning(runId, agent, args);
+      if (id !== null) announceShared({ type: 'sharedChanged', kind: 'proposal', run_id: runId });
+      return id;
+    },
     newWorkSeats: readNewWorkSeats,
     // (crew#1408) The person's Goal, Approach and Constraints from the run's context document, once it is made (further
     // down: the start-up recovery may ask first, and waits).
@@ -2835,17 +2846,29 @@ export async function createServer(
   });
   registerAuthHooks(app, auth, new InstallConsent({ resolveUnit: installUnitResolver(CoreAdapter.estateScopeResolver()), runView: (id) => adapter.runView(id), log: (m) => app.log.info(m) }), bridgeCredentials === undefined ? undefined : { credentials: bridgeCredentials, audit: (user, detail) => void audit.record('delegation.used', user, { detail }), isLive: (root) => interactiveBridges.holdsLive(root), rootFor: (projectId) => workingDocRoot(adapter, projectSettings, projectId) } /* the root the proxy keys its bridge on */);
 
+  const decisionLedger = new DecisionLedger();
+  const decisionFrames = {
+    authMode: () => auth.mode,
+    record: (id: string) => decisionLedger.record(id),
+    visible: (record: DecisionRecord, actorId: string | null) => decisionVisibleTo({
+      authMode: () => auth.mode,
+      runHidden: (runId, who) => plainChatRunHidden(chatRunPrivacy, runId, who),
+      chatHistory: () => chatHistory,
+    }, record, actorId),
+  };
+
   app.get('/ws', { websocket: true }, (socket, req) => {
     // A revoked token ends its sockets (1008): the bearer is verified at the upgrade only.
     const bearer = bearerHashOf(req);
     if (bearer !== null) auth.tokens?.bind(bearer, socket as unknown as BoundSocket);
     // Late-join gets no replay; the studio reconciles with a one-shot GET /runs.
     // Owner-only plain-chat runs: frames about such a run reach only its opener's sockets (the actor is pinned at upgrade).
-    const wsActorId = (req as { actor?: { id: string | null } }).actor?.id ?? null;
+    const wsActor = (req as { actor?: Actor }).actor;
+    const wsActorId = wsActor?.id ?? null;
     // Output boundary (G17): the audience of EVERY frame is derived here, at the last point before the socket write, from all the
     // run and chat ids it names at any depth (team rows, interactive and project relays, tool records, chained runs), not only
     // the top-level `session` or `chat` (api/chat-run-privacy.ts `frameHiddenFrom`; fail closed, local mode untouched).
-    registerClient(socket as unknown as WebSocket, (frame) => !frameHiddenFrom(chatRunPrivacy, frame, wsActorId));
+    registerClient(socket as unknown as WebSocket, (frame) => !frameHiddenFrom(chatRunPrivacy, frame, wsActorId) && !decisionFrameHidden(decisionFrames, frame, wsActor));
   });
 
   // One dedicated WS channel per PTY: /ws/terminals/:id (DES-TERMINAL-001 §6).
@@ -2916,7 +2939,7 @@ export async function createServer(
   // crew#1328: the acknowledgements are kept beside the registry with the generation estate took. After a restart one
   // is provisional (crew#1741): the boot backfill admits the source once estate is seen to still hold that generation
   // (one cheap read, before the source's projection), or once the projection lands.
-  const sourceProjector = new SourceProjector({ store: mcpRegistryStore, catalogs: mcpRegistry.catalogs, log: (m) => app.log.warn(m), acksFile: join(mcpRegistryStore.directory, 'knowledge-acks.json') });
+  const sourceProjector = new SourceProjector({ call: announcingEstate((tool: string, args: Record<string, unknown>) => callEstateTool(tool, args), announceShared), store: mcpRegistryStore, catalogs: mcpRegistry.catalogs, log: (m) => app.log.warn(m), acksFile: join(mcpRegistryStore.directory, 'knowledge-acks.json') });
   mcpRegistry.catalogs.onWritten = (name) => sourceProjector.written(name);
   // crew#1328: a restored generation changes what estate must hold for a source with no catalog written.
   mcpRegistry.onSourceChanged = (name) => sourceProjector.written(name);
@@ -2925,7 +2948,7 @@ export async function createServer(
   // link state shows on its TrackerLink. The boot backfill sends what estate may not hold yet.
   // crew#1352: the store is a bounded cache; each run's `run.launched` entry is the durable record of its addresses.
   const trackerAddresses = new TrackerAddresses(undefined, { launched: { of: (runId) => runTimingIndex.addressesOf(runId), all: () => runTimingIndex.allAddresses() } });
-  const trackerProjector = new TrackerProjector({ store: mcpRegistryStore, addresses: () => trackerAddresses.all(), delivered: (runId) => deliveryIndex.urlFor(runId), log: (m) => app.log.warn(m) });
+  const trackerProjector = new TrackerProjector({ call: announcingEstate((tool: string, args: Record<string, unknown>) => callEstateTool(tool, args), announceShared), store: mcpRegistryStore, addresses: () => trackerAddresses.all(), delivered: (runId) => deliveryIndex.urlFor(runId), log: (m) => app.log.warn(m) });
   // A delivered PR joins the trail (`closes`) at the next reconcile; this one runs every ten minutes as well.
   const trackerTimer = setInterval(() => trackerProjector.changed(), 10 * 60_000);
   trackerTimer.unref?.();
@@ -3296,7 +3319,7 @@ export async function createServer(
       watchRegistry: () => watchRegistry,
       // DC-S4a: the decision ledger under the state home (registered `decisions`, fenced from
       // workers by core); facts ride the project bus (ids only). WICKED_DECISIONS picks the mode.
-      decisionLedger: new DecisionLedger(),
+      decisionLedger,
       decisionsEmit: projectBus !== null ? (type, payload, key) => projectBus.emit(type, payload, key) : null,
     },
   );
