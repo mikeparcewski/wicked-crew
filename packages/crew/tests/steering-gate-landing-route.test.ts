@@ -30,7 +30,7 @@ import { RuleChangedError, ruleRevision } from '../src/governance/rule-revision.
 import { createServer } from '../src/api/server.js';
 import { steeringInboxDir } from '../src/api/governance-steering.js';
 import { steeringLandedRecordPath, steeringProposalPath } from '../src/api/steering-landing.js';
-import type { ConformanceRule, SessionView } from '../src/core/types.js';
+import type { Actor, ConformanceRule, SessionView } from '../src/core/types.js';
 import { removeScratch } from './setup/scratch.js';
 import { withRunViews } from './support/run-views.js';
 
@@ -832,5 +832,71 @@ describe('a drafted id already in force (crew#1846)', () => {
     expect(String((body['landing'] as Record<string, unknown>)['error'])).toMatch(/could not be read, so nothing was landed/u);
     expect(upserted).toHaveLength(0);
     expect(await auditEntries(RUN, 'governance.steering.landing_failed')).toHaveLength(1);
+  });
+});
+
+// Landing a drafted rule is approving it, so with sign-in required it is a person's act on both routes that confirm
+// the gate; an automated account must not change the rules it is judged by.
+describe('with sign-in required only a person approves the drafted rules', () => {
+  let guarded: Awaited<ReturnType<typeof createServer>>;
+  beforeAll(async () => {
+    const actors: Record<string, Actor> = {
+      bot: { id: 'bot', kind: 'agent', trust: 'operator' },
+      root: { id: 'root', kind: 'system', trust: 'admin' },
+      maria: { id: 'maria', kind: 'human', trust: 'operator' },
+    };
+    guarded = await createServer(withRunViews(adapter), {
+      auditPath: join(dir, 'audit-guarded.log'),
+      auth: { mode: 'required', verifiers: [{ name: 'test', verify: async (t: string) => actors[t] ?? null }] },
+    });
+    await guarded.ready();
+  });
+  afterAll(async () => {
+    await guarded.close();
+  });
+  const as = async (who: string, path: string, payload: object) => {
+    const r = await guarded.inject({ method: 'POST', url: `/api/v1${path}`, headers: { authorization: `Bearer ${who}` }, payload });
+    return { status: r.statusCode, body: r.json() as Record<string, unknown> };
+  };
+
+  it.each([
+    ['gate', { approve: true }],
+    ['gate', { approve: true, keepRules: ['POL-0001'] }],
+    ['gate', { approve: true, amend: 'go on' }],
+    ['resume', {}],
+  ])('POST /runs/:id/%s %j: an agent or a system actor is refused, the gate stays open and no rule lands', async (route, answer) => {
+    for (const who of ['bot', 'root']) {
+      const RUN = `guarded-${who}-${route}`;
+      views = [steeringRun(RUN)];
+      writeProposalFile(RUN);
+      const r = await as(who, `/runs/${RUN}/${route}`, answer);
+      expect(r.status, JSON.stringify(r.body)).toBe(403);
+      expect(r.body['code']).toBe('proposal_approve_human_only');
+      expect(confirmCalls).toEqual([]);
+      expect(upserted).toEqual([]);
+    }
+  });
+
+  it.each([['gate', { approve: true }], ['resume', {}]])('POST /runs/:id/%s: a human operator still lands them', async (route, answer) => {
+    const RUN = `guarded-maria-${route}`;
+    views = [steeringRun(RUN)];
+    writeProposalFile(RUN);
+    const r = await as('maria', `/runs/${RUN}/${route}`, answer);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body['landing']).toMatchObject({ outcome: 'landed', ruleIds: ['POL-0001'] });
+  });
+
+  it('an agent may still decline or send back a draft, approve the plan before propose ran, and answer other runs', async () => {
+    views = [steeringRun('guarded-reject')];
+    expect((await as('bot', '/runs/guarded-reject/gate', { approve: false })).status).toBe(200);
+    views = [steeringRun('guarded-back')];
+    expect((await as('bot', '/runs/guarded-back/gate', { approve: false, action: 'request_changes', amend: 'shorter' })).status).toBe(200);
+    const plan = steeringRun('guarded-plan');
+    plan.session.unit_ix = 1;
+    views = [plan];
+    expect((await as('bot', '/runs/guarded-plan/gate', { approve: true })).status).toBe(200);
+    views = [featureRun('guarded-feature')];
+    expect((await as('bot', '/runs/guarded-feature/gate', { approve: true })).status).toBe(200);
+    expect(upserted).toEqual([]);
   });
 });

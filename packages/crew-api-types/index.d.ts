@@ -47,9 +47,9 @@ export type ActorKind = 'human' | 'agent' | 'system' | 'plugin';
  *
  * - `observer` — read-only: every GET, and the `/ws` event stream.
  * - `operator` — does the work: launch/steer/cancel runs, answer gates and
- *   elicitations, open chats and terminals, register repos and workflows.
+ *   elicitations, open chats, register repos and workflows.
  * - `admin` — governs the system: governance writes (policies/rules),
- *   settings writes, and project archive/restore.
+ *   settings writes, project archive/restore and (a person) terminals on the daemon host.
  *
  * Deliberately minimal and enumerated here rather than per-route: unknown
  * mutating routes default to `operator`, reads to `observer` (docs/auth.md).
@@ -211,6 +211,12 @@ export interface HealthResponse {
    *  (crew#471): the daemon serves while the engine is occupied — a large launch is planning. */
   ping: string;
   capabilities?: HealthCapabilities;
+  /**
+   * (api-types next) Whether the person asking may open a terminal (`POST /terminals`), and why not in words for them.
+   * With sign-in required that is a human admin, unless the server sets `WICKED_CREW_TERMINAL_TRUST=operator`. A helper's
+   * sign-in and sign-out do not need it, except pi's sign-in. ABSENT on an older daemon.
+   */
+  terminal?: { allowed: boolean; reason?: string };
   /**
    * Blockers the daemon reports while it still SERVES (additive; wicked-core#411 / wicked-crew#497).
    * One kind today — `state-home.unregistered`: the daemon's state home holds an entry the worker
@@ -2732,7 +2738,8 @@ export interface GateAction {
   rules?: string[];
   /** A plan gate's answer names the held plan revision it answers (`planRev`) — every one, reject included. */
   needsPlanRev?: true;
-  /** (crew) Only a human operator may take it: any other actor is answered 403 `human_operator_only`. */
+  /** (crew) Only a human operator may take it: any other actor is answered 403 `human_operator_only`, or (api-types next)
+   *  `proposal_approve_human_only` where approving lands a steering-author run's drafted rules. */
   humanOnly?: true;
 }
 
@@ -7701,6 +7708,8 @@ export type SeatSignInFailureCode =
   | 'cli_not_installed'
   | 'signin_already_open'
   | 'signin_superseded'
+  /** (api-types next, 403) This sign-in can run shell commands on the daemon host, so it is a human admin's. */
+  | 'terminal_admin_only'
   | 'signin_failed';
 
 /** The body of a refused sign-in. */
@@ -13779,6 +13788,8 @@ export type ApproveProposalResponse =
  * edited copy to the same queue (`payload.edited_from = <id>`), approves it, then rejects the
  * original. `content` is for memory proposals only (400 otherwise; 404 when `id` is not pending;
  * 409 while another accept of the same `id` is in flight); a policy proposal takes `reach` alone.
+ * Approving is a person's: any other actor gets 403 `proposal_approve_human_only` (`knowledge_review_human_only`
+ * for a data shape).
  */
 export interface ApproveProposalBody {
   /** The edited memory text (replaces `payload.content`). */
@@ -14447,7 +14458,8 @@ export interface ForgetKnowledgeResponse {
  * tier, scope and facets (`memory.capture`), then erases the old one by id. Erase-by-id is checked
  * before anything is written. When a later step does not answer as expected, crew re-reads the store:
  * a replacement that landed is a 200; a new copy beside a surviving old memory is taken back out.
- * 400: empty or unchanged `content`; 404: no memory has that id; 409: an edit of the same memory is in
+ * 400: empty or unchanged `content`; 403 `proposal_approve_human_only`: an actor that is not a person named an
+ * approved memory (`proposal:` id); 404: no memory has that id; 409: an edit of the same memory is in
  * flight; 501 `estate_upgrade_required`: the estate cannot erase by id (nothing was written); 502: an
  * estate step failed, and the error says what the store holds now (nothing changed, or which ids remain).
  */
@@ -16903,7 +16915,8 @@ export interface McpApprovalsResponse {
  * `POST /mcp/approvals`, an audited edit of the ledger rules' `excludes`. `mcp:<server>` approves
  * the server's FIRST USE (`MCP-FIRST-USE`); its write tools still ask in balanced mode.
  * `mcp:<server>/<tool>` approves that tool's first use and its writes (`MCP-POSTURE-WRITE` too).
- * An approval never lifts an engine gate or an explicit deny rule.
+ * An approval never lifts an engine gate or an explicit deny rule. A human operator's: any other actor gets 403
+ * `approval_human_only` (revoking stays open to an operator token of any kind).
  */
 export interface McpApprovalBody {
   subject: string;
@@ -19041,7 +19054,8 @@ export type McpInspectTarget =
       address?: McpAddressPolicy;
     };
 
-/** `POST /mcp-inspect/sessions` */
+/** `POST /mcp-inspect/sessions`. A typed `command` runs on the daemon host, so with sign-in required it needs a person
+ *  who may open a terminal (`HealthResponse.terminal`): anyone else gets 403 `terminal_admin_only`. */
 export interface McpInspectStartBody {
   target: McpInspectTarget;
 }

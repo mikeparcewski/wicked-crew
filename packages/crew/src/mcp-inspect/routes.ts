@@ -4,7 +4,8 @@
  *  - `POST /mcp-inspect/sessions {target}` (HUMAN-only): connect and run the handshake. `201` with
  *    the session (its state may be `failed`, with the server's stderr in the log). `409
  *    secret_missing` for a registry server whose secret resolves to nothing (never connected
- *    unauthenticated); `429` past {@link MAX_SESSIONS}.
+ *    unauthenticated); `429` past {@link MAX_SESSIONS}. A typed command also needs whoever may open a terminal
+ *    (403 `terminal_admin_only`): both run a program of the caller's choosing on this host.
  *  - `POST /mcp-inspect/sessions/:id/rpc {method, params?}` (HUMAN-only): one allowed request, its
  *    answer (`504` after 60 s; a late answer still lands in the log).
  *  - `GET /mcp-inspect/sessions/:id/log?after=&wait=` (operator, set explicitly: a GET is otherwise
@@ -27,7 +28,7 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 
 import { gitlabGlabTransport } from '../knowledge/trackers/gitlab-glab.js';
 import { GITLAB_GLAB_COMMAND, gitlabGlabEntry } from '../knowledge/trackers/profiles/gitlab.js';
-import { LOCAL_ACTOR, trustAtLeast } from '../api/auth.js';
+import { LOCAL_ACTOR, TERMINAL_ADMIN_ONLY, TerminalAccess, trustAtLeast } from '../api/auth.js';
 import type { Actor, McpInspectLogResponse, McpInspectRpcResponse, McpInspectStartResponse } from '../core/types.js';
 import type { McpUpstreamConfig } from '../mcp/probe.js';
 import { canonicalJson } from '../mcp/classify.js';
@@ -144,6 +145,8 @@ const RpcSchema = z.strictObject({ method: z.string().min(1).max(128), params: r
 export interface InspectRoutesDeps {
   /** Absent: no MCP registry on this daemon, so `{server}` targets answer 404. */
   registry?: InspectRegistry;
+  /** Who may use a terminal, so who may type a command here. Absent = a human admin. */
+  terminals?: TerminalAccess;
   open?: TransportOpener;
   sessions?: InspectSessions;
   /** Tests only: the per-call deadline (default 60 s). */
@@ -207,6 +210,7 @@ export function registerMcpInspectRoutes(app: FastifyInstance, deps: InspectRout
   /** The registry config each registry-server session connected with (G1's grant check binds to it). */
   const connectedTo = new WeakMap<InspectSession, McpUpstreamConfig>();
   const open = deps.open ?? openTransport;
+  const terminals = deps.terminals ?? new TerminalAccess();
   const actorOf = (req: { actor?: Actor }): Actor => req.actor ?? LOCAL_ACTOR;
   const humanOnly = (req: FastifyRequest, reply: FastifyReply): boolean => {
     const actor = actorOf(req);
@@ -248,6 +252,9 @@ export function registerMcpInspectRoutes(app: FastifyInstance, deps: InspectRout
       if (!humanOnly(req, reply)) return reply;
       const parsed = StartSchema.safeParse(req.body);
       if (!parsed.success) return reply.code(400).send({ code: 'bad_request', error: `body must be { target: {server} | {command, args?, env?, cwd?} | {url, transport?, headers?} }: ${parsed.error.issues[0]?.message ?? ''}` });
+      if ('command' in parsed.data.target && !terminals.mayOpen(actorOf(req))) {
+        return reply.code(403).send({ code: TERMINAL_ADMIN_ONLY, error: `Connecting to a typed command starts it on the daemon host, like a terminal: ${terminals.reason(actorOf(req))}` });
+      }
       try {
         if (!sessions.hasRoom()) throw new InspectError(429, 'too_many_sessions', 'at most 4 inspector sessions at once; disconnect one first');
         const { spec, describe, secrets, registered } = await resolve(parsed.data.target, deps.registry);

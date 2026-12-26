@@ -1355,8 +1355,12 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
 
   app.post(
     `${V}/mcp/approvals`,
-    { config: { manifest: { requestType: 'McpApprovalBody', responseType: 'McpApprovalResponse', statusCodes: [200, 400, 404, 503] } } },
+    { config: { manifest: { requestType: 'McpApprovalBody', responseType: 'McpApprovalResponse', statusCodes: [200, 400, 403, 404, 503] } } },
     async (req, reply) => {
+      // An approval exempts its subject from two rules the workers are judged by, so it is a person's. Revoking only
+      // tightens them, so it stays any operator's.
+      const actor = deps.actorOf(req);
+      if (!mayGrantWrite(actor)) return humanOperatorOnly(reply, actor, 'approve a server or a tool for the workers', 'approval_human_only');
       const p = policies(reply);
       if (p === null) return reply;
       const parsed = McpApprovalSchema.safeParse(req.body);

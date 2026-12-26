@@ -6,6 +6,7 @@ import type { SeatSignInFailure, SeatSignInFailureCode } from 'wicked-crew-api-t
 
 import type { CoreAdapter } from '../core/adapter.js';
 import type { SeatContainerLoginOutcome } from '../core/types.js';
+import { LOCAL_ACTOR, TERMINAL_ADMIN_ONLY, TerminalAccess } from './auth.js';
 import type { RosterWithStanding } from './roster-standing.js';
 import type { SeatHealthTracker } from './seat-health.js';
 import { execCapped } from '../core/exec.js';
@@ -74,6 +75,11 @@ export function isNativeAgyHostLogin(cli: string, env: NodeJS.ProcessEnv = proce
 export function containerSignInOn(cli: string): 'host' | 'container' {
   return ['codex', 'pi', 'opencode'].includes(cli) ? 'host' : 'container';
 }
+
+/** Whether `cli`'s sign-in is as good as a shell on this host: pi signs in inside its own interactive program, whose
+ *  `!command` input runs a shell command (the engine turns off its tools, not that). Every other sign-in runs one login
+ *  command here, or runs in a login container. */
+const signInIsShell = (cli: string): boolean => cli === 'pi' && containerSignInOn(cli) === 'host';
 
 /** The gateway dir spelled as the ENGINE spells it: the canonical state home (its `--db` parent,
  *  canonicalized) + `gateway`. The gateway's name hashes this path, so a symlinked spelling
@@ -361,13 +367,15 @@ export interface SeatContainerLoginRouteDeps {
   containerStatus: SeatContainerStatus;
   seatHealth: SeatHealthTracker;
   seatLoginDeps: SeatLoginDeps;
+  /** Who may use a terminal: a sign-in's is its starter's. Absent = a human admin's. */
+  terminals?: TerminalAccess;
   parseSession: (body: unknown) => { success: true; data: { cols?: number | undefined; rows?: number | undefined } } | { success: false };
 }
 
 /** Sign-in reservations belong to the daemon, not a browser socket: explicit close and expiry
  *  invalidate their generation before any terminal exit can ingest into a newer session. */
 export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: SeatContainerLoginRouteDeps): void {
-  const { adapter, rosterWithStanding, containerStatus, seatHealth, seatLoginDeps, parseSession } = input;
+  const { adapter, rosterWithStanding, containerStatus, seatHealth, seatLoginDeps, terminals = new TerminalAccess(), parseSession } = input;
   const V = '/api/v1';
   const message = (err: unknown): string => err instanceof Error ? err.message : String(err);
   const failureBody = (stderr: string, cli: string): SeatSignInFailure => {
@@ -459,7 +467,7 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
   app.post(
     `${V}/seats/:cli/container-login`,
     {
-      config: { manifest: { requestType: 'SeatSessionBody', responseType: 'SeatContainerLoginResponse', statusCodes: [201, 400, 404, 409, 500, 502] } },
+      config: { manifest: { requestType: 'SeatSessionBody', responseType: 'SeatContainerLoginResponse', statusCodes: [201, 400, 403, 404, 409, 500, 502] } },
       errorHandler: (error, req, reply) => {
         const { cli } = req.params as { cli: string };
         const status = error.statusCode ?? 500;
@@ -469,6 +477,10 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
     async (req, reply) => {
       const { cli } = req.params as { cli: string };
       if (!loginSeat(cli)) return reply.code(404).send(failureBody(`terminal login unavailable for seat: ${cli}`, cli));
+      const actor = req.actor ?? LOCAL_ACTOR;
+      if (signInIsShell(cli) && !terminals.mayOpen(actor)) {
+        return reply.code(403).send({ code: TERMINAL_ADMIN_ONLY, cli, error: `Signing in ${cli} opens its own interactive program, which can run shell commands: ${terminals.reason(actor)}` } satisfies SeatSignInFailure);
+      }
       const parsed = parseSession(req.body ?? {});
       if (!parsed.success) return reply.code(400).send(failureBody('Invalid request body', cli));
       for (let open = openLogins.get(cli); open !== undefined; open = openLogins.get(cli)) {
@@ -628,6 +640,7 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
         return reply.code(400).send(failureBody(message(err), cli));
       }
       session.terminalId = termId;
+      terminals.started(termId, actor);
       if (nativeAgy || containerSignInOn(cli) === 'host') {
         const id = termId;
         session.finish = () => {

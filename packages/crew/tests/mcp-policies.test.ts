@@ -21,6 +21,7 @@ import { LOCAL_ACTOR } from '../src/api/auth.js';
 import { registerMcpRoutes } from '../src/api/mcp.js';
 import { CoreAdapter } from '../src/core/adapter.js';
 import type {
+  Actor,
   ConformanceRule,
   McpApprovalResponse,
   McpApprovalsResponse,
@@ -322,6 +323,38 @@ describe('approvals are audited edits of the ledger rules', () => {
     expect(trail).toContain('mcp.approval.granted');
     expect(trail).toContain('mcp.approval.revoked');
     expect(trail).toContain('governance.rule.upserted');
+  });
+
+  it('approving is a person\'s: an agent or system actor is refused and no rule changes; revoking, which only tightens, stays open', async () => {
+    await register();
+    let actor: Actor = { id: 'bot', kind: 'agent', trust: 'operator' };
+    const guarded = Fastify();
+    registerMcpRoutes(guarded, {
+      registry, audit, actorOf: () => actor,
+      policies: new McpPolicies(registry, { listRules: () => adapter.listConformanceRules(), upsertRule: (r) => adapter.upsertConformanceRule(r), previewCalls: (j) => adapter.previewMcpCalls(j) }),
+    });
+    await guarded.ready();
+    const approveAs = (subject: string) => guarded.inject({ method: 'POST', url: '/api/v1/mcp/approvals', payload: { subject } });
+    const approved = async () => ((await call('GET', '/mcp/approvals')).json() as McpApprovalsResponse).approved.length;
+    try {
+      const before = await approved();
+      for (const kind of ['agent', 'system', 'plugin'] as const) {
+        actor = { id: 'bot', kind, trust: 'admin' };
+        for (const subject of ['mcp:fx', 'mcp:fx/wt_plain']) {
+          const r = await approveAs(subject);
+          expect(r.statusCode, r.body).toBe(403);
+          expect(r.json()).toMatchObject({ code: 'approval_human_only' });
+        }
+      }
+      expect(await approved()).toBe(before);
+      actor = { id: 'maria', kind: 'human', trust: 'operator' };
+      expect((await approveAs('mcp:fx/wt_plain')).statusCode).toBe(200);
+      actor = { id: 'bot', kind: 'agent', trust: 'operator' };
+      expect((await guarded.inject({ method: 'DELETE', url: `/api/v1/mcp/approvals/${encodeURIComponent('mcp:fx/wt_plain')}` })).statusCode).toBe(200);
+      expect(await approved()).toBe(before);
+    } finally {
+      await guarded.close();
+    }
   });
 
   it('a ledger write that fails part-way is rolled back, and what it left changed is audited', async () => {

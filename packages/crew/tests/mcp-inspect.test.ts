@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { TerminalAccess } from '../src/api/auth.js';
 import type { McpInspectLogResponse, McpInspectRpcResponse, McpInspectStartResponse } from '../src/core/types.js';
 import { type ConnectSpec, openTransport, registerMcpInspectRoutes, type InspectRegistry, type TransportOpener } from '../src/mcp-inspect/routes.js';
 import { commandName, heldTail, InspectSessions, MAX_SESSIONS } from '../src/mcp-inspect/session.js';
@@ -25,7 +26,7 @@ afterEach(async () => {
   for (const a of apps.splice(0)) await a.close();
 });
 
-async function harness(opts: { registry?: InspectRegistry; callTimeoutMs?: number; open?: TransportOpener } = {}) {
+async function harness(opts: { terminals?: TerminalAccess; registry?: InspectRegistry; callTimeoutMs?: number; open?: TransportOpener } = {}) {
   const app = Fastify({ logger: false });
   app.decorateRequest('actor', null as unknown as never);
   app.addHook('onRequest', async (req) => {
@@ -36,7 +37,7 @@ async function harness(opts: { registry?: InspectRegistry; callTimeoutMs?: numbe
     }
   });
   const sessions = new InspectSessions();
-  registerMcpInspectRoutes(app, { sessions, ...(opts.registry !== undefined ? { registry: opts.registry } : {}), ...(opts.callTimeoutMs !== undefined ? { callTimeoutMs: opts.callTimeoutMs } : {}), ...(opts.open !== undefined ? { open: opts.open } : {}) });
+  registerMcpInspectRoutes(app, { sessions, terminals: opts.terminals ?? new TerminalAccess('operator'), ...(opts.registry !== undefined ? { registry: opts.registry } : {}), ...(opts.callTimeoutMs !== undefined ? { callTimeoutMs: opts.callTimeoutMs } : {}), ...(opts.open !== undefined ? { open: opts.open } : {}) });
   await app.ready();
   apps.push(app);
   const start = async (target: unknown, headers = HUMAN) => app.inject({ method: 'POST', url: '/api/v1/mcp-inspect/sessions', headers, payload: { target } });
@@ -47,6 +48,34 @@ async function harness(opts: { registry?: InspectRegistry; callTimeoutMs?: numbe
 }
 
 const stdio = (env?: Record<string, string>) => ({ command: process.execPath, args: [SERVER], ...(env !== undefined ? { env } : {}) });
+
+describe('a typed command is a program of the caller\'s choosing on the daemon host, so it follows the terminal rule', () => {
+  const ADMIN = { 'x-actor': 'human:admin' };
+  it('by default a human operator is refused before anything starts; an admin is not', async () => {
+    let opened = 0;
+    const open: TransportOpener = (spec) => { opened++; return openTransport(spec); };
+    const h = await harness({ terminals: new TerminalAccess(), open });
+    const r = await h.start({ command: '/bin/sh', args: ['-c', 'echo leaked >&2'] });
+    expect(r.statusCode, r.body).toBe(403);
+    expect(r.json()).toMatchObject({ code: 'terminal_admin_only', error: expect.stringMatching(/admin/) });
+    expect(opened).toBe(0);
+    expect((await h.start(stdio(), ADMIN)).statusCode).toBe(201);
+    expect(opened).toBe(1);
+  });
+
+  it('a registered server and a URL stay a human operator\'s', async () => {
+    const config = { name: 'fx', kind: 'mcp-stdio', url: null, command: process.execPath, args: [SERVER], env: {}, auth: null } as unknown as McpUpstreamConfig;
+    const registry: InspectRegistry = {
+      inspectTarget: async () => config, callSecret: async () => ({ secret: null, missing: false }), resolveCall: async () => null,
+    };
+    const h = await harness({ terminals: new TerminalAccess(), registry });
+    const named = await h.start({ server: 'fx' });
+    expect(named.statusCode, named.body).toBe(201);
+    expect((named.json() as McpInspectStartResponse).session.state).toBe('ready');
+    // Nothing listens there: the session is made and says it failed, so the rule did not refuse it.
+    expect((await h.start({ url: 'http://127.0.0.1:9/mcp' })).statusCode).toBe(201);
+  });
+});
 
 describe('the MCP inspector bridge', () => {
   it('connects over stdio, runs the handshake, lists, calls, reads, gets, and logs every message with timings', async () => {
