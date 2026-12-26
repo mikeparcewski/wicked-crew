@@ -654,6 +654,13 @@ versioned independently of the daemon. The daemon's route layer imports the work
 studio pins the published contract; `packages/crew/tests/wire-contract.test.ts` fails the
 typecheck if the daemon's responses ever stop satisfying it.
 
+## Changelog entries
+
+Every PR adds one `changelog.d/<slug>.md` fragment (`category: fixed`, then the text) and never edits
+`CHANGELOG.md`, so PRs do not conflict on it. Docs-only and bot PRs are exempt; see
+[`changelog.d/README.md`](changelog.d/README.md). The train's version PR runs `npm run changelog:assemble -- <version>`
+before `npm run stamp:api-types -- <version>`.
+
 ## Where things are
 
 - `.product/` — requirements and design notes (REQ-*, DES-*). Gitignored and in no commit, so a fresh
