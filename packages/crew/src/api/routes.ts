@@ -2343,7 +2343,8 @@ export function registerRoutes(
   // default is the real spawn-per-call `wicked-estate-mcp` client; route tests inject a stub so no
   // process is ever spawned.
   const announceShared = (frame: SharedChangedFrame): void => runtime.broadcast?.(frame as unknown as CoreEvent);
-  const estateTool = announcingEstate(runtime.callEstateTool ?? callEstateTool, announceShared);
+  const plainEstateTool = runtime.callEstateTool ?? callEstateTool;
+  const estateTool = announcingEstate(plainEstateTool, announceShared);
   // DC-S4a: decision capture over the structured hosts (gate note, elicitation, inject). Words are
   // recorded post-commit, off the request path, and only from a human actor (decisions/ingest.ts).
   const decisions: DecisionService | null =
@@ -2352,7 +2353,8 @@ export function registerRoutes(
           ledger: runtime.decisionLedger,
           mode: runtime.decisionsMode ?? resolveDecisionsMode(),
           authMode: security.authMode,
-          estateTool,
+          estateTool: plainEstateTool,
+          announce: announceShared,
           adapter,
           audit,
           emit: runtime.decisionsEmit ?? null,
@@ -5344,7 +5346,7 @@ export function registerRoutes(
       const found = await adapter.archiveRun(id, parsed.data.archived, parsed.data.note);
       if (!found) return reply.code(404).send({ error: 'Run not found' });
       if (parsed.data.archived) freeStagedDocuments(id, true);
-      announceShared({ type: 'sharedChanged', kind: 'run', session: id });
+      announceShared({ type: 'sharedChanged', kind: 'run', run_id: id });
       return { runId: id, archived: parsed.data.archived };
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -5428,7 +5430,7 @@ export function registerRoutes(
         const found = await adapter.archiveRun(id, true, parsed.data.note);
         if (found) {
           freeStagedDocuments(id, true);
-          announceShared({ type: 'sharedChanged', kind: 'run', session: id });
+          announceShared({ type: 'sharedChanged', kind: 'run', run_id: id });
         }
         results.push(found ? { id, ok: true } : { id, ok: false, error: 'not found' });
       } catch (e: unknown) {
@@ -12903,7 +12905,10 @@ export function registerRoutes(
     }
     let rejected: RejectProposalResponse;
     try {
-      rejected = (await estateTool('proposal.reject', { id })) as RejectProposalResponse;
+      // A decision's entry not linked to it yet: said the way the decision's own entries are, never to the whole team.
+      const own = decisions === null ? null : await decisions.unlinkedDecisionOf(id.trim());
+      rejected = (await (own === null ? estateTool : plainEstateTool)('proposal.reject', { id })) as RejectProposalResponse;
+      if (own !== null) decisions?.queueChanged(own);
     } catch (err) {
       return estateUpstreamError(reply, err);
     }

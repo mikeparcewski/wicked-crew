@@ -19,7 +19,8 @@ import { registerRoutes, type RegisteredRoutes } from '../src/api/routes.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import type { ConformanceRule, DecisionView } from '../src/core/types.js';
 import { DecisionLedger } from '../src/decisions/ledger.js';
-import { DecisionService } from '../src/decisions/land.js';
+import { DecisionService, newDecisionId } from '../src/decisions/land.js';
+import type { DecisionRecord } from '../src/decisions/types.js';
 import { MembershipIndex } from '../src/projects/membership-index.js';
 import { withRunViews } from './support/run-views.js';
 
@@ -213,6 +214,62 @@ async function list(h: Harness, headers: Record<string, string> = HUMAN, q = '')
 }
 
 describe('DC-S4a structured hosts → ledger → one landing path', () => {
+  // A decision's own queue entry: its lifecycle is told to the people who may read the decision, not to the team.
+  const heard = (h: Harness): unknown[] => h.frames.filter((f) => (f as { type: string }).type === 'sharedChanged').splice(0);
+  const taken = (h: Harness, origin: Record<string, unknown>, over: Record<string, unknown> = {}): DecisionRecord => {
+    const record = {
+      op: 'record', v: 1, id: newDecisionId(), at: Date.now(), project_id: 'kestrel', host: 'chat',
+      origin: { actor: { id: 'human-1', kind: 'human', trust: 'operator' }, auth_mode: 'required', words: 'w', message_sha256: 'x', proposal: null, words_source: 'typed', redacted: false, ...origin },
+      labels: { deterministic: { template: null, exclusions: [], dgc: { durable: true, general: true, checkable: true }, recurrence: { count: 0, first_at: 0, projects: [] } } },
+      derived: { statement: 'always run the kestrel checks', polarity: 'do', key: 'k', scope: 'project', steering_type: 'testing' }, route: 'offer', ...over,
+    } as unknown as DecisionRecord;
+    h.ledger.appendRecord(record);
+    return record;
+  };
+  const ME = { id: 'human-1', kind: 'human', trust: 'operator' } as const;
+
+  it('a private chat\'s decision tells the team nothing while it is filed, dismissed, matched to a rule or withdrawn', async () => {
+    const h = await harness();
+    const dismissed = taken(h, { chat_id: 'c1' });
+    await h.service.offer(dismissed);
+    await h.service.dismiss(dismissed.id, ME, 'one-off');
+    const same = taken(h, { chat_id: 'c1' }, { route: 'maybe-restated', rule_ref: 'r-old' });
+    await h.service.offer(same);
+    await h.service.same(same.id, ME, true);
+    // Turned down from the review queue, linked to its decision or (a crash before the link was written) not yet.
+    const queued = taken(h, { chat_id: 'c1' });
+    const pid = await h.service.offer(queued);
+    expect((await h.app.inject({ method: 'POST', url: `/api/v1/proposals/${pid}/reject`, headers: HUMAN })).statusCode).toBe(200);
+    const unlinked = taken(h, { chat_id: 'c1' });
+    const { id: loose } = (await h.estate.tool('proposal.submit', { kind_type: 'policy:testing', payload: { rule: 'x', decision: { id: unlinked.id } }, facets: {} })) as { id: string };
+    expect((await h.app.inject({ method: 'POST', url: `/api/v1/proposals/${loose}/reject`, headers: HUMAN })).statusCode).toBe(200);
+    expect(heard(h)).toEqual([]);
+  });
+
+  it('a private chat\'s decision that becomes a rule for the team is announced, without naming it', async () => {
+    const h = await harness();
+    const d = taken(h, { chat_id: 'c1' });
+    await h.service.offer(d);
+    expect(heard(h)).toEqual([]);
+    await h.service.remember(d.id, ME, { how: 'chip' });
+    expect(heard(h)).toEqual([{ type: 'sharedChanged', kind: 'proposal' }]);
+  });
+
+  it('a decision taken at a job\'s gate names the job, so the job\'s own readers hear of its queue entry', async () => {
+    const h = await harness();
+    const d = taken(h, { run_id: 'r1' });
+    await h.service.offer(d);
+    await h.service.dismiss(d.id, ME, 'one-off');
+    expect(heard(h)).toEqual([{ type: 'sharedChanged', kind: 'proposal', run_id: 'r1' }, { type: 'sharedChanged', kind: 'proposal', run_id: 'r1' }]);
+  });
+
+  it('an ordinary proposal turned down is still announced to the team', async () => {
+    const h = await harness();
+    const { id } = (await h.estate.tool('proposal.submit', { kind_type: 'memory', payload: { content: 'x' }, facets: {} })) as { id: string };
+    expect((await h.app.inject({ method: 'POST', url: `/api/v1/proposals/${id}/reject`, headers: HUMAN })).statusCode).toBe(200);
+    expect(heard(h)).toEqual([{ type: 'sharedChanged', kind: 'proposal' }]);
+  });
+
   it('a gate answer that asks for nothing more is announced once it is recorded, by id only', async () => {
     const h = await harness();
     await gateNote(h, 'r1', 'looks fine to me');

@@ -11,7 +11,7 @@
 import { randomUUID } from 'node:crypto';
 
 import type { CoreAdapter } from '../core/adapter.js';
-import type { Actor, ConformanceRule, DecisionChangedFrame, SteeringType } from '../core/types.js';
+import type { Actor, ConformanceRule, DecisionChangedFrame, SharedChangedFrame, SteeringType } from '../core/types.js';
 import { trustAtLeast, type AuthMode } from '../api/auth.js';
 import type { AuditLog } from '../api/audit.js';
 import { recordProposalDecision } from '../api/proposal-decisions.js';
@@ -54,6 +54,10 @@ export interface DecisionDeps {
   audit: AuditLog;
   emit?: DecisionBusEmit | null;
   broadcast?: (frame: DecisionChangedFrame) => void;
+  /** Tells the team's open pages that the shared review queue changed. `estateTool` here is the plain client: what is said
+   *  about a decision's own queue entry is decided in this service ({@link DecisionService.queueChanged}), which knows
+   *  whose decision it is. */
+  announce?: (frame: SharedChangedFrame) => void;
   log?: (msg: string) => void;
   now?: () => number;
 }
@@ -165,6 +169,30 @@ export class DecisionService {
   /** A decision was just recorded: the people who may see it hear of it, whether or not anything follows. */
   recorded(id: string): void {
     this.changed(id);
+  }
+
+  /**
+   * This decision's own queue entry was filed or withdrawn. One from a chat is its opener's: they hear of it through
+   * `decisionChanged`, and nobody else hears anything, not even that something happened. One from a job names the job, so
+   * the socket keeps a private chat's run from everyone but its opener.
+   */
+  queueChanged(record: DecisionRecord): void {
+    const { chat_id: chat, run_id: run } = record.origin;
+    if (chat !== undefined || run === undefined) return;
+    this.deps.announce?.({ type: 'sharedChanged', kind: 'proposal', run_id: run });
+  }
+
+  /** The decision is a rule for the team now: its queue entry left the queue for everyone. */
+  private promoted(): void {
+    this.deps.announce?.({ type: 'sharedChanged', kind: 'proposal' });
+  }
+
+  /** The decision that filed a queue entry the ledger does not link yet (a crash before the link was written), or `null`. */
+  async unlinkedDecisionOf(proposalId: string): Promise<DecisionRecord | null> {
+    if (this.deps.ledger.pending().length === 0) return null;
+    const listed = (await this.deps.estateTool('proposal.list', { state: 'pending' })) as { proposals?: Array<{ id: string; payload?: unknown }> };
+    const named = (listed.proposals?.find((p) => p.id === proposalId)?.payload as { decision?: { id?: unknown } } | undefined)?.decision?.id;
+    return typeof named === 'string' ? this.deps.ledger.record(named) : null;
   }
 
   private outcome(o: Omit<DecisionOutcome, 'op' | 'at'>): void {
@@ -282,6 +310,7 @@ export class DecisionService {
     if (typeof submitted?.id !== 'string' || submitted.id === '') {
       throw new DecisionError(502, 'proposal.submit returned no id');
     }
+    this.queueChanged(record);
     return submitted.id;
   }
 
@@ -408,6 +437,7 @@ export class DecisionService {
       rule_id: landing.ruleId,
       ...(Object.keys(editsRecorded).length > 0 ? { edits: editsRecorded } : {}),
     });
+    this.promoted();
     const at = this.now();
     await this.fact(
       DECISION_REMEMBERED,
@@ -425,9 +455,11 @@ export class DecisionService {
   }
 
   /** Withdraw a proposal crew filed itself (best effort); a withdrawal that happened is recorded as crew's (crew#1261). */
-  private async withdrawOwn(proposalId: string, actor: Actor): Promise<void> {
+  private async withdrawOwn(proposalId: string, actor: Actor, record: DecisionRecord): Promise<void> {
     const rejected = await this.deps.estateTool('proposal.reject', { id: proposalId }).then(() => true, () => false);
-    if (rejected) recordProposalDecision(this.deps.audit, actor, proposalId, 'withdrawn');
+    if (!rejected) return;
+    recordProposalDecision(this.deps.audit, actor, proposalId, 'withdrawn');
+    this.queueChanged(record);
   }
 
   /** Approve a proposal; one already approved (a re-drive after a crash) is not an error. */
@@ -475,6 +507,7 @@ export class DecisionService {
         await this.deps.estateTool('proposal.reject', { id: view.proposal_id });
         // crew#1261: the person turned its proposal down.
         recordProposalDecision(this.deps.audit, actor, view.proposal_id, 'rejected');
+        this.queueChanged(this.requireRecord(id));
       } catch (err) {
         // A landing_failed decision's proposal may be approved (a pre-fix landing, or an approve
         // estate committed without confirming); estate rejects only pending ones. Still dismissable.
@@ -514,6 +547,7 @@ export class DecisionService {
         await this.deps.estateTool('proposal.reject', { id: view.proposal_id });
         // crew#1261: the person said it restates a rule they already have.
         recordProposalDecision(this.deps.audit, actor, view.proposal_id, 'restated');
+        this.queueChanged(record);
         // The rule lands before the approval: a landing_failed decision may have a live rule.
         const withdrawn = await withdrawLandedRule(this.deps.adapter, view.proposal_id);
         if (withdrawn !== null) throw new DecisionError(502, withdrawn);
@@ -568,7 +602,7 @@ export class DecisionService {
     });
     if (landing.outcome !== 'landed' || landing.ruleId === undefined) {
       // Withdraw the proposal this widening just filed: nothing landed, and a retry files its own.
-      await this.withdrawOwn(proposalId, actor);
+      await this.withdrawOwn(proposalId, actor, record);
       throw new DecisionError(502, landing.error ?? 'the widening failed to land');
     }
     try {
@@ -583,7 +617,7 @@ export class DecisionService {
       } catch (retireErr) {
         retired = `retiring rule ${landing.ruleId} FAILED (${message(retireErr)})`;
       }
-      await this.withdrawOwn(proposalId, actor);
+      await this.withdrawOwn(proposalId, actor, record);
       throw new DecisionError(502, `the review queue (estate) refused the widening after its rule landed: ${message(err)}; ${retired}`);
     }
     for (const old of supersedes) {
@@ -596,6 +630,7 @@ export class DecisionService {
     for (const r of remembered) {
       this.outcome({ id: r.record.id, state: 'widened', by: byOf(actor), rule_id: landing.ruleId, proposal_id: proposalId });
     }
+    this.promoted();
     await this.fact(
       DECISION_WIDENED,
       { decision_id: id, rule_id: landing.ruleId, superseded_count: supersedes.length },

@@ -207,7 +207,7 @@ describe('GET /interactive/docs — daemon-wide, non-spawning', () => {
   it('a private chat\'s run is named only to its opener; the document stays listed for the team', async () => {
     const app3 = Fastify({ logger: false });
     app3.addHook('onRequest', async (req) => {
-      (req as { actor?: unknown }).actor = { id: String(req.headers['x-who']), kind: 'human', trust: 'operator' };
+      (req as { actor?: unknown }).actor = { id: String(req.headers['x-who']), kind: 'human', trust: ({ watcher: 'observer', root: 'admin' } as Record<string, string>)[String(req.headers['x-who'])] ?? 'operator' };
     });
     registerRoutes(
       app3,

@@ -1615,7 +1615,7 @@ export async function createServer(
     },
     submit: async (runId, agent, args) => {
       const id = await submitLearning(runId, agent, args);
-      if (id !== null) announceShared({ type: 'sharedChanged', kind: 'proposal', session: runId });
+      if (id !== null) announceShared({ type: 'sharedChanged', kind: 'proposal', run_id: runId });
       return id;
     },
     newWorkSeats: readNewWorkSeats,

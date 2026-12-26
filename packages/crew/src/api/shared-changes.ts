@@ -6,7 +6,7 @@
  * one; it never carries a name, a text or a count (`SharedChangedFrame`, api-types).
  *
  * The audience is decided where every frame's is, at the socket (`server.ts`):
- *   - a frame about a job names it as `session` (a member as `member: { kind, ref }`), so `frameHiddenFrom` keeps a
+ *   - a frame about a job names it as `run_id` (never `session`: a page would take it for a frame OF the job; a member as `member: { kind, ref }`), so `frameHiddenFrom` keeps a
  *     private chat's run or chat from everyone but its opener;
  *   - a `decisionChanged` frame is checked against the decision itself ({@link decisionFrameHidden}).
  *
@@ -58,7 +58,7 @@ const FROM_AUDIT: Readonly<Record<string, (detail: Record<string, unknown>, runI
 
 /** A record of a job. Without the job's id its audience cannot be decided, so nothing is said. */
 function aboutRun(kind: SharedChangedFrame['kind'], runId: string | undefined): Body | null {
-  return runId === undefined || runId === '' ? null : { kind, session: runId };
+  return runId === undefined || runId === '' ? null : { kind, run_id: runId };
 }
 
 /** The notice for one audit entry, or `null` when it changes no shared record. */

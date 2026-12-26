@@ -9,7 +9,9 @@ import { tokenHash } from '../src/api/auth.js';
 import { createServer } from '../src/api/server.js';
 import { announcingEstate, announcingProjectBus, sharedChangeOfAudit, sharedChangeOfProjectFact } from '../src/api/shared-changes.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
-import type { LaunchRunInput, SharedChangedFrame } from '../src/core/types.js';
+import type { CoreEvent, LaunchRunInput, SharedChangedFrame } from '../src/core/types.js';
+import { busTesting } from '../src/core/bus.js';
+import { broadcast } from '../src/events/bus.js';
 import { DecisionLedger } from '../src/decisions/ledger.js';
 import { newDecisionId } from '../src/decisions/land.js';
 import type { DecisionRecord } from '../src/decisions/types.js';
@@ -23,7 +25,7 @@ describe('what a change announces', () => {
     expect(sharedChangeOfAudit({ action: 'schedule.saved', detail: { id: 'nightly', workflow: 'w', everyHours: 24 } })).toEqual({ type: 'sharedChanged', kind: 'schedule', id: 'nightly' });
     expect(sharedChangeOfAudit({ action: 'governance.rule.upserted', detail: { id: 'r1', statement: 'SECRET' } })).toEqual({ type: 'sharedChanged', kind: 'rule', id: 'r1' });
     expect(sharedChangeOfAudit({ action: 'apps.app.created', detail: { app: 'sales', projectId: 'p1', repoId: 'x' } })).toEqual({ type: 'sharedChanged', kind: 'app', id: 'sales', project_id: 'p1' });
-    expect(sharedChangeOfAudit({ action: 'run.delivered', runId: 'run-1', detail: { url: 'https://example.test/pr/1' } })).toEqual({ type: 'sharedChanged', kind: 'run', session: 'run-1' });
+    expect(sharedChangeOfAudit({ action: 'run.delivered', runId: 'run-1', detail: { url: 'https://example.test/pr/1' } })).toEqual({ type: 'sharedChanged', kind: 'run', run_id: 'run-1' });
   });
 
   it('personal work is not announced: an unaccepted app turn, a chat action, a helper choice, a job record with no job', () => {
@@ -69,24 +71,30 @@ describe('who hears of it, over real sockets', () => {
   const WHO = ['owner', 'other', 'observer', 'admin'] as const;
   type Who = (typeof WHO)[number];
 
-  it('shared changes reach the team; a private chat\'s job and decision reach only its opener', async ({ onTestFinished }) => {
+  const PROJECT = { id: 'p1', name: 'P1', description: null, status: 'active', scope: 'project:p1', created_at: 1, updated_at: 1 };
+  const BUS = '/shared-changes/bus.db';
+
+  /** A sign-in daemon with four people. `relays`: with the project events and the interactive relay on. `kept`: a home an
+   *  earlier daemon left behind. */
+  async function daemon(onTestFinished: (fn: () => void | Promise<void>) => void, { relays = false, kept }: { relays?: boolean; kept?: string } = {}) {
     const armed = crewStateHome();
     vi.stubEnv('WICKED_MEMORY_EMBEDDER', 'hash');
-    const scratch = mkdtempSync(join(tmpdir(), 'shared-changes-'));
+    const scratch = kept ?? mkdtempSync(join(tmpdir(), 'shared-changes-'));
     const home = join(scratch, 'state-home');
-    mkdirSync(home);
+    mkdirSync(home, { recursive: true });
     setCrewStateHome(home);
     vi.stubEnv('WICKED_CREW_SYSTEM_SETTINGS', join(scratch, 'settings.json'));
-    onTestFinished(() => { vi.unstubAllEnvs(); setCrewStateHome(armed); removeScratch(scratch); });
+    onTestFinished(() => { vi.unstubAllEnvs(); setCrewStateHome(armed); if (kept === undefined) removeScratch(scratch); });
     const tokensPath = join(scratch, 'tokens.json');
     const token = (name: Who, id: string, trust: string) => ({ sha256: tokenHash(`${name}-token`), actor: { id, kind: 'human', trust } });
     writeFileSync(tokensPath, JSON.stringify({ tokens: [token('owner', 'maria', 'operator'), token('other', 'sam', 'operator'), token('observer', 'watcher', 'observer'), token('admin', 'root', 'admin')] }));
     const launches: LaunchRunInput[] = [];
     const mk = (id: string, problem: string) => ({ session: { id, status: 'completed', problem, title: 'job', created_at: Date.now(), archived_at: null, extra_write_roots: [], project_id: 'p1', workflow_id: null, repo_ref: null, mode: 'shared' }, units: [] });
     const adapter = withRunViews({
-      dbPath: join(home, 'core.db'), projectsSupported: () => true, getSettings: async () => ({}), ping: async () => 'ok',
+      dbPath: join(home, 'core.db'), ...(relays ? { busDbPath: BUS } : {}), projectsSupported: () => true, getSettings: async () => ({}), ping: async () => 'ok',
       onLaunch: () => () => undefined, onEvent: () => () => undefined,
-      listRepos: async () => [], projectGet: async () => null, projectList: async () => [], projectMembers: async () => [],
+      listRepos: async () => [], projectGet: async (id: string) => (id === 'p1' ? PROJECT : null), projectList: async () => [PROJECT], projectCreate: async () => PROJECT,
+      projectMemberAttach: async (_p: string, kind: string, ref: string) => ({ member: { id: `m-${ref}`, project_id: 'p1', member_kind: kind, member_ref: ref, meta: null, attached_at: 1, attached_by: 'api' }, created: true }), projectMembers: async () => [],
       launchRun: async (input: LaunchRunInput) => { launches.push(input); return input.sessionId!; },
       proposePlan: async () => ({ ok: true }), confirmGate: async () => 'awaiting_human',
       sessions: async () => launches.map((i) => i.sessionId!), sessionsDetail: async () => launches.map((i) => mk(i.sessionId!, i.problem)),
@@ -94,13 +102,39 @@ describe('who hears of it, over real sockets', () => {
       listWorkflows: () => BUILTIN_WORKFLOWS, workflowCatalog: async () => ({ workflows: BUILTIN_WORKFLOWS, unavailable: [] }), getWorkflow: (id: string) => BUILTIN_WORKFLOWS.find((w) => w.id === id), catalog: async () => [],
       listPresets: async () => [], supportsPowerMode: () => false, chatClose: async () => undefined, cancelRun: async () => undefined, chatList: async () => [], onboardedRepoOf: () => undefined,
     }) as unknown as CoreAdapter;
-    const app = await createServer(adapter, { seats: { signedIn: (k: string) => k === 'claude' }, evalStoreRoot: join(scratch, 'evals'), projectEvents: { disabled: true }, interactiveWsRelay: { disabled: true }, stallWatchdog: { enabled: false }, skills: { disabled: true }, auth: { mode: 'required', tokensPath }, auditPath: join(scratch, 'audit.log') });
+    const app = await createServer(adapter, { seats: { signedIn: (k: string) => k === 'claude' }, evalStoreRoot: join(scratch, 'evals'), ...(relays ? { projectEvents: { pollIntervalMs: 20 }, interactiveWsRelay: { pollIntervalMs: 20 } } : { projectEvents: { disabled: true }, interactiveWsRelay: { disabled: true } }), stallWatchdog: { enabled: false }, skills: { disabled: true }, auth: { mode: 'required', tokensPath }, auditPath: join(scratch, 'audit.log') });
     const sockets: WebSocket[] = [];
     onTestFinished(async () => { for (const ws of sockets) ws.terminate(); await app.close(); });
     await app.ready();
     const as = (w: Who, method: 'POST' | 'PUT' | 'GET', path: string, payload?: Record<string, unknown>) =>
       app.inject({ method, url: `/api/v1${path}`, headers: { authorization: `Bearer ${w}-token` }, ...(payload !== undefined ? { payload } : {}) });
 
+    const connect = async (): Promise<Record<Who, string[]>> => {
+      await app.listen({ port: 0, host: '127.0.0.1' });
+      const address = app.server.address();
+      if (address === null || typeof address === 'string') throw new Error('expected a loopback listener');
+      const heard: Record<Who, string[]> = { owner: [], other: [], observer: [], admin: [] };
+      for (const w of WHO) {
+        const ws = new WebSocket(`ws://127.0.0.1:${address.port}/ws?access_token=${w}-token`);
+        sockets.push(ws);
+        ws.on('message', (m) => heard[w].push(String(m)));
+        await new Promise<void>((res, rej) => { ws.on('open', () => res()); ws.on('error', rej); });
+      }
+      return heard;
+    };
+    const stop = async (): Promise<void> => { for (const ws of sockets) ws.terminate(); await app.close(); };
+    return { as, connect, stop, scratch };
+  }
+  /** A decision as crew records one. */
+  const decision = (origin: Record<string, unknown>): DecisionRecord => ({
+      op: 'record', v: 1, id: newDecisionId(), at: Date.now(), project_id: 'p1', host: 'gate',
+      origin: { actor: { id: 'maria', kind: 'human', trust: 'operator' }, auth_mode: 'required', words: 'PRIVATE WORDS', message_sha256: 'x', proposal: null, words_source: 'typed', redacted: false, ...origin },
+      labels: { deterministic: { template: null, exclusions: [], dgc: { durable: false, general: false, checkable: false }, recurrence: { count: 0, first_at: 0, projects: [] } } },
+      derived: { statement: null, polarity: null, key: null, scope: 'project', steering_type: 'development' }, route: 'ledger',
+    } as unknown as DecisionRecord);
+
+  it('shared changes reach the team; a private chat\'s job and decision reach only its opener', async ({ onTestFinished }) => {
+    const { as, connect } = await daemon(onTestFinished);
     const CHAT = 'shared-changes-private-chat';
     await as('owner', 'POST', '/chats', { chatId: CHAT, clis: ['claude'] });
     const PRIV = ((await as('owner', 'POST', `/chats/${CHAT}/messages`, { text: 'Answer here in chat.' })).json() as { runId: string }).runId;
@@ -109,28 +143,13 @@ describe('who hears of it, over real sockets', () => {
     expect(SHARED).toBeTruthy();
 
     // Two decisions in the ledger the daemon reads: one at the shared job's gate, one in the owner's private chat.
-    const decision = (origin: Record<string, unknown>): DecisionRecord => ({
-      op: 'record', v: 1, id: newDecisionId(), at: Date.now(), project_id: 'p1', host: 'gate',
-      origin: { actor: { id: 'maria', kind: 'human', trust: 'operator' }, auth_mode: 'required', words: 'PRIVATE WORDS', message_sha256: 'x', proposal: null, words_source: 'typed', redacted: false, ...origin },
-      labels: { deterministic: { template: null, exclusions: [], dgc: { durable: false, general: false, checkable: false }, recurrence: { count: 0, first_at: 0, projects: [] } } },
-      derived: { statement: null, polarity: null, key: null, scope: 'project', steering_type: 'development' }, route: 'ledger',
-    } as unknown as DecisionRecord);
     const open = decision({ run_id: SHARED });
     const mine = decision({ chat_id: CHAT, turn_id: 't1' });
     const mineByRun = decision({ run_id: PRIV });
     const seed = new DecisionLedger();
     for (const r of [open, mine, mineByRun]) seed.appendRecord(r);
 
-    await app.listen({ port: 0, host: '127.0.0.1' });
-    const address = app.server.address();
-    if (address === null || typeof address === 'string') throw new Error('expected a loopback listener');
-    const heard: Record<Who, string[]> = { owner: [], other: [], observer: [], admin: [] };
-    for (const w of WHO) {
-      const ws = new WebSocket(`ws://127.0.0.1:${address.port}/ws?access_token=${w}-token`);
-      sockets.push(ws);
-      ws.on('message', (m) => heard[w].push(String(m)));
-      await new Promise<void>((res, rej) => { ws.on('open', () => res()); ws.on('error', rej); });
-    }
+    const heard = await connect();
 
     for (const id of [open.id, mine.id, mineByRun.id]) expect((await as('owner', 'POST', `/decisions/${id}/dismiss`, { reason: 'one-off' })).statusCode, id).toBe(200);
     expect((await as('owner', 'POST', `/runs/${SHARED}/archive`, { archived: true })).statusCode).toBe(200);
@@ -149,5 +168,75 @@ describe('who hears of it, over real sockets', () => {
       for (const w of ['other', 'observer', 'admin'] as const) expect(has(w, id), `${w}: ${id}`).toBe(false);
     }
     for (const w of WHO) expect(has(w, 'PRIVATE WORDS')).toBe(false);
+  }, 120_000);
+
+  const start = async (as: Awaited<ReturnType<typeof daemon>>['as'], chat: string): Promise<{ PRIV: string; SHARED: string }> => {
+    await as('owner', 'POST', '/chats', { chatId: chat, clis: ['claude'] });
+    const PRIV = ((await as('owner', 'POST', `/chats/${chat}/messages`, { text: 'Answer here in chat.' })).json() as { runId: string }).runId;
+    const SHARED = ((await as('owner', 'POST', '/runs', { problem: 'a shared job', clisJson: '[]' })).json() as { runId: string }).runId;
+    return { PRIV, SHARED };
+  };
+  const has = (heard: Record<Who, string[]>, w: Who, text: string): boolean => heard[w].some((f) => f.includes(text));
+
+  it('after a restart the same people hear of the same decisions; one whose chat has no provable owner reaches nobody', async ({ onTestFinished }) => {
+    const first = await daemon(onTestFinished);
+    const CHAT = 'restart-private-chat';
+    const { SHARED } = await start(first.as, CHAT);
+    const open = decision({ run_id: SHARED });
+    const mine = decision({ chat_id: CHAT, turn_id: 't1' });
+    // A chat this daemon has no record of, and one of its own chats named by an instance that never existed.
+    const unknownChat = decision({ chat_id: 'nobody-knows-this-chat' });
+    const unknownInstance = decision({ chat_id: CHAT, chat_instance: 'never-was' });
+    const ledger = new DecisionLedger();
+    for (const r of [open, mine, unknownChat, unknownInstance]) ledger.appendRecord(r);
+    await first.stop();
+
+    const again = await daemon(onTestFinished, { kept: first.scratch });
+    const heard = await again.connect();
+    for (const id of [open.id, mine.id]) expect((await again.as('owner', 'POST', `/decisions/${id}/dismiss`, { reason: 'one-off' })).statusCode, id).toBe(200);
+    // Not even the person the record names may act on one crew cannot prove is theirs.
+    for (const id of [unknownChat.id, unknownInstance.id]) for (const w of WHO) {
+      expect((await again.as(w, 'POST', `/decisions/${id}/dismiss`, { reason: 'one-off' })).statusCode, `${w} ${id}`).toBe(w === 'observer' ? 403 : 404);
+    }
+    // Said anyway (as the recorder says a decision it just wrote), it reaches nobody.
+    for (const id of [unknownChat.id, unknownInstance.id]) broadcast({ type: 'decisionChanged', id, state: 'recorded', project_id: 'p1' } as unknown as CoreEvent);
+    await again.as('owner', 'PUT', '/schedules/nightly', { workflow: BUILTIN_WORKFLOWS[0]!.id, everyHours: 48 });
+    await vi.waitFor(() => { for (const w of WHO) expect(has(heard, w, '"kind":"schedule"'), w).toBe(true); }, { timeout: 10_000 });
+    for (const w of ['owner', 'other', 'admin'] as const) expect(has(heard, w, open.id), w).toBe(true);
+    expect(has(heard, 'observer', 'decisionChanged')).toBe(false);
+    expect(has(heard, 'owner', mine.id)).toBe(true);
+    for (const w of ['other', 'observer', 'admin'] as const) expect(has(heard, w, mine.id), w).toBe(false);
+    for (const w of WHO) for (const id of [unknownChat.id, unknownInstance.id]) expect(has(heard, w, id), `${w} ${id}`).toBe(false);
+  }, 120_000);
+
+  it('with the project events and the interactive relay on: shared members and documents reach the team, a private chat\'s only its opener', async ({ onTestFinished }) => {
+    // An in-memory bus, read and written the way the engine's is.
+    const rows: Record<string, unknown>[] = [];
+    const engine = {
+      busRead: async (after: number, limit: number) => JSON.stringify({ rows: limit === 0 ? [] : rows.filter((r) => (r['event_id'] as number) > after).slice(0, limit), next: rows.length }),
+      busEmit: async (json: string) => { const e = JSON.parse(json) as Record<string, unknown>; rows.push({ ...e, event_id: rows.length + 1, emitted_at: Date.now() }); return rows.length; },
+    };
+    const before = busTesting.unattached;
+    busTesting.unattached = () => engine as never;
+    onTestFinished(() => { busTesting.unattached = before; });
+    const { as, connect } = await daemon(onTestFinished, { relays: true });
+    const CHAT = 'relay-private-chat';
+    const { PRIV, SHARED } = await start(as, CHAT);
+    const heard = await connect();
+    const attach = (kind: string, ref: string) => as('owner', 'POST', '/projects/p1/members', { kind, ref });
+    for (const [kind, ref] of [['crew.run', SHARED], ['crew.run', PRIV], ['crew.chat', CHAT]] as const) expect((await attach(kind, ref)).statusCode, ref).toBe(201);
+    const doc = (type: string, payload: Record<string, unknown>): void => {
+      rows.push({ event_id: rows.length + 1, event_type: `wicked.interactive.${type}`, domain: 'wicked-interactive', subdomain: 'doc', payload: { project_id: 'p1', ...payload }, emitted_at: Date.now() });
+    };
+    doc('doc.created', { document_id: 'team-plan' });
+    doc('version.created', { document_id: 'my-draft', version: 1, run_id: PRIV });
+    doc('chat.posted', { document_id: 'my-draft', chat_id: CHAT, text: 'PRIVATE WORDS' });
+    doc('version.created', { document_id: 'team-plan', version: 2 });
+    await vi.waitFor(() => { for (const w of WHO) expect(heard[w].filter((f) => f.includes('interactiveEvent') && f.includes('team-plan')), w).toHaveLength(2); }, { timeout: 10_000 });
+    for (const w of WHO) expect(heard[w].filter((f) => f.includes('"kind":"member"') && f.includes(SHARED)), w).toHaveLength(1);
+    for (const secret of [PRIV, CHAT, 'my-draft', 'PRIVATE WORDS']) {
+      expect(has(heard, 'owner', secret), secret).toBe(true);
+      for (const w of ['other', 'observer', 'admin'] as const) expect(has(heard, w, secret), `${w}: ${secret}`).toBe(false);
+    }
   }, 120_000);
 });

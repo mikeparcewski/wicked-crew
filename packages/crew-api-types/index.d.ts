@@ -18000,7 +18000,7 @@ export interface SharedChangedFrame {
   /** The record's id, when the change names one record. */
   id?: string;
   /** The job the record belongs to (`run`, and a `proposal` a job filed). */
-  session?: string;
+  run_id?: string;
   /** `member` only: what was filed in, or removed from, the project. */
   member?: { kind: string; ref: string };
   project_id?: string;
