@@ -120,6 +120,25 @@ export class AskPathIndex {
     if (p !== undefined && p.generation === lease) p.busy = false;
   }
 
+  /** A caller holding the path lease has established a completed answer checkpoint. */
+  changeLead(chatId: string, lease: number, seat: GovernanceSeatInput): boolean {
+    const path = this.paths.get(chatId);
+    if (path === undefined || path.generation !== lease || path.busy !== true) return false;
+    path.eligible = [seat.key];
+    path.primary = seat.key;
+    path.pa = seat.key;
+    path.selection = 'chosen';
+    path.steps = [];
+    path.reviewer = null;
+    path.helpers = [];
+    path.classes = {};
+    path.seats = { [seat.key]: seat };
+    delete path.runId;
+    delete path.launchGraphBinding;
+    delete path.launchReadRoots;
+    return true;
+  }
+
   /** The first message launched the run; `stepId` is its answer step. False when the chat was
    *  closed (or closed and reopened) while the launch was in flight: the caller cancels the run. */
   started(
@@ -285,4 +304,16 @@ export function isAskTurn(view: { session: { id: string; status: string }; units
   // Every answer DONE: an answer unit held at an escalation (a governance denial, a dead seat) is
   // not done, and that gate is a real one (rig run 68c26704 was hidden this way).
   return view.units.every((u) => answer.test(u.id) && u.status === 'done');
+}
+
+/** A failed answer can give way to another helper after the engine stops it. The active
+ *  path's registered steps distinguish this from a governed job or an open escalation. */
+export function isLeadChangeCheckpoint(
+  view: Parameters<typeof isAskTurn>[0], path: Pick<AskPath, 'runId' | 'steps'>,
+): boolean {
+  if (view.session.id !== path.runId) return false;
+  if (isAskTurn(view)) return true;
+  return (view.session.status === 'failed' || view.session.status === 'cancelled')
+    && view.units.length > 0
+    && view.units.every((unit) => path.steps.some((step) => unit.id === `${path.runId}:${step}`));
 }

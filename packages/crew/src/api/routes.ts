@@ -145,9 +145,12 @@ import {
   SeatContainerStatus, isContainerLoginCli, isContainerSeatFloor, isHostSeatFloor, registerSeatContainerLoginRoutes, seatLoginDepsFor, type ExecLike, type SeatLoginDeps,
 } from './seat-container-login.js';
 import { ChatTurnIndex, chatTurnBudgetSecs } from './chat-turns.js';
-import { verifyAnswerQuote, type AnswerSource } from './chat-handoff-packet.js';
+import { CHAT_ADVISORIES_FILENAME, ChatAdvisories, registerChatAdvisories } from './chat-advisories.js';
+import { PACKET_MAX_BYTES, TAIL_MAX, buildPacket, packetForPointed, withCompletedAnswer, recordedConversation, verifyAnswerQuote, type AnswerSource } from './chat-handoff-packet.js';
+import { CHAT_LEAD_CHANGES_FILENAME, ChatLeadChanges, type LeadAssignment } from './chat-lead-changes.js';
+import { chatModelId, chatModelInvocation } from './chat-model.js';
 import { registerManagedSeatRoutes, type ManagedSeats } from './managed-seats.js';
-import { readStandInReviewModels } from './model-catalog.js';
+import { modelCatalogClis, readModelCatalog, readStandInReviewModels } from './model-catalog.js';
 import type { ChatRepoRoot, ChatTranscriptStore } from './chat-transcripts.js';
 import {
   CHAT_ID,
@@ -165,9 +168,9 @@ import {
   type ChatScopeRequest,
 } from './chat-scope.js';
 import { buildRequirementsMaps, publishRequirementsMaps, REQUIREMENTS_MAP_DIR } from './chat-requirements.js';
-import { AskPathIndex, isAskTurn } from './ask-paths.js';
-import { capabilityGuides } from '../skills/capabilities.js';
-import { INFRASTRUCTURE, chatTurnStep, resolveChatWorkflow, servedChatWorkflows, writeCapableStep, type ChatWorkflow } from './chat-workflow.js';
+import { AskPathIndex, isAskTurn, isLeadChangeCheckpoint } from './ask-paths.js';
+import { capabilityGuides, type ResolvedGuide } from '../skills/capabilities.js';
+import { INFRASTRUCTURE, infrastructureBrief, withGuidance, chatTurnStep, resolveChatWorkflow, servedChatWorkflows, WORKFLOW_AUTHOR, workflowBrief, writeCapableStep, type ChatWorkflow } from './chat-workflow.js';
 import { reassignRefusedSeats } from '../core/reassign-refusal.js';
 import { allowedRootsFor, isInsideRoot, mayBeInsideRoot, openWithSystemDefault, relativeUnder } from './open-path.js';
 import {
@@ -230,7 +233,7 @@ import { seatTurn } from '../standing-orders/parse.js';
 import { registerMcpRoutes } from './mcp.js';
 import { registerLocalModelsRoutes } from './local-models.js';
 import { registerAuthTokenRoutes } from './auth-tokens.js';
-import { LocalModelsStore } from '../local-models/store.js';
+import { localModelDefault, LocalModelsStore } from '../local-models/store.js';
 import { platformSecretStore } from '../mcp/secrets.js';
 import { chatKnowledgeFor, chatMcpToolsFor } from './chat-mcp.js';
 import type { AskServer } from '../mcp/ask-server.js';
@@ -2189,6 +2192,8 @@ export function registerRoutes(
         storedAttempt(capturedAttempts(events as unknown as Record<string, unknown>[], ord), text) === attempt);
     },
   });
+  const ownedConversation = (records: Parameters<typeof withCompletedAnswer>[0], chatId: string, projectId: string | null, ask?: string) =>
+    withCompletedAnswer(records, { chatId, projectId }, answerSource(chatId), ask);
   const chatTranscripts = runtime.chatTranscripts;
   const chatAttachments = runtime.chatAttachments ?? new ChatAttachmentStore();
   const chatHistory = runtime.chatHistory ?? (chatTranscripts !== undefined ? new ChatHistoryStore(chatTranscripts, chatAttachments) : null);
@@ -6557,7 +6562,6 @@ export function registerRoutes(
     turn: inFlight,
   });
 
-  const RigorProfileSchema = z.enum(['auto', 'low', 'medium', 'high']);
   const ChatMessageSchema = z.strictObject({
     text: z.string().min(1).max(65536),
     targets: z.array(z.string().min(1)).min(1).max(8).optional(),
@@ -6880,6 +6884,166 @@ export function registerRoutes(
     return true;
   };
 
+  const advisoryStore = process.env['WICKED_CHAT_ADVISORY_PREVIEW'] === '1' && chatHistory !== null
+    ? new ChatAdvisories(join(crewStateHome(), CHAT_ADVISORIES_FILENAME)) : null;
+  if (advisoryStore !== null && chatHistory !== null) {
+    registerChatAdvisories(app, {
+      store: advisoryStore,
+      actorOf,
+      conversation: (actor, id) => {
+        const state = chatHistory.stateOf(id);
+        if (state === null || (security.authMode === 'required' && state.actorId !== actor.id)) return null;
+        return {
+          id: runtime.appsLineage?.rootOf(actor.id, id) ?? id,
+          instance: state.instance,
+          projectId: state.projectId,
+          kind: chatScopes.get(id)?.kind ?? (state.projectId === null ? 'system' : 'project'),
+        };
+      },
+      messages: (actor, id, instance) => {
+        const state = chatHistory.stateOf(id);
+        if (state?.instance !== instance || (security.authMode === 'required' && state.actorId !== actor.id)) return null;
+        return chatHistory.messages(id);
+      },
+      artifact: async (actor, id, projectId, requested) => {
+        const apps = runtime.apps;
+        if (apps === undefined || projectId === null) return null;
+        const members = runtime.appsLineage?.membersOf(actor.id, id) ?? new Set([id]);
+        const associated = runtime.appsConversationApps?.list(actor.id, members) ?? [];
+        const slug = requested?.slug ?? (associated.length === 1 ? associated[0]?.app : undefined);
+        if (slug === undefined || !associated.some((entry) => entry.app === slug) || apps.projectOf(slug) !== projectId) return null;
+        const version = requested?.version ?? (await apps.detail(slug)).head.version;
+        const accepted = await apps.acceptedFiles(slug, version).catch(() => null);
+        if (accepted === null) return null;
+        const { name, pages } = accepted.files.spec;
+        const layout = pages.slice(0, 10).map(({ id: pageId, title, components }) => ({
+          pageId, title, components: components.slice(0, 10).map(({ id: component, type, title: componentTitle }) => ({ component, type, title: componentTitle })),
+        }));
+        return { kind: 'app', ref: `apps/${slug}`, version, text: JSON.stringify({ name, version, layout }) };
+      },
+      appVersion: (projectId, ref) => projectId === null ? undefined
+        : runtime.apps?.list(projectId).find((entry) => 'apps/' + entry.slug === ref)?.head.version,
+    });
+  }
+
+  const RigorProfileSchema = z.enum(['auto', 'low', 'medium', 'high']);
+  const leadChanges = process.env['WICKED_CHAT_SWITCH_PREVIEW'] === '1' && chatHistory !== null
+    ? new ChatLeadChanges(join(crewStateHome(), CHAT_LEAD_CHANGES_FILENAME)) : null;
+  function leadOwner(req: FastifyRequest, id: string) {
+    if (!CHAT_ID.test(id)) return null;
+    const owner = actorOf(req);
+    const state = chatHistory?.stateOf(id);
+    return state == null || (security.authMode === 'required' && state.actorId !== owner.id) ? null : { owner, state };
+  }
+
+  if (leadChanges !== null) {
+    const HandoffSchema = z.strictObject({ to: z.string().min(1).max(128), at: z.literal('next_safe').optional(), model: z.string().regex(chatModelId).nullable().optional() });
+    const family = (key: string) => key.split(/[~#]/u, 1)[0]!;
+    app.get(`${V}/rigor`, async () => ({ profiles: [], jobProfiles: addonSupportsRigorProfiles() ? RigorProfileSchema.options : [], chatModelClis: modelCatalogClis, modelCatalogClis, modelsAtOpen: false, handoff: { supported: true, modes: ['next_safe'] } }));
+    app.get(`${V}/rigor/models/:seat`, async (req, reply) => {
+      const { seat } = req.params as { seat: string };
+      const candidate = rosterWithStanding().find((entry) => String(entry.key) === seat);
+      if (candidate?.auth !== 'signed_in') return reply.code(404).send({ error: 'Sign in to this helper to read its models.' });
+      const catalog = await readModelCatalog(seat)?.catch(() => null);
+      return catalog ?? reply.code(503).send({ error: 'The helper did not return its model catalog.' });
+    });
+    app.get(`${V}/rigor/jobs/:id`, async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const owned = leadOwner(req, id);
+      if (owned === null || !isHumanOperator(owned.owner)) return reply.code(404).send({ error: 'Conversation not found.' });
+      return { leadChanges: leadChanges.list(owned.owner.id, id, owned.state.instance) };
+    });
+    app.post(`${V}/rigor/jobs/:id/handoff`, async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const refuse = (code: number, why: string) => reply.code(code).send({ state: 'refused', refused: { why } });
+      const owned = leadOwner(req, id);
+      if (owned === null || !isHumanOperator(owned.owner)) return refuse(404, 'Conversation not found.');
+      const parsed = HandoffSchema.safeParse(req.body);
+      if (!parsed.success) return refuse(400, 'Choose an available helper and model for the next turn.');
+      const { to, model: requested } = parsed.data;
+      const path = askPaths.get(id);
+      const scope = chatScopes.get(id);
+      if (path === undefined || scope === undefined) return refuse(409, 'Resume the conversation before changing its lead.');
+      if (path.workflow !== undefined || !['none', 'system', 'project', 'repos'].includes(scope.kind)) return refuse(409, 'Lead changes are available in ordinary system, project and repository conversations.');
+      if (path.runId !== undefined && path.pa === null) return refuse(409, 'Wait for the first answer before changing its lead.');
+      if ((runtime.appsLineage?.rootOf(owned.owner.id, id) ?? id) !== id) return refuse(409, 'Open the original conversation before changing its lead.');
+      if (chatTurns.inFlight(id) !== null) return refuse(409, 'Wait for the current answer to finish before changing lead.');
+      const lease = askPaths.reserve(id);
+      if (lease === null) return refuse(409, 'Wait for the current answer to finish before changing lead.');
+      const currentSeat = path.pa;
+      const runId = path.runId;
+      try {
+        const scoped = scope.kind === 'project' || scope.kind === 'repos';
+        const admission = scope.kind === 'repos' && scope.repos.length === 1 ? 'path-bound' : 'path';
+        const admit = () => rosterWithStanding().filter((seat) => seat.auth === 'signed_in'
+          && chatSeatAdmission(seat as StandingSeat, seat.auth, scoped, admission).ok);
+        const seat = admit().find((entry) => String(entry.key) === to);
+        if (seat === undefined) return refuse(409, 'The selected helper is not available in this scope.');
+        let model: string | null = null;
+        if (typeof requested === 'string') {
+          const catalog = await readModelCatalog(to)?.catch(() => null);
+          model = catalog?.models.find((entry) => entry.id === requested || entry.alias === requested)?.id ?? null;
+          if (model === null || chatModelInvocation(to, seat.headless_invocation, model, seat.seat_defaults?.model) === null) return refuse(409, 'The model is unavailable for this helper.');
+        }
+        const accept = async (): Promise<ReturnType<typeof refuse>> => {
+          const checkpoint = runId === undefined ? null : await adapter.runView(runId);
+          if (runId !== undefined && (checkpoint == null || !isLeadChangeCheckpoint(checkpoint, path))) return refuse(409, 'Wait for the current answer to finish before changing lead.');
+          if (askPaths.get(id) !== path || leadOwner(req, id)?.state.instance !== owned.state.instance || chatScopes.get(id) !== scope) {
+            return refuse(409, 'The conversation changed while Crew was preparing the handoff.');
+          }
+          const eligible = admit();
+          const selected = eligible.find((entry) => String(entry.key) === to);
+          if (selected === undefined || (model !== null && chatModelInvocation(to, selected.headless_invocation, model, selected.seat_defaults?.model) === null)) return refuse(409, 'The selected helper is no longer available.');
+          const prior = leadChanges.list(owned.owner.id, id, owned.state.instance);
+          const lastChange = prior.at(-1);
+          const previous = lastChange?.to;
+          if (model !== null && lastChange?.runId === runId && previous?.seat === to && previous.model === model
+              && checkpoint?.session.status === 'failed'
+              && checkpoint.units.some((unit) => unit.denial_reason?.includes('model_not_in_accessible_catalog'))) {
+            return refuse(409, 'This account rejected that model on the last answer. Choose another model or the CLI default.');
+          }
+          const from = previous?.seat === currentSeat ? previous : { seat: currentSeat, model: null, modelSource: 'unknown' as const };
+          const target: LeadAssignment = { seat: to, model, modelSource: model === null ? 'unknown' : 'explicit_pin' };
+          if (from.seat === target.seat && from.model === target.model) return reply.send({ state: 'done', conversationId: id, lead: to, new_chat: null });
+          const associated = runtime.appsConversationApps?.list(owned.owner.id, new Set([id])) ?? [];
+          const builders = associated.flatMap(({ app: slug }) => runtime.apps?.receiptList(slug).flatMap((receipt) =>
+            receipt.acceptance?.builder ?? receipt.review?.builder ?? []) ?? []);
+          const partiesAfter = [...new Set(builders)];
+          const seatsRemainingIndependent = eligible.map((entry) => String(entry.key)).filter((key) =>
+            family(key) !== family(to) && !partiesAfter.some((builder) => family(builder) === family(key)));
+          const records = chatHistory?.messages(id) ?? [];
+          const { messages } = await ownedConversation(records, id, scope.projectId ?? null);
+          if (chatHistory?.stateOf(id)?.instance !== owned.state.instance) {
+            return refuse(409, 'The conversation changed while reading the last answer. Choose the helper again.');
+          }
+          const packet = buildPacket({
+            chatId: id, scopeStatement: JSON.stringify({ kind: scope.kind, project: scope.projectId ?? null, repositories: scope.repos.map((repo) => repo.id) }), messages,
+            openItems: [], plan: '', workState: 'This selects the helper for the conversation. Existing jobs, their assigned workers and approvals stay on their existing run.', gateHistory: [], rules: [],
+            evidenceIndex: associated.flatMap(({ app: slug, runs }) => runs.map(({ runId: run }) => `${slug}: ${run}`)),
+            constraints: { profile: 'effective policy', level: 'unchanged', parties: partiesAfter, barred_as_reviewers: partiesAfter, from: currentSeat ?? 'unassigned', to },
+            attachments: chatAttachments.list(id).map(({ id: attachmentId, name, sha256 }) => JSON.stringify({ attachmentId, name, sha256 })),
+            assignments: prior.slice(-12).map(({ id: changeId, to: assignment, runId: run }) => JSON.stringify({ changeId, ...assignment, run })),
+          });
+          if (packet.bytes > PACKET_MAX_BYTES) return refuse(409, 'The handoff exceeds the context budget.');
+          const change = leadChanges.append(owned.owner.id, owned.state.instance, {
+            conversationId: id, checkpoint: runId === undefined ? 'before-answer' : `${runId}:${path.steps.at(-1) ?? 'answer'}`,
+            from, to: target, partiesAfter, seatsRemainingIndependent,
+          }, packet);
+          askPaths.changeLead(id, lease, selected as unknown as GovernanceSeatInput);
+          chatHistory?.setCli(id, to);
+          audit.record('chat.lead.changed', owned.owner, { ...(runId === undefined ? {} : { runId }), detail: { ...change } });
+          if (runId !== undefined && checkpoint?.session.status === 'awaiting_human') {
+            await adapter.cancelRun(runId).catch((err: unknown) => req.log.warn(`could not retire completed ask path ${runId}: ${message(err)}`));
+          }
+          return reply.send({ state: 'done', conversationId: id, lead: to, new_chat: null, leadChange: change });
+        };
+        return await (runId === undefined ? accept() : decideExclusively(runId, accept));
+      } finally {
+        askPaths.release(id, lease);
+      }
+    });
+  }
+
   // F-RECON-017: a message sent while a targeted seat is still answering the previous one is
   // REFUSED, not queued. The engine queues silently (the worker gets the text the instant the
   // previous turn's final block lands) and its reply frames carry no message correlation, so the
@@ -7035,6 +7199,42 @@ export function registerRoutes(
     let seatText = text;
     let scope = chatScopes.get(id);
     const storedScope = scope;
+    const leadSeat = path.pa ?? path.primary ?? (path.eligible.length === 1 ? path.eligible[0] : undefined);
+    const googleTextOnly = leadSeat === 'agy'
+      && rosterWithStanding().some((seat) => seat.key === 'agy' && seat['managed_google_text_only'] === true);
+    if (googleTextOnly && ((scope !== undefined && scope.kind !== 'none' && scope.kind !== 'system')
+      || path.workflow !== undefined || attached.length > 0 || msgContext !== undefined)) {
+      return reply.code(409).send({
+        code: 'native_agy_text_only',
+        error: 'The managed Antigravity Google profile can answer text-only chats without workspace access. Choose another helper for this turn.',
+      });
+    }
+    // The command uses a single read-only workflow step. It does not change the
+    // chat's stored workflow, so ordinary follow-ups keep their original scope.
+    const brief = workflowBrief(text);
+    const infra = infrastructureBrief(text) ?? (path.workflow?.name === INFRASTRUCTURE
+      ? { provider: 'kubernetes', question: text } : null);
+    let selectedGuide: ResolvedGuide | undefined;
+    if (infra && !contextAllowed) {
+      return reply.code(403).send({ error: 'Only the owner of this conversation can request infrastructure guidance.' });
+    }
+    if (infra && (googleTextOnly || (path.workflow && path.workflow.name !== INFRASTRUCTURE))) {
+      return reply.code(409).send({ error: 'Use a regular conversation with a workspace helper to plan infrastructure.' });
+    }
+    if (brief !== null && !contextAllowed) {
+      return reply.code(403).send({ error: 'Only the owner of this conversation can request a workflow draft.' });
+    }
+    if (brief === '') {
+      return reply.code(400).send({ error: 'Describe what the workflow should do after /workflow.' });
+    }
+    if (brief !== null && (googleTextOnly || (path.workflow && path.workflow.name !== WORKFLOW_AUTHOR))) {
+      return reply.code(409).send({ error: 'Open an ordinary conversation with a workspace helper to design a workflow.' });
+    }
+    let turnWorkflow = path.workflow;
+    const turnStep = (id: string, instructions: string, budget: number) => ({
+      ...chatTurnStep(id, instructions, turnWorkflow, budget),
+      ...(googleTextOnly ? { answer_only: true } : {}),
+    });
     let engine = chatScopes.engineOf(id);
     let voice: string[] = [];
     let audience: string[] = [];
@@ -7063,9 +7263,8 @@ export function registerRoutes(
         ...(path.runId !== undefined ? { runId: path.runId } : {}),
       });
     }
-    // One budget for this message, read now (the saved chatTurnSecs, crew#2013): the answer step the engine runs,
-    // the turn index's lost-turn window and the decision recorder's stale window all use it.
-    const turnBudgetSecs = chatTurnBudgetSecs();
+    // One budget governs the engine step, the turn's lost-reply window and the decision recorder.
+    let turnBudgetSecs = chatTurnBudgetSecs();
     // crew#826: the turn lives as long as its answer step may (`budget_secs`), not 3× the pool knob.
     let turn: ReturnType<ChatTurnIndex['begin']> = null;
     let turnId: string = randomUUID();
@@ -7083,8 +7282,20 @@ export function registerRoutes(
           chatAcceptsCut.set(id, parsed.data.accepts.includes('cut'));
         }
         after();
+        const selection = selectedGuide?.guide;
+        const guide = selection && {
+          name: selection.name, provider: selection.provider, label: selection.label,
+          generation: selection.generation, sha256: selection.sha256,
+        };
         if (preface !== null) chatTranscripts?.appendSystem(id, turnId, preface);
-        chatTranscripts?.appendUser(id, turnId, text, voice, attached.map(attachmentWire), contextAllowed, answer);
+        chatTranscripts?.appendUser(id, turnId, text, voice, attached.map(attachmentWire), contextAllowed,
+          guide ? { ...answer, guide } : answer);
+        if (guide) {
+          audit.record('chat.guidance.selected', actorOf(req), {
+            runId: answer.runId,
+            detail: { chatId: id, turnId, runId: answer.runId, stepId: answer.stepId, capability: INFRASTRUCTURE, ...guide },
+          });
+        }
         if (turnBinding !== null) chatTranscripts?.appendContext(id, turnId, turnBinding);
         // DES-CATALOG-002 §4.6: the person's message holds the chat's open job proposal while its seat turn may revise
         // it (Go waits: 409 `proposal_revising`), written under the lock Go takes.
@@ -7104,6 +7315,7 @@ export function registerRoutes(
           // path's PA stands in; the reserved audience last.
           settled !== undefined && settled.length > 0 ? settled : pa !== null ? [pa] : audience,
           turnBudgetSecs,
+          chatHistory?.stateOf(id)?.instance,
         );
       } catch (err) {
         app.log.warn(`chat ${id}: turn ${turnId} was accepted by the engine but not fully recorded: ${message(err)}`);
@@ -7118,11 +7330,38 @@ export function registerRoutes(
     let knowledgeBlock: string | null = null;
     // crew#2100: the approved learnings for the chat's scope, as a run's brief carries them (src/learnings/recall.ts).
     let learningsBlock: string | null = null;
-    const withPreface = (preface: string | null): string => {
-      const body = [mcpTools, knowledgeBlock, learningsBlock, seatText].filter((x): x is string => x !== null).join('\n\n');
+    const withPreface = (preface: string | null, conversation: string | null = null): string => {
+      const body = [mcpTools, knowledgeBlock, learningsBlock, conversation, seatText].filter((x): x is string => x !== null).join('\n\n');
       return preface !== null ? `${preface}\n\n${body}` : body;
     };
     try {
+      if (brief !== null || infra !== null) {
+        const [presets, guides] = await Promise.all([
+          typeof adapter.listPresets === 'function' ? adapter.listPresets() : [],
+          infra ? capabilityGuides(runtime.skills, INFRASTRUCTURE) : null,
+        ]);
+        const resolved = resolveChatWorkflow(infra ? INFRASTRUCTURE : WORKFLOW_AUTHOR, presets);
+        if (!resolved.ok) {
+          askPaths.release(id, lease);
+          return reply.code(resolved.status).send({ error: resolved.error });
+        }
+        turnWorkflow = resolved.workflow;
+        if (infra) {
+          selectedGuide = guides?.choices.find((x) => x.guide.provider === infra.provider);
+          if (!selectedGuide) {
+            askPaths.release(id, lease);
+            return reply.code(409).send({
+              error: 'That setup guide is unavailable. Check enabled, published skills or open Seats to set up a runtime.',
+            });
+          }
+          if (!infra.question) {
+            askPaths.release(id, lease);
+            return reply.code(400).send({ error: 'Describe what you want to set up or check with this guide.' });
+          }
+          seatText = infra.question;
+          turnWorkflow = withGuidance(resolved.workflow, selectedGuide);
+        }
+      }
       const rules = (await considerations.inForceFor(scope?.projectId ?? null)).rules;
       mcpTools = await chatMcpToolsFor(runtime.mcp);
       knowledgeBlock = await chatKnowledgeFor(runtime.dataGate, scope?.projectId ?? null, (scope?.repos ?? []).map((r) => r.id));
@@ -7212,8 +7451,9 @@ export function registerRoutes(
       // read here, before the last check (no await after it). Never in an analysis.
       // The declaration this message's instructions are written for: its own, else the chat's (applied to the chat only
       // once the message is accepted; the reply to this turn is read the same way, codex r3).
-      const turnAccepts = parsed.data.accepts !== undefined ? parsed.data.accepts.includes('job') : chatAccepts.get(id) === true;
-      const jobTurn = path.workflow === undefined ? await chatProposals.jobTurn(id, turnAccepts).catch(() => null) : null;
+      const turnAccepts = turnWorkflow === undefined
+        && (parsed.data.accepts !== undefined ? parsed.data.accepts.includes('job') : chatAccepts.get(id) === true);
+      const jobTurn = turnWorkflow === undefined ? await chatProposals.jobTurn(id, turnAccepts).catch(() => null) : null;
       // DES-CHAT-ARTIFACTS-001 §5.1 (A1): the turn's block — scope checked before anything is read or copied; the
       // copies and briefs land in the scratch root's `open/` and `context/`, read roots of the chat's run.
       // Built in memory here (it awaits); its files are written only after the last check below, with no await between.
@@ -7249,7 +7489,7 @@ export function registerRoutes(
         ? await buildRequirementsMaps(scope, { listRepos: () => adapter.listRepos(), reader: adapter }).catch(() => [])
         : [];
       // crew-0182: the daemon's projects and repositories for this message (a failed read names none; never fails the turn).
-      const daemonGrounding = path.workflow === undefined ? await readDaemonGrounding(id, parsed.data.accepts) : undefined;
+      const daemonGrounding = turnWorkflow === undefined ? await readDaemonGrounding(id, parsed.data.accepts) : undefined;
       // The last await before delivery may also have closed/reopened the chat. From this check
       // through publication and the send there is no await, so no executing turn's files change.
       if (askPaths.get(id)?.generation !== lease || chatScopes.get(id) !== storedScope) {
@@ -7264,14 +7504,15 @@ export function registerRoutes(
       }
       // DES-SYSTEM-CHAT: stage the attachments read-only in the chat's scratch root (a read root of
       // its run since launch) and list them in the turn's instructions.
-      const attachRoot = scope !== undefined ? join(scope.cwd, 'attachments') : null;
+      // A container mounts the real path, so its prompt and its read root must use the same spelling.
+      const attachRoot = scope !== undefined ? join(seatPathOf(scope.cwd), 'attachments') : null;
       if (attached.length > 0) {
         if (attachRoot === null) {
           askPaths.release(id, lease);
           return reply.code(409).send({ error: `chat '${id}' has no scratch root to hand its attachments to the seat; nothing was sent` });
         }
         try {
-          seatText = `${text}\n${attachmentsBlock(stageForSeat(attached, attachRoot))}`;
+          seatText = `${seatText}\n${attachmentsBlock(stageForSeat(attached, attachRoot))}`;
         } catch (err) {
           askPaths.release(id, lease);
           return reply.code(500).send({ error: `could not stage the attachments for the seat: ${message(err)}` });
@@ -7289,7 +7530,7 @@ export function registerRoutes(
         seatText = `${seatText}\n\n${contextBlock}`;
       }
       // A2: the per-message digest of what the chat can make now (advertised operations only; never in an analysis).
-      const makeDigest = path.workflow === undefined ? chatMakeDigest(chatProposals.digest(id, turnAccepts, themeClient)) : '';
+      const makeDigest = turnWorkflow === undefined ? chatMakeDigest(chatProposals.digest(id, turnAccepts, themeClient)) : '';
       // DES-CATALOG-002 §2.3: with job cards, the make digest rides INSIDE the job block, under its one 2 KB budget.
       if (jobTurn !== null && jobTurn.mode === 'cards') {
         seatText = `${seatText}\n\n${chatJobTurnLines(jobTurn.mode, { ...jobTurn.context, preface: makeDigest })}`;
@@ -7297,38 +7538,78 @@ export function registerRoutes(
         // An older client's message is today's (its statement lists the job commands).
         seatText = `${seatText}\n\n${makeDigest}`;
       }
+      const ownedLead = leadChanges === null ? null : leadOwner(req, id);
+      const leadChange = ownedLead === null ? undefined : leadChanges?.latest(ownedLead.owner.id, id, ownedLead.state.instance);
+      const localAnswerSeats = isContainerSeatFloor() ? rosterWithStanding().filter((seat) => {
+        const key = String(seat.key);
+        if (leadSeat === undefined ? !path.eligible.includes(key) : leadSeat !== key) return false;
+        const selected = leadChange?.change.to.seat === key ? leadChange.change.to.model : null;
+        if (selected === null) return localModelDefault(key.split(/[~#]/u, 1)[0]!) !== undefined || seat['local_only'] === true;
+        const local = seat['local_models'];
+        return Array.isArray(local) && local.includes(selected);
+      }).map((seat) => String(seat.key)) : [];
+      turnBudgetSecs = chatTurnBudgetSecs(process.env, localAnswerSeats.length > 0);
       voice = path.pa !== null ? [path.pa] : [];
       // A random pick reserves every eligible seat until the relay names the PA.
       audience = voice.length > 0 ? voice : path.eligible;
-      turn = chatTurns.begin(id, audience, text, turnBudgetSecs);
+      turn = chatTurns.begin(id, audience, text, turnBudgetSecs, localAnswerSeats);
       turnId = turn?.turnId ?? turnId;
       chatProposals.noteTurnAccepts(id, turnId, turnAccepts);
       // A repo-bound path can deliver; project and multi-repo scopes remain read-only asks. A workflow
       // chat (crew#1157) never delivers: it is bound to its repository read-only, with no deliver.
       const repoRef = scope?.kind === 'repos' && scope.repos.length === 1 ? scope.repos[0]!.id : undefined;
-      const delivers = repoRef !== undefined && path.workflow === undefined;
+      const delivers = repoRef !== undefined && turnWorkflow === undefined;
       // A2: the per-message digest of what the chat can make now (advertised operations only).
       // crew#1412: written after the last await and the generation check; a map that cannot be written says so.
       const requirementsMaps = scope !== undefined ? publishRequirementsMaps(scope.cwd, requirementsBuilt) : [];
-      const statementOpts = { analysis: path.workflow !== undefined, make: chatProposals.digest(id, turnAccepts, themeClient), requirementsMaps, ...voiceFor(scope?.projectId), ...(isContainerSeatFloor() && repoRef !== undefined ? { containerFloor: true, runRepoId: repoRef, ...(scope !== undefined ? { scratchRoot: seatPathOf(scope.cwd) } : {}) } : {}), ...(daemonGrounding !== undefined ? { daemon: daemonGrounding } : {}) };
+      const statementOpts = { analysis: turnWorkflow !== undefined, make: chatProposals.digest(id, turnAccepts, themeClient), requirementsMaps, ...voiceFor(scope?.projectId), ...(isContainerSeatFloor() && repoRef !== undefined ? { containerFloor: true, runRepoId: repoRef, ...(scope !== undefined ? { scratchRoot: seatPathOf(scope.cwd) } : {}) } : {}), ...(daemonGrounding !== undefined ? { daemon: daemonGrounding } : {}) };
       const projectId = scope?.projectId;
       if (path.runId === undefined) {
         const stepId = 'answer-1';
         const generation = path.generation;
-        const roster = rosterWithStanding().filter((seat) => path.eligible.includes(String(seat.key)));
+        const available = rosterWithStanding()
+          .filter((seat) => path.eligible.includes(String(seat.key))
+            && (seat['managed_google_text_only'] !== true || googleTextOnly));
+        const change = leadChange;
+        const selected = change === undefined ? undefined : available.find((seat) => String(seat.key) === change.change.to.seat && seat.auth === 'signed_in');
+        const model = change?.change.to.model ?? null;
+        const invocation = selected === undefined || model === null ? null : chatModelInvocation(String(selected.key), selected.headless_invocation, model, selected.seat_defaults?.model);
+        if (change !== undefined && (selected === undefined || (model !== null && invocation === null) || path.primary !== change.change.to.seat)) {
+          askPaths.release(id, lease);
+          if (turn !== null) chatTurns.abort(id, turn.turnId);
+          return reply.code(409).send({ code: 'lead_seat_unavailable', error: 'The selected lead or model is unavailable. Choose another helper before sending.' });
+        }
+        const roster = available.map((seat) => ({
+          ...seat,
+          ...(seat === selected && invocation !== null ? { headless_invocation: invocation } : {}),
+          ...(seat['managed_google_text_only'] === true
+            ? { work_eligible: true, enabled_for_council: false } : {}),
+        }));
+        const history = !contextAllowed || path.workflow !== undefined ? [] : chatHistory?.messages(id) ?? [];
+        const previous = await ownedConversation(history, id, scope?.projectId ?? null, contextAllowed && path.workflow === undefined ? text : undefined);
+        if (askPaths.get(id)?.generation !== lease) {
+          if (turn !== null) chatTurns.abort(id, turn.turnId);
+          return reply.code(409).send({ error: 'The chat closed while reading the previous answer. Nothing was sent.' });
+        }
+        const resumed = history.some((entry) => String(entry.kind) === 'transport_resumed');
+        const pointed = previous.pointed === true ? recordedConversation(previous.messages, previous.budget ?? TAIL_MAX) : null;
+        const context = change !== undefined && change.change.runId === undefined
+          ? pointed === null ? change.packet : packetForPointed(change.packet, pointed)
+          : resumed || previous.added ? recordedConversation(previous.messages, previous.budget) : null;
+        const handoffContext = withPreface(pending.preface, context);
         // crew#823: the run is titled by the operator's question (every reader titles a run from
         // `problem`); the scope statement grounds the seats from the first answer step's
         // instructions instead of standing in as the run's title.
         const instructions =
-          scope !== undefined ? `${chatScopeStatement(id, scope, rules, statementOpts)}\n\n${withPreface(pending.preface)}` : withPreface(pending.preface);
+          scope !== undefined ? `${chatScopeStatement(id, scope, rules, statementOpts)}\n\n${handoffContext}` : handoffContext;
         const input: LaunchRunInput = {
           problem: text,
           sessionId: randomUUID(),
           clisJson: JSON.stringify(roster),
           // A workflow chat is one seat and asks for no reviewer (crew#1157).
           plan: {
-            steps: [chatTurnStep(stepId, instructions, path.workflow, turnBudgetSecs)],
-            ...(path.workflow === undefined ? { monitors: { asked: 1 } } : {}),
+            steps: [turnStep(stepId, instructions, turnBudgetSecs)],
+            ...(turnWorkflow === undefined ? { monitors: { asked: 1 } } : {}),
           },
           ...(path.primary !== undefined ? { primary: path.primary } : {}),
           ...(repoRef !== undefined ? (delivers ? { repoRef, deliver: 'pr' as const } : { repoRef }) : {}),
@@ -7401,10 +7682,17 @@ export function registerRoutes(
             askPath: true,
             ...(repoRef !== undefined ? { repoRef } : {}),
             ...(projectId !== undefined ? { projectId } : {}),
-            ...(path.workflow !== undefined ? { chatWorkflow: path.workflow.name } : {}),
+            ...(turnWorkflow !== undefined ? { chatWorkflow: turnWorkflow.name } : {}),
             deliver: delivers ? 'pr' : 'none',
           });
         });
+        if (change !== undefined && change.change.runId === undefined) {
+          try {
+            leadChanges?.launched(change.change.id, runId, turnId);
+          } catch (err) {
+            req.log.warn(`could not record lead change ${change.change.id} on ${runId}: ${message(err)}`);
+          }
+        }
         return reply.code(202).send({
           seats: voice, turnId, runId, stepId, ...singleSeat202,
         });
@@ -7413,8 +7701,18 @@ export function registerRoutes(
       // crew#1033: EVERY answer step carries the scope statement, as the first one does. A seat on a
       // single-shot carrier (codex on the wrapped carrier) remembers nothing of the first turn, so a
       // follow-up told only the question answered "the supplied repository contains only tmp".
-      const instructions =
-        scope !== undefined ? `${chatScopeStatement(id, scope, rules, statementOpts)}\n\n${withPreface(pending.preface)}` : withPreface(pending.preface);
+      // Ordinary conversations also need the visible messages when a fresh worker answers.
+      // Reuse only the owner's transcript. The current scope and grants still govern new actions.
+      const history = contextAllowed && path.workflow === undefined
+        ? chatHistory?.messages(id) ?? chatTranscripts?.read(id) ?? [] : [];
+      const { messages, budget } = await ownedConversation(history, id, scope?.projectId ?? null, contextAllowed && path.workflow === undefined ? text : undefined);
+      if (askPaths.get(id)?.generation !== lease) {
+        if (turn !== null) chatTurns.abort(id, turn.turnId);
+        return reply.code(409).send({ error: 'The chat closed while reading the previous answer. Nothing was sent.' });
+      }
+      const conversation = recordedConversation(messages, budget);
+      const previous = withPreface(pending.preface, conversation);
+      const instructions = scope !== undefined ? `${chatScopeStatement(id, scope, rules, statementOpts)}\n\n${previous}` : previous;
       // The continuation answers the path run's gate: under the per-run decision lock it re-reads the
       // run and is judged by the record before it proposes or confirms anything (crew#1083 round 7).
       // The status read above is a pre-check that changes nothing; this read is the one that counts.
@@ -7431,7 +7729,7 @@ export function registerRoutes(
         }
         const decided = await gateForDecision(view, undefined);
         if ('refusal' in decided) return decided.refusal;
-        await adapter.proposePlan(pathRunId, { steps: [chatTurnStep(stepId, instructions, path.workflow, turnBudgetSecs)] }, turnId);
+        await adapter.proposePlan(pathRunId, { steps: [turnStep(stepId, instructions, turnBudgetSecs)] }, turnId);
         await adapter.confirmGate(pathRunId, true);
         return null;
       });
@@ -7708,6 +8006,7 @@ export function registerRoutes(
             actorId: security.authMode === 'required' ? actorOf(req).id : null,
             liveCli: (cid) => askPaths.get(cid)?.pa ?? null,
             isLive: (cid) => askPaths.get(cid) !== undefined || chatScopes.get(cid) !== undefined,
+            include: (cid) => advisoryStore?.isThread(actorOf(req).id, cid) !== true,
           });
     try {
       const pool = await adapter.chatList().catch((err: unknown) => {
@@ -7729,7 +8028,8 @@ export function registerRoutes(
       // Under `auth: required` a live chat another actor opened is not listed (its history entry
       // names its opener); local mode lists every live chat, as before.
       const viewer = security.authMode === 'required' ? actorOf(req).id : null;
-      const mine = (cid: string): boolean => viewer === null || chatHistory === null || chatHistory.entry(cid) === null || chatHistory.visibleTo(cid, viewer);
+      const mine = (cid: string): boolean => advisoryStore?.isThread(actorOf(req).id, cid) !== true
+        && (viewer === null || chatHistory === null || chatHistory.entry(cid) === null || chatHistory.visibleTo(cid, viewer));
       return { chats: [...paths, ...pool.filter((c) => !seen.has(c.chatId))].filter((c) => mine(c.chatId)), ...history };
     } catch (err) {
       // A build that cannot do chat is a capability gap, not a bad request: 501 tells an operator to
@@ -7811,6 +8111,8 @@ export function registerRoutes(
       const instance = security.authMode === 'required' ? chatHistory?.stateOf(id)?.instance : undefined;
       try {
         await chatProposals.recheckHeldSeats(id).catch(() => false);
+        const owned = leadChanges === null ? null : leadOwner(req, id);
+        const selection = owned === null ? undefined : leadChanges?.latest(owned.owner.id, id, owned.state.instance)?.change.to;
         // The scope recorded at open (crew#502) — `null` for a chat this daemon did not open — and
         // the seats refused at open (F-A45-011), so the studio's admission copy survives a reload.
         const detail = {
@@ -7819,6 +8121,7 @@ export function registerRoutes(
           // did not open answers `[]`.
           seats: askPaths.get(id)?.eligible ?? [],
           scope: chatScopes.get(id) ?? null,
+          ...(selection === undefined ? {} : { model: selection.model, modelSource: selection.modelSource }),
           refused: chatScopes.refusedOf(id) ?? null,
           ...(askPaths.view(id) !== undefined ? { path: askPaths.view(id) } : {}),
           // (B2) The actions offered for the chat's current job: only to the chat's own person, never to the lead.

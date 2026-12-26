@@ -42,6 +42,8 @@ export interface ChatTurn {
   seats: string[];
   /** The seats that have not ended their part yet. */
   pending: string[];
+  /** Candidate answering seats using managed local inference for this turn. */
+  localSeats?: readonly string[];
   /** Epoch ms of the accepted send. */
   startedAt: number;
   /** A bounded excerpt of the message, for the 409 body and diagnostics. */
@@ -75,14 +77,17 @@ export const CHAT_TURN_EXCERPT_CHARS = 120;
  * of the default is a text bug in whichever side moved.
  */
 export const CHAT_TURN_BUDGET_SECS_DEFAULT = 600;
+// A managed local turn can queue again after a tool result before producing its visible reply.
+export const LOCAL_CHAT_TURN_BUDGET_SECS_DEFAULT = 3600;
 /** How many engine turn budgets a turn may outlive with no closing frame before it reads as lost. */
 export const CHAT_TURN_STALE_BUDGETS = 3;
 
-/** The per-turn chat budget in seconds: `WICKED_CHAT_TURN_SECS` (a positive integer), else 600. */
-export function chatTurnBudgetSecs(env: NodeJS.ProcessEnv = process.env): number {
+/** The configured budget wins. Managed local turns otherwise allow time for queued inference and tool calls. */
+export function chatTurnBudgetSecs(env: NodeJS.ProcessEnv = process.env, managedLocal = false): number {
   const raw = env['WICKED_CHAT_TURN_SECS'];
   const n = raw === undefined ? Number.NaN : Number.parseInt(raw, 10);
-  return Number.isSafeInteger(n) && n > 0 ? n : CHAT_TURN_BUDGET_SECS_DEFAULT;
+  if (Number.isSafeInteger(n) && n > 0) return n;
+  return managedLocal ? LOCAL_CHAT_TURN_BUDGET_SECS_DEFAULT : CHAT_TURN_BUDGET_SECS_DEFAULT;
 }
 
 /**
@@ -159,7 +164,7 @@ export class ChatTurnIndex {
    * engine was handed one (a path turn's answer step, crew#826): the turn is lost only after
    * {@link CHAT_TURN_STALE_BUDGETS} of THAT budget, never of `WICKED_CHAT_TURN_SECS`.
    */
-  begin(chatId: string, seats: readonly string[], text: string, budgetSecs?: number): ChatTurn | null {
+  begin(chatId: string, seats: readonly string[], text: string, budgetSecs?: number, localSeats: readonly string[] = []): ChatTurn | null {
     const unique = [...new Set(seats)];
     if (unique.length === 0) return null;
     const turn: ChatTurn = {
@@ -167,6 +172,7 @@ export class ChatTurnIndex {
       chatId,
       seats: unique,
       pending: [...unique],
+      ...(localSeats.length > 0 ? { localSeats: [...localSeats] } : {}),
       startedAt: this.now(),
       excerpt: excerptOf(text),
       staleAfterMs:
@@ -217,7 +223,9 @@ export class ChatTurnIndex {
 
   /** Every live turn of a chat (diagnostics / tests). */
   turnsOf(chatId: string): ChatTurn[] {
-    return this.live(chatId).map((t) => ({ ...t, seats: [...t.seats], pending: [...t.pending] }));
+    return this.live(chatId).map((t) => ({
+      ...t, seats: [...t.seats], pending: [...t.pending], ...(t.localSeats !== undefined ? { localSeats: [...t.localSeats] } : {}),
+    }));
   }
 
   /** Fold one engine frame. Safe on every event type; non-chat frames are ignored. */

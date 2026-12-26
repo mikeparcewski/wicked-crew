@@ -2130,6 +2130,10 @@ export async function createServer(
               .map((u) => u.assigned_cli as string);
           const cursorUnit = cursor === undefined ? undefined : v.units.find((u) => u.ord === cursor.ord);
           const routing = cursorUnit?.routing;
+          const chatId = askPaths.chatOf(v.session.id);
+          const cli = cursor?.cli;
+          const managedLocalTurn = chatId !== undefined && cli !== undefined
+            && chatTurns.turnOf(chatId, cli)?.localSeats?.includes(cli) === true;
           const avoid = [
             ...new Set([
               ...(v.cursor_review_excluded_seats
@@ -2152,6 +2156,7 @@ export async function createServer(
               : {}),
             // crew #580 / #581: a tool cursor is notified about, never reassigned.
             ...(cursor !== undefined ? { executor: cursor.executor } : {}),
+            ...(managedLocalTurn ? { managedLocalTurn } : {}),
           };
         }),
     broadcast: (frame) => broadcast(frame),
