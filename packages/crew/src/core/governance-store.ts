@@ -60,6 +60,7 @@
  * ({@link childEnvWithBootEstateDb}) — the operator's instruction, not the daemon's sidecar.
  */
 
+import { LOCAL_KEY_ENV_PREFIX } from './child-env.js';
 import { readGitUrl, withoutCredentials } from './git-remote.js';
 import { mkdirSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -516,7 +517,7 @@ export function childEnvWithBootEstateDb(
   delete out[AUDIT_TEAM_DB_ENV];
   delete out[QE_TEAM_DB_ENV];
   // (core#2204) The keys of the local model servers, resolved into this process for the in-process engine, reach no crew child.
-  for (const k of Object.keys(out)) if (k.startsWith('WICKED_LOCAL_KEY_')) delete out[k];
+  for (const k of Object.keys(out)) if (k.startsWith(LOCAL_KEY_ENV_PREFIX)) delete out[k];
   // (crew#1843) Nor the daemon's raw Azure DevOps credential: the engine in this process reads it, no crew child does but
   // the two that mint a header from it, and they ask for it back by name (`withAdoCredential`, ado-env.ts).
   return withoutAdoCredential(out);
