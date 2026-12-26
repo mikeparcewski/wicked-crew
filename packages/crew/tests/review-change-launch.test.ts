@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { GhExec, GitExec } from '../src/core/deliver.js';
 import { registerRoutes, type RuntimeDeps } from '../src/api/routes.js';
 import { AuditLog } from '../src/api/audit.js';
@@ -30,6 +30,15 @@ const BODY = { workflow: 'review-change', repoRef: 'repo', problem: 'review #12'
 const AUTHOR = { key: 'claude', work_eligible: true, council_eligible: true };
 const REVIEWER = { key: 'codex', work_eligible: true, council_eligible: true };
 const apps: FastifyInstance[] = [];
+// Whether an ordinary launch delivers follows the repository's origin, so the default repository is a throwaway one that
+// has an origin. The checkout this suite runs from may have none.
+let checkout: string;
+beforeAll(() => {
+  checkout = mkdtempSync(join(tmpdir(), 'crew-review-launch-'));
+  execFileSync('git', ['init', '-q', checkout]);
+  execFileSync('git', ['remote', 'add', 'origin', join(checkout, 'origin.git')], { cwd: checkout });
+});
+afterAll(() => { rmSync(checkout, { recursive: true, force: true }); });
 // The PR read is pinned per the daemon's environment (crew#1792): these cases run as a daemon with none exported.
 beforeEach(() => {
   vi.stubEnv('GH_TOKEN', '');
@@ -56,7 +65,7 @@ function buildApp(opts: { roster?: unknown[]; views?: SessionView[]; ghFails?: b
     sessions: vi.fn(async () => views.map((v) => v.session.id)),
     runEvents: vi.fn(async () => null),
     runView: vi.fn(async (id: string) => views.find((v) => v.session.id === id) ?? null),
-    listRepos: vi.fn(async () => [{ id: 'repo', name: 'repo', root_path: opts.root ?? process.cwd(), registered_at: 1 }]),
+    listRepos: vi.fn(async () => [{ id: 'repo', name: 'repo', root_path: opts.root ?? checkout, registered_at: 1 }]),
     // A code-work default deliberately exercises the review's forced no-delivery decision.
     getWorkflow: vi.fn(() => bug),
     getSettings: vi.fn(async () => ({ deliverDefault: 'pr', ...opts.settings })),
@@ -102,7 +111,7 @@ describe('review-change launch', () => {
     expect(launched[0]!.problem).toContain(`Head SHA: ${HEAD}`);
     expect(launched[0]!.problem).toContain('built by runs A (authors excluded: claude)');
     expect(launched[0]!.problem).toContain('Post nothing to the pull request.');
-    expect(gh).toHaveBeenCalledWith(['pr', 'view', '12', '--json', 'headRefName,headRefOid,url,state,isCrossRepository'], { cwd: process.cwd(), timeoutMs: 5000 });
+    expect(gh).toHaveBeenCalledWith(['pr', 'view', '12', '--json', 'headRefName,headRefOid,url,state,isCrossRepository'], { cwd: checkout, timeoutMs: 5000 });
     expect(record).toHaveBeenCalledWith('run.launched', expect.anything(), expect.objectContaining({ detail: expect.objectContaining({
       deliver: 'none', reviewChange: { target: { kind: 'pr', number: 12 }, provenance: 'built_here', runs: ['A'], excluded: ['claude'], headSha: HEAD },
     }) }));
@@ -377,11 +386,11 @@ describe('review-change launch', () => {
   ])('records the post-hoc delivered commit for %s delivery', async (_kind, output, status) => {
     const readCommit = vi.spyOn(deliveryRecords, 'readDeliveredCommit').mockResolvedValue(HEAD);
     vi.spyOn(deliver, 'readDeliverOriginUrl').mockResolvedValue(null);
-    const views = [{ session: { id: 'A', repo_ref: 'repo', status: 'completed', workdir: process.cwd(), run_branch: 'feature/A', clis: [], workflow_id: 'bug' }, units: [] }] as unknown as SessionView[];
+    const views = [{ session: { id: 'A', repo_ref: 'repo', status: 'completed', workdir: checkout, run_branch: 'feature/A', clis: [], workflow_id: 'bug' }, units: [] }] as unknown as SessionView[];
     const { app, record, deliveryIndex } = buildApp({ views, deliverOutput: output });
     const res = await app.inject({ method: 'POST', url: '/api/v1/runs/A/deliver' });
     expect(res.statusCode, res.body).toBe(status);
-    expect(readCommit).toHaveBeenCalledWith(process.cwd(), 'feature/A');
+    expect(readCommit).toHaveBeenCalledWith(checkout, 'feature/A');
     expect(deliveryIndex.commitFor('A')).toBe(HEAD);
     expect(record).toHaveBeenCalledWith('run.delivered', expect.anything(), expect.objectContaining({ detail: expect.objectContaining({ commit: HEAD, via: 'post-hoc' }) }));
   });
