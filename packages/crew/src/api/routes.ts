@@ -14411,6 +14411,7 @@ export function registerRoutes(
         settings.kind === 'ok' ? (settings.value as { workerStallMinutes?: number } | null)?.workerStallMinutes : undefined,
       );
       const openByRun = new Map<string, OpenGateLike>();
+      const openingOf = (gateSeq: number | undefined): { gateSeq?: number } => (gateSeq !== undefined ? { gateSeq } : {});
       if (openGates.kind === 'ok' && openGates.value !== null) {
         const at = (r: { created_at?: unknown }): number => new Date(r.created_at as string | number).getTime() || 0;
         for (const r of [...openGates.value].sort((a, b) => at(a) - at(b))) {
@@ -14421,6 +14422,8 @@ export function registerRoutes(
             kind: r.gate_kind ?? (r.kind === 'elicitation' ? 'question' : null),
             prompt: r.prompt.slice(0, 280),
             receivedAt: arrived > 0 ? new Date(arrived).toISOString() : (gateCache.get(r.session_id)?.receivedAt ?? null),
+            // This row's own opening only: a cached frame's number beside an unnumbered row could be another opening.
+            ...openingOf(gateSeqOf(r['gate_seq'])),
           });
         }
       }
@@ -14449,7 +14452,7 @@ export function registerRoutes(
           const gate =
             openByRun.get(view.session.id) ??
             (view.session.status === 'awaiting_human' && cached !== undefined
-              ? { interactionId: null, ord: cached.ord, kind: (cached as { gateKind?: string }).gateKind ?? null, prompt: cached.prompt.slice(0, 280), receivedAt: cached.receivedAt }
+              ? { interactionId: null, ord: cached.ord, kind: (cached as { gateKind?: string }).gateKind ?? null, prompt: cached.prompt.slice(0, 280), receivedAt: cached.receivedAt, ...openingOf(cached.gateSeq) }
               : null);
           const run = runLiveness({ view, now, evidence: await evidenceOf(view.session.id), gate: view.session.status === 'awaiting_human' ? gate : null, quietAfterMs, stallAfterMs, reconnecting: runtime.runReconnecting?.(view.session.id) ?? null, gatewayDown: runtime.runEvaluating?.(view.session.id) === true ? null : gatewayDown });
           return { view, run };

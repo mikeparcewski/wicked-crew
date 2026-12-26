@@ -1389,6 +1389,9 @@ export interface OpenGateLike {
   prompt: string | null;
   /** ISO-8601 of the gate's arrival, when known. */
   receivedAt?: string | null;
+  /** Which opening of the gate this is, as its own row (or the cached gate it was built from) numbers it; absent when that
+   *  one does not. */
+  gateSeq?: number;
 }
 
 export interface RunEvidence {
