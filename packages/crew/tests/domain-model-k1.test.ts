@@ -69,6 +69,21 @@ describe('domainModelOf: the model core built', () => {
     expect(m.builtAt).toEqual(expect.any(Number));
   });
 
+  it('names the claim a value belongs to, whether core wrote it as a number or as a list (garden#1767)', () => {
+    // The document core built, with a value claim on its first statement; `undefined` leaves `of` out.
+    const read = (of: unknown): { of?: number | null } => {
+      const doc = fixture('model-built.json') as { domains: Record<string, { requirements: Record<string, { business_rules: { claims: Record<string, unknown>[] }[] }> }> };
+      const rule = Object.values(Object.values(doc.domains)[0]!.requirements)[0]!.business_rules[0]!;
+      rule.claims.push({ i: 3, type: 'value', text: '`1.5`', ranges: rule.claims[0]!['ranges'], ...(of !== undefined ? { of } : {}) });
+      return domainModelOf(doc)!.statements[0]!.claims[3]!;
+    };
+    for (const [written, answered] of [[0, 0], [[0], 0], [[2], 2], [[2, 0], 2], [null, null]] as const) {
+      expect(read(written).of, JSON.stringify(written)).toBe(answered);
+    }
+    // Nothing named: no `of` in the answer.
+    for (const written of [undefined, [], ['0'], [0.5], 0.5, '0']) expect(read(written), JSON.stringify(written)).not.toHaveProperty('of');
+  });
+
   it('shows the rulings as the rebuilt document carries them', () => {
     const m = domainModelOf(fixture('model-after-rulings.json'))!;
     expect(m.accounting).toEqual({ targets: 4, accounted: 3, open: 2, stale: 0 });

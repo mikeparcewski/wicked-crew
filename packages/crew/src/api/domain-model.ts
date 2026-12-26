@@ -65,12 +65,15 @@ function claimOf(v: unknown): DomainClaim | null {
   const when = ints(v['when']);
   const unless = ints(v['unless']);
   const guards = rangesOf(v['guard_ranges']);
-  const of = v['of'];
+  // garden#1767: core before 0.20.0 wrote the one claim a value belongs to as a number, later cores as a list of it. The
+  // API names one claim: of a list with several, the first.
+  const raw = v['of'];
+  const of = Array.isArray(raw) ? ints(raw)?.[0] : raw === null ? null : int(raw) ?? undefined;
   return {
     i, type, text,
     ...(when !== undefined ? { when } : {}),
     ...(unless !== undefined ? { unless } : {}),
-    ...(of === null || int(of) !== null ? { of: of as number | null } : {}),
+    ...(of !== undefined ? { of } : {}),
     ranges: rangesOf(v['ranges']),
     ...(guards.length > 0 ? { guardRanges: guards } : {}),
   };
