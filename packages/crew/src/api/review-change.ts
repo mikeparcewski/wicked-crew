@@ -57,7 +57,7 @@ export type ReviewExclusion =
       /** Sorted, unique CLI keys; excludes both critics and judges at the launch seam. */
       excludeSeats: string[];
       headSha: string | null;
-      /** Only a same-repository origin branch is suitable as the review run's base. */
+      /** A same-repository origin branch or a locally resolved commit pin. */
       baseRef?: string;
       label: string;
       /** (crew#1803) Why the provenance could not be read; present only when `provenance` is `unknown`. */
@@ -186,6 +186,7 @@ export async function reviewChangeExclusion(words: string, deps: ReviewChangeDep
         throw new Error('could not resolve the review commit');
       }
       headSha = target.sha;
+      baseRef = `commit:${target.sha}`;
       const out = await git(['for-each-ref', '--contains', target.sha, '--format=%(refname)', 'refs/heads/wicked/', 'refs/remotes/origin/wicked/']);
       if (out.code !== 0) throw new Error('could not read branches containing the review commit');
       for (const ref of out.stdout.trim().split('\n')) {

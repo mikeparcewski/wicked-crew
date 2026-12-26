@@ -517,7 +517,7 @@ describe('GET /runs/:id/acceptance and the walkthrough view read the proof roots
     };
     expect(body.walkthrough).toEqual({ roots: [], sealed: true, steps: [{ stepId: 'build', checkState: 'owned_by_you', provedBy: [] }] });
     expect(body.summary.walkthrough).toEqual({ checked: 0, failed: 0, ownedByYou: 1, steps: 1, sealed: true, tree: null });
-    expect(body.summary.line).toBe('Nothing had to be proved before delivery; 1 left to your own testing.');
+    expect(body.summary.line).toBe('No acceptance evidence was required; 1 left to your own testing.');
     expect(body.summary.line).not.toMatch(/Checked by a walkthrough/);
     const v = (await app.inject({ method: 'GET', url: `/api/v1/runs/${RUN}/walkthrough` })).json() as WalkthroughView;
     expect(v.steps.map((s) => [s.stepId, s.checkState])).toEqual([['build', 'owned_by_you']]);

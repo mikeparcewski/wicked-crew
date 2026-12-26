@@ -43,6 +43,7 @@ const FRESH_LEGACY_RUN = 'fresh-legacy-run';
 const ONBOARD_RUN = '4f67808a-ac94-4ce5-adda-68e3197ccc2e';
 /** Positive control: a run whose lifetime contains the fixture's QE run — the PASS IS its evidence. */
 const CONTAINING_RUN = 'containing-run';
+const ACTIVE_QE_RETRY = 'active-qe-retry';
 /** A pre-migration `onboarding` run record: named by the deleted def, no plan state, no catalog. */
 const LEGACY_ONBOARD_RUN = 'legacy-onboard-run';
 /** A run over a checkout whose ledger holds a record that is not valid JSON. */
@@ -60,6 +61,13 @@ function view(id: string, workflowId: string, repoRef: string): SessionView {
   return {
     session: { id, status: 'failed', workflow_id: workflowId, repo_ref: repoRef },
     units: [],
+  } as unknown as SessionView;
+}
+
+function activeRetryView(): SessionView {
+  return {
+    session: { id: ACTIVE_QE_RETRY, status: 'executing', workflow_id: 'feature', repo_ref: 'repo-legacy' },
+    units: [{ id: ACTIVE_QE_RETRY + ':test', ord: 7, status: 'pending', qe_acceptance: { status: 'required' } }],
   } as unknown as SessionView;
 }
 
@@ -94,6 +102,14 @@ function ev(type: string, session: string, ts: number, seq: number): RecordedEve
 function historyOf(runId: string): RecordedEvent[] {
   if (runId === CONTAINING_RUN) {
     return [ev('sessionStarted', runId, QE_RUN_STARTED - 60_000, 1), ev('sessionCompleted', runId, QE_RUN_STARTED + 3_600_000, 2)];
+  }
+  if (runId === ACTIVE_QE_RETRY) {
+    return [
+      ev('sessionStarted', runId, QE_RUN_STARTED - 60_000, 1),
+      { ...ev('unitDispatched', runId, QE_RUN_STARTED - 30_000, 2), ord: 7 },
+      { ...ev('gateEvaluated', runId, QE_RUN_STARTED + 3_600_000, 3), ord: 7 },
+      { ...ev('unitDispatched', runId, QE_RUN_STARTED + 7_200_000, 4), ord: 7 },
+    ];
   }
   // Everything else started today and failed a second later — the observed onboarding shape.
   const now = Date.now();
@@ -170,6 +186,7 @@ beforeAll(async () => {
     onboardingPresetView(ONBOARD_RUN, 'repo-legacy'),
     view(LEGACY_ONBOARD_RUN, 'onboarding', 'repo-legacy'),
     view(CONTAINING_RUN, 'feature', 'repo-legacy'),
+    activeRetryView(),
     view(BROKEN_LEDGER_RUN, 'feature', 'repo-broken'),
   ];
   adapter.listRepos = async () => [
@@ -280,6 +297,16 @@ describe('GET /runs/:id/acceptance is read-only (F-E2E-013)', () => {
     expect(res.body['gate']).toMatchObject({ required: true, satisfied: true, verdict: 'PASS' });
     expect(treeDigest(legacy)).toEqual(before);
     expect(porcelain(legacy)).toBe('');
+  });
+
+  it('reports a current QE retry as unresolved while the earlier PASS remains inspectable', async () => {
+    const before = treeDigest(legacy);
+    const res = await getAcceptance(ACTIVE_QE_RETRY);
+    expect(res.status).toBe(200);
+    expect(res.body['acceptance']).toMatchObject({ verdict: { verdict: 'PASS', qeRunId: QE_RUN_ID } });
+    expect(res.body['gate']).toMatchObject({ required: true, satisfied: false, verdict: null });
+    expect(field<{ reason: string }>(res.body, 'gate').reason).toContain('an earlier attempt');
+    expect(treeDigest(legacy)).toEqual(before);
   });
 
   it("an explicit ?qeRun pin serves the verdict on the caller's say-so — and still writes nothing", async () => {

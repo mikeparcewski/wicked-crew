@@ -23,7 +23,7 @@
  * HTML comment in it is made inert ({@link inertIssueText}) before it enters the block.
  */
 
-import { issueRefs } from './deliver-text.js';
+import { issueRefs, maskIssueEntities } from './deliver-text.js';
 import { adoRepoOf } from './deliver-credentials.js';
 import { defaultGhExec, readDeliverOriginUrl, type GhExec } from './deliver.js';
 import type { RunAddress } from '../knowledge/trackers/addresses.js';
@@ -231,7 +231,7 @@ export async function resolveLinkedIssues(
   const intent = stripLinkedIssues(problem);
   const { fixes: fixesAsWritten, refs: refsAsWritten } = issueRefs(intent, repoRef ?? null);
   // (crew#1838) A pull request named as one (`PR #1`, `PR#1`) is not an issue; an `AB#<id>` has one spelling.
-  const prOnly = pullRequestOnlyRefs(intent);
+  const prOnly = pullRequestOnlyRefs(maskIssueEntities(intent));
   const tidy = (list: readonly string[]): string[] => [
     ...new Set(list.filter((r) => !prOnly.has(r) && !/^(?:PR|MR)#\d+$/i.test(r)).map((r) => workItemRef(r) ?? r)),
   ];

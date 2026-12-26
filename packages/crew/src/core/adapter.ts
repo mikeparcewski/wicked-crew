@@ -1090,6 +1090,13 @@ export function addonSupportsDomainScope(): boolean {
   return typeof probe === 'function' && probe() === true;
 }
 
+/** Does the installed addon start a run at one named commit (`baseRef: 'commit:<sha>'`, wicked-core#2292)? Asked of the
+ *  addon, never inferred from its version: an addon without it takes the base for a branch name and refuses the run. */
+export function addonSupportsCommitBase(): boolean {
+  const probe = (Core as unknown as { supportsCommitBase?: () => boolean }).supportsCommitBase;
+  return typeof probe === 'function' && probe() === true;
+}
+
 /** Does the installed addon carry the QE acceptance decision (`LaunchOptions.skipQeAcceptanceReason`
  *  / `forceQeAcceptance`, `assurance.qe`; QE-IN-APP-WORKFLOWS, >= 0.7.49)? Same doctrine. */
 export function addonSupportsQeOverride(): boolean {
@@ -1533,6 +1540,17 @@ export function readLaunchBench(
 
 /** The engine's one-seat Apps turn preset (no review step). */
 export const ONE_SEAT_PRESET = 'apps-turn-solo';
+
+/** The fields of the engine's transcript record (`unitTranscript`) that the output endpoint reads. */
+export interface UnitTranscriptRecord {
+  unit_id: string;
+  resolution: string;
+  partial: boolean;
+  phase_status?: string;
+  output?: string;
+  attempt?: number;
+  attempts?: number[];
+}
 
 export class CoreAdapter {
   private readonly core: CoreHandleFull;
@@ -2454,6 +2472,12 @@ export class CoreAdapter {
         throw new Error(
           'revisesPr needs wicked-core-ts >= 0.7.27; the installed addon would silently ignore the ' +
             'base and the run would open a second pull request instead of revising the first',
+        );
+      }
+      if (input.baseRef.startsWith('commit:') && !addonSupportsCommitBase()) {
+        throw new Error(
+          'a review of a named commit needs a wicked-core-ts that can start a run at that commit ' +
+            '(Core.supportsCommitBase); the installed addon would refuse the base as a branch name',
         );
       }
       (opts as LaunchOptions & { baseRef?: string }).baseRef = input.baseRef;
@@ -3487,6 +3511,17 @@ export class CoreAdapter {
   /** A unit's captured transcript (string, or `null`). */
   async workOutput(unitId: string): Promise<string | null> {
     return JSON.parse(await this.core.workOutput(unitId)) as string | null;
+  }
+
+  /**
+   * (core#791) A unit's transcript RECORD, optionally of ONE attempt: `{ unit_id, resolution, partial, phase_status?,
+   * output?, attempt?, attempts? }`. A failed or superseded attempt keeps its own bytes here, flagged `partial`, which
+   * `workOutput` never returns. `undefined` when the engine binding predates the call (the caller then falls back to
+   * attributing the stored bytes by length), `null` when the unit or attempt left no record.
+   */
+  async unitTranscript(unitId: string, attempt?: number): Promise<UnitTranscriptRecord | null | undefined> {
+    if (typeof this.core.unitTranscript !== 'function') return undefined;
+    return JSON.parse(await this.core.unitTranscript(unitId, attempt ?? null)) as UnitTranscriptRecord | null;
   }
 
   // ── Presets (DES-TEAMING-002 §8.4, seam C2) ─────────────────────────────────

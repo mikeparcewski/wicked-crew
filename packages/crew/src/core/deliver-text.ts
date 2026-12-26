@@ -532,6 +532,15 @@ function sameRepoIssueWords(text: string, repoRef: string | null | undefined): s
   return text.replace(words, '$1');
 }
 
+/**
+ * Mask only the hash in a complete decimal HTML character reference for issue scans. In `u&#114;l`
+ * it is part of a character, even where the ampersand could join a closing list. Preserve the
+ * semicolon (a clause boundary), `#1&#2` lists and the original text published with the request.
+ */
+export function maskIssueEntities(text: string): string {
+  return text.replace(/&#(?=\d+;)/g, '& ');
+}
+
 /** Any `#N`, `repo#N` or `owner/repo#N` not glued to a word/path (so `a/b#1` is one ref, `#1a` none). */
 const ANY_REF = /(?<![\w/#])((?:[\w.-]+\/)?[\w.-]+)?#(\d+)\b/g;
 const PARTIAL_ISSUE = new RegExp(String.raw`\bpart[ \t]+of[ \t]+` + ANY_REF.source, 'gi');
@@ -556,7 +565,7 @@ function sameRepo(ref: string, repoRef: string | null | undefined): boolean {
 export function issueRefs(rawIntent: string, repoRef?: string | null, notes: readonly string[] = []): IssueRefs {
   // The daemon's linked-issues block (crew#627) is issue TEXT, not the intent: its mentions are
   // never the run's references.
-  const intent = sameRepoIssueWords(intentOnly(rawIntent), repoRef);
+  const intent = sameRepoIssueWords(maskIssueEntities(intentOnly(rawIntent)), repoRef);
   const normalize = (prefix: string | undefined, n: string): string => {
     if (prefix === undefined || prefix === '') return `#${n}`;
     if (!prefix.includes('/') && repoRef !== undefined && repoRef !== null && prefix.toLowerCase() === repoRef.toLowerCase()) return `#${n}`;
@@ -597,7 +606,7 @@ export function issueRefs(rawIntent: string, repoRef?: string | null, notes: rea
   // note is an operator ruling the engine recorded on the deliver unit. A note cannot un-close what the intent closes:
   // the intent is published in the body, where its own words would still close it.
   for (const note of notes) {
-    const n = closing(sameRepoIssueWords(unquoted(note), repoRef));
+    const n = closing(sameRepoIssueWords(maskIssueEntities(unquoted(note)), repoRef));
     for (const ref of n.closes.filter((r) => !n.notCloses.includes(r))) {
       if (!fixes.includes(ref)) fixes.push(ref);
       if (!intentFixes.includes(ref) && !byNote.includes(ref)) byNote.push(ref);

@@ -295,6 +295,61 @@ describe('GET /runs, GET /runs/:id and the campaigns rollup — one predicate, e
   const capture = SHIPPED.find((w) => w.id === 'capture-learnings')!;
   const bug = SHIPPED.find((w) => w.id === 'bug')!;
 
+  it.each(['apps-turn', 'apps-turn-solo'])('Apps owns %s delivery even with a retained build worktree', async (preset) => {
+    const units = [
+      unit('turn:build', { catalog: 'build', executes_code: true, role: 'creator' }),
+      unit('turn:check', { ord: 2, catalog: 'run', role: 'neutral' }),
+    ];
+    const v = view('turn', { workflow_id: preset, repo_ref: 'workshop', workdir: '/wt/turn', units });
+    v.session.run_identity = { kind: 'preset', name: preset, user_plan: false, system: false };
+    const { app, cache } = build([v]);
+    try {
+      await app.ready();
+      expect(await deliveryOn(app, 'turn')).toEqual({ list: 'none', detail: 'none' });
+      await cache.sweep();
+      expect(await deliveryOn(app, 'turn')).toEqual({ list: 'none', detail: 'none' });
+    } finally {
+      cache.stop();
+      await app.close();
+    }
+  });
+
+  it.each(['apps-turn', 'apps-turn-solo'])('does not suppress recorded deliveries of %s', (name) => {
+    const v = view('turn', { workflow_id: name, repo_ref: 'local', workdir: '/wt/turn', units: [unit('turn:build', { catalog: 'build', executes_code: true, role: 'creator' })] });
+    v.session.run_identity = { kind: 'preset', name, user_plan: false, system: false };
+    const eligible = runCanDeliver(v, null);
+    expect(eligible).toBe(false);
+    const probe = vi.fn(() => true);
+    const pr = 'https://example.test/repo/pull/19';
+    expect(deliveryStateOf(v.session, pr, probe, eligible)).toEqual({ delivery: 'delivered', deliverUrl: pr });
+    const pushed = { remote: 'https://example.test/repo', branch: 'app-update' };
+    expect(deliveryStateOf(v.session, undefined, probe, eligible, pushed)).toEqual({
+      delivery: 'pushed', deliverBranch: pushed.branch, deliverRemote: pushed.remote,
+    });
+    for (const status of ['failed', 'cancelled'] as const) {
+      expect(deliveryStateOf({ ...v.session, status }, undefined, probe, eligible)).toEqual({ delivery: 'none' });
+    }
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('classifies other presets and user plans by their actual code work', () => {
+    const v = view('turn', { workflow_id: 'apps-turn', repo_ref: 'local', workdir: '/wt/turn', units: [unit('turn:build', { catalog: 'build', executes_code: true, role: 'creator' })] });
+    for (const name of ['apps-publish', 'other']) {
+      v.session.run_identity = { kind: 'preset', name, user_plan: false, system: false };
+      expect(deliveryStateOf(v.session, undefined, () => true, runCanDeliver(v, null))).toEqual({ delivery: 'stranded' });
+    }
+    v.session.run_identity = { kind: 'user_plan', name: null, user_plan: true, system: false };
+    expect(runCanDeliver(v, null)).toBe(true);
+  });
+
+  it('keeps explicit delivery and unrelated code work eligible', () => {
+    const v = view('turn', { workflow_id: 'apps-turn', units: [unit('turn:build', { catalog: 'build', executes_code: true, role: 'creator' })] });
+    expect(runCanDeliver(v, null)).toBe(true);
+    v.session.run_identity = { kind: 'preset', name: 'apps-turn', user_plan: false, system: false };
+    v.units.push(unit('turn:deliver', { ord: 2, catalog: 'deliver' }));
+    expect(runCanDeliver(v, null)).toBe(true);
+  });
+
   it("a completed capture-learnings run with a live DIRTY worktree reads 'none' — cold, after a sweep, and 0 probes", async () => {
     const worktreeIsClean = vi.fn(async () => false); // dirty: pre-fix this was 'stranded' forever
     const runBranchIsEmpty = vi.fn(async () => false);
