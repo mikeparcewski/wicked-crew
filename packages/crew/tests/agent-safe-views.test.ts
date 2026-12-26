@@ -211,6 +211,19 @@ describe('crew#1558: a stdio env is the human operator’s per-server allowlist'
     expect(probe).toHaveBeenCalledOnce();
   });
 
+  it('refuses an agent switching a stdio server back on; it may switch one off (crew#1323)', async () => {
+    await register();
+    const patch = (as: string, enabled: boolean) => app.inject({ method: 'PATCH', url: '/api/v1/mcp/servers/envy', headers: { authorization: `Bearer ${as}` }, payload: { enabled } });
+    expect((await patch('agent', false)).statusCode).toBe(200);
+    for (const as of ['agent', 'system']) {
+      const r = await patch(as, true);
+      expect([r.statusCode, r.json().code], as).toEqual([403, 'host_program_human_only']);
+    }
+    expect((await registry.get('envy')).enabled).toBe(false);
+    expect((await patch('human', true)).statusCode).toBe(200);
+    expect((await registry.get('envy')).enabled).toBe(true);
+  });
+
   it('allows an agent HTTP test and keeps an unknown server at 404', async () => {
     const p = await call('/mcp/servers/preview', 'human', { name: 'http', kind: 'mcp-http', url: CHOSEN });
     expect(p.statusCode, p.body).toBe(200);

@@ -83,7 +83,7 @@ function turnReadRoots(scratchRoot: string): string[] {
 type RecordedOpenGate =
   | { state: 'none' }
   | { state: 'ambiguous'; ords: number[] }
-  | { state: 'open'; ord: number; row: InteractionRequest };
+  | { state: 'open'; ord: number; row: InteractionRequest; gateKind: string | undefined };
 import { GateReadTimer, untimed, type TimePart } from './gate-timing.js';
 import { SharedGateReads } from './gate-actions-shared.js';
 import { detectRefusal, gateSeqOf, isOpenGate, offeredChoices, replayOpenGate, type GateCache, type GateRead, type GateResolution } from './gate-cache.js';
@@ -282,6 +282,7 @@ import {
 import { ProjectSettingsStore } from '../projects/settings.js';
 import type { WatchRegistry } from '../watch/registry.js';
 import { isHumanOperator } from './watch-routes.js';
+import { consentRefusal, hostProgramRefusal, openGateKind, planProgramRefusal, rosterForActor } from './host-program.js';
 import type { DeliverReportFact } from '../core/deliver-text.js';
 import { boundOrigin, InteractiveBridgePool } from '../interactive/bridge-pool.js';
 import { defaultInteractiveRoot } from '../interactive/bridge-root.js';
@@ -4149,6 +4150,16 @@ export function registerRoutes(
     if (b.standIns === true && !isHumanOperator(req.actor)) {
       return reply.code(403).send({ code: 'human_operator_only', error: `only a person can consent to stand-in checks (standIns); you are ${req.actor.kind}/${req.actor.trust}` });
     }
+    // (crew#1323) Only a person names a program to run on this host: a step's own command is refused, and a seat record
+    // is the daemon's (whatever the caller sent under that key).
+    const program = b.plan !== undefined ? planProgramRefusal(req.actor, b.plan.steps) : null;
+    if (program !== null) return reply.code(403).send(program);
+    if (b.clisJson !== undefined && !isHumanOperator(req.actor)) {
+      await rosterWithStanding.ready?.();
+      const seats = rosterForActor(req.actor, b.clisJson, () => rosterWithStanding({ launch: true }));
+      if ('refusal' in seats) return reply.code(400).send(seats.refusal);
+      b.clisJson = seats.clisJson;
+    }
     // DES-CATALOG-002 §4.4: the words as the person gave them, before crew's framing line (the envelope's `words`, which
     // a reshape relaunches from), with any block an earlier launch appended taken out.
     const envelopeWords = stripLinkedIssues(stripRulesBrief(b.problem));
@@ -7741,7 +7752,7 @@ export function registerRoutes(
             runId: pathRunId,
           } };
         }
-        const decided = await gateForDecision(view, undefined);
+        const decided = await gateForDecision(view, undefined, actorOf(req));
         if ('refusal' in decided) return decided.refusal;
         await adapter.proposePlan(pathRunId, { steps: [turnStep(stepId, instructions, turnBudgetSecs)] }, turnId);
         await adapter.confirmGate(pathRunId, true);
@@ -8864,7 +8875,7 @@ export function registerRoutes(
     if (ords.length > 1) return { state: 'ambiguous', ords };
     const at = (r: InteractionRequest): number => new Date(r.created_at as string | number).getTime() || 0;
     const row = gates.reduce((a, b) => (at(b) >= at(a) ? b : a));
-    return { state: 'open', ord: ords[0]!, row };
+    return { state: 'open', ord: ords[0]!, row, gateKind: openGateKind(gates.map((r) => r['gate_kind']), row['gate_kind']) };
   }
 
   /**
@@ -8885,9 +8896,23 @@ export function registerRoutes(
   async function gateForDecision(
     run: SessionView,
     namedOrd: number | undefined,
+    actor: import('../core/types.js').Actor,
     opts: { declining?: boolean; versioned?: boolean; gateSeq?: number } = {},
   ): Promise<{ refusal: { code: number; body: unknown } } | { ord: number | undefined; gated: WorkUnit | undefined; prompt: string | undefined; gateKind: string | undefined; gateSeq?: number }> {
     const decided = await gateOfRecord(run, namedOrd, opts.gateSeq);
+    // (crew#1323) Every APPROVING path is judged here, so none lets a non-human approve an install on this host.
+    // Declining stays open.
+    if (!('refusal' in decided) && opts.declining !== true) {
+      const consent = consentRefusal(actor, decided.gateKind, decided.gated?.['gate']);
+      if (consent !== null) {
+        const ord = decided.ord ?? decided.gated?.ord;
+        audit.record('gate.consent_refused', actor, {
+          runId: run.session.id,
+          detail: { reason: 'human_operator_only', ...(ord !== undefined ? { ord } : {}), gateKind: decided.gateKind ?? null },
+        });
+        return { refusal: { code: 403, body: consent } };
+      }
+    }
     // DES-CATALOG-002 §4.6 (codex r1): a plan held for a run launched from a chat proposal is approved only by an
     // answer bound to its version (`POST /runs/:id/gate` with `planRev`); every other approving path (a gated resume or
     // reassign, a plan edit at the gate, a standing order) is refused there. Declining stays open.
@@ -8931,7 +8956,6 @@ export function registerRoutes(
           openOrd: recorded.ord,
         } } };
       }
-      const kind = recorded.row['gate_kind'];
       // (core#1808) Which opening of the gate the record shows: a `use_stand_ins` answer names it to the engine.
       const seq = recorded.row['gate_seq'];
       const openSeq = typeof seq === 'number' && Number.isInteger(seq) && seq > 0 ? seq : undefined;
@@ -8950,7 +8974,7 @@ export function registerRoutes(
         ord: recorded.ord,
         gated: unitAt(recorded.ord),
         prompt: recorded.row.prompt,
-        gateKind: typeof kind === 'string' && kind !== '' ? kind : undefined,
+        gateKind: recorded.gateKind,
         ...(openSeq !== undefined ? { gateSeq: openSeq } : {}),
         recorded: true,
       };
@@ -9110,6 +9134,9 @@ export function registerRoutes(
     if (!parsed.success) {
       return { code: 400, body: invalidBody(parsed.error, 'Invalid request body') };
     }
+    // (crew#1323) An edited plan may not name a program to run on this host unless a person sends it.
+    const program = parsed.data.plan !== undefined ? planProgramRefusal(actor, parsed.data.plan.steps) : null;
+    if (program !== null) return { code: 403, body: program };
     // (studio#923) Skipping QE acceptance is the human operator's call alone: a seat's token, a
     // standing order or any other non-human actor is refused before anything is read, and the
     // attempt is audited. The engine records WHO skipped it from the same actor (recordGateActor).
@@ -9160,7 +9187,7 @@ export function registerRoutes(
       // Decision integrity (api-types 0.44.0; crew#1083 rounds 3–5): the gate this decision answers
       // is the RECORD's — read first thing inside the lock, so the gated unit and its delivery
       // checks below are the ones the record confirms ({@link gateForDecision}).
-      const decided = await gateForDecision(run, parsed.data.ord, { declining: !parsed.data.approve, versioned: true, ...(parsed.data.gateSeq !== undefined ? { gateSeq: parsed.data.gateSeq } : {}) });
+      const decided = await gateForDecision(run, parsed.data.ord, actor, { declining: !parsed.data.approve, versioned: true, ...(parsed.data.gateSeq !== undefined ? { gateSeq: parsed.data.gateSeq } : {}) });
       if ('refusal' in decided) {
         const r = decided.refusal.body as { code?: unknown } | undefined;
         return r?.code === 'gate_changed' ? { code: decided.refusal.code, body: { ...(await currentPlanOf(id, false)), ...(r as object) } } : decided.refusal;
@@ -9488,7 +9515,7 @@ export function registerRoutes(
           responseType: 'GateDecisionResult',
           // 409 twice over: a run not awaiting a human gate, and an engine refusal at confirm.
           // 501: an edited plan on an addon without the plan approval gate (DES-TEAMING-002 T3).
-          // 403: an answer that is a person's (a skip, stand-ins, approving drafted rules) from another actor.
+          // 403: an answer that is a person's (a skip, stand-ins, approving drafted rules, a command, an install) from another actor.
           statusCodes: [200, 400, 403, 404, 409, 501, 503],
         },
       },
@@ -9684,7 +9711,7 @@ export function registerRoutes(
       // A gated resume IS an approve, so it is judged by the record like every decision, passes the
       // same delivery checks (freeze, EX-03) — no side door around the deliver gate — and answers
       // with the gated unit's receipt.
-      const decided = gated ? await gateForDecision(run, parsed.data.ord, parsed.data.gateSeq !== undefined ? { gateSeq: parsed.data.gateSeq } : {}) : undefined;
+      const decided = gated ? await gateForDecision(run, parsed.data.ord, actorOf(req), parsed.data.gateSeq !== undefined ? { gateSeq: parsed.data.gateSeq } : {}) : undefined;
       if (decided !== undefined && 'refusal' in decided) return reply.code(decided.refusal.code).send(decided.refusal.body);
       const draftRefused = gated && approveLandsRules(run) ? proposalApproveRefused(actorOf(req)) : null;
       if (draftRefused !== null) return reply.code(403).send(draftRefused);
@@ -10099,7 +10126,7 @@ export function registerRoutes(
   // executing run has a cursor unit to reassign.
   app.post(
     `${V}/runs/:id/reassign`,
-    { config: { manifest: { requestType: 'ReassignRequest', statusCodes: [200, 400, 404, 409, 503] } } },
+    { config: { manifest: { requestType: 'ReassignRequest', statusCodes: [200, 400, 403, 404, 409, 503] } } },
     async (req, reply) => {
     const { id } = req.params as { id: string };
     const parsed = ReassignSchema.safeParse(req.body ?? {});
@@ -10184,7 +10211,7 @@ export function registerRoutes(
     // A gated reassign APPROVES the gate, so it is judged by the record like every decision and passes
     // the same delivery checks (freeze, wicked-core#850 EX-03) when the gate holds the deliver unit
     // (codex r1 on the EX-03 PR).
-    const decided = gated ? await gateForDecision(run, parsed.data.ord, parsed.data.gateSeq !== undefined ? { gateSeq: parsed.data.gateSeq } : {}) : undefined;
+    const decided = gated ? await gateForDecision(run, parsed.data.ord, actorOf(req), parsed.data.gateSeq !== undefined ? { gateSeq: parsed.data.gateSeq } : {}) : undefined;
     if (decided !== undefined && 'refusal' in decided) return reply.code(decided.refusal.code).send(decided.refusal.body);
     if (decided !== undefined) {
       const gatedUnit = decided.gated;
@@ -12075,7 +12102,7 @@ export function registerRoutes(
   for (const action of ['logout'] as const) {
     app.post(
       `${V}/seats/:cli/${action}`,
-      { config: { manifest: { requestType: 'SeatSessionBody', responseType: 'SeatSessionResponse', statusCodes: [201, 400, 404] } } },
+      { config: { manifest: { requestType: 'SeatSessionBody', responseType: 'SeatSessionResponse', statusCodes: [201, 400, 403, 404] } } },
       async (req, reply) => {
         const { cli } = req.params as { cli: string };
         const parsed = SeatSessionSchema.safeParse(req.body ?? {});
@@ -12226,6 +12253,9 @@ export function registerRoutes(
           error: 'worker_config_root must be an absolute path, or "" for the default (~/.wicked-worker)',
         });
       }
+      // (crew#1323) A worker's CLI runs the hooks its config folder names, so choosing that folder is a person's.
+      const refused = hostProgramRefusal(actorOf(req), "choose the folder the workers' CLIs read their configuration from (worker_config_root)");
+      if (refused !== null) return reply.code(403).send(refused);
     }
     // There is NO skills setting (skills keystone, codex round 5): the skills root is
     // `<state home>/skills`, full stop — `skills_root` is retired (a configurable root let a PUT
@@ -14681,6 +14711,7 @@ export function registerRoutes(
     roster: () => rosterWithStanding(),
     proposalGrant,
     actorOf: (req) => actorOf(req).id,
+    callerOf: actorOf,
     log: (m) => app.log.warn(m),
   });
   const sourceDecisionLedger = runtime.decisionLedger;

@@ -30,6 +30,7 @@ import {
 import type { Actor, LaunchCampaignBody } from '../core/types.js';
 import type { AuditLog } from '../api/audit.js';
 import { API_PREFIX } from '../api/api-prefix.js';
+import { hostProgramRefusal, rosterForActor } from '../api/host-program.js';
 import { resolveScopeRepos } from '../api/multiscope.js';
 import { buildCampaign, fanScenarios } from './plan.js';
 import { buildGroups, enrichCampaign, sessionsById, type RollupDeps } from './rollup.js';
@@ -113,11 +114,12 @@ export function registerCampaignRoutes(
         manifest: {
           requestType: 'LaunchCampaignBody',
           responseType: 'LaunchCampaignResponse',
+          // 403: a tool scenario from anyone but a person (crew#1323);
           // 400: zod reject / mapping reject (inline-byte rule, unknown dep, bad repoRef,
           // repo-less project, …) / engine def reject (cycle, empty); 404: unknown projectId;
           // 409: campaign id already exists / archived project; 501: engine addon lacks the
           // campaign bindings (or the project bindings, when projectId is used).
-          statusCodes: [201, 400, 404, 409, 501],
+          statusCodes: [201, 400, 403, 404, 409, 501],
         },
       },
     },
@@ -126,7 +128,18 @@ export function registerCampaignRoutes(
       if (!parsed.success) {
         return reply.code(400).send(invalidBody(parsed.error, 'Invalid request body'));
       }
-      const body = parsed.data as LaunchCampaignBody;
+      const body = { ...parsed.data } as LaunchCampaignBody;
+      const actor = deps.actorOf(req);
+      // (crew#1323) A tool scenario's `cmd` runs on this host as sent: only a person names one.
+      if (body.scenarios.some((s) => s.tool !== undefined)) {
+        const refused = hostProgramRefusal(actor, 'name a program to run on the daemon host (a campaign tool scenario)');
+        if (refused !== null) return reply.code(403).send(refused);
+      }
+      if (body.clisJson !== undefined) {
+        const seats = rosterForActor(actor, body.clisJson, deps.roster);
+        if ('refusal' in seats) return reply.code(400).send(seats.refusal);
+        body.clisJson = seats.clisJson;
+      }
       try {
         const clis: unknown[] =
           body.clisJson !== undefined

@@ -816,8 +816,11 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
         const actor = deps.actorOf(req);
         const server = await exclusive(req.params.name, async () => {
           if ((await r.get(req.params.name)).pm !== undefined && !mayGrantWrite(actor)) return null;
+          // (crew#1323) Switching an mcp-stdio server on lets agents start its program on this host again.
+          if (parsed.data.enabled && !mayGrantWrite(actor) && (await r.get(req.params.name)).kind === 'mcp-stdio') return 'host_program' as const;
           return r.setServerEnabled(req.params.name, parsed.data.enabled);
         });
+        if (server === 'host_program') return humanOperatorOnly(reply, actor, 'switch on a server that runs a program on the daemon host (mcp-stdio)', 'host_program_human_only');
         if (server === null) return humanOperatorOnly(reply, actor, 'switch a project-management source on or off', 'pm_source_human_only');
         deps.audit.record(parsed.data.enabled ? 'mcp.server.enabled' : 'mcp.server.disabled', deps.actorOf(req), { detail: { name: server.name } });
         return serverFor(deps.actorOf(req), server);

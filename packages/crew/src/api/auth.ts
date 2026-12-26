@@ -750,7 +750,8 @@ const PROJECT_DETAIL_PATH = new RegExp(`^${API_PREFIX}/projects/[^/]+$`);
 const SOURCE_MANAGEMENT_READ = new RegExp(`^${API_PREFIX}/sources/[^/]+/(?:catalog|describe|privileges|check|safety|test)$`);
 const SOURCE_MANAGEMENT_ROUTES: ReadonlySet<string> = new Set(['catalog', 'describe', 'privileges', 'check', 'safety', 'test'].map((r) => `${API_PREFIX}/sources/:name/${r}`));
 
-const HUMAN_ONLY_RULES = [
+/** `methods` narrows a rule to those verbs (another verb on the same path stays as it was); absent = every verb. */
+const HUMAN_ONLY_RULES: ReadonlyArray<{ routes: ReadonlySet<string>; path: RegExp; reason: string; methods?: ReadonlySet<string> }> = [
   {
     routes: new Set([`${API_PREFIX}/system/restart`, `${API_PREFIX}/system/cluster/install`, `${API_PREFIX}/system/cluster/inspect`, `${API_PREFIX}/system/cluster/setup`]),
     path: new RegExp(`^${API_PREFIX}/system/(?:restart|cluster/(?:install|inspect|setup))$`),
@@ -785,6 +786,25 @@ const HUMAN_ONLY_RULES = [
     path: new RegExp(`^${API_PREFIX}/seats/[^/]+/login-callback$`),
     reason: "a pasted sign-in address completes a seat's sign-in: a human operator's only",
   },
+  // (crew#1323) The other routes that put a program on the daemon host or start one there. Fields that name a program
+  // inside a wider request (a plan step's executor, a campaign tool, a seat record) are judged by `host-program.ts`.
+  {
+    routes: new Set([`${API_PREFIX}/scripts`]),
+    path: new RegExp(`^${API_PREFIX}/scripts$`),
+    reason: "saving a script puts a program on the daemon host: a human operator's only",
+  },
+  {
+    routes: new Set([`${API_PREFIX}/open`]),
+    path: new RegExp(`^${API_PREFIX}/open$`),
+    reason: "opening a file starts a program on the daemon host: a human operator's only",
+  },
+  {
+    // The outcome read (`GET …/container-login`) starts nothing and stays an observer's.
+    methods: new Set(['POST', 'DELETE']),
+    routes: new Set(['logout', 'container-login', 'container-logout'].map((r) => `${API_PREFIX}/seats/:cli/${r}`)),
+    path: new RegExp(`^${API_PREFIX}/seats/[^/]+/(?:logout|container-login|container-logout)$`),
+    reason: "signing a seat in or out runs a program on the daemon host: a human operator's only",
+  },
 ];
 
 /**
@@ -792,8 +812,8 @@ const HUMAN_ONLY_RULES = [
  * Judged on the route the router MATCHED (`routeUrl`, the registered pattern), so another spelling of the same path
  * (percent-encoding the router decodes) cannot slip past, and on the raw path as well.
  */
-export function humanOnlyReason(routeUrl: string | undefined, path: string): string | null {
-  return HUMAN_ONLY_RULES.find((rule) => (routeUrl !== undefined && rule.routes.has(routeUrl)) || rule.path.test(path))?.reason ?? null;
+export function humanOnlyReason(routeUrl: string | undefined, path: string, method?: string): string | null {
+  return HUMAN_ONLY_RULES.find((rule) => (rule.methods === undefined || (method !== undefined && rule.methods.has(method))) && ((routeUrl !== undefined && rule.routes.has(routeUrl)) || rule.path.test(path)))?.reason ?? null;
 }
 
 /**
@@ -1093,7 +1113,7 @@ export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, cons
       const kind = (req.body as { kind?: unknown } | null | undefined)?.kind;
       if (kind !== 'interactive.doc') return reply.code(403).send({ error: 'the interactive bridge may only attach interactive.doc members' });
     }
-    const humanOnly = humanOnlyReason(req.routeOptions?.url, path);
+    const humanOnly = humanOnlyReason(req.routeOptions?.url, path, req.method);
     if (humanOnly !== null && req.actor?.kind !== 'human') {
       return reply.code(403).send({ error: `${humanOnly}; you are ${req.actor?.kind ?? 'unknown'}/${req.actor?.trust ?? 'none'}`, code: 'human_only' });
     }

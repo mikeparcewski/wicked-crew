@@ -547,6 +547,7 @@
       "statusCodes": [
         201,
         400,
+        403,
         404,
         409,
         501
@@ -3052,6 +3053,7 @@
       "statusCodes": [
         200,
         400,
+        403,
         404,
         409,
         501,
@@ -3099,6 +3101,7 @@
       "statusCodes": [
         200,
         400,
+        403,
         404,
         409,
         503
@@ -3454,6 +3457,7 @@
       "responseType": "{ closed: boolean; saved?: boolean }",
       "statusCodes": [
         200,
+        403,
         404
       ]
     },
@@ -3489,6 +3493,7 @@
       "responseType": "SeatContainerLogoutResponse",
       "statusCodes": [
         200,
+        403,
         404,
         502
       ]
@@ -3514,6 +3519,7 @@
       "statusCodes": [
         201,
         400,
+        403,
         404
       ]
     },
