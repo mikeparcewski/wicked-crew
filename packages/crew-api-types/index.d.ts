@@ -16915,8 +16915,7 @@ export interface McpApprovalsResponse {
  * `POST /mcp/approvals`, an audited edit of the ledger rules' `excludes`. `mcp:<server>` approves
  * the server's FIRST USE (`MCP-FIRST-USE`); its write tools still ask in balanced mode.
  * `mcp:<server>/<tool>` approves that tool's first use and its writes (`MCP-POSTURE-WRITE` too).
- * An approval never lifts an engine gate or an explicit deny rule. A human operator's: any other actor gets 403
- * `approval_human_only` (revoking stays open to an operator token of any kind).
+ * An approval never lifts an engine gate or an explicit deny rule.
  */
 export interface McpApprovalBody {
   subject: string;

@@ -203,12 +203,10 @@ the exception: they answer `human_only` at any trust.
   (`knowledge_review_human_only`);
 - approving a rule or memory proposal (`POST /proposals/:id/approve`), and `POST /memory/edit` on a memory that came
   from an approved proposal, because that approves the new words (`proposal_approve_human_only`). Filing a proposal
-  and rejecting a rule or memory proposal stay open to an `operator` token of any kind;
+  and rejecting a rule or memory proposal stay open to an `operator` token of any kind (a proposal filed from a captured decision needs a person here too);
 - approving a steering-author run once it has drafted its rules, with `POST /runs/:id/gate` or `POST /runs/:id/resume`,
   because that puts the rules in force (`proposal_approve_human_only`). Starting such a run, approving its plan,
   rejecting its draft and sending the draft back stay open;
-- approving an MCP server or tool for governed workers, `POST /mcp/approvals`, because it exempts the server or tool
-  from the first-use rule, and a tool from the write rule too (`approval_human_only`). Revoking an approval stays open;
 - terminals (`human_only`), and starting, driving or closing an MCP inspector session (no code), see [Terminals](#terminals);
 - trackers: `GET`, `POST` and `DELETE /tracker-links`, `GET /tracker-links/issues` and
   `GET /sources/:name/trackers` (`tracker_links_human_only`); `GET` and `POST /runs/:id/tracker-actions`
@@ -222,6 +220,14 @@ the exception: they answer `human_only` at any trust.
   actor may make it, and a refusal tells it only the status and code;
 - `GET /runs/:id/files` and `GET /runs/:id/diff` when the run works in an app's repository
   (`app_files_human_only`).
+
+**Open to an operator account of any kind: MCP approvals.** A person or an automated account with `operator` trust or
+above may grant an approval (`POST /mcp/approvals`) and revoke it (`DELETE /mcp/approvals/:subject`). Approving a server
+lifts the first-use rule for it, and its write tools still ask in balanced mode. Approving a tool lifts the first-use
+rule and the write rule for that tool, so governed workers can then call it without the question those rules ask. An
+approval never lifts an engine gate or an explicit deny rule. Every grant and revocation is in the audit trail with the
+account that made it (`mcp.approval.granted`, `mcp.approval.revoked`). In required mode an `observer` gets
+403, and a worker's unit token gets 401.
 
 **Answered in the agent-safe view.** `GET /mcp/servers` (and `?view=agent` for anyone), the answers of a save,
 `PATCH /mcp/servers/:name` and a test, `GET /audit` and `GET /apps/:app` give a non-human actor no host, port,
