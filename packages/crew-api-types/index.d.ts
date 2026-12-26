@@ -13537,8 +13537,11 @@ export interface SystemRun {
   quietAfterMs: number;
   stallAfterMs: number;
   /** The open gate or question, when the run waits on one. `receivedAt` (api-types 0.140.0): ISO-8601
-   *  of the gate's arrival; `null`/ABSENT when unknown. */
-  gate?: { interactionId: string | null; ord: number | null; kind: string | null; prompt: string | null; receivedAt?: string | null };
+   *  of the gate's arrival; `null`/ABSENT when unknown. `gateSeq` (api-types next): which OPENING of the gate this is, the
+   *  number {@link GateInfo.gateSeq} names, from the same record as the rest of this row. An `attention[]` item about this
+   *  run's gate is a projection of this row, so its opening is this one. ABSENT when the engine did not number it, on a
+   *  question, and on an older daemon. */
+  gate?: { interactionId: string | null; ord: number | null; kind: string | null; prompt: string | null; receivedAt?: string | null; gateSeq?: number };
   /** ISO-8601 the run was launched, when known. */
   createdAt: string | null;
   /** (api-types 0.237.0, wicked-crew#2007) `true` while the run's seat prints nothing but its CLI's reconnect line

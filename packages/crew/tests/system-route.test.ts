@@ -45,6 +45,9 @@ const engineEvents: Array<(e: unknown) => void> = [];
 let gateOpenedAt = Date.now() - 300_000;
 /** The open gate's kind; `escalation` holds the run (red). */
 let gateKind = 'plan_approval';
+/** What else the open row carries (`gate_seq`), and whether this engine keeps rows at all. */
+let gateRow: Record<string, unknown> = {};
+let gateRowsKept = true;
 
 const posix = process.platform !== 'win32';
 
@@ -149,8 +152,8 @@ beforeAll(async () => {
     sessionsDetail: async () => views,
     runView: async (id: string) => views.find((v) => v.session.id === id) ?? null,
     runEvents: async () => [],
-    interactionRequests: async () => [
-      { id: 'ir_gate1', session_id: 'run-gate', kind: 'gate', ord: 1, reviewing_ord: null, prompt: 'Approve the plan?', gate_kind: gateKind, status: 'open', created_at: gateOpenedAt },
+    interactionRequests: async () => !gateRowsKept ? null : [
+      { id: 'ir_gate1', session_id: 'run-gate', kind: 'gate', ord: 1, reviewing_ord: null, prompt: 'Approve the plan?', gate_kind: gateKind, status: 'open', created_at: gateOpenedAt, ...gateRow },
     ],
     listConformanceRules: async () => [{ id: 'r1' }, { id: 'r2', retired: true }],
     onLaunch: (): (() => void) => () => undefined,
@@ -212,6 +215,56 @@ async function snapshot(): Promise<{ body: SystemSnapshot; ms: number }> {
   expect(res.statusCode).toBe(200);
   return { body: res.json() as SystemSnapshot, ms: Date.now() - t0 };
 }
+
+describe('the opening of the gate a run waits at (`gateSeq`)', () => {
+  const frame = (gateSeq?: number): void => {
+    for (const h of engineEvents) h({ type: 'awaitingHuman', session: 'run-gate', ord: 1, prompt: 'Approve the plan?', gateKind: 'plan_approval', ts: Date.now(), ...(gateSeq !== undefined ? { gateSeq } : {}) });
+  };
+  /** The run's row in the snapshot beside `GET /runs/:id/gate`. The ranked item is a projection of that row, so the
+   *  number is served once. */
+  const read = async (): Promise<{ run: unknown; pending: unknown; body: SystemSnapshot }> => {
+    const { body } = await snapshot();
+    const gate = body.runs.find((r) => r.runId === 'run-gate')!.gate!;
+    const item = body.attention.find((a) => a.id === 'run:run-gate')!;
+    expect(item).toMatchObject({ waitedSince: gate.receivedAt, target: { gateOrd: gate.ord } });
+    const pending = (await app.inject({ method: 'GET', url: '/api/v1/runs/run-gate/gate' })).json() as Record<string, unknown>;
+    return { run: gate.gateSeq, pending: pending['gateSeq'], body };
+  };
+  afterEach(() => {
+    gateRow = {};
+    gateRowsKept = true;
+    for (const h of engineEvents) h({ type: 'resumed', session: 'run-gate' });
+  });
+
+  it('a reloaded daemon reads it off the engine’s row, the same number the pending gate names, and a new one when the gate opens again', async () => {
+    gateRow = { gate_seq: 4 };
+    expect(await read()).toMatchObject({ run: 4, pending: 4 });
+    gateRow = { gate_seq: 5 };
+    expect(await read()).toMatchObject({ run: 5, pending: 5 });
+  });
+
+  it('live: the row’s number, never an older frame’s', async () => {
+    frame(4);
+    gateRow = { gate_seq: 4 };
+    expect(await read()).toMatchObject({ run: 4, pending: 4 });
+    // The row re-opened while the frame of the opening before it is still the newest one seen.
+    gateRow = { gate_seq: 5 };
+    expect(await read()).toMatchObject({ run: 5 });
+  });
+
+  it('live on an engine that keeps no rows: the live gate’s own number', async () => {
+    gateRowsKept = false;
+    frame(6);
+    expect(await read()).toMatchObject({ run: 6, pending: 6 });
+  });
+
+  it.each([['no field', {}], ['a row from before the field', { gate_seq: 0 }], ['no number', { gate_seq: '7' }]])('absent when the engine did not number it (%s), whatever a frame said', async (_name, row) => {
+    frame(9);
+    gateRow = row;
+    const { body } = await read();
+    expect(body.runs.find((r) => r.runId === 'run-gate')!.gate).not.toHaveProperty('gateSeq');
+  });
+});
 
 describe('GET /api/v1/system', () => {
   it('is advertised on /health', async () => {
