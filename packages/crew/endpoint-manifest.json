@@ -672,6 +672,19 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/chats/:id/followups/:runId",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": [
+        200,
+        403,
+        404,
+        409,
+        503
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/chats/:id/messages",
       "requestType": null,
       "responseType": "ChatMessagesResponse",

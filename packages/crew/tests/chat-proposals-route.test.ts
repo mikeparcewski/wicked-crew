@@ -429,6 +429,21 @@ describe('chat proposals (server, A2)', () => {
     expect((await proposalOf(stub, 'make-3')).blocked).toBe('studio has no job called “spreadsheet”');
   });
 
+  it('resolves the active conversation ID in a refinement without authorizing another conversation', async () => {
+    const chat = '63573bfe-d47e-4369-a6f2-297a939f6a5f';
+    const other = 'ed2c56fb-c12d-4fbc-8da3-62bdd50a439c';
+    await turn(stub, stubListeners, chat, 'Use this conversation to revise the deck', {
+      refine: 'mikes/coverage-deck', ask: 'revise the deck', sources: [chat, 'chat', other],
+    }, { projectId: 'mikes', open: true });
+    expect(await proposalOf(stub, chat)).toMatchObject({
+      kind: 'refine',
+      sources: [
+        { token: 'chat', label: 'this conversation', status: 'ok' },
+        { token: other, status: 'struck', reason: 'not a source studio knows' },
+      ],
+    });
+  });
+
   it('a refine of the open deck records its base; a demo address must come from the person', async () => {
     await turn(stub, stubListeners, 'refine-1', 'Make slide 1 a timeline', { refine: 'mikes/coverage-deck', ask: 'a timeline', touches: ['h'] }, { projectId: 'mikes', open: true });
     expect(await proposalOf(stub, 'refine-1')).toMatchObject({ kind: 'refine', target: { ref: 'mikes/coverage-deck', title: 'Coverage deck', base: 1 }, touches: ['h'], blocked: null });

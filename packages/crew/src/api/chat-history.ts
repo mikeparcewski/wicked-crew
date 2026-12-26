@@ -96,11 +96,20 @@ export interface TranscriptReader {
   pathOf(chatId: string): string | null;
 }
 
-/** The first operator message, whitespace-collapsed and cut at {@link TITLE_MAX} characters. */
+/** Workflow-only chats have a person-made root proposal in place of an ordinary first turn. */
 export function titleOf(records: readonly ChatTranscriptRecord[]): string {
   const first = records.find((r) => r.kind === 'user');
-  if (first === undefined || first.kind !== 'user') return 'New chat';
-  const t = first.text.replace(/\s+/g, ' ').trim();
+  let words = first?.text ?? '';
+  if (first === undefined) {
+    // Only the recorded command and the person's own words can name a workflow.
+    // Generated briefs, later revisions and helper proposals are not user messages.
+    const root = records.find((r) => r.kind === 'proposal' && r.proposal?.request?.id && !r.proposal.revises);
+    if (root?.kind === 'proposal') {
+      const { command, words: intent } = root.proposal;
+      words = [command, intent].filter((value) => typeof value === 'string').join(' ');
+    }
+  }
+  const t = words.replace(/\s+/g, ' ').trim();
   if (t === '') return 'New chat';
   return t.length <= TITLE_MAX ? t : `${t.slice(0, TITLE_MAX - 1).trimEnd()}…`;
 }
@@ -625,6 +634,7 @@ export class ChatHistoryStore {
     status?: 'open' | 'closed' | 'all';
     actorId?: string | null;
     liveCli?: (id: string) => string | null;
+    include?: (id: string) => boolean;
     /** Whether the chat is held live by this daemon now. */
     isLive?: (id: string) => boolean;
   }): { items: ChatHistoryEntry[]; nextCursor: string | null } {
@@ -635,6 +645,7 @@ export class ChatHistoryStore {
       .filter((f) => f.endsWith('.json'))
       .map((f) => this.read(f.slice(0, -5)))
       .filter((e): e is StoredEntry => e !== null)
+      .filter((e) => opts.include?.(e.id) ?? true)
       // The EFFECTIVE status (an `open` entry whose chat is not live reads closed) is what filters.
       .map((e) => (e.status === 'open' && opts.isLive !== undefined && !opts.isLive(e.id) ? { ...e, status: 'closed' as const } : e))
       .filter((e) => opts.status === undefined || opts.status === 'all' || e.status === opts.status)

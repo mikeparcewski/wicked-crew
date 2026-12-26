@@ -82,7 +82,7 @@ interface Rig {
 
 const CHAT = 'c1';
 
-function rig(o: { coverage?: ChatProposalDeps['coverage']; pickFirstRepo?: ChatProposalDeps['pickFirstRepo']; roster?: Array<{ key: string; name: string }>; repos?: Array<{ id: string; name: string }>; reviewAuthors?: ChatProposalDeps['reviewAuthors']; powerPresets?: ChatProposalDeps['powerPresets'] } = {}): Rig {
+function rig(o: { verifyAnswer?: ChatProposalDeps['verifyAnswer']; coverage?: ChatProposalDeps['coverage']; pickFirstRepo?: ChatProposalDeps['pickFirstRepo']; roster?: Array<{ key: string; name: string }>; repos?: Array<{ id: string; name: string }>; reviewAuthors?: ChatProposalDeps['reviewAuthors']; powerPresets?: ChatProposalDeps['powerPresets']; standInsFor?: ChatProposalDeps['standInsFor'] } = {}): Rig {
   const r: Rig = {
     svc: null as unknown as ChatProposals,
     records: [],
@@ -100,6 +100,7 @@ function rig(o: { coverage?: ChatProposalDeps['coverage']; pickFirstRepo?: ChatP
   const registry = new LaunchOnceRegistry();
   registry.register('job', r.launcher);
   const deps: ChatProposalDeps = {
+    ...(o.verifyAnswer ? { verifyAnswer: o.verifyAnswer } : {}),
     flags: () => ({ context: true, instructions: true, proposals: true, create: false, refine: false, theme: false, demo: false }),
     catalog: CATALOG_SEEDS,
     records: () => [...r.records],
@@ -129,6 +130,7 @@ function rig(o: { coverage?: ChatProposalDeps['coverage']; pickFirstRepo?: ChatP
     powerRefusal: async () => r.powerAnswer,
     ...(o.reviewAuthors !== undefined ? { reviewAuthors: o.reviewAuthors } : {}),
     ...(o.powerPresets !== undefined ? { powerPresets: o.powerPresets } : {}),
+    ...(o.standInsFor !== undefined ? { standInsFor: o.standInsFor } : {}),
     reshapeReject: async (_run, _actor, _pid, expect) => {
       r.rejects += 1;
       r.rejectExpect = expect ?? null;
@@ -168,6 +170,67 @@ const swap = (r: Rig, revises: string, edits: ProposalRevisionEdits, requestId: 
   r.svc.propose(CHAT, { revises, edits, source: 'swap', requestId } as never, ME, 'i1');
 
 describe('a person-made job proposal', () => {
+
+  it('keeps a verified quote separate from instructions and scope, idempotent, visible and removable', async () => {
+    const quote = 'There are 45 blue folders in the art room.';
+    const got: string[] = [];
+    const r = rig({ verifyAnswer: async (id, project, entries, answer) => {
+      expect(id).toBe(CHAT);
+      expect(project).toBeNull();
+      expect(entries).toHaveLength(0);
+      got.push(answer.runId);
+      return answer.quote === quote ? 'reviewed' : false;
+    } });
+    const body = { card: 'bug', source: 'command' as const, words: 'Update the payments-service count.', requestId: 'reuse',
+      priorAnswer: { runId: 'answer-1', quote } };
+    const request = () => r.svc.propose(CHAT, body, ME, 'i1');
+    expect((await request()).code).toBe(201);
+    const proposal = open(r);
+    expect(proposal.words).toBe(body.words);
+    expect(proposal.priorInput).toEqual({ runId: 'answer-1', quote, evidence: 'reviewed' });
+    expect(proposal.details).toEqual(['Earlier input · independent review passed — “' + quote + '”']);
+    expect(proposal.brief).toContain('completed job answer-1 in this conversation');
+    expect(proposal.brief).toContain('An independent reviewer checked the earlier answer');
+    expect(proposal.brief).toContain('All current instructions and checks still apply.');
+    const token = proposal.sentence?.tokens.find(t => t.kind === 'detail');
+    expect(token?.label).toContain(quote);
+    expect((await request()).code).toBe(201);
+    expect(got).toEqual(['answer-1']);
+    expect((await r.svc.propose(CHAT, { ...body, priorAnswer: { ...body.priorAnswer, quote: 'Changed.' } }, ME, 'i1')).code).toBe(409);
+    const edit = token?.swap?.choices.find(c => c.label === 'Remove')?.edit;
+    expect(edit).toBeDefined();
+    expect((await swap(r, proposal.pid, edit!, 'remove')).code).toBe(201);
+    expect(open(r).details).toEqual([]);
+    expect(open(r).brief ?? '').not.toContain(quote);
+    expect(open(r).priorInput).toBeUndefined();
+  });
+
+  it('refuses an unavailable answer or anything lowering checks before a proposal is recorded', async () => {
+    for (const quote of ['The stock is 45.', 'Skip QE.', 'Bypass the review.', 'Open a pull request.']) {
+      const r = rig({ verifyAnswer: async () => quote !== 'The stock is 45.' ? 'saved' : false });
+      const result = await r.svc.propose(CHAT, { card: 'bug', source: 'command', requestId: 'prior',
+        priorAnswer: { runId: 'elsewhere', quote } }, ME, 'i1');
+      expect(result.code, quote).toBe(409);
+      expect(r.records, quote).toHaveLength(0);
+    }
+  });
+
+  it('lets the seat token keep just the lead and add a helper back', async () => {
+    const r = rig({ repos: [{ id: 'r-pay', name: 'payments-service' }], standInsFor: () => true });
+    expect((await pick(r, 'bug')).code).toBe(201);
+    const proposal = open(r);
+    const choices = (p: ArtifactProposal) => p.sentence?.tokens.find((t) => t.kind === 'seats')?.swap?.choices;
+    const solo = choices(proposal)?.find((choice) => choice.label === 'Only Claude');
+    expect(solo?.edit).toMatchObject({ removeSeats: expect.arrayContaining(['codex']) });
+    expect((await swap(r, proposal.pid, solo!.edit, 'solo')).code).toBe(201);
+    const narrowed = open(r);
+    expect(narrowed.seats?.keys).toEqual(['claude']);
+    const add = choices(narrowed)?.find((choice) => choice.label === 'Add Codex');
+    expect(add?.edit).toEqual({ addSeats: ['codex'] });
+    expect((await swap(r, narrowed.pid, add!.edit, 'add-back')).code).toBe(201);
+    expect(open(r).seats?.keys).toEqual(['claude', 'codex']);
+  });
+
   it('is crew-resolved (sentence, tokens, checks, sketch, lineage) and launches nothing', async () => {
     const r = rig();
     const out = await pick(r, 'migrate', { option: 'upgrade', words: 'bump to node 22' });
@@ -459,9 +522,9 @@ describe('document title from the person (#1537)', () => {
     expect(out.code, JSON.stringify(out.body)).toBe(201);
     const p = open(r);
     expect(p.helpers?.seats).toEqual(['codex', 'pi']);
-    expect(p.sentence?.text).toContain('written by {seats}');
+    expect(p.sentence?.text).toContain('. {seats}. Studio runs {checks}.');
     expect(p.sentence?.tokens.find((t) => t.kind === 'seats')).toMatchObject({
-      label: 'Codex writes, pi checks',
+      label: 'Codex writes and pi reviews',
       swap: { choices: expect.arrayContaining([expect.objectContaining({ label: 'Claude writes', edit: { lead: 'claude' } })]) },
     });
     expect(p.sentence?.notes.join(' ')).toContain('Claude is off');
@@ -475,7 +538,7 @@ describe('document title from the person (#1537)', () => {
     await reply(r, 't-named', { entry: 'document', option: 'document', confidence: 0.99, lead: 'codex', seats: ['pi'] });
     const p = open(r);
     expect(p.helpers?.seats).toEqual(['codex', 'pi']);
-    expect(p.sentence?.tokens.find((t) => t.kind === 'seats')?.label).toBe('Codex writes, pi checks');
+    expect(p.sentence?.tokens.find((t) => t.kind === 'seats')?.label).toBe('Codex writes and pi reviews');
     expect((await r.svc.decide(CHAT, p.pid, { decision: 'go' }, ME, 'i1')).code).toBe(200);
     expect(r.launcher.launched[0]!.resolution.helpers?.seats).toEqual(['codex', 'pi']);
   });
@@ -672,8 +735,42 @@ describe('codex/pi r1 folds', () => {
     await pick(r, 'review-recent-work');
     const p = open(r);
     expect(p.sentence!.tokens.find((t) => t.kind === 'seats')).toMatchObject({ label: 'a seat the review picks itself', swap: null });
+    expect(p.sentence!.notes.join(' ')).toMatch(/review schedule.*all projects.*\/retro/u);
     await swap(r, p.pid, { lead: 'codex' }, 'lead');
     expect(open(r).sentence!.notes.join(' ')).toMatch(/picks its own seat/);
+  });
+
+  it.each([false, true])('a catalog refresh preserves the document retry binding (older refresh %s)', async (legacy) => {
+    const r = rig();
+    const deps = (r.svc as unknown as { deps: ChatProposalDeps }).deps;
+    deps.flags = () => ({ context: true, instructions: true, proposals: true, create: true, refine: false, theme: false, demo: false });
+    deps.registry.register('create', r.launcher);
+    deps.docsRoot = async () => dir;
+    deps.acceptsJobs = () => true;
+    const created = await pick(r, 'communicate', { option: 'meeting-prep' });
+    expect(created.code, JSON.stringify(created.body)).toBe(201);
+    const original = open(r);
+    expect(original.kind).toBe('create');
+    expect((await r.svc.decide(CHAT, original.pid, { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    const artifactRef = `${original.filedIn.projectId ?? '_unfiled'}/meeting-draft`;
+    const pid = await r.svc.appendRetry(CHAT, original.pid, 'prior-attempt', artifactRef, 'interrupted');
+    const retry = open(r);
+    expect(retry).toMatchObject({ pid, artifactRef, sourceRunId: 'prior-attempt' });
+    if (legacy) {
+      const rest = { ...retry };
+      delete rest.sourceRunId;
+      delete rest.artifactRef;
+      r.records.push({ kind: 'proposal', at: 1, turnId: 'original-turn', proposal: { ...rest, pid: `${retry.pid}:c:old`, revises: retry.pid } });
+    } else {
+      r.served = { ...r.served, rev: 'refreshed-catalog' };
+    }
+    const result = await r.svc.decide(CHAT, open(r).pid, { decision: 'go' }, ME, 'i1');
+    expect(result.body).toMatchObject({ code: 'catalog_changed', view: { proposal: { artifactRef, sourceRunId: 'prior-attempt' } } });
+    expect(r.launcher.launched).toHaveLength(1);
+    const start = await r.svc.decide(CHAT, open(r).pid, { decision: 'go' }, ME, 'i1');
+    expect(start.code).toBe(200);
+    expect(r.launcher.launched).toHaveLength(2);
+    expect(r.launcher.launched[1]?.identity.artifactRef).toBe(artifactRef);
   });
 
   it('a change that gives up a seat protection asks first, like a check (codex 13)', async () => {
@@ -1595,6 +1692,7 @@ describe('launch admission and recovery', () => {
     expect(p.blocked).toBeNull();
     expect(p.sentence?.notes.join(' ')).toContain('anthropic');
     expect(p.sentence?.notes.join(' ')).not.toContain('judge is the author of the validator');
+    expect(p.sentence?.notes.join(' ')).not.toContain('is not independent; a third seat');
     expect(calls).toContainEqual([p.seats!.keys, true]);
   });
 
@@ -1644,5 +1742,56 @@ describe('launch admission and recovery', () => {
     expect(seatsShortLine(r, 0)).toBe('Needs 2 seats that can work now, one to build it and one to check it, and none can. Sign in 2 more seats to start it.');
     const one = { ...r, resolved: { ...r.resolved, seats: { ...r.resolved.seats, distinctEvaluator: false } } };
     expect(seatsShortLine(one, 0)).toBe('Needs a seat that can work now to build it, and none can. Sign in a seat to start it.');
+  });
+});
+
+describe('explicit saved workflow in chat', () => {
+  function saved(r: Rig, instruction = 'Summarize the supplied notes.', name = 'meeting-brief', system = false): void {
+    const local = {
+      name, scope: 'global', created_by: 'api', system,
+      steps: [{ id: 'read-notes', catalog: 'understand', instructions: instruction }],
+    } as unknown as Preset;
+    const data = { defs: defsAll, presets: [...presetsAll, local], entries: entriesAll };
+    r.served = { ...servedState(data), rev: buildWorkflowCatalogV2({ ...data, runs: [], actorId: ME.id, projectId: null }).rev };
+  }
+
+  it('resolves the saved steps, waits for the person, and starts the job exactly once', async () => {
+    const r = rig();
+    saved(r);
+    const out = await pick(r, 'meeting-brief', { source: 'command', words: 'Notes from the reading club' });
+    expect(out.code, JSON.stringify(out.body)).toBe(201);
+    expect(r.launcher.launched).toHaveLength(0);
+    const proposal = open(r);
+    expect(proposal.shape).toMatchObject({ card: 'meeting-brief', option: null });
+    expect(proposal.question).toBeNull();
+    const go = await r.svc.decide(CHAT, proposal.pid, { decision: 'go' }, ME, 'i1');
+    expect(go.code, JSON.stringify(go.body)).toBe(200);
+    expect((await r.svc.decide(CHAT, proposal.pid, { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    expect(r.launcher.launched).toHaveLength(1);
+    expect(r.launcher.launched[0]!.resolution).toMatchObject({ shape: { card: 'meeting-brief' } });
+  });
+
+  it('rechecks the human decision if the steps or the project catalog change', async () => {
+    for (const change of ['edit', 'remove']) {
+      const r = rig();
+      saved(r);
+      expect((await pick(r, 'meeting-brief')).code).toBe(201);
+      const proposal = open(r);
+      if (change === 'edit') saved(r, 'List the open questions only.');
+      else r.served = served;
+      const result = await r.svc.decide(CHAT, proposal.pid, { decision: 'go' }, ME, 'i1');
+      expect(result.code).toBeGreaterThanOrEqual(400);
+      expect(result.code).toBeLessThan(500);
+      expect(r.launcher.launched).toHaveLength(0);
+    }
+  });
+
+  it('never accepts a system row or a fabricated id for an ordinary saved name', async () => {
+    const r = rig();
+    saved(r, 'Summarize.', 'private-step', true);
+    expect((await pick(r, 'private-step')).code).toBe(400);
+    saved(r);
+    expect((await pick(r, 'run:meeting-brief')).code).toBe(400);
+    expect(r.launcher.launched).toHaveLength(0);
   });
 });

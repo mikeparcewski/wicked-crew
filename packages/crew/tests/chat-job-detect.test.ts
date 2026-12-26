@@ -361,6 +361,27 @@ describe('typed at a held plan: wicked\'s offer, never a decision (§2.4, §2.5,
     return { r, pid: p.pid, runId };
   }
 
+  it('(B2) a finished job\'s follow-ups are NOT told to the lead on their own; the person\'s client is offered the action instead', async () => {
+    const { r, runId } = await started();
+    r.held = { state: 'ended', status: 'completed', followUps: 4 };
+    // No ambient disclosure: nothing about the job's outputs (not even that it has follow-ups) rides the turn.
+    const t = await r.svc.jobTurn(CHAT);
+    expect(t!.context.finished).toBeUndefined();
+    const lines = chatJobTurnLines('cards', t!.context);
+    expect(lines).not.toMatch(/follow-up/u);
+    expect(lines).not.toContain(runId);
+    // The offer goes to the person's client: the current job, the count and the label.
+    expect(await r.svc.followUpOffer(CHAT)).toMatchObject({ kind: 'include-followups', runId, count: 4 });
+    // Not offered with none, while the job runs or is held, or for a chat with no job.
+    r.held = { state: 'ended', status: 'completed', followUps: 0 };
+    expect(await r.svc.followUpOffer(CHAT)).toBeNull();
+    r.held = { state: 'running' };
+    expect(await r.svc.followUpOffer(CHAT)).toBeNull();
+    r.held = { state: 'held', ord: 1, planRev: 2, reshapeable: true, lead: 'codex' };
+    expect(await r.svc.followUpOffer(CHAT)).toBeNull();
+    expect(await r.svc.followUpOffer('a-chat-with-no-job')).toBeNull();
+  });
+
   it('a plan edit becomes the send-back offer quoting the person\'s own words, bound to the plan version', async () => {
     const { r, pid, runId } = await started();
     expect(parsePlanEditBlock(JSON.stringify({ planEdit: runId }))).toBe(runId);

@@ -93,7 +93,7 @@ import { runQeLedgerRoot, type EngineBoundVerdict } from '../qe/ledger.js';
 import { runIdentityOf, wireIdentity } from '../core/run-identity.js';
 import { buildWorkflowCatalog, type CatalogRun } from '../workflow-catalog/build.js';
 import { buildEvidenceBundle, coreUnitId, evidenceFilename } from './evidence.js';
-import { attemptUnavailableReason, attributeStored, engineAttemptReason, capturedAttempts, outputUnavailableReason, resolveUnit, unitKeysFor } from './unit-output.js';
+import { attemptUnavailableReason, attributeStored, engineAttemptReason, capturedAttempts, outputUnavailableReason, resolveUnit, storedAttempt, unitKeysFor } from './unit-output.js';
 import type {
   ApproveProposalResponse,
   EditMemoryResponse,
@@ -145,6 +145,7 @@ import {
   SeatContainerStatus, isContainerLoginCli, isContainerSeatFloor, isHostSeatFloor, registerSeatContainerLoginRoutes, seatLoginDepsFor, type ExecLike, type SeatLoginDeps,
 } from './seat-container-login.js';
 import { ChatTurnIndex, chatTurnBudgetSecs } from './chat-turns.js';
+import { verifyAnswerQuote, type AnswerSource } from './chat-handoff-packet.js';
 import { registerManagedSeatRoutes, type ManagedSeats } from './managed-seats.js';
 import { readStandInReviewModels } from './model-catalog.js';
 import type { ChatRepoRoot, ChatTranscriptStore } from './chat-transcripts.js';
@@ -193,7 +194,7 @@ import { attachRepoToProject, createProjectRecorded, registerProjectRoutes, type
 import { registerProjectAggregateRoutes } from './project-aggregates.js';
 import { composeLaunch, composePreflight, registerProductRoutes, requirementsMapEvidence } from './product.js';
 import { registerProductPublishRoutes } from './product-publish.js';
-import { buildWorkflowCatalogV2, parseCommand, resolveOption, supportsHelperGateChoice } from '../workflow-catalog/build-v2.js';
+import { buildWorkflowCatalogV2, jobCard, parseCommand, resolveOption, supportsHelperGateChoice } from '../workflow-catalog/build-v2.js';
 import { DEFAULT_PROJECT_ID } from '../projects/default-project.js';
 import { DETECT_MAX_CHARS, DETECT_TIMEOUT_MS, DetectService, shadowCheck } from '../workflow-catalog/detect-service.js';
 import { checkLaunchShape, LaunchShapeSchema, launchShapeOf, servedFor, withBriefLines, type LaunchTarget, type ShapeReads } from '../workflow-catalog/shape.js';
@@ -343,6 +344,7 @@ import type { LandingRecordStore } from '../interactive/landing-record.js';
 import type { BoundDraft } from '../interactive/draft-events.js';
 import type { BoundRefine } from '../interactive/chat-events.js';
 import { buildRunBrief } from './run-brief.js';
+import { followUpBlock } from './followup-block.js';
 import { readBeneath } from './beneath.js';
 
 /** A context brief copied into a document's packet, at most (the packet's per-file cap). */
@@ -356,7 +358,7 @@ import { chatStartStandIns, demoShowOf, factsOf, inputLines, jobInputsOfProposal
 import { DocumentsRefused, documentsClause, RUN_DOCS_TOKENS_MAX, removeStagedDocuments, stagedDocumentsRemoved, stagedDocumentsOf, stageRunDocuments, type StagedDocuments } from './run-documents.js';
 import { checkSourcePick, projectSources, RUN_SOURCES_MAX, runSourcesDeps, type RunSourcePicks, webScopeReason } from './run-sources.js';
 import { CATALOG_V2_CARDS } from '../workflow-catalog/catalog-data-v2.js';
-import { CHAT_ENDED, LaunchRefusal, ChatProposals, LaunchOnceRegistry, liveInRuns, proposalRunId, RecordingStubDispatcher, RevisionEditsSchema, runCostFromEvents } from './chat-proposals.js';
+import { CHAT_ENDED, LaunchRefusal, ChatProposals, LaunchOnceRegistry, liveInRuns, proposalRunId, RecordingStubDispatcher, RevisionEditsSchema, PersonRevisionEditsSchema, runCostFromEvents } from './chat-proposals.js';
 import { CATALOG_SEEDS } from '../workflow-catalog/catalog-data.js';
 import { registerInteractiveDocList } from '../interactive/doc-list-routes.js';
 import { REVIEWS_DIRNAME } from '../interactive/review-ledger.js';
@@ -2173,6 +2175,20 @@ export function registerRoutes(
     return v === null ? {} : { voice: v };
   };
   const askPaths = runtime.askPaths ?? new AskPathIndex();
+  const answerSource = (chatId: string): AnswerSource => ({
+    belongs: (id, pid) => runTimingIndex.chatIdFor(id) === chatId && runTimingIndex.fromProposalOf(id) === pid,
+    run: (id) => adapter.runView(id),
+    output: (unit) => adapter.workOutput(unit),
+    matchesAttempts: async (id, outputs) => {
+      // Use the same retained-attempt check as the output sheet. The review
+      // does not apply to a transcript left over from an earlier attempt.
+      if (typeof adapter.runEvents !== 'function') return false;
+      const events = await adapter.runEvents(id).catch(() => null);
+      if (!events || lostFrom(events).length) return false;
+      return outputs.every(({ ord, text, attempt }) =>
+        storedAttempt(capturedAttempts(events as unknown as Record<string, unknown>[], ord), text) === attempt);
+    },
+  });
   const chatTranscripts = runtime.chatTranscripts;
   const chatAttachments = runtime.chatAttachments ?? new ChatAttachmentStore();
   const chatHistory = runtime.chatHistory ?? (chatTranscripts !== undefined ? new ChatHistoryStore(chatTranscripts, chatAttachments) : null);
@@ -3022,6 +3038,7 @@ export function registerRoutes(
       detectShape: app.hasRoute({ method: 'POST', url: `${V}/workflows/catalog/detect` }),
       // DES-CATALOG-002 §4.6: person-made and revised job proposals, the revising hold, plan answers bound to planRev.
       chatJobProposals: chatJobProposalsOn,
+      chatAnswerContext: chatJobProposalsOn,
       chatJobPower: chatJobProposalsOn,
       reshapeRun: chatJobProposalsOn,
       // crew#1697: soft retire + restore on the Memory page, forget on the Knowledge page.
@@ -6047,9 +6064,16 @@ export function registerRoutes(
     return { view: (out.body as { view: import('../core/types.js').ChatProposalView }).view };
   };
   /** A seed's card, checked before a chat is opened for it (a hidden card only by its alias). `null` = it resolves. */
-  const seedCardRefusal = (card: string): string | null => {
+  const seedCardRefusal = async (card: string, projectId?: string): Promise<string | null> => {
     if (card.startsWith('/')) return parseCommand(card) === null ? `no job has the command ${card.slice(0, 80)}` : null;
-    const c = CATALOG_V2_CARDS.find((x) => x.id === card);
+    let c = CATALOG_V2_CARDS.find((x) => x.id === card);
+    if (c === undefined) {
+      try {
+        c = jobCard(card, await servedFor(shapeReads, projectId));
+      } catch {
+        return 'The saved workflow catalog could not be read. Nothing was opened.';
+      }
+    }
     if (c === undefined) return `there is no job called “${card.slice(0, 80)}”`;
     return c.hidden === true ? `${c.title} is reached only by its own command` : null;
   };
@@ -6083,7 +6107,7 @@ export function registerRoutes(
           audit.record('chat.proposal.refused', seedActor, { detail: { reason: 'not_a_person', what: 'seed' } });
           return reply.code(403).send({ code: 'proposal_refused', error: `only a person starts a chat with a job (you are ${seedActor.kind}/${seedActor.trust}). Nothing was opened.` });
         }
-        const bad = seedCardRefusal(b.seed.card);
+        const bad = await seedCardRefusal(b.seed.card, b.projectId);
         if (bad !== null) return reply.code(400).send({ code: 'card_unknown', error: bad });
         seedChatId = proposalRunId(`seed\u0000${seedActor.id}\u0000${b.requestId!}`);
         const record = seedRequests!.get(seedChatId);
@@ -6552,6 +6576,11 @@ export function registerRoutes(
     runs: async () => (await adapter.sessionsDetail()).map((v) => decorateRun(v)),
     workOutput: async (unitId) => (typeof adapter.workOutput === 'function' ? adapter.workOutput(unitId) : null),
     acceptanceLine: async (view) => (await acceptanceViewOf(view, {})).summary.line,
+    followUpCount: async (view) => {
+      const found = await evaluatorFollowUps(view);
+      if (found === undefined) throw new Error('follow-ups not readable');
+      return found.length;
+    },
     docStyle: (root, doc) => {
       const g = readGroundingBeneath(root, doc);
       return g !== null && 'style' in g ? g.style : undefined;
@@ -6595,6 +6624,7 @@ export function registerRoutes(
     return out.code === 200 ? null : { code: out.code, body: (out.body ?? {}) as Record<string, unknown> };
   };
   const chatProposals = new ChatProposals({
+    verifyAnswer: (chatId, projectId, records, quote) => verifyAnswerQuote(records, { chatId, projectId }, answerSource(chatId), quote),
     flags: () => chatArtifactFlags,
     // (DES-CATALOG-002 §2.d piece 4, CS4) The sources a job's pick lists: the project's sources with their switches.
     ...(runtime.dataGate !== undefined && runtime.runSourcePicks !== undefined
@@ -6715,7 +6745,10 @@ export function registerRoutes(
     heldPlan: async (runId) => {
       const run = await adapter.runView(runId);
       if (run === undefined) return null;
-      if (['completed', 'failed', 'cancelled'].includes(String(run.session.status))) return { state: 'ended' };
+      if (['completed', 'failed', 'cancelled'].includes(String(run.session.status))) {
+        const followUps = (await evaluatorFollowUps(run).catch(() => undefined))?.length ?? 0;
+        return { state: 'ended', status: String(run.session.status), followUps };
+      }
       if (run.session.status !== 'awaiting_human') return { state: 'running' };
       const held = await gateOfRecord(run, undefined);
       // crew#2024: not known now, so neither "held" nor "running" is said: the readers take a throw as no answer.
@@ -6931,6 +6964,9 @@ export function registerRoutes(
     } catch (err) {
       req.log.warn({ chatId: id }, `the resume receipt was not written: ${message(err)}`);
     }
+    await chatProposals.reopenResumedRetry(id).catch((err: unknown) => {
+      req.log.warn({ chatId: id }, `the resumed retry was not refreshed: ${message(err)}`);
+    });
     audit.record('chat.resumed', actor, { detail: { chat: id, lead } });
     let scope: unknown = null;
     try {
@@ -7458,13 +7494,14 @@ export function registerRoutes(
       card: z.string().trim().min(1).max(120),
       option: z.string().trim().min(1).max(80).nullable().optional(),
       depth: z.enum(['quick', 'standard', 'deep']).nullable().optional(),
+      priorAnswer: z.strictObject({ runId: z.string().trim().min(1).max(128), quote: z.string().min(1).max(150) }).optional(),
       words: z.string().max(8000).optional(),
       source: z.enum(['pick', 'command', 'question', 'suggestion', 'swap']),
       requestId: z.string().trim().min(1).max(128),
     }),
     z.strictObject({
       revises: z.string().trim().min(1).max(400),
-      edits: RevisionEditsSchema,
+      edits: PersonRevisionEditsSchema,
       source: z.enum(['swap', 'suggestion', 'question']),
       requestId: z.string().trim().min(1).max(128),
       words: z.string().max(2000).optional(),
@@ -7730,6 +7767,41 @@ export function registerRoutes(
     },
   );
 
+  /** (B2) Only the chat's own person sees or uses an offered action (the rule a message's `context` follows). */
+  const mayUseOffers = (req: FastifyRequest, id: string): boolean => {
+    const ownsChat = chatHistory === null || chatHistory.visibleTo(id, security.authMode === 'required' ? actorOf(req).id : null);
+    return actorOf(req).kind === 'human' && ownsChat;
+  };
+  const offeredActionsFor = async (req: FastifyRequest, id: string): Promise<{ offeredActions?: unknown[] }> => {
+    if (!mayUseOffers(req, id)) return {};
+    const offer = await chatProposals.followUpOffer(id).catch(() => null);
+    return offer === null ? {} : { offeredActions: [offer] };
+  };
+
+  // (B2) The click on the offered "include the review follow-ups": the capped, sanitised block for the composer. It reads
+  // only this chat's CURRENT job (the one the offer names); it sends nothing, records nothing, and attaches no run brief.
+  app.get(
+    `${V}/chats/:id/followups/:runId`,
+    { config: { manifest: { statusCodes: [200, 403, 404, 409, 503] } } },
+    async (req, reply) => {
+      const { id, runId } = req.params as { id: string; runId: string };
+      if (refuseHiddenChat(req, reply, id)) return reply;
+      void reply.header('cache-control', 'no-store');
+      if (!mayUseOffers(req, id)) {
+        return reply.code(403).send({ code: 'chat_context_refused', error: `only the person who opened chat '${id}' can include a job's follow-ups in it. Nothing was read.` });
+      }
+      const offer = await chatProposals.followUpOffer(id).catch(() => null);
+      if (offer === null) return reply.code(404).send({ code: 'no_followups', error: `chat '${id}' has no finished job with review follow-ups to include` });
+      if (offer.runId !== runId) return reply.code(409).send({ code: 'not_current_job', error: `run ${runId} is not this chat's current job; reload the chat for its current offer` });
+      const run = await adapter.runView(runId).catch(() => undefined);
+      const found = run === undefined ? undefined : await evaluatorFollowUps(run).catch(() => undefined);
+      if (found === undefined) return reply.code(503).send({ code: 'followups_unreadable', error: `the follow-ups of run ${runId} could not be read now; try again` });
+      const block = followUpBlock(offer.label, found);
+      if (block.count === 0) return reply.code(404).send({ code: 'no_followups', error: `run ${runId} has no review follow-ups to include` });
+      return { runId, label: offer.label, count: block.count, shown: block.shown, text: block.text };
+    },
+  );
+
   app.get(
     `${V}/chats/:id`,
     { config: { manifest: { responseType: 'ChatDetailResponse', statusCodes: [200, 400, 404] } } },
@@ -7749,6 +7821,8 @@ export function registerRoutes(
           scope: chatScopes.get(id) ?? null,
           refused: chatScopes.refusedOf(id) ?? null,
           ...(askPaths.view(id) !== undefined ? { path: askPaths.view(id) } : {}),
+          // (B2) The actions offered for the chat's current job: only to the chat's own person, never to the lead.
+          ...(await offeredActionsFor(req, id)),
           // DES-L5 (D-13): the transcript so far, append order — `[]` before the first persisted
           // turn. The file goes with the chat on `chatClosed` UNLESS a run promoted from it is still
           // live (crew#619 retention — dropped when that run terminals), so a reclaimed id answers
@@ -7899,6 +7973,7 @@ export function registerRoutes(
       // DES-CATALOG-002 §4.6: a read that finds a job proposal held by a turn that is gone (failed, expired, or forgotten
       // by a restart) releases it with its note first, so the proposal reads startable again.
       if (chat !== null) await chatProposals.reopenStale(id).catch(() => false);
+      if (chat !== null) await chatProposals.reopenResumedRetry(id).catch(() => false);
       if (chat !== null) await chatProposals.recheckHeldSeats(id).catch(() => false);
       const messages = chat === null ? null : chatHistory.messages(id);
       if (chat === null || messages === null) return reply.code(404).send({ error: `no chat ${id} in this daemon's history` });

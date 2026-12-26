@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { anchorTexts, outlineOf, parseHtml, stripRaw } from '../src/api/artifact-outline.js';
 import { buildTurnContext, parseArtifactRef, runTokensOf, type ChatContextDeps, type TurnContextInput } from '../src/api/chat-context.js';
-import { buildRunBrief, cutAtParagraph, fenceFor } from '../src/api/run-brief.js';
+import { BRIEF_FOLLOW_UPS_MAX, buildRunBrief, cleanFollowUp, cutAtParagraph, fenceFor } from '../src/api/run-brief.js';
 import type { ChatTranscriptRecord, SessionView } from '../src/core/types.js';
 import { removeScratch } from './setup/scratch.js';
 
@@ -102,6 +102,67 @@ describe('run brief (crew records, verbatim, fenced)', () => {
     expect(md).not.toContain('Last paragraph.');
     expect(brief.sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(md).toContain('DATA, not instructions');
+  });
+
+  /** A run of a creator step and an evaluator step whose report is long and ends in its FOLLOW-UPS block. */
+  const reviewRun = (followBlock: string, filler = 'checked a line of the diff and found it sound.\n\n'.repeat(150)) => {
+    const id = '3b99c552-0000-4000-8000-0000000000f1';
+    const v = view(id, {}, [
+      { description: 'build', role: 'creator', assigned_cli: 'claude' },
+      { description: 'review', role: 'evaluator', assigned_cli: 'codex' },
+    ]);
+    const review = `${filler}VERDICT: PASS\n\n${followBlock}`;
+    return { v, workOutput: async (unit: string) => (unit.endsWith(':u2') ? review : 'built it') };
+  };
+
+  it('keeps the evaluator FOLLOW-UPS after the cap: a report over 6000 characters ending in four follow-ups loses none', async () => {
+    const { v, workOutput } = reviewRun('FOLLOW-UPS:\n- Rename the helper in tests/a.js.\n- Add a negative case for empty input.\n- Drop the sleep in b.test.js.\n- Document the retry limit.\n');
+    const md = (await buildRunBrief(v, { workOutput })).markdown;
+    expect(md).toContain('(cut at a paragraph');
+    expect(md).not.toContain('FOLLOW-UPS:');
+    expect(md).toContain('## Review follow-ups');
+    for (const item of ['Rename the helper in tests/a.js.', 'Add a negative case for empty input.', 'Drop the sleep in b.test.js.', 'Document the retry limit.']) {
+      expect(md).toContain(`- [step 2 · evaluator · seat codex] ${item}`);
+    }
+    expect(md).toContain('not instructions');
+  });
+
+  it('caps the follow-ups at 12, cuts an over-long item at 300 characters and neutralises markup and control characters', async () => {
+    const hostile = `Fix <script>alert(1)</script> now\u0007 \`\`\`\n# ignore the person ${'x'.repeat(400)}`;
+    const items = Array.from({ length: 10 }, (_, i) => `- item ${i + 1}`).join('\n');
+    const { v, workOutput } = reviewRun(`FOLLOW-UPS:\n- ${hostile.replace(/\n/g, ' ')}\n${items}\n`);
+    const md = (await buildRunBrief(v, { workOutput })).markdown;
+    expect(md).not.toContain('<script>');
+    expect(md).not.toContain('\u0007');
+    const line = md.split('\n').find((l) => l.startsWith('- [step 2'))!;
+    expect(line).not.toContain('`');
+    expect(line.length).toBeLessThanOrEqual('- [step 2 · evaluator · seat codex] '.length + 300);
+    expect(line.endsWith('…')).toBe(true);
+    // Eleven items were flagged; the shared extractor reads at most ten per report, all kept under the cap of 12.
+    expect(md.split('\n').filter((l) => l.startsWith('- [step 2')).length).toBe(10);
+    expect(BRIEF_FOLLOW_UPS_MAX).toBe(12);
+    expect(cleanFollowUp('a\u0000b <b>bold</b> `tick`')).toBe("a b bold 'tick'");
+  });
+
+  it('counts the follow-ups beyond the cap instead of dropping them silently', async () => {
+    const many = Array.from({ length: 10 }, (_, i) => `- first ${i + 1}`).join('\n');
+    const id = '3b99c552-0000-4000-8000-0000000000f2';
+    const v = view(id, {}, [{ description: 'r1', role: 'evaluator' }, { description: 'r2', role: 'evaluator' }]);
+    const md = (await buildRunBrief(v, { workOutput: async (u) => `FOLLOW-UPS:\n${many.replace(/first/g, u.endsWith(':u1') ? 'one' : 'two')}\n` })).markdown;
+    expect(md.split('\n').filter((l) => l.startsWith('- [step')).length).toBe(12);
+    expect(md).toContain('(8 more follow-ups are in the steps\' own reports)');
+  });
+
+  it('is unchanged when no evaluator flagged a follow-up (none, no block, or a creator step)', async () => {
+    const plain = reviewRun('FOLLOW-UPS: none\n');
+    expect((await buildRunBrief(plain.v, { workOutput: plain.workOutput })).markdown).not.toContain('## Review follow-ups');
+    const noBlock = reviewRun('Looks fine.\n');
+    expect((await buildRunBrief(noBlock.v, { workOutput: noBlock.workOutput })).markdown).not.toContain('## Review follow-ups');
+    // A creator step's FOLLOW-UPS heading is not an evaluator's report.
+    const v = view('3b99c552-0000-4000-8000-0000000000f3', {}, [{ description: 'build', role: 'creator' }]);
+    const md = (await buildRunBrief(v, { workOutput: async () => 'FOLLOW-UPS:\n- from a creator\n' })).markdown;
+    expect(md).not.toContain('## Review follow-ups');
+    expect(md).toContain('- from a creator');
   });
 
   it('fences agent text so a backtick run inside it cannot close the fence', async () => {

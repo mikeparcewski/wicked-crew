@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import * as attachments from '../src/api/chat-attachments.js';
 import * as beneath from '../src/api/beneath.js';
-import type { Actor, ArtifactProposal, ChatTranscriptRecord, Preset } from '../src/core/types.js';
-import { ChatProposals, LaunchOnceRegistry, type ChatProposalDeps } from '../src/api/chat-proposals.js';
+import type { Actor, ArtifactProposal, ChatTranscriptRecord, Preset, SessionView } from '../src/core/types.js';
+import { ChatProposals, LaunchOnceRegistry, PersonRevisionEditsSchema, RevisionEditsSchema, type ChatProposalDeps } from '../src/api/chat-proposals.js';
+import { selectedOutputs, type ChatOutput } from '../src/api/chat-document-sources.js';
 import { CreateLauncher } from '../src/interactive/proposal-create.js';
 import { DocBindingStore } from '../src/interactive/doc-binding.js';
 import { servedState } from '../src/workflow-catalog/build-v2.js';
@@ -79,8 +80,8 @@ function rig(opts: { served?: typeof served } = {}) {
   };
   const svc = new ChatProposals(deps);
   let request = 0;
-  const pick = async (card = 'respond') => {
-    const result = await svc.propose('chat', { card, source: 'pick', requestId: `${dir.slice(dir.lastIndexOf('/') + 1)}-${request++}`, words: 'Write from these materials' }, ME, 'instance');
+  const pick = async (card = 'respond', words = 'Write from these materials') => {
+    const result = await svc.propose('chat', { card, source: 'pick', requestId: `${dir.slice(dir.lastIndexOf('/') + 1)}-${request++}`, words }, ME, 'instance');
     expect(result.code).toBe(201);
     return (result.body['view'] as { proposal: ArtifactProposal }).proposal;
   };
@@ -464,10 +465,123 @@ describe('CS5 document input sources', () => {
     expect(p.inputs).toBeUndefined();
     expect(p.needs).toBeUndefined();
     expect(p.sentence).toMatchObject({
-      text: "I'll make {kind} from this conversation, filed in project-a, written by {seats}, checked by {checks}.",
-      tokens: [{ id: 'kind' }, { id: 'seats' }, { id: 'checks' }], ask: 'Start?',
+      text: "I'll make {kind} in project-a from this conversation. {seats}. Studio runs {checks}.",
+      tokens: [{ id: 'kind' }, { id: 'seats' }, { id: 'checks', label: 'automatic draft checks' }], ask: 'Start?',
     });
     expect((await r.svc.decide('chat', p.pid, { decision: 'go' }, ME, 'instance')).code).toBe(200);
     expect(sources(r.launches[0]!.resolution)).toEqual(['chat']);
+  });
+});
+
+describe('A conversation can produce further drafts from work approved in that chat', () => {
+  async function page() {
+    const r = rig();
+    const p = await r.pick('interactive-page', 'Make a page titled Cedar Workshop Quick Guide. Explain the two views.');
+    expect((await r.svc.decide('chat', p.pid, { decision: 'go' }, ME, 'instance')).code).toBe(200);
+    const decided = r.records.find((x) => x.kind === 'proposal_decided');
+    if (decided?.kind !== 'proposal_decided' || !decided.result?.artifactRef) throw new Error('no page');
+    const { artifactRef, runId } = decided.result;
+    doc(artifactRef.split('/')[1]!);
+    const session = { id: runId, status: 'completed', project_id: 'project-a', chat_id: 'chat', artifact_ref: artifactRef };
+    r.deps.runs = async () => [{ session } as unknown as SessionView];
+    return { ...r, session, ref: artifactRef, decided };
+  }
+  const request = 'Write a handout. Use our Quick Guide and the two views already discussed in this chat.';
+
+  it('names the approved page on the card and gives the launcher its actual HTML alongside the conversation', async () => {
+    const r = await page();
+    const proposal = await r.pick('document', request);
+    expect(sources(proposal)).toEqual(['chat', 'doc:' + r.ref]);
+    expect(documents(proposal).label).toBe('Cedar Workshop Quick Guide v1');
+    expect(proposal.sentence!.text).toContain('reading {documents}');
+    expect((await r.svc.decide('chat', proposal.pid, { decision: 'go' }, ME, 'instance')).code).toBe(200);
+    const packet = r.packets[1]!;
+    expect(packet.manifest.files.map((f) => f.token)).toContain('doc:' + r.ref);
+    expect(packet.canonical.some((f) => f.bytes.toString().includes('<p>Evidence v1</p>'))).toBe(true);
+    expect(sources(r.launches[1]!.resolution)).toEqual(sources(proposal));
+  });
+
+  it('a new draft never imports old work just because it is there', async () => {
+    const r = await page();
+    for (const words of ['Write a new recipe.', 'Do not use our Quick Guide.', 'Make this from scratch.']) {
+      const proposal = await r.pick('document', words);
+      expect(sources(proposal)).toEqual(['chat']);
+      expect(proposal.inputs).toBeUndefined();
+    }
+  });
+
+  it('cannot introduce a past file by token on a later unrelated proposal', async () => {
+    const r = await page();
+    const p = await r.pick('document', 'Prepare a new recipe.');
+    const edits = { inputs: { documents: { kind: 'documents' as const, tokens: ['doc:' + r.ref] } } };
+    const result = await r.svc.propose('chat', { revises: p.pid, edits, source: 'swap', requestId: 'add-unrequested' }, ME, 'instance');
+    if (result.code === 201) {
+      const revised = (result.body['view'] as { proposal: ArtifactProposal }).proposal;
+      expect(sources(revised)).not.toContain('doc:' + r.ref);
+    } else expect([400, 409, 422]).toContain(result.code);
+  });
+
+  it('a person can drop the suggested source even when its run is still present', async () => {
+    const r = await page();
+    const p = await r.pick('document', 'Turn it into a document.');
+    expect(sources(p)).toContain('doc:' + r.ref);
+    const edits = { inputs: { documents: { kind: 'documents' as const, tokens: [] } } };
+    expect(RevisionEditsSchema.safeParse(edits).success).toBe(false);
+    expect(PersonRevisionEditsSchema.safeParse(edits).success).toBe(true);
+    const result = await r.svc.propose('chat', { revises: p.pid, edits, source: 'swap', requestId: 'omit-page' }, ME, 'instance');
+    expect(result.code).toBe(201);
+    const revised = (result.body['view'] as { proposal: ArtifactProposal }).proposal;
+    expect(revised.sentence!.text).not.toContain('reading {documents}');
+    expect((await r.svc.decide('chat', revised.pid, { decision: 'go' }, ME, 'instance')).code).toBe(200);
+    expect(sources(r.launches[1]!.resolution)).toEqual(['chat']);
+    expect(r.packets[1]!.manifest.files.map((f) => f.token)).not.toContain('doc:' + r.ref);
+  });
+
+  it.each([{ status: 'failed' }, { status: 'executing' }, { chat_id: 'other' }, { project_id: 'other' }, { artifact_ref: 'project-a/different' }])('holds Start if a selected output loses its authority before launch (%j)', async (change) => {
+    const r = await page();
+    const p = await r.pick('document', request);
+    expect(sources(p)).toContain('doc:' + r.ref);
+    Object.assign(r.session, change);
+    expect((await r.svc.decide('chat', p.pid, { decision: 'go' }, ME, 'instance')).code).toBe(409);
+    expect(r.launches).toHaveLength(1);
+  });
+
+  it('does not trust a launch alone or a recorded stub', async () => {
+    const r = await page();
+    doc(r.ref.split('/')[1]!, 0);
+    expect(sources(await r.pick('document', request))).toEqual(['chat']);
+    doc(r.ref.split('/')[1]!);
+    r.decided.result!.stub = true;
+    expect(sources(await r.pick('document', request))).toEqual(['chat']);
+  });
+});
+
+describe('choosing earlier outputs by their role in a request', () => {
+  const page: ChatOutput = { kind: 'page', ref: 'p/guide', title: 'Cedar Workshop Quick Guide', runId: 'a' };
+  const doc: ChatOutput = { kind: 'document', ref: 'p/notes', title: 'Cedar Workshop Host Notes', runId: 'b' };
+  const outputs = [page, doc];
+  it.each([
+    ['Use our Quick Guide. Do not add names.', page.ref],
+    ['Write the document from the page.', page.ref],
+    ['Write a handout titled Host Notes using the page.', page.ref],
+    ['Use "Cedar Workshop Quick Guide" without changing any figures.', page.ref],
+    ['Turn our Cedar Workshop Host Notes into a deck.', doc.ref],
+    ['Turn it into slides.', doc.ref],
+    ['Use what we just wrote as the source.', doc.ref],
+  ])('resolves a deliberate source in %s', (words, chosen) => {
+    expect(selectedOutputs(words!, outputs)).toEqual(['doc:' + chosen]);
+  });
+  it.each([
+    'Prepare the document.', 'Make a page titled Cedar Workshop Quick Guide.',
+    'Do not reuse the Quick Guide.', 'Make it from scratch using the page.', 'Write a new report.',
+    'Write another document without using our Host Notes.', 'Use this unrelated book.', 'Use the deck.',
+    '> Use the page.\nPrepare a fresh invitation.',
+  ])('attaches nothing to %s', (words) => {
+    expect(selectedOutputs(words, outputs)).toEqual([]);
+  });
+  it('refuses identical titles and ambiguous short names', () => {
+    const other = { ...page, ref: 'p/other', runId: 'c' };
+    expect(selectedOutputs('Use Cedar Workshop Quick Guide', [page, other])).toEqual([]);
+    expect(selectedOutputs('Use our Quick Guide', [page, { ...other, title: 'Carving Quick Guide' }])).toEqual([]);
   });
 });

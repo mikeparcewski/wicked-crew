@@ -870,6 +870,7 @@ describe('Go creates one grounded document and one run, exactly once (A3, §4.3)
     await w.svc.decide('c1', 'c1:t2', { decision: 'go' }, ME, 'i1');
     const first = w.launches[0]!;
     // The daemon restarted: the chat ended (its kept records stay), and boot released the attempt.
+    const context = w.chats.get('c1')!;
     w.chats.delete('c1');
     w.bindings.setOutcome(first.artifactRef, first.runId, { kind: 'failed', reason: 'interrupted by a restart' });
     const retryPid = await w.svc.appendRetry('c1', 'c1:t2', first.runId, first.artifactRef, 'interrupted by a restart');
@@ -882,6 +883,19 @@ describe('Go creates one grounded document and one run, exactly once (A3, §4.3)
     expect(out.code).toBe(409);
     expect(out.body).toMatchObject({ error: CHAT_ENDED });
     expect(w.launches).toHaveLength(1);
+    expect(await w.svc.reopenResumedRetry('c1')).toBe(false);
+
+    w.chats.set('c1', context);
+    expect(await w.svc.reopenResumedRetry('c1')).toBe(true);
+    expect(await w.svc.reopenResumedRetry('c1')).toBe(false);
+    expect(w.launches).toHaveLength(1);
+    const resumed = w.svc.viewOfPid('c1', retryPid!)?.proposal;
+    expect(resumed).toMatchObject({ blocked: null, artifactRef: first.artifactRef, sourceRunId: first.runId });
+    expect(resumed?.sources).toEqual(retry.proposal.sources);
+
+    expect((await w.svc.decide('c1', retryPid!, { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    expect(w.launches).toHaveLength(2);
+    expect(w.launches[1]).toMatchObject({ artifactRef: first.artifactRef, runId: proposalRunId(retryPid!) });
   });
 
   it('one live job per document: a retry is refused while another attempt at the same document has no outcome', async () => {
