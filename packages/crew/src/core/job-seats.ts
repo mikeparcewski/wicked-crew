@@ -16,6 +16,8 @@ import { defaultLaunchRoster } from './opt-in-seats.js';
 export interface PoolSeat {
   key: string;
   name: string;
+  /** The program it runs, when that is another CLI's: the two are one helper (`core/seat-login.ts`). */
+  runs?: string;
 }
 
 export interface JobSeatPool {

@@ -96,6 +96,16 @@ describe('evaluator ≠ creator across a stall failover (crew#638, crew#583)', (
     });
   });
 
+  it('an older run holding two seats of one CLI: the review is not moved to the author\'s other name', async () => {
+    const profile = `claude#studio_${'a'.repeat(32)}`;
+    const { wd, frames, reassigns, tick } = build([
+      { id: 'r-login', ord: 2, cli: 'codex', seats: ['claude', profile, 'codex'], avoid: ['claude'], executor: 'agent' },
+    ]);
+    await quietFor(wd, tick, 31);
+    expect(reassigns).toEqual([]);
+    expect(escalated(frames)[0]).toMatchObject({ action: 'notify', needsYou: true, reason: 'evaluator_distinct', avoided: ['claude', profile] });
+  });
+
   it('with a free seat it fails over there and the frame names the seat it avoided', async () => {
     const { wd, frames, reassigns, tick } = build([
       { id: 'r-638b', ord: 3, cli: 'claude', seats: ['claude', 'pi', 'codex'], avoid: ['pi'], executor: 'agent' },

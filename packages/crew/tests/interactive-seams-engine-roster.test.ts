@@ -22,8 +22,8 @@ import { startInteractiveEditSubscriber, FEEDBACK_PROCESSED } from '../src/inter
 import { removeScratch } from './setup/scratch.js';
 
 const registrySeat = { display_name: 'x', binary: 'x', enabled_for_council: true, headless_invocation: 'x {PROMPT}' };
-const signedOutCodex = { ...registrySeat, key: 'codex', signed_in: false, auth: 'signed_out', council_eligible: false, council_ineligible_reason: 'signed out — a council would bench this seat on its first ballot' };
-const signedInClaude = { ...registrySeat, key: 'claude', signed_in: true, auth: 'signed_in', council_eligible: true };
+const signedOutCodex = { ...registrySeat, key: 'codex', headless_invocation: 'codex {PROMPT}', signed_in: false, auth: 'signed_out', council_eligible: false, council_ineligible_reason: 'signed out — a council would bench this seat on its first ballot' };
+const signedInClaude = { ...registrySeat, key: 'claude', headless_invocation: 'claude {PROMPT}', signed_in: true, auth: 'signed_in', council_eligible: true };
 const STANDING = () => [signedOutCodex, signedInClaude].map((s) => ({ ...s }));
 
 function expectEngineBench(clisJson: string): void {

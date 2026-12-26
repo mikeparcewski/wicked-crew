@@ -119,6 +119,60 @@ describe('review-change launch', () => {
     expect(launched).toHaveLength(0);
   });
 
+  // The author is excluded before the roster is cut to one seat per CLI: the cut can drop the author's own record, and
+  // with it the only word on which CLI the author runs.
+  describe('an author under another name (`my-claude`, which runs claude)', () => {
+    const CLAUDE = { ...AUTHOR, headless_invocation: 'claude -p "{PROMPT}"' };
+    const ALIAS = { key: 'my-claude', headless_invocation: 'claude --model opus -p "{PROMPT}"', work_eligible: true, council_eligible: true };
+    const CODEX = { ...REVIEWER, headless_invocation: 'codex exec "{PROMPT}"' };
+    const views = [{
+      session: { id: 'A', repo_ref: 'repo', created_at: Date.now() / 1000 },
+      units: [{ stage: 'build', role: 'creator', assigned_cli: 'my-claude' }],
+    } as unknown as SessionView];
+
+    it('the base CLI neither reviews nor judges; a different CLI does', async () => {
+      const { post, launched } = buildApp({ roster: [CLAUDE, ALIAS, CODEX], views });
+      const res = await post();
+      expect(res.statusCode, res.body).toBe(201);
+      expect(JSON.parse(launched[0]!.clisJson).map((s: { key: string }) => s.key)).toEqual(['codex']);
+      expect([...launched[0]!.excludeSeats!].sort()).toEqual(['claude', 'my-claude']);
+      expect(res.json().leftOut).toBeUndefined();
+    });
+
+    it('with no other CLI it is the reduced-assurance choice, never a review by the same CLI', async () => {
+      const { post, launched } = buildApp({ roster: [CLAUDE, ALIAS], views });
+      const res = await post();
+      expect(res.statusCode, res.body).toBe(409);
+      expect(res.json()).toMatchObject({ code: 'no_independent_reviewer', retryWith: { reducedAssurance: true } });
+      expect(launched).toHaveLength(0);
+    });
+
+    it('a launch that sends its own seats without the author: the author is read from the installed roster', async () => {
+      const { post, launched } = buildApp({ roster: [CLAUDE, ALIAS, CODEX], views });
+      const res = await post({ clisJson: JSON.stringify([CLAUDE, CODEX]) });
+      expect(res.statusCode, res.body).toBe(201);
+      expect(JSON.parse(launched[0]!.clisJson).map((s: { key: string }) => s.key)).toEqual(['codex']);
+    });
+
+    it('an author whose seat was removed: Crew cannot tell what it ran, says so, and offers the reduced launch', async () => {
+      const { post, launched } = buildApp({ roster: [CLAUDE, CODEX], views });
+      const res = await post();
+      expect(res.statusCode, res.body).toBe(409);
+      expect(res.json()).toMatchObject({ code: 'no_independent_reviewer', excluded: ['my-claude'], retryWith: { reducedAssurance: true } });
+      expect(res.json().error).toContain('no longer has a record of my-claude');
+      expect(launched).toHaveLength(0);
+      expect((await post({ reducedAssurance: true })).statusCode).toBe(201);
+    });
+
+    it('two outside seats of one CLI are still one reviewer', async () => {
+      const { post, launched } = buildApp({ roster: [CLAUDE, CODEX, { ...CODEX, key: 'codex#2' }] });
+      const res = await post();
+      expect(res.statusCode, res.body).toBe(201);
+      expect(JSON.parse(launched[0]!.clisJson).map((s: { key: string }) => s.key)).toEqual(['codex']);
+      expect(res.json().leftOut).toMatchObject([{ seat: 'codex#2', sharesWith: 'codex' }]);
+    });
+  });
+
   it('standIns on a review-change launch is 400 stand_ins_refused, saying why (crew#1884)', async () => {
     const { post, launched } = buildApp();
     const res = await post({ standIns: true });

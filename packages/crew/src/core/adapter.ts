@@ -61,6 +61,7 @@ import { cloneRepository, type AdoCloneSeam } from './repo-clone.js';
 import { gitCommitIdents, usableGitIdent, type GitIdent } from '../setup/known.js';
 import { composeDeliverWorkflow, DELIVER_PHASE_ID, deliverPresetStep, deliverIdentityFor, deliverRepoFor, isGitHubLogin, pushIdentityOf, readDeliverOriginUrl } from './deliver.js';
 import { engineCampaignDef, engineRosterJson } from './engine-roster.js';
+import { campaignOneSeatPerLogin, oneSeatPerLoginJson, sameCliKeysJson } from './seat-login.js';
 import { composeDeliverableFloor } from './deliverable-floor.js';
 import { deliverCredentialsProbe, type AdoConnection, type DeliverCredentials } from './deliver-credentials.js';
 import { adoDeliverConnection } from './ado-connection.js';
@@ -2459,7 +2460,9 @@ export class CoreAdapter {
       // readings — into `clisJson`; the wave-6 engine grew `AgenticCli.health {usable, reason}` under
       // the SAME key, so the readings are stripped and `council_eligible` becomes the engine's
       // bench verdict. An older engine ignores the stamp; a newer one benches the seat for the run.
-      clisJson: engineRosterJson(input.clisJson),
+      // One seat per CLI first (`core/seat-login.ts`): `POST /runs` has done it and answers with the seats left out;
+      // this covers every other launcher (schedules, documents, capture, apps).
+      clisJson: engineRosterJson(input.reducedAssurance === true ? input.clisJson : oneSeatPerLoginJson(input.clisJson, [input.primary, ...(input.helperGateSeats ?? [])]).clisJson),
     };
     if (input.entityMode !== undefined) opts.entityMode = input.entityMode;
     if (input.humanConfirm !== undefined) opts.humanConfirm = input.humanConfirm;
@@ -2530,7 +2533,8 @@ export class CoreAdapter {
             'and a seat the launch excluded could judge the run',
         );
       }
-      opts.excludeSeats = input.excludeSeats;
+      // Named by every seat of their CLI: the cut to one seat per CLI above can drop the excluded seat's own record.
+      opts.excludeSeats = input.reducedAssurance === true ? input.excludeSeats : sameCliKeysJson(input.excludeSeats, input.clisJson);
     }
     if (input.rigorProfile !== undefined) {
       if (!addonSupportsRigorProfiles()) throw new Error('The installed engine does not support rigor profiles.');
@@ -3065,7 +3069,7 @@ export class CoreAdapter {
     // `council_eligible` readings on every node's `run_spec.clis`; core-ts ≥ 0.7.22 parses `health`
     // as `{usable, reason?}` and refuses the def ("missing field `usable`"). Translate per node
     // exactly as `launchRun` does — on a copy, never the caller's def (the route reads it after this).
-    const engineDef = engineCampaignDef(def);
+    const engineDef = engineCampaignDef(campaignOneSeatPerLogin(def));
     // The campaign's DAG-node runs are launched INSIDE the engine (their ids are minted there), so
     // the campaign is what the daemon can account for: pinned under `def.id` until its terminal frame.
     return this.handedToEngine('campaign', def.id, () => surface.launchCampaign(JSON.stringify(engineDef)));

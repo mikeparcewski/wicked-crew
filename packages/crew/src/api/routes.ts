@@ -213,7 +213,7 @@ import {
 } from './governance-steering.js';
 import { atProposeGate, draftedSteeringRules, isSteeringAuthorRun, landSteeringProposal, type SteeringProposalSnapshot } from './steering-landing.js';
 import { inventoryComplete, parseInventoryClaims, type InventoryClaim } from '../core/inventory-claim.js';
-import type { DomainRulingBody, DomainScopeCard, GateAction, LaunchPreviewPosture, LaunchPreviewResponse, MaintenanceRequest, RejudgeOffer, RunInventoryResponse, RunLearningsResponse, SeatRecordResponse, SetRepoSeatBaseRequest, SkipQeOffer, UnregisterRepoResponse } from 'wicked-crew-api-types';
+import type { DomainRulingBody, DomainScopeCard, GateAction, LaunchPreviewPosture, LaunchPreviewResponse, MaintenanceRequest, RejudgeOffer, RunInventoryResponse, RunLearningsResponse, SeatLeftOut, SeatRecordResponse, SetRepoSeatBaseRequest, SkipQeOffer, UnregisterRepoResponse } from 'wicked-crew-api-types';
 import { ApproveEditSchema, approveEdited, captureLaunchRoots, editInFlight, FileProposalSchema, registerCaptureRoutes } from './capture.js';
 import { registerTestingRoutes } from './testing.js';
 import { registerDefaultEvalRoutes, runAndRecord, type DefaultEvalDeps } from '../evals/routes.js';
@@ -486,6 +486,7 @@ import { deliverTextAllowed, postHocDeliverText } from '../core/deliver-grants.j
 import { REVIEW_CHANGE_WORKFLOW, reviewChangeExclusion, type ReviewChangeDeps } from './review-change.js';
 import { noStandInsKind } from './stand-in-scope.js';
 import { rosterWithout } from '../interactive/review-events.js';
+import { leftOutWords, loginKey, oneSeatPerLoginJson, programOf, sameCliKeys, unknownCliAuthors } from '../core/seat-login.js';
 import { DeliveryDerivationCache } from './delivery-cache.js';
 import {
   gitReprovisionWorktree,
@@ -966,10 +967,15 @@ const ExcludeLinkedIssuesSchema = z
  * is the only one left) applies where nobody chose, the pool work is drawn from (`jobSeatPool`).
  */
 export function proposalRoster(
-  standing: ReadonlyArray<{ key?: unknown; display_name?: string; enabled_for_council?: boolean; seat_eligible_for_work?: boolean; auth?: string }>,
-): Array<{ key: string; name: string }> {
+  standing: ReadonlyArray<{ key?: unknown; display_name?: string; enabled_for_council?: boolean; seat_eligible_for_work?: boolean; auth?: string; headless_invocation?: unknown }>,
+): Array<{ key: string; name: string; runs?: string }> {
   const canWork = standing.filter((s) => s.enabled_for_council && s.seat_eligible_for_work !== false && s.auth !== 'signed_out');
-  return canWork.map((s) => ({ key: String(s.key), name: s.display_name || String(s.key) }));
+  return canWork.map((s) => {
+    const key = String(s.key);
+    // Said only for a record that runs another CLI's program: it is that CLI under another name (`core/seat-login.ts`).
+    const runs = programOf(s);
+    return { key, name: s.display_name || key, ...(runs !== undefined && runs !== loginKey(key) ? { runs } : {}) };
+  });
 }
 
 /**
@@ -4231,6 +4237,25 @@ export function registerRoutes(
       if (refusal !== null) return reply.code(400).send({ error: refusal });
       input.primary = b.primary;
     }
+    // Two seats of one CLI are one helper for every check (`core/seat-login.ts`): the question below is asked of, and the
+    // run launched on, one seat per CLI. A reduced launch waived the check, so its roster stays as sent. A review of a
+    // change cuts its roster after the change's authors are off it: the seat cut here could be the author's own record.
+    let leftOut: SeatLeftOut[] = [];
+    const oneSeatPerCli = (): Record<string, unknown> | null => {
+      if (b.reducedAssurance === true) return null;
+      const one = oneSeatPerLoginJson(input.clisJson, [b.primary, ...(ctx.helperGateSeats ?? [])]);
+      const chosen = one.leftOut.find((s) => ctx.helperGateSeats?.includes(s.seat) === true);
+      if (chosen !== undefined) {
+        return { code: 'helper_gate_unavailable', error: `${chosen.why} Choose a reviewer that runs a different CLI.`, leftOut: one.leftOut };
+      }
+      input.clisJson = one.clisJson;
+      leftOut = one.leftOut;
+      return null;
+    };
+    if (b.workflow !== REVIEW_CHANGE_WORKFLOW) {
+      const refusal = oneSeatPerCli();
+      if (refusal !== null) return reply.code(409).send(refusal);
+    }
     const captureRoot = captureLaunchRoots.get(input.sessionId);
     if (captureRoot !== undefined) input.extraWriteRoots = [captureRoot];
     // A demo launch (api/recording.ts, DES-DEMO-RECORD-001 §3.2): the demo root is the run's evidence root (the
@@ -4354,7 +4379,9 @@ export function registerRoutes(
         let parsed: unknown;
         try { parsed = JSON.parse(input.clisJson); } catch { parsed = null; }
         if (!Array.isArray(parsed)) return reply.code(400).send({ error: 'review-change needs clisJson to be a roster array' });
-        const roster = rosterWithout(parsed, excluded);
+        // What an author runs is read from this launch's seats and from every installed one.
+        const known = [...(parsed as unknown[]), ...rosterWithStanding()];
+        const roster = rosterWithout(parsed, excluded, known);
         const canWork = roster.some((seat) => {
           if (typeof seat !== 'object' || seat === null) return false;
           const s = seat as Record<string, unknown>;
@@ -4370,12 +4397,23 @@ export function registerRoutes(
             retryWith: { reducedAssurance: true },
           });
         }
+        const unknown = unknownCliAuthors(excluded, known);
+        if (unknown.length > 0) {
+          return reply.code(409).send({
+            code: 'no_independent_reviewer',
+            error: `Crew no longer has a record of ${unknown.join(', ')}, which wrote part of this change, so it can't tell whether a remaining seat runs the same CLI. Add that seat back, or start it again in reduced assurance (the review is labelled as not independent on the run and every gate). ${noStandInsWhy('review')}`,
+            excluded: ex.excludeSeats,
+            retryWith: { reducedAssurance: true },
+          });
+        }
         input.clisJson = JSON.stringify(roster);
-        input.excludeSeats = [...new Set([...(input.excludeSeats ?? []), ...excluded])];
+        input.excludeSeats = sameCliKeys([...new Set([...(input.excludeSeats ?? []), ...excluded])], known);
         if (input.primary !== undefined) {
           const refusal = primaryRefusal(input.primary, input.clisJson);
           if (refusal !== null) return reply.code(400).send({ error: refusal });
         }
+        const refusal = oneSeatPerCli();
+        if (refusal !== null) return reply.code(409).send(refusal);
       }
       const lines = ex.briefLines.map((line) => b.reducedAssurance === true && line === ex.label
         ? "reduced assurance: the change's authors may review it" : line);
@@ -4433,7 +4471,9 @@ export function registerRoutes(
         // (None, None)), so the launch asks nothing; a check the work calls for still holds at the aware run's gate.
         const oneStep = input.plan === undefined && input.workflow === undefined && input.power !== true;
         const refusal = preflight === null || preflight.signedIn.length === 0 ? null : preflightRefusal(preflight, oneStep);
-        if (refusal !== null && (consent === null || refusal.code === 'no_usable_helper')) return reply.code(409).send(refusal);
+        if (refusal !== null && (consent === null || refusal.code === 'no_usable_helper')) {
+          return reply.code(409).send(leftOut.length === 0 ? refusal : { ...refusal, error: `${leftOutWords(leftOut)} ${refusal.error}`, leftOut });
+        }
         // (crew#2230, crew#2245) The question was asked of the roster without its unverified logins. When that roster is NOT
         // short, the run launches on it: those seats are benched (as a signed-out one is), so no unit is planned on a seat
         // that is not a verified checker (it was planned as the distinct evaluator, or on a unit needing skills it cannot
@@ -4923,7 +4963,7 @@ export function registerRoutes(
       const assuranceNotice = notice === null ? {} : { assuranceNotice: notice };
       // (program DES-POWER-MODE) Whether the run is in power mode, and why not when it was wanted.
       const power = { ...(input.power === true ? { power: true } : {}), ...(powerNotice !== null ? { powerNotice } : {}), ...(humanConfirmNotice !== null ? { humanConfirmNotice } : {}) };
-      return reply.code(201).send({ runId, ...(linkedIssues !== undefined ? { linkedIssues } : {}), ...freeText, ...skillsWarning, ...assuranceNotice, ...power });
+      return reply.code(201).send({ runId, ...(linkedIssues !== undefined ? { linkedIssues } : {}), ...freeText, ...skillsWarning, ...assuranceNotice, ...(leftOut.length > 0 ? { leftOut } : {}), ...power });
     } catch (err) {
       if (!launched && staged?.published === true) freeStagedDocuments(input.sessionId, false);
       const msg = message(err);
@@ -6839,7 +6879,7 @@ export function registerRoutes(
       const root = await repoRootOf(repoRef);
       if (root === undefined) return null;
       const ex = await reviewChangeExclusion(words, reviewChangeDeps(repoRef, root));
-      return ex.ok ? { seats: ex.excludeSeats, ...(ex.provenance === 'unknown' && ex.why !== undefined ? { unknown: ex.why } : {}) } : null;
+      return ex.ok ? { seats: ex.excludeSeats, sameCli: sameCliKeys(ex.excludeSeats, rosterWithStanding()), ...(ex.provenance === 'unknown' && ex.why !== undefined ? { unknown: ex.why } : {}) } : null;
     },
     powerPresets: async (projectId) => {
       if (!powerSupported() || ((await adapter.getSettings()).powerModeDefault ?? true) === false || typeof adapter.listPresets !== 'function') return null;

@@ -378,6 +378,16 @@ describe('crew#2245 — the chained capture on a one-seat install', () => {
     expect(h.runTimingIndex.chainedRunOf('onb-1')).toBeUndefined();
   });
 
+  it('two names for one CLI are one helper: the question is asked of one, and the run launched on it', async () => {
+    const signedIn = { auth: 'signed_in', council_eligible: true, work_eligible: true };
+    const roster = [{ key: 'claude', ...signedIn }, { key: `claude#studio_${'a'.repeat(32)}`, ...signedIn }];
+    const h = harness({ roster, preflight: fixture('stand-in-preflight-one-helper.json'), standInReview: 'always' });
+    h.chain.onEvent(frame('sessionCompleted', 'onb-1'));
+    await settle();
+    for (const at of [h.preflights[0]!, h.launches[0]!]) expect((JSON.parse(String(at['clisJson'])) as Array<{ key: string }>).map((s) => s.key)).toEqual(['claude']);
+    expect(h.launches[0]).toMatchObject({ standInAware: true, standIn: { scope: 'always' } });
+  });
+
   it('short, under the `always` stand-in setting: launched stand-in-aware with that consent, agy benched', async () => {
     const h = harness({ roster: oneSeat, preflight: fixture('stand-in-preflight-one-helper.json'), standInReview: 'always' });
     h.chain.onEvent(frame('sessionCompleted', 'onb-1'));
