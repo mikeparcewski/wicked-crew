@@ -115,12 +115,13 @@ export class RefineLauncher implements ProposalDispatcher {
       && d.resolution.sources.some((s) => s.token === 'chat' && s.status === 'ok')
       && binding.tokens['chat'] !== undefined
       && !binding.tokens['chat'].includes(ownSnapshot);
+    // A failed attempt is working material for its own retry. A refine revises the landed head.
     const resolution = {
       ...d.resolution,
       sources: [
         ...d.resolution.sources.filter((s) => binding.tokens[s.token] === undefined),
         ...Object.keys(binding.tokens).map((token) => ({ token, label: token, status: 'ok' as const })),
-      ],
+      ].filter((s) => !s.token.startsWith('retry-draft:')),
     };
     const packet = await buildSourcePacket({
       runId: d.identity.runId, chatId: d.chatId, pid: d.pid, cutoffTurnId: cutoff,

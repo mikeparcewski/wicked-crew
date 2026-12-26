@@ -1,3 +1,4 @@
+import { reconcileBoundAttempts } from '../src/interactive/proposal-create.js';
 // DES-CHAT-ARTIFACTS-001 §6 (slice A5; plugins-complete G4): a chat's refine changes the OPEN document as a new version
 // on the head it was accepted on, the person's protected edits kept, and nothing lands without crew's landing guard.
 // The keep check's DOM rules are garden's (`scripts/draft/keep_check.py`, its own tests); here garden's answers are
@@ -175,6 +176,32 @@ describe('A5: a refine of the open document', () => {
   const spec = (over: Partial<BoundRefine> = {}): BoundRefine => ({
     documentId: 'deck', runId: RUN, chatId: 'c1', proposalId: 'c1:t1', artifactRef: '_unfiled/deck',
     ask: 'tighten the speaker notes', base: 3, allow: [], packet: EMPTY_PACKET, graphDb: null, clisJson: '[{"key":"codex"},{"key":"claude"}]', ...over,
+  });
+
+  it('a paused refine survives restart and is released for an explicit retry only on its real terminal frame', async () => {
+    const outcomes: Array<{ runId: string; outcome: unknown }> = [];
+    const state = { keep: 'kept' as const, argv: [] as string[][] };
+    bindings.begin({ ref: '_unfiled/deck', mount: '_unfiled', doc: 'deck', projectId: null, owner: 'author', chatId: 'c1', chatInstance: null, scopeProject: null, proposalId: 'c1:t1', cutoffTurnId: 't1', repos: [], graphDb: null }, { pid: 'c1:t1', runId: RUN, base: 3, op: 'refine' });
+    const first = await start(state, outcomes);
+    await first.sub.launchBound(spec());
+    expect(first.launches).toHaveLength(1);
+    for (const stop of stops.splice(0)) await stop();
+    bindings = new DocBindingStore(join(dir, 'bindings'));
+    const second = await start(state, outcomes);
+    const cancelled: string[] = [];
+    await reconcileBoundAttempts({
+      bindings, sessions: async () => [{ session: { id: RUN, status: 'awaiting_human' }, units: [] } as never],
+      cancelRun: async id => { cancelled.push(id); }, waitMs: 0, docVersions: () => null, chatIdOf: (id) => id,
+      settleAccepting: async () => false, ensureLaunchRecord: () => {}, hasLandingFailed: () => false,
+      linkDocument: () => {}, onOutcome: () => {}, log: () => {},
+    });
+    expect(cancelled).toEqual([]);
+    expect(bindings.live(RUN)).toBe(true);
+    expect(outcomes).toEqual([]);
+    second.fire({ type: 'sessionCompleted', session: RUN });
+    expect(outcomes).toEqual([{ runId: RUN, outcome: { kind: 'failed', reason: 'interrupted by a restart' } }]);
+    expect(bindings.live(RUN)).toBe(false);
+    expect(second.launches).toEqual([]);
   });
 
   it.each([false, true])('#1406: refine copies the packet, binds the graph, and checks its landing (tampered=%s)', async (tampered) => {

@@ -46,6 +46,10 @@
  * the daemon's capped exec chokepoint (`execCapped`, FINDING-016).
  */
 
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, readSync } from 'node:fs';
+import { setImmediate } from 'node:timers/promises';
+import { listBeneath, mkdirBeneath, openBeneath } from '../api/beneath.js';
 import { cp, lstat, mkdir, readdir, realpath, rm, stat } from 'node:fs/promises';
 import path, { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -55,6 +59,66 @@ import type { CoreAdapter } from '../core/adapter.js';
 /** Default snapshot budget (~200MB). A repo whose working tree exceeds this is not
  *  snapshotted — the launch proceeds ungrounded, honestly narrated. */
 export const REPO_SNAPSHOT_MAX_BYTES = 200 * 1024 * 1024;
+
+/**
+ * A restart must prove the same complete inputs to the draft floor. Pin the finished snapshots BEFORE
+ * dispatch, never a live checkout or a worker's manifest. No links, partial listings, special files or
+ * omitted paths. An unsupported tree gets no restart proof and never weakens the normal launch.
+ */
+export async function snapshotDigest(
+  draftDir: string, runId: string, refs: readonly string[], dirs: readonly string[], maxBytes = REPO_SNAPSHOT_MAX_BYTES,
+): Promise<string | undefined> {
+  if (!dirs.length || refs.length !== dirs.length || new Set(refs).size !== refs.length) return undefined;
+  try {
+    const root = await realpath(draftDir);
+    const parent = path.relative(draftDir, dirname(dirs[0]!));
+    const folders = listBeneath(root, parent, dirs.length);
+    if (!folders || folders.more || folders.names.length !== dirs.length
+      || dirs.some((dir) => path.relative(draftDir, dirname(dir)) !== parent || !folders.names.includes(basename(dir)))) return undefined;
+    const hash = createHash('sha256').update(JSON.stringify([root, runId, refs]));
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    let work = 0;
+    for (const dir of dirs) {
+      let left = maxBytes;
+      let entries = 100_000;
+      let files = 0;
+      const stack = [path.relative(draftDir, dir)];
+      while (stack.length) {
+        const rel = stack.pop()!;
+        const listing = listBeneath(root, rel, entries);
+        if (!listing || listing.more) return undefined;
+        entries -= listing.names.length;
+        hash.update(JSON.stringify(['dir', rel]));
+        for (const name of listing.names.sort()) {
+          if (++work % 128 === 0) await setImmediate();
+          const file = path.join(rel, name);
+          const fd = openBeneath(root, file, { flags: constants.O_RDONLY | constants.O_NONBLOCK });
+          try {
+            const st = fstatSync(fd);
+            if (st.isDirectory()) { stack.push(file); continue; }
+            if (!st.isFile() || st.nlink !== 1 || st.size > left) return undefined;
+            files++;
+            left -= st.size;
+            hash.update(JSON.stringify(['file', file, st.size]));
+            for (let remaining = st.size; remaining > 0;) {
+              const n = readSync(fd, chunk, 0, Math.min(remaining, chunk.length), null);
+              if (!n) return undefined;
+              hash.update(chunk.subarray(0, n));
+              remaining -= n;
+              if (++work % 128 === 0) await setImmediate();
+            }
+            if (readSync(fd, chunk, 0, 1, null) !== 0) return undefined;
+          } finally { closeSync(fd); }
+        }
+      }
+      if (files === 0) return undefined;
+    }
+    return hash.digest('hex');
+  } catch {
+    return undefined;
+  }
+}
+
 
 /** Never snapshotted: git's object store (the clone brings its own shallow one; the copy
  *  fallback wants working files only), dependency trees (huge, reproducible, ungrounding), and
@@ -188,6 +252,8 @@ export function pathsOverlap(a: string, b: string, p: PathImpl = path): boolean 
 
 /** Options for {@link snapshotRepo}. */
 export interface SnapshotRepoOptions {
+  /** Only the per-document run/repos parents of a proposal-bound draft may outlive this process. */
+  privateDraft?: boolean;
   /** Size budget in bytes (default {@link REPO_SNAPSHOT_MAX_BYTES}; tests shrink it). */
   maxBytes?: number | undefined;
   /** Diagnostics sink — every degrade path logs its real reason here. */
@@ -254,7 +320,18 @@ export async function snapshotRepo(
   // was validated. The caller must never pre-create it: with an overlapping config that mkdir
   // would write into the live repository before the refusal above could fire (Copilot round 2).
   try {
-    await mkdir(dirname(dest), { recursive: true });
+    if (opts.privateDraft) {
+      // Only after overlap checks. Create both private levels owner-only, never chmod shared folders
+      // or an existing run. The source, ordinary snapshots and shared draft root retain their modes.
+      const run = dirname(dirname(dest));
+      if (basename(dirname(dest)) !== 'repos') throw new Error('invalid draft snapshot folder');
+      await mkdir(dirname(run), { recursive: true });
+      const drafts = await realpath(dirname(run));
+      mkdirBeneath(drafts, basename(run), 0o700);
+      mkdirBeneath(join(drafts, basename(run)), 'repos', 0o700);
+    } else {
+      await mkdir(dirname(dest), { recursive: true });
+    }
   } catch (err) {
     log(
       `[repo-snapshot] could not create the snapshot parent for ${dest}: ${

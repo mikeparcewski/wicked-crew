@@ -1590,16 +1590,16 @@ interface RuntimeServices {
   launchBoundDraft?: (spec: BoundDraft) => Promise<void>;
   /** A3: remove a bound document's earlier attempt folders before a new attempt reads its base. */
   fenceBoundDraft?: (documentId: string, runIds: readonly string[], mount: string) => void;
+  readBoundDraft?: (documentId: string, runId: string, mount: string) => Buffer | null;
   /** A5: the chat seam's proposal-bound refine. With {@link docBindings}, `refine` is advertised and its launcher
    *  registered; absent (no chat seam armed) = `refine` stays off. */
   launchBoundRefine?: (spec: BoundRefine) => Promise<void>;
   /** (program DES-LEARN §3.3) The voice block of the personality a chat in this project uses (the project's
    *  override, else the person's), or null when none is saved; absent = no personalities on this daemon. */
   personaVoice?: (projectId: string | null) => string | null;
-  /** DES-RUNS-REVIEW-001: prepare a `review-recent-work` launch (snapshot, write root, one seat); absent = launched as-is.
-   *  Its coverage is the review schedule's projects, wherever it was launched from (the run is still filed under the
-   *  caller's project). */
-  reviewLaunch?: (input: LaunchRunInput) => Promise<void>;
+  /** Prepare the run review's snapshot, write root and seat. The Retro card can supply an explicit project scope.
+   *  Other launches inherit the review schedule's coverage. */
+  reviewLaunch?: (input: LaunchRunInput, projectScope?: string) => Promise<void>;
   /** The engine refused a prepared review launch: the review is recorded as never run. */
   reviewLaunchRefused?: (runId: string, reason: string) => void;
   /** Run learnings (src/learnings): what each run proposed to the approve queue; absent = `GET /runs/:id/learnings` 501. */
@@ -13920,6 +13920,7 @@ export function registerRoutes(
         }, projectId, body, actorId),
       launchBound: runtime.launchBoundDraft!,
       ...(runtime.fenceBoundDraft !== undefined ? { fence: runtime.fenceBoundDraft } : {}),
+      ...(runtime.readBoundDraft !== undefined ? { readPriorDraft: runtime.readBoundDraft } : {}),
       records: (chatId) => chatHistory?.messages(chatId) ?? chatTranscripts?.read(chatId) ?? [],
       instanceOf: (chatId) => chatHistory?.stateOf(chatId)?.instance ?? null,
       chatIdOf: (chatId, instance) => (chatHistory === null ? chatId : chatHistory.idOfInstance(chatId, instance)),

@@ -5,18 +5,20 @@
 // document, the project re-check of a Change something, and the boot reconcile before the resume sweep.
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 
-import type { Actor, ArtifactProposal, AuditEntry, ChatTranscriptRecord, CoreEvent, SessionView } from '../src/core/types.js';
+import type { Actor, ArtifactProposal, AuditEntry, ChatTranscriptRecord, CoreEvent, DecisionView, SessionView } from '../src/core/types.js';
 import { CATALOG_SEEDS } from '../src/workflow-catalog/catalog-data.js';
 import { CHAT_ENDED, ChatProposals, foldProposals, LaunchOnceRegistry, proposalRunId, type ChatProposalDeps, type ProposalChat } from '../src/api/chat-proposals.js';
 import { DocBindingError, DocBindingStore } from '../src/interactive/doc-binding.js';
-import { buildSourcePacket, packetClause, PACKET_FILE_MAX_BYTES, PACKET_MAX_BYTES, type PacketDeps } from '../src/interactive/source-packet.js';
+import { readBeneath } from '../src/api/beneath.js';
+import { RefineLauncher } from '../src/interactive/proposal-refine.js';
+import { buildSourcePacket, packetClause, packetDirOf, packetLayout, PACKET_FILE_MAX_BYTES, PACKET_MAX_BYTES, type PacketDeps } from '../src/interactive/source-packet.js';
 import { boundAttemptKey, isAnotherProjectsDraftKey, packetChanged, removeAttemptDirs, removePacketCopy, writePacketCopy, type BoundDraft } from '../src/interactive/draft-events.js';
-import { CreateLauncher, reconcileBoundAttempts, recoveredChatId, recoveredLaunchDetail } from '../src/interactive/proposal-create.js';
+import { CreateLauncher, reconcileBoundAttempts, recoveredChatId, recoveredLaunchDetail, type CreateLauncherDeps } from '../src/interactive/proposal-create.js';
 import { prepareDocCreate } from '../src/interactive/proxy-routes.js';
 import { resumeOrphanedRuns } from '../src/core/run-boot-resume.js';
 import { RunTimingIndex, recordRunLaunched } from '../src/api/run-timing-index.js';
@@ -137,6 +139,121 @@ describe('the durable per-document binding (A3)', () => {
 describe('the source packet (A3, §5.2-§5.3)', () => {
   const runs = [run(R1, { status: 'cancelled' }), run(R2, { status: 'cancelled' }), run(R3)];
 
+  it('preserves the original figures from a direct command as evidence, without giving the generated brief authority', async () => {
+    const pid = 'c1:p:abcdef01234567890123';
+    const words = 'Cedar Workshop has 12 places and 9 signups. Use a 2, 5 and 3 minute agenda.';
+    const res = proposal(pid, { turnId: null, words, sources: [{ token: 'chat', status: 'ok', label: 'this conversation' }],
+      shape: { by: 'person', card: 'communicate', option: 'meeting-prep', depth: null, source: 'command' },
+      brief: 'Unverified summary claiming 78 signups', details: ['An earlier answer says 99 signups'] });
+    const records: ChatTranscriptRecord[] = [{ at: 1, turnId: 'person:abcdef01234567890123', kind: 'proposal', proposal: res }];
+    const input = { runId: 'run-slash', chatId: 'c1', pid, cutoffTurnId: null, resolution: res, records };
+    const packet = await buildSourcePacket(input, packetDeps([]));
+    const source = packet.files.find((f) => f.name.startsWith('person-request-'))!;
+    expect(packetDirOf(source.name)).toBe('records');
+    expect(packetClause('/inbox', packet, 'in the notes')).toContain('mark "chat" as used when you cite a person-request record');
+    expect(source.bytes.toString()).toContain(words);
+    expect(source.bytes.toString()).not.toMatch(/78 signups|99 signups/u);
+    expect(packet.manifest.files.find((f) => f.token === 'chat')?.files).toContainEqual({
+      file: `records/${source.name}`, sha256: source.sha256, bytes: source.bytes.length,
+    });
+    const held = { tokens: packet.tokens, bytes: (n: string) => packet.canonical.find((f) => f.name === n)!.bytes };
+    const retry = await buildSourcePacket({ ...input, records: [], held, runId: 'run-retry' }, packetDeps([]));
+    expect(retry.files.find((f) => f.name === source.name)?.sha256).toBe(source.sha256);
+    for (const changed of [
+      { records: [] }, { records: [{ ...records[0]!, kind: 'proposal' as const, proposal: { ...res, chatId: 'c2' } }] },
+      { resolution: { ...res, words: 'A later edit says 78 signups' } },
+      { resolution: { ...res, sources: [] } }, { refreshChat: true },
+      { records: [{ ...records[0]!, kind: 'proposal' as const, proposal: { ...res, turnId: 't1' } }] },
+      { records: [{ ...records[0]!, kind: 'proposal' as const, proposal: { ...res, shape: { ...res.shape!, by: 'detected' as const } } }] },
+    ]) {
+      const refused = await buildSourcePacket({ ...input, ...changed }, packetDeps([]));
+      expect(refused.files.some((f) => f.name.startsWith('person-request-'))).toBe(false);
+      expect(packetClause('/inbox', refused, 'in the notes')).not.toContain('mark "chat" as used when you cite');
+    }
+  });
+
+  it('makes the owner’s decisions citable within the launch cutoff and freezes them across a retry', async () => {
+    const original = 'Meet at Juniper Desk at 4:25 PM and bring a paper compass.';
+    const records: ChatTranscriptRecord[] = [
+      { at: 1, turnId: 't1', kind: 'user', text: original, seats: ['claude'], owner: true },
+      { at: 2, turnId: 't1', kind: 'seat', cliKey: 'claude', ok: true, text: 'The meeting is at a different place.', usage: null },
+      { at: 3, turnId: 'guest', kind: 'user', text: 'A guest suggests changing the time.', seats: [] },
+      { at: 4, turnId: 't2', kind: 'user', text: 'Make an editable document from the decisions above.', seats: ['claude'], owner: true },
+      { at: 5, turnId: 't3', kind: 'user', text: 'A later decision outside the cutoff.', seats: [], owner: true },
+    ];
+    const input = { runId: 'run-a', chatId: 'c1', pid: 'c1:t2', cutoffTurnId: 't2', resolution: proposal('c1:t2'), records };
+    const first = await buildSourcePacket(input, packetDeps(runs));
+    const name = 'person-c1-to-t2.md';
+    const saved = first.files.find((f) => f.name === name)!;
+    const record = saved.bytes.toString();
+    expect(record).toContain(original);
+    expect(record).not.toMatch(/different place|guest suggests|later decision/);
+    expect(first.manifest.files.find((f) => f.token === 'chat')?.files).toContainEqual({
+      file: `records/${name}`, sha256: saved.sha256, bytes: saved.bytes.length,
+    });
+    const newer = await buildSourcePacket({ ...input, runId: 'run-b', cutoffTurnId: 't3', refreshChat: true,
+      held: { tokens: first.tokens, bytes: (n) => first.canonical.find((f) => f.name === n)!.bytes } }, packetDeps(runs));
+    expect(newer.files.find((f) => f.name === name)?.sha256).toBe(saved.sha256);
+    expect(newer.files.find((f) => f.name === 'person-c1-to-t3.md')?.bytes.toString()).toContain('A later decision');
+    const held = { tokens: { ...newer.tokens, chat: [...new Set([...first.tokens['chat']!, ...newer.tokens['chat']!])] },
+      bytes: (n: string) => [...first.canonical, ...newer.canonical].find((f) => f.name === n)!.bytes };
+    const retry = await buildSourcePacket({ ...input, runId: 'run-c', records: [], held, chatSnapshot: 'conversation-c1-to-t2.md' }, packetDeps(runs));
+    expect(retry.files.filter((f) => f.name.startsWith('person-')).map((f) => f.sha256)).toEqual([saved.sha256]);
+    expect(packetClause('/inbox', retry, 'in the notes')).toContain('An empty section fails when populated content was requested');
+  });
+
+  it('uses ledger words for linked decisions in the owner’s project and launch cutoff', async () => {
+    const ledgerDecision = (id: string, turn: string, words: string): DecisionView => ({
+      id, at: 3, project_id: null, host: 'studio-chat',
+      origin: {
+        actor: { id: 'maria', kind: 'human', trust: 'operator' }, auth_mode: 'required',
+        chat_id: 'c1', turn_id: turn, words, words_source: 'typed', redacted: false,
+      },
+      derived: { statement: null, polarity: null, key: null, scope: 'project', steering_type: 'operations', template: null, exclusions: [] },
+      route: 'ledger', state: 'recorded',
+    });
+    const noted = ledgerDecision('d-first', 't1', 'Use the Juniper room.');
+    const unrelated = { ...ledgerDecision('d-other', 't1', 'Outside project words'), project_id: 'another-project' };
+    const undone = { ...ledgerDecision('d-undone', 't1', 'Undone words'), state: 'undone' as const };
+    const later = ledgerDecision('d-later', 't3', 'Words recorded later.');
+    const lookup = new Map([noted, unrelated, undone, later].map((decision) => [decision.id, decision]));
+    const records: ChatTranscriptRecord[] = [
+      { at: 1, turnId: 't1', kind: 'user', text: 'Use the Juniper room.', seats: ['claude'], owner: true },
+      { at: 2, turnId: 't2', kind: 'user', text: 'Make the notes.', seats: ['claude'], owner: true },
+      { at: 3, turnId: 't1', kind: 'decisions', items: [{ ...noted, origin: { ...noted.origin, words: 'Stale transcript copy' } }, unrelated, undone] },
+      { at: 4, turnId: 't3', kind: 'user', text: 'A later message.', seats: ['claude'], owner: true },
+      { at: 5, turnId: 't3', kind: 'decisions', items: [later] },
+    ];
+    const input = { runId: 'run-ledger', chatId: 'c1', pid: 'c1:t2', cutoffTurnId: 't2', resolution: proposal('c1:t2'), records };
+    const deps = { ...packetDeps([]), decision: (id: string) => lookup.get(id) ?? null };
+    const first = await buildSourcePacket(input, deps);
+    const saved = first.files.find((file) => file.name === 'person-c1-to-t2.md')!;
+    expect(saved.bytes.toString()).toContain('Decision d-first · turn t1 · recorded');
+    expect(saved.bytes.toString()).toContain('Use the Juniper room.');
+    expect(saved.bytes.toString()).not.toMatch(/Stale transcript copy|d-other|d-undone|d-later/);
+    const moved = await buildSourcePacket({ ...input, runId: 'run-moved', recheckProject: 'another-project' }, deps);
+    const filtered = moved.files.find((file) => file.name === saved.name)!.bytes.toString();
+    expect(filtered).not.toContain('d-first');
+    expect(filtered).toContain('Decision d-other');
+    lookup.set(noted.id, { ...noted, state: 'undone' });
+    const retry = await buildSourcePacket({
+      ...input, runId: 'run-ledger-retry', held: {
+        tokens: first.tokens, bytes: (name) => first.canonical.find((file) => file.name === name)!.bytes,
+      },
+    }, deps);
+    expect(retry.files.find((file) => file.name === saved.name)?.sha256).toBe(saved.sha256);
+
+    // The budget disclosure is a property of this launch, not of the current ledger.
+    lookup.set(noted.id, ledgerDecision(noted.id, 't1', 'x'.repeat(PACKET_FILE_MAX_BYTES)));
+    const q = { ...input, resolution: proposal('c1:t2', { sources: [{ token: 'chat', status: 'ok', label: 'this chat' }] }) };
+    const limited = await buildSourcePacket(q, deps);
+    expect(limited.struck).toEqual([{ token: 'chat', reason: 'the linked decision ledger records would exceed the source packet budget' }]);
+    const replay = await buildSourcePacket({ ...q, records: [], held: {
+      tokens: limited.tokens, layout: packetLayout(limited), bytes: (n) => limited.canonical.find((f) => f.name === n)!.bytes,
+    } }, packetDeps([]));
+    expect(replay.manifest).toEqual(limited.manifest);
+  });
+
   it('the release-note task: every run brief rides by content, the manifest lists the three runs and what was struck, and the task carries the hashes', async () => {
     const records = chatRecords('c1');
     const p = await buildSourcePacket({ runId: 'run-a', chatId: 'c1', pid: 'c1:t2', cutoffTurnId: 't2', resolution: proposal('c1:t2'), records }, packetDeps(runs));
@@ -161,9 +278,16 @@ describe('the source packet (A3, §5.2-§5.3)', () => {
     expect(p.files.find((f) => f.name === 'brief-run-a.md')!.bytes.toString()).toContain('NEVER a source of figures');
     const clause = packetClause('/inbox/attempt-run-a', p, 'in your reply');
     expect(clause).not.toContain('\n');
-    for (const f of p.files) expect(clause).toContain(`${f.name.startsWith('run-') ? 'records' : 'sources'}/${f.name}=${f.sha256}`);
+    for (const f of p.files) expect(clause).toContain(`${packetDirOf(f.name)}/${f.name}=${f.sha256}`);
     expect(clause).toContain('data-source="<file>:<line>"');
     expect(clause).toContain('sources/ is not, so nothing there can be cited');
+    expect(clause).not.toContain('data-calculation');
+    expect(clause).toContain('Cite a line that states the total each time you give one, including in a summary');
+    expect(clause).toContain('cite those figures and leave the total out');
+    expect(clause).toContain('Check a stated total against its inputs when available');
+    expect(clause).toContain('Keep internal record filenames and IDs out of reader-facing text');
+    expect(clause).toContain('Studio opens the editor only after the draft passes');
+    expect(clause).toContain('Do not claim that it opened');
     expect(clause).toContain('A missing file or a different hash fails the review');
     // crew#2070: the notes tokens are the manifest's own, each named; a token struck whole is pointed at, never echoed.
     const named = /source tokens are ((?:`[^`]+`(?:, )?)+)/.exec(clause)?.[1]?.match(/`([^`]+)`/g)?.map((t) => t.slice(1, -1));
@@ -185,6 +309,9 @@ describe('the source packet (A3, §5.2-§5.3)', () => {
     const packet = await buildSourcePacket({ runId: 'pdf-run', chatId: 'c1', pid: res.pid, cutoffTurnId: 't2', resolution: res, records }, packetDeps([], () => null, { pdf: { name: 'evidence.pdf', path: file } }));
     expect(packet.files.find((f) => f.name.endsWith('.pdf.txt'))?.bytes.toString()).toContain('Coverage 80 percent');
     expect(packet.struck).toEqual([]);
+    const replay = await buildSourcePacket({ runId: 'pdf-run', chatId: 'c1', pid: res.pid, cutoffTurnId: 't2', resolution: res, records: [],
+      held: { tokens: packet.tokens, layout: packetLayout(packet), bytes: (n) => packet.canonical.find((f) => f.name === n)!.bytes } }, packetDeps([]));
+    expect(packetClause('/inbox', replay, 'notes')).toBe(packetClause('/inbox', packet, 'notes'));
   });
 
   it('a `message:` source grounds the run-only figures its answer used, without the run being named again', async () => {
@@ -254,7 +381,7 @@ describe('the source packet (A3, §5.2-§5.3)', () => {
     writePacketCopy(runDir, 'attempt-run-a', p);
     const att = join(runDir, 'attempt-run-a');
     // Records (what a figure may cite) and the rest live apart: the claims floor reads records/ only.
-    expect(readdirSync(join(att, 'records')).every((n) => n.startsWith('run-'))).toBe(true);
+    expect(readdirSync(join(att, 'records')).sort()).toEqual(p.files.filter((f) => packetDirOf(f.name) === 'records').map((f) => f.name).sort());
     expect(readdirSync(join(att, 'sources')).sort()).toEqual(['MANIFEST-run-a.json', 'brief-run-a.md', 'conversation-c1-to-t2.md']);
     const files = p.files.map((f) => ({ name: f.name, sha256: f.sha256, bytes: f.bytes.length }));
     expect(packetChanged(runDir, 'attempt-run-a', files)).toBeNull();
@@ -365,7 +492,13 @@ interface World {
   frames: CoreEvent[];
 }
 
-function world(o: { bindingsDir?: string; records?: Map<string, ChatTranscriptRecord[]>; engine?: Set<string>; docs?: string } = {}): World {
+function world(o: {
+  bindingsDir?: string;
+  records?: Map<string, ChatTranscriptRecord[]>;
+  engine?: Set<string>;
+  docs?: string;
+  draftHistory?: Pick<CreateLauncherDeps, 'readPriorDraft' | 'fence' | 'log'>;
+} = {}): World {
   const w = {
     records: o.records ?? new Map<string, ChatTranscriptRecord[]>(),
     bindings: new DocBindingStore(o.bindingsDir ?? fresh('bindings')),
@@ -385,6 +518,7 @@ function world(o: { bindingsDir?: string; records?: Map<string, ChatTranscriptRe
   const runs = [run(R1), run(R2), run(R3)];
   w.registry.register('create', new CreateLauncher({
     bindings: w.bindings,
+    ...o.draftHistory,
     runExists: async (id) => w.engine.has(id),
     docsRoot,
     createDoc: async (projectId, body, actorId) => {
@@ -552,6 +686,154 @@ describe('Go creates one grounded document and one run, exactly once (A3, §4.3)
     expect(w.launches).toHaveLength(1);
   });
 
+  it('preserves the failed draft as a checked source before fencing, including Go again after an interrupted retry', async () => {
+    const draftRoot = fresh('retry-draft');
+    const w = world({
+      draftHistory: {
+        readPriorDraft: (doc, runId, mount) => {
+          const path = join(draftRoot, `${mount}__${doc}`, `attempt-${runId}`, `${doc}-v1.html`);
+          return existsSync(path) ? readFileSync(path) : null;
+        },
+        fence: (doc, runIds, mount) => {
+          expect(removeAttemptDirs(join(draftRoot, `${mount}__${doc}`), runIds)).toEqual([]);
+        },
+      },
+    });
+    withChat(w, 'c1');
+    expect((await w.svc.decide('c1', 'c1:t2', { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    const first = w.launches[0]!;
+    const binding = w.bindings.get(first.artifactRef)!;
+    const folder = join(draftRoot, `${binding.mount}__${binding.doc}`, `attempt-${first.runId}`);
+    mkdirSync(folder, { recursive: true });
+    const oldPath = join(folder, `${binding.doc}-v1.html`);
+    const html = Buffer.from('<article><h1>Review agenda</h1><p>Keep the original decisions.</p></article>');
+    writeFileSync(oldPath, html);
+    w.bindings.setOutcome(first.artifactRef, first.runId, { kind: 'failed', reason: 'remove the decorative rule' });
+    const retryPid = (await w.svc.appendRetry('c1', 'c1:t2', first.runId, first.artifactRef, 'remove the decorative rule'))!;
+    w.failLaunch = 1;
+    expect((await w.svc.decide('c1', retryPid, { decision: 'go' }, ME, 'i1')).code).toBe(502);
+    expect(existsSync(oldPath)).toBe(false);
+    const name = `prior-draft-${first.runId}.html`;
+    expect(w.bindings.packetBytes(first.artifactRef, name)).toEqual(html);
+    expect((await w.svc.decide('c1', retryPid, { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    const retry = w.launches[1]!;
+    expect(retry.artifactRef).toBe(first.artifactRef);
+    expect(retry.packet.files.find((file) => file.name === name)?.bytes).toEqual(html);
+    expect(retry.packet.manifest.files).toContainEqual(expect.objectContaining({
+      token: `retry-draft:${first.runId}`,
+      files: [{ file: `sources/${name}`, bytes: html.length, sha256: sha(html) }],
+    }));
+    expect(packetClause('/inbox', retry.packet, 'here')).toContain(`Revise the earlier draft in sources/${name}`);
+  });
+
+  it('keeps retry material for the retry only, then refines the landed version with its real sources', async () => {
+    const w = world({ draftHistory: { readPriorDraft: () => Buffer.from('rejected text') } });
+    withChat(w, 'c1');
+    expect((await w.svc.decide('c1', 'c1:t2', { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    const first = w.launches[0]!;
+    const ref = first.artifactRef;
+    w.bindings.setOutcome(ref, first.runId, { kind: 'failed', reason: 'rejected' });
+    const retryPid = (await w.svc.appendRetry('c1', 'c1:t2', first.runId, ref, 'rejected'))!;
+    expect((await w.svc.decide('c1', retryPid, { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    const retry = w.launches[1]!;
+    const token = `retry-draft:${first.runId}`;
+    expect(retry.packet.manifest.files.map((f) => f.token).slice(0, 3)).toEqual(['brief', token, 'chat']);
+    expect(packetClause('/inbox', retry.packet, 'here')).toContain('Revise the earlier draft');
+    w.bindings.setOutcome(ref, retry.runId, { kind: 'landed', version: 1 });
+    writeFileSync(join(w.docs, ref, 'versions.json'), JSON.stringify({ head: 1, kind: 'doc', versions: [{ version: 1 }] }));
+    const edits: BoundDraft['packet'][] = [];
+    const launcher = new RefineLauncher({
+      bindings: w.bindings, runExists: async () => false, docsRoot: async () => join(w.docs, '_unfiled'),
+      records: (id) => w.records.get(id)!, instanceOf: () => 'i1', chatIdOf: (id) => id,
+      packetDeps: packetDeps([]), clisJsonFor: () => '[]', launchBound: async (s) => { edits.push(s.packet); },
+    });
+    const pid = 'c1:t3';
+    const resolution = proposal(pid, { kind: 'refine', target: { ref, title: 'Release note', base: 1 }, sources: [] });
+    await launcher.launch({ kind: 'refine', pid, chatId: 'c1', actor: ME, identity: { artifactRef: ref, runId: proposalRunId(pid) }, resolution });
+    expect(edits).toHaveLength(1);
+    expect(edits[0]!.tokens).toEqual(first.packet.tokens);
+    expect(edits[0]!.files.some((f) => f.name.startsWith('prior-draft-'))).toBe(false);
+    expect(packetClause('/inbox', edits[0]!, 'here')).not.toContain('Revise the earlier draft');
+    expect(w.bindings.get(ref)!.tokens[token]).toEqual(retry.packet.tokens[token]);
+  });
+
+  it('omits oversized retry material before fencing and still launches with the promised sources', async () => {
+    const dir = fresh('oversized');
+    const messages: string[] = [];
+    const seen: string[] = [];
+    writeFileSync(join(dir, 'draft.html'), Buffer.alloc(PACKET_FILE_MAX_BYTES + 1));
+    const w = world({ draftHistory: {
+      readPriorDraft: () => { seen.push('read'); return readBeneath(realpathSync(dir), 'draft.html', PACKET_FILE_MAX_BYTES).data; },
+      fence: (_doc, ids) => { if (ids.length > 0) seen.push('fence'); },
+      log: (msg) => messages.push(msg),
+    } });
+    withChat(w, 'c1');
+    expect((await w.svc.decide('c1', 'c1:t2', { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    const first = w.launches[0]!;
+    w.bindings.setOutcome(first.artifactRef, first.runId, { kind: 'failed', reason: 'rejected' });
+    const pid = (await w.svc.appendRetry('c1', 'c1:t2', first.runId, first.artifactRef, 'rejected'))!;
+    expect((await w.svc.decide('c1', pid, { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    expect(w.launches[1]!.packet.tokens).toEqual(first.packet.tokens);
+    expect(seen).toEqual(['read', 'fence']);
+    expect(messages.some((line) => line.includes('earlier draft') && line.includes('512'))).toBe(true);
+  });
+
+  it('keeps the containment guard when reading retry material', async () => {
+    const dir = fresh('linked');
+    writeFileSync(join(dir, 'actual.html'), 'untrusted');
+    symlinkSync('actual.html', join(dir, 'draft.html'));
+    const w = world({ draftHistory: {
+      readPriorDraft: () => readBeneath(realpathSync(dir), 'draft.html', PACKET_FILE_MAX_BYTES).data,
+    } });
+    withChat(w, 'c1');
+    expect((await w.svc.decide('c1', 'c1:t2', { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    const first = w.launches[0]!;
+    w.bindings.setOutcome(first.artifactRef, first.runId, { kind: 'failed', reason: 'rejected' });
+    const pid = (await w.svc.appendRetry('c1', 'c1:t2', first.runId, first.artifactRef, 'rejected'))!;
+    expect((await w.svc.decide('c1', pid, { decision: 'go' }, ME, 'i1')).code).toBe(502);
+    expect(w.launches).toHaveLength(1);
+    expect(w.bindings.get(first.artifactRef)!.tokens).toEqual(first.packet.tokens);
+  });
+
+  it('gives real sources priority when retry material fits alone but both files exceed the packet budget', async () => {
+    const name = 'prior-draft-old.html';
+    const token = `run:${R1}`;
+    const real = `run-${R1}-12345678.md`;
+    const resolution = proposal('c1:t2', { sources: [{ token, label: 'run', status: 'ok' }] });
+    const packet = await buildSourcePacket({
+      runId: 'retry', chatId: 'c1', pid: resolution.pid, cutoffTurnId: 't2', resolution, records: [],
+      priorDraftToken: 'retry-draft:old',
+      held: { tokens: { 'retry-draft:old': [name], [token]: [real] }, bytes: () => Buffer.alloc(PACKET_FILE_MAX_BYTES) },
+    }, packetDeps([]));
+    expect(packet.tokens).toEqual({ [token]: [real] });
+    expect(packet.struck).toEqual([]);
+    expect(packet.files.map((f) => f.name)).toEqual([real, 'brief-retry.md', 'MANIFEST-retry.json']);
+    expect(packetClause('/inbox', packet, 'here')).not.toContain('Revise the earlier draft');
+    const restored = await buildSourcePacket({
+      runId: 'retry', chatId: 'c1', pid: resolution.pid, cutoffTurnId: 't2', resolution, records: [],
+      priorDraftToken: 'retry-draft:old',
+      held: { tokens: { 'retry-draft:old': [name], [token]: [real] }, layout: packetLayout(packet), bytes: (file) => {
+        if (file !== real) throw new Error('must not read the omitted prior draft');
+        return Buffer.alloc(PACKET_FILE_MAX_BYTES);
+      } },
+    }, packetDeps([]));
+    expect(packetClause('/inbox', restored, 'here')).toBe(packetClause('/inbox', packet, 'here'));
+  });
+
+  it('leaves out the earlier unlanded draft if the retry removes some of its sources', async () => {
+    const w = world({ draftHistory: {
+      readPriorDraft: () => { throw new Error('the old draft must not be read for narrowed sources'); },
+    } });
+    withChat(w, 'c1');
+    expect((await w.svc.decide('c1', 'c1:t2', { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    const first = w.launches[0]!;
+    w.bindings.setOutcome(first.artifactRef, first.runId, { kind: 'failed', reason: 'the draft needs another pass' });
+    const pid = (await w.svc.appendRetry('c1', 'c1:t2', first.runId, first.artifactRef, 'the draft needs another pass'))!;
+    expect((await w.svc.decide('c1', pid, { decision: 'go', edits: { sources: ['chat'] } }, ME, 'i1')).code).toBe(200);
+    expect(w.launches[1]!.artifactRef).toBe(first.artifactRef);
+    expect(Object.keys(w.launches[1]!.packet.tokens)).toEqual(['chat']);
+  });
+
   it('one live job per chat until the attempt\'s outcome is recorded; a failure releases it and appends Try again into the same document', async () => {
     const w = world();
     withChat(w, 'c1');
@@ -658,6 +940,80 @@ describe('Change something on a create: the project and the repositories (A3, §
 describe('the boot reconcile, before the resume sweep (A3, §6.2)', () => {
   const init = (ref: string, doc: string) => ({ ref, mount: '_unfiled', doc, projectId: null, owner: 'maria', chatId: 'c1', chatInstance: 'i1', scopeProject: null, proposalId: 'c1:t2', cutoffTurnId: 't2', repos: [], graphDb: null });
   const versions = (head: number, byRun: Record<string, number> = {}) => ({ head, byRun: new Map(Object.entries(byRun)) });
+
+  it.each(['create', 'refine'] as const)('keeps a %s at its human gate even with no subscriber or failed recovery', async (op) => {
+    const bindings = new DocBindingStore(fresh('held'));
+    bindings.begin(init('_unfiled/a', 'a'), { pid: 'c1:t2', runId: 'held', base: 0, op });
+    bindings.markLaunched('_unfiled/a', 'held');
+    const before = bindings.all();
+    const actions: string[] = [];
+    const log: string[] = [];
+    for (const armed of [false, true]) {
+      await reconcileBoundAttempts({
+        bindings, sessions: async () => [run('held', { status: 'awaiting_human' })], waitMs: 0,
+        cancelRun: async () => { actions.push('cancel'); }, docVersions: () => versions(0), chatIdOf: (id) => id,
+        settleAccepting: async () => { actions.push('adopt'); return true; }, ensureLaunchRecord: () => actions.push('launch'),
+        hasLandingFailed: () => false, linkDocument: () => {}, onOutcome: () => actions.push('publish'), log: (m) => log.push(m),
+        ...(armed ? { watchHeld: async () => { throw new Error('cannot recover'); } } : {}),
+      });
+    }
+    expect(actions).toEqual([]);
+    expect(bindings.all()).toEqual(before);
+    expect(bindings.busy('_unfiled/a')?.runId).toBe('held');
+    expect(log.filter((m) => /held.*Try again/.test(m))).toHaveLength(2);
+  });
+
+  it('rechecks a running attempt before cancelling it after an earlier boot read', async () => {
+    const bindings = new DocBindingStore(fresh('late-hold'));
+    bindings.begin(init('_unfiled/a', 'a'), { pid: 'c1:t2', runId: 'held', base: 0 });
+    bindings.markLaunched('_unfiled/a', 'held');
+    const actions: string[] = [];
+    await reconcileBoundAttempts({
+      bindings, sessions: async () => [run('held', { status: 'executing' })], waitMs: 0,
+      current: async (id) => run(id, { status: 'awaiting_human' }),
+      watchHeld: async (view) => { actions.push(String(view.session.status)); return false; },
+      cancelRun: async () => { actions.push('cancel'); }, docVersions: () => versions(0), chatIdOf: (id) => id,
+      settleAccepting: async () => false, ensureLaunchRecord: () => {}, hasLandingFailed: () => false,
+      linkDocument: () => {}, onOutcome: () => actions.push('publish'), log: () => {},
+    });
+    expect(actions).toEqual(['awaiting_human']);
+    expect(bindings.busy('_unfiled/a')?.runId).toBe('held');
+  });
+
+  it('adopts only the matching interrupted Go without relaunching or answering its held job', async () => {
+    const w = world();
+    withChat(w, 'c1');
+    await w.svc.decide('c1', 'c1:t2', { decision: 'go' }, ME, 'i1');
+    const first = w.launches[0]!;
+    const records = w.records.get('c1')!;
+    expect(records.pop()?.kind).toBe('proposal_decided'); // crash before the last line of Go
+    expect(records.at(-1)?.kind).toBe('proposal_accepting');
+    const events: string[] = [];
+    const view = run(first.runId, { status: 'awaiting_human' });
+    view.session.workflow_id = 'interactive-draft';
+    const reconcile = () => reconcileBoundAttempts({
+      bindings: w.bindings, sessions: async () => [view], waitMs: 0, docVersions: () => null,
+      records: id => w.records.get(id) ?? [], chatIdOf: (id) => id,
+      canRecordHeld: (_, attempt, actor) => actor === ME.id && attempt.runId === first.runId,
+      watchHeld: async (_, accepted, adopt) => {
+        const confirmed = await adopt?.() ?? true;
+        events.push(confirmed && accepted ? 'watched' : 'unverified');
+        return true;
+      },
+      cancelRun: async () => { events.push('cancel'); },
+      settleAccepting: (id, pid) => w.svc.settleAccepting(id, pid),
+      ensureLaunchRecord: () => { if (!events.includes('launch fact')) events.push('launch fact'); },
+      hasLandingFailed: () => false, linkDocument: () => {}, onOutcome: () => events.push('publish'), log: () => {},
+    });
+    await reconcile();
+    await reconcile();
+    expect(w.launches).toHaveLength(1);
+    expect(w.bindings.live(first.runId)).toBe(true);
+    expect(events).toEqual(['launch fact', 'watched', 'watched']);
+    expect(records.filter(r => r.kind === 'proposal_decided')).toMatchObject([{
+      actor: ME.id, decision: 'go', result: { runId: first.runId, adopted: true, stub: false },
+    }]);
+  });
 
   it('#1282: a newer head without this run in the manifest is not a landing', async () => {
     const bindings = new DocBindingStore(fresh('no-proof'));
@@ -1122,6 +1478,11 @@ describe('xreview r5 folds (A3)', () => {
     expect(p.tokens['chat']!.filter((n) => n === 'attachment-rep1-report.txt')).toHaveLength(1);
     const convo = p.files.find((f) => f.name.startsWith('conversation-'))!.bytes.toString();
     expect(convo).toContain('Files attached to this turn: `attachment-rep1-report.txt`');
+    const held = { tokens: p.tokens, layout: packetLayout(p), bytes: (n: string) => p.canonical.find((f) => f.name === n)!.bytes };
+    const again = () => buildSourcePacket({ runId: 'run-c5', chatId: 'c1', pid: 'c1:t2', cutoffTurnId: 't2', resolution: res, records: [], held }, packetDeps([]));
+    expect(packetClause('/inbox', await again(), 'notes')).toBe(packetClause('/inbox', p, 'notes'));
+    held.layout.order[0] = held.layout.order[1]!;
+    await expect(again()).rejects.toThrow('the held packet does not match its launch');
   });
 
   it('a file of the conversation that cannot join is named in the snapshot, not dropped silently', async () => {

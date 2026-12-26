@@ -166,6 +166,20 @@ describe('draftProblem (the worker prompt seed)', () => {
     expect(problem).toContain('/tmp/drafts/my-doc-v1.html');
   });
 
+  it('tells the seat the skills folder is read-only, to write the draft only to the absolute outPath, and to self-check from that same path', () => {
+    const outPath = '/tmp/drafts/proj__my-doc/attempt-r1/my-doc-v1.html';
+    for (const problem of [draftProblem(doc, outPath), draftProblem(doc, outPath, undefined, { project: 'proj-test' })]) {
+      expect(problem).toContain(outPath);
+      expect(problem).toContain('The skills folder is read-only.');
+      expect(problem).toContain('Use the Write tool or an absolute path in Bash');
+      expect(problem).toContain('read it back for the self-check from that same absolute path');
+      expect(problem).not.toContain('in the current directory');
+      expect(problem).not.toMatch(/[\n\r\t]/);
+    }
+    // The recall clause no longer leaves the seat standing in the skill folder.
+    expect(draftProblem(doc, outPath, undefined, { project: 'proj-test' })).toContain('Do not change to the skills folder');
+  });
+
   it('says brief-only generation is the spec when there are no sources, and lists them when there are', () => {
     expect(draftProblem(doc, '/o')).toContain('the brief alone is the spec');
     expect(
@@ -221,16 +235,28 @@ describe('draftProblem (the worker prompt seed)', () => {
     expect(groundablePath('p'.repeat(SNAPSHOT_PATH_MAX))).toBe(true); // exactly at budget rides
   });
 
-  it('still grounds via the estate tools with NO snapshot — but adds no snapshot-fallback clause (DES-GROUNDING-001 §3.3)', () => {
-    const problem = draftProblem(doc, '/tmp/out.html');
-    // The estate-tool grounding is UNCONDITIONAL — present even when no snapshot was made.
+  it('uses the estate tools for a resolved subject even if its snapshot is unavailable', () => {
+    const problem = draftProblem(doc, '/tmp/out.html', undefined, undefined, { subjects: [{ name: 'fixture' }] });
     expect(problem).toContain('wicked-estate MCP tools');
     expect(problem).toContain('SearchEntity');
     // No snapshot ⇒ no offline-backup clause (nothing fabricated).
     expect(problem).not.toContain('fall back to the offline repository snapshot');
     expect(problem).not.toContain('repository snapshot');
     expect(problem).toContain('exactly this absolute file path: /tmp/out.html');
-    expect(draftProblem(doc, '/tmp/out.html', undefined)).toBe(draftProblem(doc, '/tmp/out.html'));
+  });
+
+  it('reviews a brief-only draft against the brief and supplied materials', () => {
+    const problem = draftProblem(doc, '/tmp/out.html', undefined, undefined, { subjects: [], projectRepos: 0 });
+    expect(problem).toContain('Review against the brief and supplied materials.');
+    expect(problem).not.toContain('SearchEntity');
+  });
+
+  it('researches the project repositories when several exist and none was named', () => {
+    const problem = draftProblem(doc, '/tmp/out.html', undefined, undefined, { subjects: [], projectRepos: 2, unnamedAmong: 2 });
+    expect(problem).toContain('SearchEntity');
+    expect(problem).toContain('Research across all bound repositories');
+    expect(problem).not.toContain('Repository research is out of scope');
+    expect(problem).toContain('do not present details from an arbitrary one');
   });
 });
 
@@ -263,6 +289,17 @@ describe('recallClause / recallIntentObject (DES-MEM-FACETED-001 Phase 3, shared
     expect(clause).toContain('memory.recall');
     expect(clause).toContain('intent {"project":"proj-test"}');
     expect(clause).not.toMatch(/[\n\r\t]/);
+  });
+
+  it('directs governed seats to the scoped client without interpolating project names into the command', () => {
+    const clause = recallClause({ project: "People's workshop" });
+    const command = clause.match(/wicked-garden run scripts\/_estate_client\.py --readonly call '([^']+)'/);
+    expect(JSON.parse(command?.[1] ?? 'null')).toEqual({
+      tool: 'memory.recall', arguments: { query: 'task description', intent: {} },
+    });
+    expect(clause).toContain(`intent {"project":"People's workshop"}`);
+    expect(clause).not.toMatch(/--db|cd \/tmp/);
+    expect(clause).toContain('stop that lookup');
   });
 });
 
@@ -1393,8 +1430,8 @@ describe('startInteractiveDraftSubscriber (real bus, fake engine)', () => {
     await waitFor(() => engine.launches.length === 2);
     const bare = engine.launches[1]!;
     expect('repoRef' in bare).toBe(false);
-    // Still estate-grounded (§3.3), just no snapshot fallback clause since none was made.
-    expect(bare.problem).toContain('wicked-estate MCP tools');
+    // A repository-less project uses the brief and supplied sources.
+    expect(bare.problem).toContain('Review against the brief and supplied materials.');
     expect(bare.problem).not.toContain('fall back to the offline repository snapshot');
     expect(bare.problem).toContain(join(draftDir, 'proj-bare__bare-doc', 'bare-doc-v1.html'));
     expect(bare.extraWriteRoots).toEqual([join(draftDir, 'proj-bare__bare-doc')]);
@@ -1406,8 +1443,8 @@ describe('startInteractiveDraftSubscriber (real bus, fake engine)', () => {
     const free = engine.launches[2]!;
     expect('repoRef' in free).toBe(false);
     expect('projectId' in free).toBe(false);
-    // Unbound docs still carry the estate-tool grounding clause; no snapshot fallback.
-    expect(free.problem).toContain('wicked-estate MCP tools');
+    // An unfiled draft uses the same brief-only source policy.
+    expect(free.problem).toContain('Review against the brief and supplied materials.');
     expect(free.problem).not.toContain('fall back to the offline repository snapshot');
     expect(free.extraWriteRoots).toEqual([join(draftDir, '_unfiled__free-doc')]);
 
@@ -1884,9 +1921,13 @@ describe('startInteractiveDraftSubscriber (real bus, fake engine)', () => {
         messageOf(e).includes('This project has 2 repositories and none was named for this draft'),
       ),
     );
-    // Still filed and still estate-grounded — only the snapshot substitution is gone.
+    // The thread says the project's code graph is used, so the task must allow that research.
+    expect(statusFor('anon-doc').some((e) => messageOf(e).includes("the brief and the project's code graph only"))).toBe(true);
     expect(launch.projectId).toBe('proj-multi');
-    expect(launch.problem).toContain('wicked-estate MCP tools');
+    expect(launch.problem).toContain('Research across all bound repositories');
+    expect(launch.problem).toContain('cite the estate tool results');
+    expect(launch.problem).not.toContain('Repository research is out of scope');
+    expect(launch.problem).not.toContain('brief and supplied materials are the sources');
   });
 
   it('F-046: the BRIEF naming a member repo ("the wicked-studio repo in this project") grounds on it', async () => {
@@ -1945,6 +1986,7 @@ describe('startInteractiveDraftSubscriber (real bus, fake engine)', () => {
     await waitFor(() => engine.launches.length === 1);
     expect(existsSync(join(draftDir, 'proj-multi__ghost-doc', 'repos'))).toBe(false);
     expect(engine.launches[0]!.problem).not.toContain('is ABOUT');
+    expect(engine.launches[0]!.problem).toContain('Research across all bound repositories');
     await waitFor(() =>
       statusFor('ghost-doc').some((e) =>
         messageOf(e).includes('Requested repository "repo-gone" is not a member of this project — skipped.'),
@@ -2088,8 +2130,8 @@ describe('startInteractiveDraftSubscriber (real bus, fake engine)', () => {
     await emitDocCreated(bus, 'stale-doc', { project_id: 'proj-repo' });
     await waitFor(() => engine.launches.length === 1);
     expect('repoRef' in engine.launches[0]!).toBe(false);
-    // Registry no longer knows the ref ⇒ no snapshot fallback, estate grounding still present.
-    expect(engine.launches[0]!.problem).toContain('wicked-estate MCP tools');
+    // No usable repository survived resolution; review uses the supplied sources.
+    expect(engine.launches[0]!.problem).toContain('Review against the brief and supplied materials.');
     expect(engine.launches[0]!.problem).not.toContain('fall back to the offline repository snapshot');
   });
 

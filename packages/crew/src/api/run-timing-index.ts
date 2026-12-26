@@ -143,7 +143,8 @@ export class RunTimingIndex {
     this.runToChatSeatCount.delete(runId);
     this.runToChatGrounded.delete(runId);
     this.runToChatId.delete(runId);
-    this.askPathRuns.delete(runId);
+    // Owner-only chat runs: a boot re-record (it names no flag) must not turn a chat's own run into a shared one.
+    if (!recovered) this.askPathRuns.delete(runId);
     this.runToPrincipal.delete(runId);
     this.runToChatWorkflow.delete(runId);
     this.runToChainedFrom.delete(runId);
@@ -384,6 +385,36 @@ export class RunTimingIndex {
   /** Record that an ask launched the run (crew#854). */
   setAskPath(runId: string): void {
     this.askPathRuns.add(runId);
+  }
+
+  /** Owner-only chat runs: a run this index read a `run.launched` entry for (live or hydrated). */
+  hasLaunchRecord(runId: string): boolean {
+    return this.launchedRuns.has(runId);
+  }
+
+  /** Owner-only chat runs: the boot read of the launch history failed, so a run with no record may be one whose record was lost. */
+  launchHistoryIsUnreadable(): boolean {
+    return this.launchHistoryUnreadable;
+  }
+
+  /** Owner-only chat runs: POSITIVE evidence of an explicit shared job launched from a conversation: its launch entry names the
+   *  chat proposal whose Go started it (`detail.fromProposal`) and is not an ask-path run. */
+  isSharedJobLaunch(runId: string): boolean {
+    return !this.askPathRuns.has(runId) && this.runToLaunchFacts.get(runId)?.fromProposal !== undefined;
+  }
+
+  /** A direct job launch records the original request envelope. A chat answer does not. */
+  isDirectJobLaunch(runId: string): boolean {
+    return typeof this.envelopeOf(runId)?.words === 'string';
+  }
+
+  /** Older daemons only recorded a chat launch in the audit trail. Protect even a partial link. */
+  privateLaunchCandidates(): Set<string> {
+    const candidates = new Set([...this.askPathRuns, ...this.runToChatId.keys(), ...this.runToChatWorkflow.keys()]);
+    for (const run of candidates) {
+      if (!this.isAskPath(run) && (this.isSharedJobLaunch(run) || this.isDirectJobLaunch(run))) candidates.delete(run);
+    }
+    return candidates;
   }
 
   /** Did an ask launch the run (crew#854)? */
