@@ -118,7 +118,7 @@ export function catalogDigest(mode: DigestMode, view: DigestView = {}): string {
     ].join('\n');
   }
   const lines: string[] = ['CATALOG (card id [category] title: what you get; options are card:option; [depth] = an Investigate card):'];
-  const cat = new Map(CATALOG_V2_CATEGORIES.map((c) => [c.id, c.title]));
+  const cat = new Map<string, string>(CATALOG_V2_CATEGORIES.map((c) => [c.id, c.title]));
   for (const c of DETECTABLE) {
     const st = status(c, null);
     lines.push(`- ${c.id} [${cat.get(c.category) ?? c.category}]${isInvestigate(c) ? ' [depth]' : ''} ${c.title}: ${c.outcome ?? ''}${st === 'coming_soon' ? ` (COMING in ${c.release})` : st === 'unavailable' ? ' (NOT ON THIS DAEMON)' : ''}`.trimEnd());
@@ -240,7 +240,7 @@ function scoreFields(fields: readonly Field[], query: string): number {
   return score * (0.5 + (0.5 * matched) / qs.length);
 }
 
-const CATEGORY_TITLE = new Map(CATALOG_V2_CATEGORIES.map((c) => [c.id, c.title]));
+const CATEGORY_TITLE = new Map<string, string>(CATALOG_V2_CATEGORIES.map((c) => [c.id, c.title]));
 
 function cardFields(c: CardSeedV2): Field[] {
   const optWords = (c.variant?.options ?? []).flatMap((o) => [...(o.words ?? []), o.title]);

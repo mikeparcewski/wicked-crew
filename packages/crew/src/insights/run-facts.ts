@@ -5,7 +5,8 @@
  */
 
 import type { SessionView } from 'wicked-crew-api-types';
-import { lostFrom } from '../core/run-history.js';
+import { answerStepOf } from '../api/ask-relay.js';
+import { isEventLogGap, lostFrom } from '../core/run-history.js';
 
 /** A recorded event as `runEvents` returns it: the frame plus `ts` (epoch ms). Read loosely, field by field. */
 export type LooseEvent = { type: string; ts?: number; ord?: number } & Record<string, unknown>;
@@ -37,6 +38,8 @@ export interface RunFact {
   endedAtMs: number | null;
   status: string;
   outcome: RunOutcome;
+  /** An approved chat answer was recorded before cancellation. This says nothing about delivery or why the run ended. */
+  answerBeforeCancellation?: true;
   deliverRequested: boolean;
   delivered: boolean;
   archived: boolean;
@@ -44,7 +47,7 @@ export interface RunFact {
   timeToPrMs: number | null;
   /** Σ repo-check durations, ms (0 when no floor ran). */
   floorMs: number;
-  /** Σ time parked on a person, ms (a gate or an escalation, until it was decided). */
+  /** Σ time parked on a person, ms (a gate or an escalation, until decided, resumed or ended). */
   waitHumanMs: number;
   overrides: RunOverride[];
   spendUsd: number;
@@ -231,6 +234,63 @@ const TERMINAL_EVENTS = new Set(['sessionCompleted', 'sessionFailed', 'runCancel
 const PARK_EVENTS = new Set(['awaitingHuman', 'gateEscalated']);
 const UNPARK_EVENTS = new Set(['gateDecided', 'resumed']);
 
+/** Match waits in log order. Sorting a missing or backwards end time ahead of the opening
+ *  can turn an unmeasurable pause into a wait that lasts until cancellation or the next read. */
+function waitOnPeople(events: readonly LooseEvent[], terminal: boolean, nowMs: number, idleAnswerOrd: number | null): number {
+  const parked = new Map<number, number>();
+  let total = 0;
+  const validTime = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
+  function close(ord: number, until: number | undefined): void {
+    const since = parked.get(ord);
+    parked.delete(ord);
+    if (since !== undefined && validTime(until) && until >= since) total += Math.min(MAX_WAIT_MS, until - since);
+  }
+  for (const event of events) {
+    if (isEventLogGap(event)) {
+      parked.clear(); // The gap might contain a decision.
+      continue;
+    }
+    const { type, ord, ts } = event;
+    if (TERMINAL_EVENTS.has(type)) {
+      // Stop on a plan emits runCancelled without an ordinal or gateDecided.
+      // A proven saved answer awaiting optional follow-up is not an outstanding decision.
+      for (const key of parked.keys()) if (key !== idleAnswerOrd) close(key, ts);
+      return total;
+    }
+    if (ord === undefined || !Number.isSafeInteger(ord) || ord < 0) {
+      if (UNPARK_EVENTS.has(type)) parked.clear();
+      continue;
+    }
+    if (PARK_EVENTS.has(type) && validTime(ts) && !parked.has(ord)) parked.set(ord, ts);
+    if (UNPARK_EVENTS.has(type)) close(ord, ts);
+  }
+  // Only a live run can accrue time up to this read. Never substitute the last progress frame.
+  if (!terminal) for (const key of parked.keys()) close(key, nowMs);
+  return total;
+}
+
+/** The public run record can show an answer completed even when its waiting turn was later cancelled.
+ *  Use log order (a clock may step back). Never consult the chat transcript or carry its text into a review. */
+function idleAnswerOrdinal({ session, units }: SessionView, events: readonly LooseEvent[]): number | null {
+  if (session.status !== 'cancelled' || session.ask_path !== true || units.length === 0 || lostFrom(events).length > 0) return null;
+  if (!units.every((u) => u.status === 'done' && u.session_id === session.id && Number.isSafeInteger(u.ord) &&
+    typeof u.id === 'string' && answerStepOf(session.id, u.id) !== null)) return null;
+  const last = units.reduce((a, b) => a.ord > b.ord ? a : b);
+  let state: 'empty' | 'captured' | 'approved' | 'done' | 'waiting' = 'empty';
+  for (const e of events) {
+    if (e['session'] !== session.id) return null;
+    if (TERMINAL_EVENTS.has(e.type)) return state === 'waiting' && (e.type === 'runCancelled' || e.type === 'sessionCancelled') ? last.ord : null;
+    if (e.ord !== last.ord) continue;
+    if (e.type === 'unitOutputCaptured') state = e['stepStatus'] === 'ok' && num(e['outputBytes']) > 0 ? 'captured' : 'empty';
+    else if (e.type === 'gateDecided') state = state === 'captured' && e['allow'] === true ? 'approved' : 'empty';
+    else if (e.type === 'unitDone') state = state === 'approved' ? 'done' : 'empty';
+    else if (e.type === 'awaitingHuman') state = state === 'done' && e['gateKind'] === 'terminal' ? 'waiting' : 'empty';
+    else if (e.type === 'unitDispatched' || e.type === 'stepFailed' || e.type === 'unitDenied' || e.type === 'gateEscalated' ||
+             e.type === 'resumed' || (e.type === 'gateEvaluated' && e['combined'] !== true)) state = 'empty';
+  }
+  return null;
+}
+
 export function runFactOf(view: SessionView, events: readonly LooseEvent[], nowMs: number): RunFact {
   const s = view.session as unknown as Record<string, unknown>;
   const status = String(s['status'] ?? 'unknown');
@@ -241,7 +301,6 @@ export function runFactOf(view: SessionView, events: readonly LooseEvent[], nowM
 
   let endedAtMs: number | null = null;
   let floorMs = 0;
-  let waitHumanMs = 0;
   let spendUsd = 0;
   let spendReported = false;
   let pricedFrames = 0;
@@ -253,8 +312,7 @@ export function runFactOf(view: SessionView, events: readonly LooseEvent[], nowM
   const overrides: RunOverride[] = [];
   const benched = new Map<string, { cli: string; reason: string }>();
   const ran = new Set<string>();
-  // A unit parked on a person: when it parked, and the escalation (if any) a later allow overrides.
-  const parked = new Map<number, number>();
+  // The escalation (if any) a later allow overrides.
   const escalated = new Map<number, { condition: string; source: string | null }>();
   let lastEscalation: string | null = null;
   let lastStepFailure: string | null = null;
@@ -269,16 +327,11 @@ export function runFactOf(view: SessionView, events: readonly LooseEvent[], nowM
     if (e.type === 'repoChecksEvaluated' && Array.isArray(e['checks'])) {
       for (const c of e['checks'] as unknown[]) floorMs += num((c as Record<string, unknown> | null)?.['durationMs']);
     }
-    if (PARK_EVENTS.has(e.type) && !parked.has(ord)) parked.set(ord, ts);
     if (e.type === 'gateEscalated') {
       const condition = str(e['condition']) ?? 'unknown';
       const source = str(e['denialSource']);
       escalated.set(ord, { condition, source });
       lastEscalation = source !== null ? `${condition} (${source})` : condition;
-    }
-    if (UNPARK_EVENTS.has(e.type) && parked.has(ord)) {
-      waitHumanMs += Math.min(MAX_WAIT_MS, Math.max(0, ts - (parked.get(ord) as number)));
-      parked.delete(ord);
     }
     if (e.type === 'gateDecided' && e['allow'] === true && escalated.has(ord)) {
       const esc = escalated.get(ord) as { condition: string; source: string | null };
@@ -313,9 +366,8 @@ export function runFactOf(view: SessionView, events: readonly LooseEvent[], nowM
   const lastTs = ordered.length > 0 ? num(ordered[ordered.length - 1]?.ts) : null;
   const terminal = status === 'completed' || status === 'failed' || status === 'cancelled';
   if (terminal && endedAtMs === null) endedAtMs = lastTs;
-  // A gate still open on a live run counts its wait so far.
-  if (!terminal) for (const since of parked.values()) waitHumanMs += Math.min(MAX_WAIT_MS, Math.max(0, nowMs - since));
 
+  const idleAnswerOrd = idleAnswerOrdinal(view, events);
   const outcome = outcomeOf(status, deliverRequested, delivered);
   const archived = s['archived_at'] !== null && s['archived_at'] !== undefined;
   // Agents are the seats that did work: a Tool unit (`routing.method: "tool"`, run by `bash` or `wicked-estate`) is not one.
@@ -348,12 +400,13 @@ export function runFactOf(view: SessionView, events: readonly LooseEvent[], nowM
     endedAtMs,
     status,
     outcome,
+    ...(idleAnswerOrd !== null ? { answerBeforeCancellation: true as const } : {}),
     deliverRequested,
     delivered,
     archived,
     timeToPrMs: delivered && endedAtMs !== null ? Math.max(0, endedAtMs - createdAtMs) : null,
     floorMs,
-    waitHumanMs,
+    waitHumanMs: waitOnPeople(events, terminal, nowMs, idleAnswerOrd),
     overrides,
     spendUsd,
     spendReported,

@@ -61,9 +61,9 @@ describe('runtime-aware roster', () => {
   });
   it('refreshes each container seat once per transition without a roster read', () => {
     const { runtime, refresh } = rosterFixture();
-    runtime.set('down'); expect(refresh.mock.calls.map(([key]) => key)).toEqual(['codex', 'claude']);
-    refresh.mockClear(); runtime.set('up'); expect(refresh.mock.calls.map(([key]) => key)).toEqual(['codex', 'claude']);
-    runtime.set('up'); expect(refresh).toHaveBeenCalledTimes(2);
+    runtime.set('down'); expect(refresh.mock.calls.map(([key]) => key)).toEqual(['codex', 'claude', 'agy']);
+    refresh.mockClear(); runtime.set('up'); expect(refresh.mock.calls.map(([key]) => key)).toEqual(['codex', 'claude', 'agy']);
+    runtime.set('up'); expect(refresh).toHaveBeenCalledTimes(3);
   });
   it('leaves host-floor standing and probes unaffected', () => {
     const { roster, runtime, refresh } = rosterFixture('host'); runtime.set('down');
@@ -111,13 +111,29 @@ describe('background runtime reader', () => {
     const reader = new RuntimeState({ exec, exe: () => '/opt/wicked/bin/wicked-core', home: () => '/var/wicked crew', intervalMs: 60_000 }); close.push(() => reader.close());
     for (let i = 0; i < 3; i++) await reader.refresh();
     expect(reader.state()).toBe('down');
-    expect(reader.reason()).toBe("No Kubernetes cluster is set up for these helpers yet. Set one up: `/opt/wicked/bin/wicked-core cluster install --admin-context rancher-desktop --home '/var/wicked crew'`");
+    expect(reader.reason()).toContain('No Kubernetes cluster is set up for these helpers yet. Open Seats → Runtime');
+    expect(reader.reason()).toContain("wicked-core cluster inspect --admin-context rancher-desktop --home '/var/wicked crew'");
+    expect(reader.reason()).not.toContain('cluster install');
     // No kubectl at all is Rancher Desktop missing or stopped: starting it is the fix.
     const noKubectl = { configured: false, reachable: false, kind: 'no_cluster', detail: 'no kubectl was found (set WICKED_KUBECTL to its path)' };
     const exec2 = vi.fn<ExecLike>(async () => { throw Object.assign(new Error('Command failed'), { code: 1, stdout: JSON.stringify(noKubectl), stderr: '' }); });
     const r2 = new RuntimeState({ exec: exec2, exe: () => '/opt/wc', home: () => '/var/crew', intervalMs: 60_000 }); close.push(() => r2.close());
     for (let i = 0; i < 3; i++) await r2.refresh();
     expect(r2.reason()).toBe("Kubernetes isn't running");
+  });
+  it('requires this daemon’s namespace even when the shared cluster answers', async () => {
+    let doc: object = { configured: true, reachable: true, context: 'rancher-desktop', daemonNamespace: 'missing' };
+    const exec = vi.fn<ExecLike>(async () => ({ stdout: JSON.stringify(doc), stderr: '' }));
+    const reader = new RuntimeState({ exec, exe: () => '/opt/wc', home: () => '/var/crew', intervalMs: 60_000 });
+    close.push(() => reader.close());
+    await reader.refresh();
+    expect(reader.state()).toBe('down');
+    expect(reader.reason()).toContain('Kubernetes is reachable');
+    expect(reader.reason()).toContain('Connect an existing runtime');
+    expect(reader.reason()).not.toContain('cluster install');
+    doc = { ...JSON.parse(UP), daemonNamespace: 'present' };
+    await reader.refresh();
+    expect(reader.state()).toBe('up');
   });
   it('caches immediate reads, bounds the check and probes again in the background', async () => {
     vi.useFakeTimers(); let up = false;

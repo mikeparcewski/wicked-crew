@@ -22,13 +22,15 @@
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { DiagnosticsResponse, HealthResponse } from '../../src/core/types.js';
+import { scrubHomePaths } from '../../src/api/ui-text.js';
+import { resolveShippedVaultBin } from '../../src/core/vault-bin.js';
 import { baseSkillOff } from '../setup/base-skill-off.js';
 import { removeScratch } from '../setup/scratch.js';
 
@@ -117,9 +119,10 @@ describe.runIf(existsSync(CLI))('the engine\'s wicked-vault CLI (crew#1068)', ()
       const diag = await get<DiagnosticsResponse>(d, '/diagnostics');
       expect(diag.vault?.source).toBe('shipped');
       expect(diag.vault?.finding).toBeNull();
-      // GET /diagnostics writes the home dir as `~` (first-run privacy backstop); expand it to use the path.
-      const shown = diag.vault!.bin!;
-      const bin = shown.startsWith('~/') ? join(homedir(), shown.slice(2)) : shown;
+      // The source checkout can belong to a different home than the isolated test process.
+      // Compare the sanitized path on the wire, and execute the actual shipped CLI below.
+      const bin = resolveShippedVaultBin();
+      expect(diag.vault!.bin).toBe(scrubHomePaths(bin));
       expect(isAbsolute(bin)).toBe(true);
       expect(existsSync(bin)).toBe(true);
       const health = await get<HealthResponse>(d, '/health');

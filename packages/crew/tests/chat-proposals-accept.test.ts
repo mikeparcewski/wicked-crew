@@ -79,7 +79,7 @@ interface Rig {
   oneSeat: { standIns: boolean; plan: SameSeatPlan; only?: string };
 }
 
-function rig(): Rig {
+function rig(timing: Partial<Pick<ChatProposalDeps, 'runHiddenFromChat' | 'runCostUsd'>> = {}): Rig {
   const r: Rig = {
     svc: null as unknown as ChatProposals,
     records: new Map(),
@@ -128,6 +128,7 @@ function rig(): Rig {
     attachments: () => r.attachments,
     workflowSteps: async () => 3,
     runCostUsd: async (v) => (v.session.id.startsWith('costed') ? 0.5 + Number(v.session.id.slice(-1)) / 10 : null),
+    ...timing,
     registry,
     broadcast: (f) => r.frames.push(f),
     audit: (event) => r.audits.push(event),
@@ -375,6 +376,41 @@ describe('the resolver', () => {
     r.runs.push(run('costed-5', { status: 'completed', workflow: 'interactive-draft', created: 0, ended: 420 }));
     const t2 = chatWith(r, 'c2');
     expect((await propose(r, 'c2', t2, { entry: 'document-static', title: 'x' }))?.time?.median).toMatchObject({ runs: 4, costUsd: 0.7, costRuns: 3 });
+  });
+
+  it.each([
+    { workflow: 'interactive-draft', block: { entry: 'document-static', title: 'x' } },
+    { workflow: 'interactive-chat', block: { refine: 'mikes/coverage-deck', ask: 'tighten it' } },
+    { workflow: 'demo', block: { entry: 'demo-video', url: 'http://localhost:5173/req', show: 'x' } },
+  ])('counts and prices only runs visible to this chat for $workflow', async ({ workflow, block }) => {
+    const reads: string[] = [];
+    const r = rig({
+      runHiddenFromChat: (id, chatId) => id.startsWith('private-') && chatId !== 'owner',
+      runCostUsd: async ({ session }) => {
+        reads.push(session.id);
+        return session.id.startsWith('private-') ? 4 : 1;
+      },
+    });
+    const done = (id: string, created: number, minutes: number) =>
+      run(id, { status: 'completed', workflow, created, ended: created + minutes * 60 });
+    // Newer private runs would fill both sample windows if visibility were checked too late.
+    const privateRuns = Array.from({ length: 20 }, (_, i) => done(`private-${i}`, i + 3, 90));
+    r.runs = [done('shared-a', 1, 5), done('shared-b', 2, 9), ...privateRuns];
+    const estimate = async (id: string) => {
+      const turn = chatWith(r, id, { projectId: 'mikes', open: 'mikes/coverage-deck', words: 'Show http://localhost:5173/req' });
+      return (await propose(r, id, turn, block))?.time;
+    };
+    const shared = { runs: 2, minutes: 7, costUsd: null, costRuns: 2 };
+    const teammate = await estimate('teammate');
+    expect(teammate?.median).toEqual(shared);
+    expect(teammate?.label).toContain('median of 2 past');
+    expect(teammate?.label).not.toContain('$');
+    expect(reads).toEqual(['shared-b', 'shared-a']);
+    expect((await estimate('owner'))?.median).toEqual({ runs: 20, minutes: 90, costUsd: 4, costRuns: 10 });
+    // The owner's cached costs must not become visible on the next card.
+    expect((await estimate('another-teammate'))?.median).toEqual(shared);
+    r.runs = privateRuns;
+    expect((await estimate('no-visible-runs'))?.median).toBeNull();
   });
 
   it('message: names the earlier answer; two spellings of one run are one chip; the frame carries the chat’s project', async () => {

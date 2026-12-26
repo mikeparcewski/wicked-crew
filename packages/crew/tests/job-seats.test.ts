@@ -416,7 +416,7 @@ describe('the seats new work uses: one pool for the card, its edits and its Star
 });
 
 describe('two-seat jobs disclose the validator author as judge (crew#1587/#1588)', () => {
-  const disclosure = 'With these seats the judge is the author of the validator; a third seat would add an independent judge';
+  const disclosure = 'The helper that writes the checks would also judge them. That review is not independent. If you add a seat, Studio checks whether it can judge when you start.';
 
   it.each([false, true])('a Pi-off bug card starts exactly Claude and Codex, with Go seat edits=%s', async (withEdits) => {
     const r = rig('Claude+Codex+Pi', 'Pi off', 'admitted');
@@ -425,6 +425,9 @@ describe('two-seat jobs disclose the validator author as judge (crew#1587/#1588)
     expect(p.seats!.keys).toEqual(['claude', 'codex']);
     expect(p.blocked).toBeNull();
     expect(p.sentence!.notes).toEqual([disclosure]);
+    // Plain language, and truthful about the state: the judge wrote the checks, so it is not independent (review identity wording).
+    expect(p.sentence!.notes.join(' ')).not.toContain('author of the validator');
+    expect(p.sentence!.notes.join(' ')).toContain('is not independent');
     const go = await r.svc.decide(CHAT, p.pid, {
       decision: 'go',
       ...(withEdits ? { edits: { seats: ['claude', 'codex'] } } : {}),
@@ -434,6 +437,20 @@ describe('two-seat jobs disclose the validator author as judge (crew#1587/#1588)
     const launched = r.launcher.launched[0]!.resolution;
     expect(launched.seats!.keys).toEqual(['claude', 'codex']);
     expect(r.engineRoster({ seats: launched.seats! })).toEqual(['claude', 'codex']);
+  });
+
+  it('does not promise a judge when a person adds another instance of the same CLI', async () => {
+    const r = rig('Claude+Codex', 'Pi off', 'admitted');
+    expect((await r.pick('bug')).code).toBe(201);
+    const before = r.open().sentence!.notes.join(' ');
+    expect(before).not.toContain('would add an independent judge');
+    expect(before).toContain('when you start');
+
+    r.setStanding([seat('claude', 'Claude'), seat('codex', 'Codex'), seat('codex#2', 'Codex review')]);
+    expect((await r.swap({ addSeats: ['codex#2'] })).code).toBe(201);
+    expect(r.open().seats!.keys).toEqual(['claude', 'codex', 'codex#2']);
+    expect(r.open().sentence!.notes.join(' ')).not.toContain('an independent judge');
+    expect(r.launcher.launched).toHaveLength(0);
   });
 
   it('removing Pi from a three-seat bug leaves two seats and discloses the judge', async () => {

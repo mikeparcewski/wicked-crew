@@ -186,6 +186,32 @@ describe('perf#4: default-ON', () => {
 });
 
 describe('core#762: a turn the engine SETTLED is a returned worker, never a reassign', () => {
+  it('protects a live nested QE review while the executor result is still being folded', async () => {
+    const { wd, frames, reassigns, tick } = build();
+    const cursor = { session: 'r-wedge', ord: 3, attempt: 4 };
+    wd.ingest(ev({ ...cursor, type: 'unitDispatched' }));
+    wd.ingest(ev({ ...cursor, type: 'unitReviewStarted', reviewer: 'opencode' }));
+    tick(31 * MIN);
+    wd.ingest(ev({ ...cursor, type: 'toolActivity', state: 'working', kind: 'working', cli: 'opencode' }));
+    await wd.sweep();
+    expect(reassigns).toEqual([]);
+    expect(escalatedOf(frames)[0]).toMatchObject({ action: 'notify', reason: 'evaluating', needsYou: true });
+  });
+
+  it('does not let a superseded attempt put its replacement into review', async () => {
+    const { wd, frames, reassigns, tick } = build();
+    const unit = { session: 'r-wedge', ord: 3 };
+    wd.ingest(ev({ ...unit, type: 'unitDispatched', attempt: 4 }));
+    wd.ingest(ev({ ...unit, type: 'unitReviewStarted', attempt: 4, reviewer: 'opencode' }));
+    wd.ingest(ev({ ...unit, type: 'unitReassigned', attempt: 5, previousCli: 'codex', newCli: 'opencode' }));
+    wd.ingest(ev({ ...unit, type: 'unitDispatched', attempt: 5 }));
+    wd.ingest(ev({ ...unit, type: 'unitReviewStarted', attempt: 4, reviewer: 'opencode' }));
+    tick(31 * MIN);
+    await wd.sweep();
+    expect(reassigns).toHaveLength(1);
+    expect(escalatedOf(frames)[0]).toMatchObject({ action: 'reassign', outcome: 'ok' });
+  });
+
   it('acpTurnSettled for the cursor unit: the escalation notifies `evaluating` and touches nothing', async () => {
     const { wd, frames, reassigns, tick } = build();
     wd.ingest(ev({ type: 'unitOutputDelta', session: 'r-wedge', ord: 3, text: 'the evidence table' }));

@@ -107,6 +107,19 @@ describe('/api/v1/presets — HTTP contract (stubbed adapter)', () => {
     removeScratch(ctx.dir);
   });
 
+  it('will not let a drafted workflow replace an existing one, even with two tabs saving', async () => {
+    const url = `${ctx.baseUrl}/api/v1/presets/draft-week`;
+    const create = (steps: PresetStep[]) => fetch(url, {
+      method: 'PUT', headers: { 'content-type': 'application/json', 'if-none-match': '*' }, body: JSON.stringify({ steps }),
+    });
+    const first = await Promise.all([create(MY_FLOW), create(MY_FLOW)]);
+    expect(first.filter((r) => r.status === 200)).toHaveLength(1);
+    expect(first.filter((r) => r.status === 409 || r.status === 412)).toHaveLength(1);
+    expect((await create([{ id: 'replacement', catalog: 'understand' }])).status).toBe(412);
+    expect(((await (await fetch(url)).json()) as { preset: Preset }).preset.steps).toEqual(MY_FLOW);
+    await fetch(url, { method: 'DELETE' });
+  });
+
   it('PUT saves a global preset and GET lists and reads it', async () => {
     const put = await fetch(`${ctx.baseUrl}/api/v1/presets/my-flow`, { method: 'PUT', ...json({ steps: MY_FLOW }) });
     expect(put.status).toBe(200);

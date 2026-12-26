@@ -13,6 +13,7 @@ import { ChatTranscriptStore } from '../src/api/chat-transcripts.js';
 import {
   CHAT_TURN_BUDGET_SECS_DEFAULT,
   CHAT_TURN_STALE_BUDGETS,
+  LOCAL_CHAT_TURN_BUDGET_SECS_DEFAULT,
   ChatTurnIndex,
   chatTurnBudgetSecs,
   chatTurnStaleAfterMs,
@@ -23,6 +24,7 @@ import { AskPathIndex } from '../src/api/ask-paths.js';
 import { registerRoutes } from '../src/api/routes.js';
 import type { CoreAdapter } from '../src/core/adapter.js';
 import type { CoreEvent } from '../src/core/types.js';
+import { forgetLocalModels, LocalModelsStore } from '../src/local-models/store.js';
 import { withRunViews } from './support/run-views.js';
 
 describe('ChatTurnIndex', () => {
@@ -304,6 +306,46 @@ describe('POST /chats/:id/messages — an ask starts a PATH; refuse mid-turn; co
       expect((proposed[0] as { plan: { steps: Array<{ budget_secs: number }> } }).plan.steps[0]!.budget_secs).toBe(900);
       expect(turns.turnsOf('e057')[0]?.staleAfterMs).toBe(3 * 900 * 1000);
     } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('allows queued managed local inference on launch and continuation while keeping the hosted lead budget', async () => {
+    const local = new LocalModelsStore(
+      { available: false, get: async () => null, has: async () => false, set: async () => undefined, delete: async () => undefined },
+      () => join(transcriptDir, 'local-models'),
+      {},
+    );
+    await local.save({
+      backends: [{ name: 'test', baseUrl: 'http://127.0.0.1:11434/v1', models: ['qwen'], seats: ['opencode'], wires: ['chat'] }],
+      defaults: { opencode: 'test/qwen' },
+    });
+    vi.stubEnv('WICKED_SEAT_FLOOR', 'container');
+    vi.stubEnv('WICKED_CHAT_TURN_SECS', undefined);
+    vi.stubEnv('WICKED_LOCAL_MODELS_FILE', undefined);
+    expect(LOCAL_CHAT_TURN_BUDGET_SECS_DEFAULT).toBe(3600);
+    const expected = LOCAL_CHAT_TURN_BUDGET_SECS_DEFAULT;
+    try {
+      opened('e057', ['claude', 'opencode'], 'opencode');
+      expect((await send({ text: 'Q1' })).statusCode).toBe(202);
+      expect(launched[0]?.['plan']).toMatchObject({ steps: [{ budget_secs: expected }] });
+      expect(turns.turnsOf('e057')[0]?.staleAfterMs).toBe(3 * expected * 1000);
+      expect(turns.turnOf('e057', 'opencode')?.localSeats).toEqual(['opencode']);
+      answered('e057', 'opencode');
+      expect((await send({ text: 'Q2' })).statusCode).toBe(202);
+      expect(proposed[0]?.['plan']).toMatchObject({ steps: [{ budget_secs: expected }] });
+
+      opened('hosted', ['claude', 'opencode'], 'claude');
+      expect((await send({ text: 'Q1' }, 'hosted')).statusCode).toBe(202);
+      expect(launched[1]?.['plan']).toMatchObject({ steps: [{ budget_secs: CHAT_TURN_BUDGET_SECS_DEFAULT }] });
+      expect(turns.turnOf('hosted', 'claude')?.localSeats).toBeUndefined();
+
+      vi.stubEnv('WICKED_CHAT_TURN_SECS', '120');
+      opened('configured', ['opencode'], 'opencode');
+      expect((await send({ text: 'Q1' }, 'configured')).statusCode).toBe(202);
+      expect(launched[2]?.['plan']).toMatchObject({ steps: [{ budget_secs: 120 }] });
+    } finally {
+      forgetLocalModels();
       vi.unstubAllEnvs();
     }
   });

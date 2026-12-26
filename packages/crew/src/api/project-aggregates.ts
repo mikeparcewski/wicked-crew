@@ -17,6 +17,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from '../zod.js';
 
+import { confirmedMissingGraph } from '../core/repoPaths.js';
 import type { CoreAdapter } from '../core/adapter.js';
 import { ProjectsUnsupportedError } from '../core/adapter.js';
 import type {
@@ -267,7 +268,11 @@ export async function projectCoverage(
       void unaccounted_nodes;
       return { repo: repoOf(m), state: 'ok', report: summary };
     } catch (err) {
-      return { repo: repoOf(m), state: 'error', reason: message(err), report: null };
+      const reason = message(err);
+      if (await confirmedMissingGraph(m.repo, reason, adapter)) {
+        return { repo: repoOf(m), state: 'absent', reason: 'No code map yet. Index the repository to measure coverage.', report: null };
+      }
+      return { repo: repoOf(m), state: 'error', reason, report: null };
     }
   });
   const ok = rows.filter((r) => r.report !== null).map((r) => r.report!);

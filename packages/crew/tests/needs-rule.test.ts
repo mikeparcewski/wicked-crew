@@ -14,7 +14,7 @@ import type { SessionView, SystemCli, SystemInfraRow, SystemRun } from 'wicked-c
 
 import { buildNeeds, foldRunCost, GATEWAY_START_BOUND_MS, GatewayStartWatch, isAnsweredAsk, needsLevel, RunCostCache, supersession } from '../src/api/needs.js';
 import { judgeGaps, probeBroker, runLiveness } from '../src/api/system-snapshot.js';
-import { clusterInstallCommand, clusterRows, gatewayNamespace, kubectlWord, type ClusterStatus } from '../src/api/cluster-status.js';
+import { clusterInspectCommand, clusterRows, gatewayNamespace, kubectlWord, type ClusterStatus } from '../src/api/cluster-status.js';
 
 interface DumpRun {
   id: string;
@@ -527,7 +527,7 @@ describe('a gateway that never serves and a failing credential refresh (crew#184
     expect(item).toMatchObject({ kind: 'prevents', severity: 'red', source: 'infra', title: 'Model gateway: not ready', blockedRunIds: ['st'] });
     expect(item!.reason).toMatch(/^Its pod has not become ready in 11 min, so seats have no route to their models/);
     expect(item!.remedy).toMatch(/gateway pod's events/);
-    expect(item!.remedy).toMatch(/wicked-core cluster install/);
+    expect(item!.remedy).toMatch(/Seats → Runtime/);
     // The stalled run is the gateway's, not an item of its own.
     expect(later.attention.find((a) => a.id === 'run:st')).toBeUndefined();
     expect(needsLevel(later.attention)).not.toBe('green');
@@ -551,8 +551,8 @@ describe('a gateway that never serves and a failing credential refresh (crew#184
       // No placeholder a person could paste as offered.
       expect(remedy).not.toMatch(/<[^>]*>/);
       expect(remedy).not.toMatch(/your cluster context|state home>/);
-      // The install command is the cluster row's, character for character.
-      expect(remedy).toContain(`\`${clusterInstallCommand(engine)}\``);
+      // The inspection command is the cluster row's, character for character.
+      expect(remedy).toContain(`\`${clusterInspectCommand(engine)}\``);
       const ns = gatewayNamespace(home);
       expect(ns).toMatch(/^wicked-sys-w[0-9a-f]{12}$/);
       // The kubectl this host's terminal runs (the daemon's PATH, Rancher Desktop's ~/.rd/bin included).

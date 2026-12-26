@@ -16,7 +16,7 @@
  *   instead of run phased. A power run has no plan-approval gate: its `humanConfirm` is `none`, and a
  *   posture the launch named is reported dropped (`humanConfirmNotice`).
  * - DELIVER (crew#393): explicit `pr`/`none` wins; omitted + repo-scoped + a code-work workflow is the
- *   daemon's `deliverDefault`; otherwise `none` (`resolvedDeliver`). What the engine is handed
+ *   daemon's repository-aware `deliverDefault`; otherwise `none` (`resolvedDeliver`). What the engine is handed
  *   (`deliver`) is that, except where the daemon's own preparation of the launch removes delivery
  *   afterwards (a change review, a hand-launched run review); the launch route does that removal where
  *   it always did, after the revision preflight.
@@ -43,9 +43,8 @@ export interface PostureFacts {
   namesPreset: (workflow: string, projectId: string | undefined) => Promise<boolean>;
   /** The linked engine runs power mode. */
   powerSupported: () => boolean;
-  /** Omitted `deliver` on a repo-scoped workflow launch: `pr` when the def does code work and the
-   *  `deliverDefault` setting is not `none`. */
-  deliverDefault: (workflow: string) => Promise<'pr' | 'none'>;
+  /** The default for a workflow launch in the selected repository. */
+  deliverDefault: (workflow: string, repoRef: string) => Promise<'pr' | 'none'>;
   /** The daemon's preparation of this workflow's launch removes its delivery (a change review; a run review
    *  prepared by `reviewLaunch`). */
   preparationDropsDelivery: (workflow: string) => boolean;
@@ -87,7 +86,7 @@ export async function launchPosture(
   if (b.deliver !== undefined) {
     deliver = b.deliver;
   } else if (b.repoRef !== undefined && b.workflow !== undefined) {
-    deliver = await facts.deliverDefault(b.workflow);
+    deliver = await facts.deliverDefault(b.workflow, b.repoRef);
     deliverDefaulted = true;
   } else {
     deliver = 'none';

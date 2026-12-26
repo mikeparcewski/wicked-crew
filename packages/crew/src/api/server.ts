@@ -29,7 +29,7 @@ import { ErrorRing, teeStreamWithErrorRing } from './diagnostics.js';
 import { GateCache } from './gate-cache.js';
 import { ElicitationCache } from './elicitation-cache.js';
 import { AskServer } from '../mcp/ask-server.js';
-import { bearerHashOf, registerAuthHooks, resolveAuth, selectWsProtocol, type AuthOptions } from './auth.js';
+import { bearerHashOf, LOCAL_ACTOR, registerAuthHooks, resolveAuth, selectWsProtocol, type AuthOptions } from './auth.js';
 import type { BoundSocket } from './auth-tokens.js';
 import { InstallConsent, installUnitResolver } from './install-consent.js';
 import { corsAllowed, refuseRequest } from './origin-guard.js';
@@ -44,6 +44,7 @@ import { DefaultEvalStore } from '../evals/store.js';
 import { RetryIndex } from './retry-index.js';
 import { GroupIndex } from './group-index.js';
 import { RunTimingIndex, recordRunLaunched } from './run-timing-index.js';
+import { frameHiddenFrom, isPrivateChatRun, plainChatRunHidden, type ChatRunPrivacyDeps } from './chat-run-privacy.js';
 import { recordBaseUnfetched } from './run-base-notice.js';
 import { OnboardingCaptureChain } from './onboarding-capture.js';
 import { INSPECT_WORKFLOW, InspectService, defaultInspectionsDir, loadInspectWorkflow } from '../inspect/service.js';
@@ -59,6 +60,7 @@ import { registerSetupRoutes } from '../setup/routes.js';
 import { voiceBlock } from '../persona/voice.js';
 import { VoiceInjectInputs } from '../voice/inject-input.js';
 import { factsUnitResolver, registerInsightsRoutes } from '../insights/routes.js';
+import { registerStudioUsage, StudioUsage, studioUsageCatalog } from '../insights/studio-usage.js';
 import { RepoOrigins } from './repo-origins.js';
 import { migrateInertPolicyRules } from './policy-landing.js';
 import { ReviewService } from '../insights/review-service.js';
@@ -155,7 +157,9 @@ import {
 } from './stall-frame-index.js';
 import { SeatHealthTracker } from './seat-health.js';
 import { auditSeatBenchStore, readSeatBenchEntries } from './seat-bench-trail.js';
+import { workerChecksFor } from './seat-compatibility.js';
 import { rosterWithStandingFactory } from './roster-standing.js';
+import { ManagedSeats } from './managed-seats.js';
 import { registerLoginCleanup, SeatContainerStatus, seatLoginDepsFor, stateHomeOfStore } from './seat-container-login.js';
 import { ChatTurnIndex } from './chat-turns.js';
 import { ChatTranscriptStore } from './chat-transcripts.js';
@@ -164,6 +168,7 @@ import { installEndpointManifestHook } from './endpoint-manifest.js';
 import { WorkerStallWatchdog } from './stall-watchdog.js';
 import { ChatAttachmentStore } from './chat-attachments.js';
 import { ChatHistoryStore } from './chat-history.js';
+import { canRecordHeldLaunch, markDocumentRun, recoverDocumentRuns } from './document-run-owner.js';
 import { RunLivenessSampler } from './run-liveness.js';
 import { resumeRunningCampaigns } from '../campaign/boot-resume.js';
 import { resumeOrphanedRuns } from '../core/run-boot-resume.js';
@@ -684,8 +689,17 @@ export async function createServer(
   // so a seat signed in from the Agents page is eligible on the very next launch.
   // wicked-crew#1705: hold roster admissions from setup until the background ladder settles.
   let skillsLanded = options?.skills?.disabled === true || options?.skills?.background !== true;
+  const seatHome = stateHomeOfStore((adapter as { dbPath?: unknown }).dbPath) ?? crewStateHome();
+  const managedSeats = new ManagedSeats(seatHome);
+  const workerChecks = workerChecksFor(process.env, seatHome);
+  if (workerChecks) {
+    app.addHook('onReady', async () => { workerChecks.start(); });
+    app.addHook('onClose', async () => { workerChecks.close(); });
+  }
   const rosterWithStanding = rosterWithStandingFactory({
     seatHealth,
+    ...(workerChecks ? { workerChecks } : {}),
+    managedSeats,
     skillsLanded: () => skillsLanded,
     ...(options?.seats?.signedIn !== undefined ? { signedIn: options.seats.signedIn } : {}),
     // The broker status cache reads the gateway the ENGINE arms (beside this adapter's store),
@@ -937,6 +951,7 @@ export async function createServer(
   // ASK-C1/C2: the daemon's record of each chat's ask path (which run answers which chat, the PA,
   // the reviewer, the helpers) — written by the routes, read by the relay below. In-memory.
   const askPaths = new AskPathIndex();
+  const chatTurns = new ChatTurnIndex();
   // Retry lineage (CREW-UX-3) + ad-hoc group attach (wicked-studio#27): both durable records
   // live in the trail's `run.launched` entries, so ONE exhaustive scan feeds both indexes —
   // boot stays at three full-file trail scans, not four (the crew#321 consolidation note).
@@ -1459,6 +1474,7 @@ export async function createServer(
       const events = await adapter.runEvents(runId).catch(() => null);
       return { ended, events: events === null ? null : events.length };
     },
+    hiddenFrom: (req, record) => frameHiddenFrom(chatRunPrivacy, record, (req.actor ?? LOCAL_ACTOR).id),
   });
 
   /** The post-commit half of a project-FILED launch, shared with the launch route (§2.2/§4):
@@ -1511,6 +1527,7 @@ export async function createServer(
     adapter,
     audit,
     runTimingIndex,
+    newWorkSeats: readNewWorkSeats,
     fileRun: (runId, projectId) => {
       membershipIndex.set(runId, projectId);
       projectBus?.emit(
@@ -1538,6 +1555,8 @@ export async function createServer(
   let decorateRun: ((view: SessionView) => SessionView) | null = null;
   // crew#1744: the daemon's one `git_url` reader (GET /repos, the repo search, the review's issue link).
   const repoOrigins = new RepoOrigins();
+  // Owner-only plain-chat runs (api/chat-run-privacy.ts). `chatHistory` is built further down: read lazily.
+  const chatRunPrivacy: ChatRunPrivacyDeps = { authMode: () => auth.mode, runTimingIndex, chatHistory: () => chatHistory };
   const reviewService = new ReviewService({
     store: insightsStore,
     adapter: {
@@ -1555,6 +1574,8 @@ export async function createServer(
     newWorkSeats: readNewWorkSeats,
     estateTool: callEstateTool,
     log: (m) => app.log.warn(m),
+    // Owner-only chat runs: a Recent Work review (it is a shared job) samples no chat-path run, whoever launches it.
+    chatRunHidden: (runId, actorId) => plainChatRunHidden(chatRunPrivacy, runId, actorId),
   });
   if (typeof (adapter as Partial<CoreAdapter>).registerWorkflow === 'function') {
     try {
@@ -1570,9 +1591,12 @@ export async function createServer(
   const workingDocsMade = new Promise<WorkingDocService>((resolve) => { workingDocsReady = resolve; });
   const runLearnings = new RunLearningsService({
     adapter: {
-      sessionsDetail: () => adapter.sessionsDetail(),
-      runView: (id) => adapter.runView(id),
-      runEvents: (id) => adapter.runEvents(id),
+      // Owner-only chat runs: run learnings never see a private chat run (no title, steer, ruling or context text can reach a
+      // distil run, a handoff or the approve queue), and startup recovery cannot re-end one. No owner is asked: a private run
+      // is not learned from for anyone (an unknown or null owner fails closed the same way).
+      sessionsDetail: async () => (await adapter.sessionsDetail()).filter((v) => !isPrivateChatRun(chatRunPrivacy, v.session.id)),
+      runView: async (id) => (isPrivateChatRun(chatRunPrivacy, id) ? undefined : adapter.runView(id)),
+      runEvents: async (id) => (isPrivateChatRun(chatRunPrivacy, id) ? null : adapter.runEvents(id)),
       seatsForWorkflow: (id) => adapter.seatsForWorkflow(id),
       launchRun: (input) => adapter.launchRun(input),
       // A distil run that stops at a gate is crew's to end, never the operator's: on the record as run-learnings.
@@ -1583,6 +1607,7 @@ export async function createServer(
       },
     },
     submit: submitLearning,
+    newWorkSeats: readNewWorkSeats,
     // (crew#1408) The person's Goal, Approach and Constraints from the run's context document, once it is made (further
     // down: the start-up recovery may ask first, and waits).
     personContext: async (runId) => (await workingDocsMade).personContextOf(runId),
@@ -1779,6 +1804,7 @@ export async function createServer(
     },
     audit,
   });
+  registerStudioUsage(app, studioUsageCatalog(options?.studioRoot ?? defaultStudioRoot()), new StudioUsage(crewStateDir));
   registerInsightsRoutes(app, {
     store: insightsStore,
     service: reviewService,
@@ -1792,7 +1818,8 @@ export async function createServer(
               if (resolve === null) return Promise.reject(new Error('no resolver'));
               return resolve(req);
             }, () => adapter.sessionsDetail()),
-            collect: (opts, nowMs) => reviewService.collect(opts, nowMs),
+            // The run-cost facts are a shared report: no chat-path run is counted in them.
+            collect: (opts, nowMs) => reviewService.collect({ ...opts, excludeRun: (id) => plainChatRunHidden(chatRunPrivacy, id, undefined) }, nowMs),
           },
         }
       : {}),
@@ -2103,9 +2130,14 @@ export async function createServer(
               .map((u) => u.assigned_cli as string);
           const cursorUnit = cursor === undefined ? undefined : v.units.find((u) => u.ord === cursor.ord);
           const routing = cursorUnit?.routing;
+          const chatId = askPaths.chatOf(v.session.id);
+          const cli = cursor?.cli;
+          const managedLocalTurn = chatId !== undefined && cli !== undefined
+            && chatTurns.turnOf(chatId, cli)?.localSeats?.includes(cli) === true;
           const avoid = [
             ...new Set([
-              ...(cursor?.role === 'evaluator' ? seatsOfRole('creator') : []),
+              ...(v.cursor_review_excluded_seats
+                ?? (cursor?.role === 'evaluator' ? seatsOfRole('creator') : [])),
               ...(cursor?.role === 'creator' ? seatsOfRole('evaluator') : []),
               ...(routing?.method === 'evaluator_distinct' ? [routing.was] : []),
             ]),
@@ -2114,6 +2146,7 @@ export async function createServer(
             id: v.session.id,
             ord: cursor?.ord ?? v.session.unit_ix,
             ...(cursor?.cli !== undefined ? { cli: cursor.cli } : {}),
+            ...(cursorUnit?.reviewer_seat ? { selectedReviewer: cursorUnit.reviewer_seat } : {}),
             ...(Array.isArray(v.session.clis) ? { seats: v.session.clis } : {}),
             ...(avoid.length > 0 ? { avoid } : {}),
             // crew#833: the seats THIS RUN benched (`benched_seats`, engine ≥ wave 6) are never a
@@ -2123,6 +2156,7 @@ export async function createServer(
               : {}),
             // crew #580 / #581: a tool cursor is notified about, never reassigned.
             ...(cursor !== undefined ? { executor: cursor.executor } : {}),
+            ...(managedLocalTurn ? { managedLocalTurn } : {}),
           };
         }),
     broadcast: (frame) => broadcast(frame),
@@ -2224,7 +2258,6 @@ export async function createServer(
   // Chat turns (F-RECON-017): which seats are mid-turn in which chat, folded from the same
   // CoreEvent stream below; `POST /chats/:id/messages` refuses a send to a busy seat and the
   // chat frames leave here stamped with the `turn_id` they answer.
-  const chatTurns = new ChatTurnIndex();
   /** DES-VOICE: the notes said by voice (the inject route remembers, the event path and the events read stamp). */
   const voiceInputs = new VoiceInjectInputs();
   // ASK-C2 (DES-ASK-TEAM-CHAT-001 §5.2): the ask relay — the answer unit's deltas as chatDelta, the
@@ -2243,6 +2276,7 @@ export async function createServer(
           ord: u.ord,
           status: String(u.status),
           assigned_cli: u.assigned_cli ?? null,
+          modelUnavailable: u.denial_reason?.includes('model_not_in_accessible_catalog') === true,
           ...(typeof la === 'number' ? { last_attempt: la } : {}),
         };
       });
@@ -2259,6 +2293,11 @@ export async function createServer(
   // chat attachments, both under `<state home>/chats/`. Only DELETE /chats/:id removes either.
   const chatAttachments = new ChatAttachmentStore();
   const chatHistory = new ChatHistoryStore(chatTranscripts, chatAttachments);
+  if (auth.mode === 'required') {
+    const { repaired, unresolved } = recoverDocumentRuns(chatHistory, runTimingIndex, docBindings);
+    if (repaired || unresolved) app.log.info({ repaired, unresolved }, 'Document run ownership recovery');
+    chatHistory.recoverPrivateRuns(runTimingIndex);
+  }
   // Chat citations (crew#561, F-RC1-117): what the seat CITED, checked against the very read roots
   // the daemon handed it. Runs off the reply's own path — after the broadcast below — and publishes
   // one `chatCitations` frame per reply; the seat's text is never edited.
@@ -2597,7 +2636,8 @@ export async function createServer(
     // off the hot path, logged. Only runs THIS daemon launched are known here, by design.
     // crew#552: an onboarding completion queues its capture; a chained capture's end frees the slot.
     onboardingCapture.onEvent(event);
-    runLearnings.onEvent(event);
+    // Owner-only chat runs are no input to run learnings (the service's adapter hides them too).
+    if (session === undefined || !isPrivateChatRun(chatRunPrivacy, session)) runLearnings.onEvent(event);
     recordBaseUnfetched(event, audit, DAEMON_ACTOR, (message) => app.log.warn(message));
     // crew-0183: a run resolved its base, so its D8 re-indexes its repo's graph at that base; the repo watcher brings
     // the graph back to the checkout once nothing holds it. Any launch, crew's or the engine's own (campaign nodes).
@@ -2698,6 +2738,7 @@ export async function createServer(
   // `skillsSnapshotHanded` report or the terminal frame (live-generations.ts). Unregistered on
   // close like the event listener.
   const offLaunch = adapter.onLaunch((notice) => {
+    membershipIndex.onLaunch(notice);
     skillsRuntime?.launched(notice);
   });
   app.addHook('onClose', async () => {
@@ -2799,7 +2840,12 @@ export async function createServer(
     const bearer = bearerHashOf(req);
     if (bearer !== null) auth.tokens?.bind(bearer, socket as unknown as BoundSocket);
     // Late-join gets no replay; the studio reconciles with a one-shot GET /runs.
-    registerClient(socket as unknown as WebSocket);
+    // Owner-only plain-chat runs: frames about such a run reach only its opener's sockets (the actor is pinned at upgrade).
+    const wsActorId = (req as { actor?: { id: string | null } }).actor?.id ?? null;
+    // Output boundary (G17): the audience of EVERY frame is derived here, at the last point before the socket write, from all the
+    // run and chat ids it names at any depth (team rows, interactive and project relays, tool records, chained runs), not only
+    // the top-level `session` or `chat` (api/chat-run-privacy.ts `frameHiddenFrom`; fail closed, local mode untouched).
+    registerClient(socket as unknown as WebSocket, (frame) => !frameHiddenFrom(chatRunPrivacy, frame, wsActorId));
   });
 
   // One dedicated WS channel per PTY: /ws/terminals/:id (DES-TERMINAL-001 §6).
@@ -2847,6 +2893,7 @@ export async function createServer(
     store: mcpRegistryStore,
     catalogs: mcpRegistry.catalogs,
     secret: (ref) => resolveSecret(ref, mcpSecrets),
+    hasSavedSecret: (ref) => mcpRegistry.hasSavedSecret(ref),
     // (DES-MCP-OAUTH) The registry's sign-ins: one token cache and one write-back lock for every caller.
     signedIn: (config, stored) => mcpRegistry.sentValue(config, stored, true),
     record: sourceReads,
@@ -3109,6 +3156,7 @@ export async function createServer(
       },
       // The SAME standing accessor the seams and the adapter launch with (F-RECON-002/003).
       rosterWithStanding,
+      managedSeats,
       retryIndex,
       groupIndex,
       runTimingIndex,
@@ -3149,10 +3197,21 @@ export async function createServer(
       // DES-CHAT-ARTIFACTS-001 §5.2 (A3): chat-made documents; `create` is real only when the draft seam is armed.
       docBindings,
       docLandings,
-      ...(draftSub !== null ? { launchBoundDraft: draftSub.launchBound, fenceBoundDraft: draftSub.fenceBound } : {}),
+      ...(draftSub !== null ? {
+        launchBoundDraft: (spec) => {
+          if (auth.mode === 'required') markDocumentRun(chatHistory, docBindings, spec, runTimingIndex);
+          return draftSub.launchBound(spec);
+        },
+        fenceBoundDraft: draftSub.fenceBound, readBoundDraft: draftSub.readBoundDraft,
+      } : {}),
       // A5: a refine is real only when the chat seam is armed AND the draft seam is (its landing watch settles every
       // proposal-bound attempt on `version.created` / `draft.conflict`; codex A5 r1).
-      ...(chatSub !== null && draftSub !== null ? { launchBoundRefine: chatSub.launchBound } : {}),
+      ...(chatSub !== null && draftSub !== null ? {
+        launchBoundRefine: (spec) => {
+          if (auth.mode === 'required') markDocumentRun(chatHistory, docBindings, spec, runTimingIndex);
+          return chatSub.launchBound(spec);
+        },
+      } : {}),
       // crew#899: a chat's checkouts are brought to their upstream (when clean) before it reads them.
       freshenCheckout: (root: string) => freshenCheckout(root),
       ...(skillsRuntime !== undefined ? { skills: skillsRuntime } : {}),
@@ -3187,9 +3246,11 @@ export async function createServer(
       // wicked-core#411 / crew#497: the live state-home classification the routes report and gate on.
       stateHome: stateHomeWatch,
       repoWatch: repoWatcher,
-      // DES-RUNS-REVIEW-001 §3: a hand launch of the review is prepared like a scheduled one (its coverage = the schedule's).
-      reviewLaunch: async (input: LaunchRunInput) => {
-        await reviewService.prepareLaunch(input, { trigger: 'manual', scheduleId: null, projectIds: reviewProjects() });
+      // A manual Retro may scope its snapshot to the project selected in the catalog.
+      reviewLaunch: async (input: LaunchRunInput, projectScope?: string) => {
+        await reviewService.prepareLaunch(input, {
+          trigger: 'manual', scheduleId: null, projectIds: projectScope === undefined ? reviewProjects() : [projectScope],
+        });
       },
       reviewLaunchRefused: (runId: string, reason: string) => reviewService.launchRefused(runId, reason),
       runLearnings,
@@ -3320,6 +3381,7 @@ export async function createServer(
       typeof adapter.interactionRequests === 'function' ? ((await adapter.interactionRequests(undefined, undefined)) ?? []) : [],
     projectOf: (id) => membershipIndex.projectOf(id),
     landsDoctrine: isSteeringAuthorRun,
+    runHiddenFrom: (req, runId) => plainChatRunHidden(chatRunPrivacy, runId, (req.actor ?? LOCAL_ACTOR).id),
   });
   // Program DES-POWER-MODE §8.3/§9 (spike 3): the run's working document — a wicked-interactive document of kind
   // `phase-report` — and the steering notes a person's edits of it become. Steering rides the engine's operator
@@ -3416,8 +3478,8 @@ export async function createServer(
   // the engine at bootstrap (core#124) but never moved — resume every run whose trail ends on that
   // frame, once, and audit it as `run.resumed {via: 'boot'}`; a live run (trail continues) is untouched.
   //
-  // DES-CHAT-ARTIFACTS-001 §6.2 (A3): proposal-bound runs are reconciled FIRST and skipped by that sweep. An `accepting`
-  // proposal whose run exists is decided; every attempt without a recorded outcome either landed while the daemon was
+  // DES-CHAT-ARTIFACTS-001 §6.2 (A3): proposal-bound runs are reconciled FIRST and skipped by that sweep. A
+  // human hold stays open, with a verified draft observer if possible. Other attempts either landed while the daemon was
   // down (crew had announced it and the document's head moved past its base) or lost its seam flight in the restart:
   // its engine run is cancelled to a confirmed terminal state, `landing_failed` says "interrupted by a restart", and
   // only then are the chat and the document released and Try again offered. Never a redispatch.
@@ -3437,6 +3499,12 @@ export async function createServer(
     return reconcileBoundAttempts({
       bindings: docBindings,
       sessions: () => adapter.sessionsDetail(),
+      records: (chatId) => chatHistory.messages(chatId) ?? [],
+      current: (runId) => adapter.runView(runId),
+      projectOf: (runId) => membershipIndex.projectOf(runId),
+      ...(draftSub === null ? {} : { watchHeld: draftSub.watchHeld }),
+      canRecordHeld: (b, a, actor) => draftSub !== null && (a.op !== 'refine' || chatSub !== null)
+        && canRecordHeldLaunch(chatHistory, runTimingIndex, docBindings, auth.mode === 'required', b, a, actor),
       cancelRun: (runId) => adapter.cancelRun(runId),
       docVersions: (projectId, doc) => docVersionsOf(interactiveDocsRoot(projectId ?? undefined), doc),
       chatIdOf: (chatId, instance) => chatHistory.idOfInstance(chatId, instance),
@@ -3451,7 +3519,10 @@ export async function createServer(
       hasLandingFailed: (runId) => runTimingIndex.landingFailedOf(runId) !== undefined,
       // Every attempt's document link, every boot (the ledger row of a run a crash recovered may not exist).
       linkDocument: (runId, doc) => docRuns.set(runId, doc),
-      onOutcome: onBoundOutcome,
+      onOutcome: (ref, id, outcome) => {
+        draftSub?.clearFinishedSnapshots(id);
+        onBoundOutcome(ref, id, outcome);
+      },
       log: (m) => app.log.warn(m),
     });
   }
@@ -3478,6 +3549,11 @@ export async function createServer(
       // We own every Cache-Control value via setHeaders (§4.3) — disable the
       // plugin's automatic header so it can't override us.
       cacheControl: false,
+      // Reproducible archives normalize timestamps. Two different shells can have
+      // the same size and mtime, so neither metadata validator can rule out an
+      // update. Always send the small HTML shell. Hashed assets stay immutable.
+      etag: false,
+      lastModified: false,
       index: ['index.html'],
       // `@fastify/static` v10 hands this callback a FastifyReply; v9 handed it the raw
       // ServerResponse. That is a genuine breaking change, not a typings correction — v10's
@@ -3485,7 +3561,7 @@ export async function createServer(
       setHeaders: (reply, pathName) => {
         const p = pathName.replace(/\\/g, '/');
         if (p.endsWith('/index.html')) {
-          // HTML must revalidate so a redeploy's new asset hashes are picked up.
+          // Browsers must request the document to discover the active bundle.
           reply.header('Cache-Control', 'no-cache');
           // EP-C1 (§8.2): the shell says what any frame in it may point at — crew's editors route,
           // crew's interactive proxy, blob: and data:. A self-navigating plugin can reach nothing else.

@@ -281,18 +281,25 @@ async function atomicWrite(path: string, text: string): Promise<void> {
  * declaration per daemon). The roster reads it synchronously to give a seat standing without a sign-in (crew#2165).
  */
 let servedBySeat: ReadonlyMap<string, string[]> = new Map();
+let defaultBySeat: ReadonlyMap<string, string> = new Map();
 function remember(d: LocalModelsDeclaration): void {
   const m = new Map<string, string[]>();
   for (const b of d.backends) for (const seat of b.seats) m.set(seat, [...(m.get(seat) ?? []), ...b.models.map((x) => `local-${b.name}/${x}`)]);
   servedBySeat = m;
+  defaultBySeat = new Map(Object.entries(d.defaults).map(([seat, model]) => [seat, `local-${model}`]));
 }
 /** `local-<backend>/<model>` ids a declared local backend serves to this CLI (empty = none). */
 export function localModelsServing(seat: string): string[] {
   return servedBySeat.get(seat) ?? [];
 }
+/** The managed local default for this seat, if Studio controls the declaration. */
+export function localModelDefault(seat: string): string | undefined {
+  return pinnedLocalModelsFile() === null ? defaultBySeat.get(seat) : undefined;
+}
 /** Test seam: forget the snapshot. */
 export function forgetLocalModels(): void {
   servedBySeat = new Map();
+  defaultBySeat = new Map();
 }
 
 export class CorruptDeclarationError extends Error {

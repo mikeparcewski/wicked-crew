@@ -672,6 +672,19 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/chats/:id/followups/:runId",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": [
+        200,
+        403,
+        404,
+        409,
+        503
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/chats/:id/messages",
       "requestType": null,
       "responseType": "ChatMessagesResponse",
@@ -1296,6 +1309,31 @@
         404,
         409,
         502
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/insights/usage",
+      "requestType": null,
+      "responseType": "StudioUsageResponse",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        503
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/insights/usage",
+      "requestType": "StudioUsageBatch",
+      "responseType": "StudioUsageReceipt",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        413,
+        503
       ]
     },
     {
@@ -3344,6 +3382,27 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v1/seat-defaults",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/seat-defaults",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": []
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/seat-defaults/:key",
+      "requestType": null,
+      "responseType": null,
+      "statusCodes": []
+    },
+    {
       "method": "DELETE",
       "path": "/api/v1/seats/:cli/container-login",
       "requestType": null,
@@ -3929,9 +3988,46 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/system/cluster/inspect",
+      "requestType": "ClusterInspectionRequest",
+      "responseType": "ClusterInspection",
+      "statusCodes": [
+        200,
+        400,
+        403,
+        409,
+        503
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/system/cluster/install",
       "requestType": "ClusterInstallRequest",
       "responseType": "ClusterInstallResponse",
+      "statusCodes": [
+        202,
+        400,
+        403,
+        409,
+        503
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/system/cluster/options",
+      "requestType": null,
+      "responseType": "ClusterSetupOptions",
+      "statusCodes": [
+        200,
+        403,
+        503
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/cluster/setup",
+      "requestType": "ClusterSetupRequest",
+      "responseType": "ClusterSetupStatus",
       "statusCodes": [
         202,
         400,
@@ -3949,6 +4045,18 @@
         202,
         403,
         409
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/seat-images/check",
+      "requestType": null,
+      "responseType": "CheckSeatImagesResponse",
+      "statusCodes": [
+        202,
+        403,
+        409,
+        503
       ]
     },
     {

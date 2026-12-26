@@ -261,6 +261,7 @@ export interface SeatGovernanceDiagnostic {
 }
 
 export interface DiagnosticSeatInput extends GovernanceSeatInput {
+  compatibility?: { status: string; checks: readonly string[] };
   enabled_for_council?: unknown;
   acp?: { os_sandbox?: unknown; verified_version?: unknown; acp_input_governance?: unknown } | null;
 }
@@ -270,8 +271,10 @@ export function seatGovernanceDiagnostics(seats: readonly DiagnosticSeatInput[])
     const modes = seatGovernanceModes(seat);
     const bound = modes.scoped_bound;
     const pinned = typeof seat.acp?.verified_version === 'string';
-    const input_governance =
-      bound.mode !== 'admitted' ? 'unenforced' : pinned && seat.version_pin?.matched !== true ? 'claimed' : 'enforced';
+    const verified = seat.compatibility
+      ? seat.compatibility.status === 'supported' && seat.compatibility.checks.includes('gate failure blocks writes')
+      : !pinned || seat.version_pin?.matched === true;
+    const input_governance = bound.mode !== 'admitted' ? 'unenforced' : verified ? 'enforced' : 'claimed';
     return {
       cli: seat.key,
       enabled_for_council: seat.enabled_for_council !== false,

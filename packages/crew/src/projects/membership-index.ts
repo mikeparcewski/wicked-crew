@@ -4,13 +4,11 @@
  *
  * A latency layer, NOT truth: the membership table in core.db is authoritative; this map exists
  * because the tag is applied on the synchronous event fan-out path where an engine read per frame
- * is unaffordable. It hydrates once from the engine at server start and is updated by exactly the
- * route handlers that change memberships (launch-with-projectId, attach, detach) — the same
- * post-commit points that emit the bus events, so the map can only lag by a failed hydrate, never
- * diverge silently.
+ * is unaffordable. Hydrate once at startup, then follow accepted project launches (including
+ * App turns that bypass POST /runs) and explicit membership changes after they commit.
  */
 
-import type { CoreAdapter } from '../core/adapter.js';
+import type { CoreAdapter, LaunchNotice } from '../core/adapter.js';
 
 export class MembershipIndex {
   private readonly runToProject = new Map<string, string>();
@@ -37,6 +35,13 @@ export class MembershipIndex {
           err instanceof Error ? err.message : String(err)
         }`,
       );
+    }
+  }
+
+  /** Core commits the membership and the run together. A resume must never undo a later detach. */
+  onLaunch(notice: LaunchNotice): void {
+    if (notice.kind === 'run' && notice.status === 'accepted' && notice.projectId !== undefined) {
+      this.set(notice.id, notice.projectId);
     }
   }
 

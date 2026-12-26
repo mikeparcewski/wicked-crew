@@ -25,6 +25,7 @@ import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readd
 import { join } from 'node:path';
 
 import { ARTIFACT_REF } from '../api/chat-context.js';
+import type { PacketLayout } from './source-packet.js';
 
 /** One attempt at the document: a run, its starting head, and how it ended. */
 export interface DocBindingAttempt {
@@ -47,6 +48,10 @@ export interface DocBindingAttempt {
   /** Crew is handing the run to the engine (set right before the launch call, cleared if it throws): a crash between the
    *  engine accepting it and {@link launchedAt} still leaves the document busy until the boot reconcile looks. */
   launchingAt?: number;
+  /** Digest of the complete repository input before this worker got access. Never reconstructed from the inbox. */
+  snapshotHash?: string;
+  /** Launch-specific ordering and disclosures for restart, without source content. */
+  packetLayout?: PacketLayout;
   /** The run was handed to the engine (unix millis). */
   launchedAt?: number;
   /** Crew announced the draft (`draft.completed`) at this time: from here, only a landing or a refusal ends it. */
@@ -99,7 +104,7 @@ export interface DocBinding {
 }
 
 /** A packet file name: a lowercase word, then id characters. Never a path. */
-export const PACKET_NAME = /^(brief|conversation|message|run|doc|attachment|page|MANIFEST)-[A-Za-z0-9._-]{1,200}$/;
+export const PACKET_NAME = /^(brief|conversation|person|message|run|doc|attachment|page|prior-draft|MANIFEST)-[A-Za-z0-9._-]{1,200}$/;
 
 const sha256 = (b: Buffer | string): string => createHash('sha256').update(b).digest('hex');
 
@@ -215,9 +220,13 @@ export class DocBindingStore {
     return true;
   }
 
-  markLaunching(ref: string, runId: string): void {
+  markLaunching(ref: string, runId: string, snapshotHash?: string, layout?: PacketLayout): void {
     this.update(ref, runId, (a) => {
       a.launchingAt = this.now();
+      if (snapshotHash === undefined) delete a.snapshotHash;
+      else a.snapshotHash = snapshotHash;
+      if (layout === undefined) delete a.packetLayout;
+      else a.packetLayout = structuredClone(layout);
       return true;
     });
   }
@@ -226,6 +235,8 @@ export class DocBindingStore {
     this.update(ref, runId, (a) => {
       if (a.launchingAt === undefined) return false;
       delete a.launchingAt;
+      delete a.snapshotHash;
+      delete a.packetLayout;
       return true;
     });
   }

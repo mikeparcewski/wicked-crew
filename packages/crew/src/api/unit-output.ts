@@ -127,14 +127,14 @@ export function outputUnavailableReason(unit: WorkUnit): string {
 
 // ── Which attempt the stored transcript is (crew#848) ─────────────────────────────────────────
 //
-// wicked-core keeps ONE `work_output` record per unit and writes it only when an attempt's output
-// FOLDS (step status `ok`); a re-dispatch that folds overwrites it, but an attempt that ends
-// `timed_out` / `cancelled` / `failed` leaves by the backstop and writes nothing. So after a
-// rework whose attempt 1 timed out, the stored record is still attempt 0's — and the endpoint used
-// to serve it as "the" output with no attempt named, so a skin showed a superseded transcript as
-// the current one. The run's durable event log does carry one `unitOutputCaptured {attempt,
-// outputBytes, stepStatus}` per attempt; this module reads it to say which attempt the stored
-// bytes are, which attempts exist, and why a later one has no transcript.
+// wicked-core keeps one RESOLUTION record per unit (`work_output`, written when an attempt folds), and, since core#791,
+// one record per ATTEMPT whatever its outcome (`unitTranscript(unit, attempt)`), so a failed attempt's text IS retained,
+// keyed by attempt. The binding's `workOutput` is not the resolution record alone: it returns the transcript output,
+// INCLUDING a rejected unit's partial (sealed core src/actor.rs, `get_unit_transcript(..).and_then(|t| t.output)`); the
+// engine-internal `get_work_output` is separate and never promotes a partial. So the stored text can be a failed or
+// rejected attempt's partial, and after a rework it is not necessarily the last ok attempt's. This module asks the
+// engine which attempt it is (`unitTranscript`) and, only when the engine cannot say, reads the run's durable event
+// log: one `unitOutputCaptured {attempt, outputBytes, stepStatus}` per attempt, matched by byte count and never guessed.
 
 /** One captured attempt of one unit, from the run's durable event log. */
 export interface CapturedAttempt {
@@ -160,29 +160,51 @@ export function capturedAttempts(events: readonly Record<string, unknown>[], ord
   return [...byAttempt.values()].sort((a, b) => a.attempt - b.attempt);
 }
 
+/** Which attempt the stored bytes are, by byte count alone: `attempt` or `null`, and `ambiguous` when several
+ * attempts fit and the log cannot choose between them (the caller must not label the bytes then). */
+export interface StoredAttribution { attempt: number | null; ambiguous: boolean }
+
 /**
- * The attempt the stored transcript belongs to: the LATEST captured attempt that folded (`ok`)
- * whose byte count matches the stored text, else the latest `ok` attempt (an engine that does not
- * report `outputBytes`), else `null` when the log cannot say. Frames with no `stepStatus` count as
- * folded only when no frame carries one.
+ * Attribution by byte count, used ONLY when the engine cannot name the attempt itself (`unitTranscript`).
+ * Order: the LATEST folded (`ok`) attempt with the same byte count (a later folded attempt overwrites the stored
+ * record, so among folded attempts the latest is the right one) when no failed attempt has that count either; a
+ * failed (`timed_out`/`cancelled`/`failed`, i.e. an explicit non-ok status) attempt with the same count is
+ * attributed only when it is the ONLY attempt of that length; a failed attempt sharing its length with a folded
+ * attempt or with another failed attempt is ambiguous, never guessed. A stored text of 0 bytes never claims a
+ * failed attempt (no evidence). No match: the last folded attempt only when it reports no byte count; an explicit mismatch leaves the bytes unlabelled.
  */
-export function storedAttempt(attempts: readonly CapturedAttempt[], output: string): number | null {
+export function attributeStored(attempts: readonly CapturedAttempt[], output: string): StoredAttribution {
   const bytes = Buffer.byteLength(output, 'utf8');
-  // A status-less frame counts as folded only on an engine that reports no statuses at all; once
-  // any frame carries one, only `ok` folds (a status-less failed attempt must not claim the bytes).
   const statusless = attempts.every((a) => a.stepStatus === null);
-  const folded = attempts.filter((a) => a.stepStatus === 'ok' || (statusless && a.stepStatus === null));
-  const exact = [...folded].reverse().find((a) => a.outputBytes === bytes);
-  if (exact !== undefined) return exact.attempt;
-  const last = folded[folded.length - 1];
-  return last === undefined ? null : last.attempt;
+  const isFolded = (a: CapturedAttempt) => a.stepStatus === 'ok' || (statusless && a.stepStatus === null);
+  const folded = attempts.filter(isFolded);
+  const foldedMatches = folded.filter((a) => a.outputBytes === bytes);
+  // A status-less frame in a log that carries statuses is "unknown", not "failed": it never competes.
+  const failedMatches = bytes === 0 ? [] : attempts.filter((a) => !isFolded(a) && a.stepStatus !== null && a.outputBytes === bytes);
+  if (failedMatches.length === 0) {
+    const exact = foldedMatches[foldedMatches.length - 1];
+    if (exact !== undefined) return { attempt: exact.attempt, ambiguous: false };
+    // No attempt has the stored byte count. The last folded attempt is the answer only for an engine that does not
+    // report `outputBytes`; an explicit count that differs is a mismatch and the bytes stay unlabelled.
+    const last = folded[folded.length - 1];
+    return { attempt: last === undefined || last.outputBytes !== null ? null : last.attempt, ambiguous: false };
+  }
+  if (failedMatches.length === 1 && foldedMatches.length === 0) return { attempt: failedMatches[0]!.attempt, ambiguous: false };
+  return { attempt: null, ambiguous: true };
+}
+
+/** The attempt the stored transcript belongs to by byte count (see `attributeStored`), `null` when none or ambiguous. */
+export function storedAttempt(attempts: readonly CapturedAttempt[], output: string): number | null {
+  return attributeStored(attempts, output).attempt;
 }
 
 /** Why `attempt` has no transcript of its own while the stored one is `served`'s. */
-export function attemptUnavailableReason(unit: WorkUnit, attempt: CapturedAttempt, served: number | null): string {
+export function attemptUnavailableReason(unit: WorkUnit, attempt: CapturedAttempt, served: number | null, ambiguous = false): string {
   const status = attempt.stepStatus ?? 'unknown';
   const kept =
-    served === null
+    ambiguous
+      ? 'The stored transcript cannot be attributed to one attempt: more than one attempt has its byte count and the engine did not name it.'
+      : served === null
       ? 'wicked-core holds no transcript for this unit.'
       : `The transcript wicked-core holds for this unit is attempt ${served}'s (GET ${API_PREFIX}/runs/${unit.session_id}/units/${unit.ord}/output?attempt=${served}).`;
   return (
@@ -190,5 +212,17 @@ export function attemptUnavailableReason(unit: WorkUnit, attempt: CapturedAttemp
     (attempt.outputBytes !== null ? ` after ${attempt.outputBytes} bytes of output` : '') +
     `. wicked-core stores one transcript per unit and writes it only when an attempt's output folds ` +
     `(status ok), so this attempt's text was not retained. ${kept}`
+  );
+}
+
+/** Why an attempt has no text when the ENGINE answered for it (it keeps every attempt, so "one transcript per unit" is not the cause). */
+export function engineAttemptReason(unit: WorkUnit, attempt: CapturedAttempt, record: 'blank' | 'none'): string {
+  const status = attempt.stepStatus ?? 'unknown';
+  return (
+    `Attempt ${attempt.attempt} of unit ${unit.ord} ended ${status}` +
+    (attempt.outputBytes !== null ? ` after ${attempt.outputBytes} bytes of captured output` : '') +
+    (record === 'blank'
+      ? `. wicked-core kept this attempt's record, and its output text is empty (nothing was stored for it, or it was redacted to nothing).`
+      : `. wicked-core returned no record for this attempt, so there is no text to serve for it.`)
   );
 }

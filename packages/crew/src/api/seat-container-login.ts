@@ -1,3 +1,4 @@
+import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { FastifyInstance } from 'fastify';
@@ -8,11 +9,12 @@ import type { SeatContainerLoginOutcome } from '../core/types.js';
 import type { RosterWithStanding } from './roster-standing.js';
 import type { SeatHealthTracker } from './seat-health.js';
 import { execCapped } from '../core/exec.js';
-import { CONTEXT_NOTE, RANCHER_CONTEXT, clearNamespaceMissing, clusterInstallCommand, noteNamespaceMissing, engineCommand, publicText, type EngineSpot } from './cluster-status.js';
+import { clearNamespaceMissing, setupHint, noteNamespaceMissing, engineCommand, publicText, type EngineSpot } from './cluster-status.js';
 import { canonicalize } from '../projects/state-home-preflight.js';
 import { crewStateHome, stateHomeOfDb } from '../projects/state-home.js';
 import { homeless } from './seat-standing.js';
 import { deliverLoginCallback, parseLoginCallback, undeliveredReason } from './seat-login-callback.js';
+import { probeCommand } from './seat-probe.js';
 
 export type SeatLoginVerb = 'argv' | 'ingest' | 'status' | 'sign-out' | 'abandon';
 export type ExecLike = (
@@ -56,15 +58,19 @@ export function defaultSeatFloor(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /** The seats whose sign-in the engine's `seat-login` runs. */
-export const CONTAINER_LOGIN_CLIS: readonly string[] = ['claude', 'codex', 'pi', 'opencode', 'copilot'];
+export const CONTAINER_LOGIN_CLIS: readonly string[] = ['claude', 'codex', 'pi', 'opencode', 'copilot', 'agy'];
 
 export function isContainerLoginCli(cli: string): boolean {
   return CONTAINER_LOGIN_CLIS.includes(cli);
 }
 
+export function isNativeAgyHostLogin(cli: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return cli === 'agy' && isHostSeatFloor(env);
+}
+
 /** Where a container seat's one-time sign-in runs (the engine's `seat_login::host_login`): codex, pi and
  *  opencode run THIS host's own CLI (their browser logins call back on a host loopback port), so they need
- *  it installed here; claude and copilot sign in inside a login container and need nothing on the host. */
+ *  it installed here. Claude, Copilot and Antigravity sign in inside a login container. */
 export function containerSignInOn(cli: string): 'host' | 'container' {
   return ['codex', 'pi', 'opencode'].includes(cli) ? 'host' : 'container';
 }
@@ -131,16 +137,16 @@ export const isNamespaceMissing = (stderr: string): boolean => NAMESPACE_MISSING
 export function clusterRefusal(stderr: string, cli: string, label: string, engine: EngineSpot = { exe: null, home: null }): { code: ClusterKind; error: string } | null {
   const m = CLUSTER_KIND_RE.exec(stderr);
   if (m === null) return null;
-  const INSTALL_HINT = `run \`${clusterInstallCommand(engine)}\` (${CONTEXT_NOTE})`;
+  const check = setupHint(engine);
   const code = m[1] as ClusterKind;
   // The engine's own why (credential shapes redacted, home paths spelled ~): what the kind alone
   // cannot say (a rollout still starting vs a missing controller, a refused vs an inconclusive probe).
   const said = loginDetail(publicText(m[2] ?? ''));
   const why = said !== '' ? ` The cluster said: ${said.replace(/[.\s]+$/, '')}.` : '';
   const error: Record<ClusterKind, string> = {
-    no_cluster: `No Kubernetes cluster is set up for this daemon, so the ${label} sign-in can't start. To set one up, ${INSTALL_HINT}, then try again.`,
+    no_cluster: `No Kubernetes cluster is set up for this daemon, so the ${label} sign-in can't start. ${check} Then try again.`,
     cluster_unreachable: `Kubernetes isn't answering, so the ${label} sign-in can't start. Start Rancher Desktop with Kubernetes on, then try again.`,
-    controller_missing: `The cluster's sandbox controller isn't ready (missing, still starting, or not the pinned version), so the ${label} sign-in can't start.${why} If it stays so, ${INSTALL_HINT}, then try again.`,
+    controller_missing: `The cluster's sandbox controller isn't ready (missing, still starting, or not the pinned version), so the ${label} sign-in can't start.${why} If the controller stays unavailable, check with its administrator. ${check}`,
     pids_unlimited: `The cluster could not show that it limits each pod's processes, so sign-ins and seats are refused.${why} Set the kubelet's pod-max-pids to 4096 (Rancher Desktop: a k3s argument), then try again.`,
     policy_refused: `The cluster refused the ${label} sign-in pod.${why} Fix what it names, then try again.`,
     admission_pending: `The ${label} sign-in pod could not start yet: the cluster has no room for it now, or it is still starting.${why} Try again in a minute.`,
@@ -159,14 +165,10 @@ export function signInFailure(stderr: string, cli: string, engine?: EngineSpot):
   };
   const k8s = clusterRefusal(stderr, cli, label, engine);
   if (k8s !== null) return k8s;
-  // A fresh state home boots "cluster ok", but this daemon's own namespace is created only by `cluster install`; the
-  // first sign-in then fails with kubectl's `namespaces "wicked-sys-w…" not found`. Say what is missing and the one fix.
-  // The reply is a 502, whose body has every file path taken out (server-error-body.ts), so the sentence names the command
-  // with a placeholder for the folder; Nerve Center → Infra spells it out in full (the engine reports the missing namespace).
+  // A fresh profile can reach a shared controller and still lack its own namespace.
   if (NAMESPACE_MISSING_RE.test(stderr)) return {
     code: 'no_cluster',
-    error: `This daemon's own Kubernetes namespace isn't set up yet (a fresh install needs it once), so the ${label} sign-in can't start. ` +
-      `Run \`wicked-core cluster install --admin-context ${RANCHER_CONTEXT} --home <this daemon's state home>\` (Nerve Center → Infra shows it filled in; ${CONTEXT_NOTE}), then try again.`,
+    error: `This profile's own Kubernetes namespace isn't set up yet, so the ${label} sign-in can't start. Open Seats → Runtime and choose Connect an existing runtime.`,
   };
   if (/is not installed on this host/i.test(stderr)) {
     const command = stderr.match(/\b(?:npm (?:install|i) (?:-g |--global )?[@a-z0-9_./-]+|brew install [a-z0-9_./-]+|uv tool install [a-z0-9_./-]+)/i)?.[0];
@@ -199,6 +201,9 @@ export const SIGNIN_SILENT_MS = 45_000;
 
 /** The outcome of a sign-in whose terminal showed nothing within {@link SIGNIN_SILENT_MS}. */
 export function silentSignIn(cli: string): string {
+  if (isNativeAgyHostLogin(cli)) {
+    return `Antigravity printed nothing within ${SIGNIN_SILENT_MS / 1000} s, so Studio closed the sign-in. Check that agy runs on the daemon host, then try again.`;
+  }
   return `The ${cli} sign-in showed nothing within ${SIGNIN_SILENT_MS / 1000} s, so it was closed: ` +
     `${containerSignInOn(cli) === 'host' ? `the host's ${cli} never started or printed nothing` : `kubectl exec into the login pod never connected, or ${cli} printed nothing`}. ` +
     'Sign in again; if it repeats, run `wicked-core cluster status` on the daemon host.';
@@ -252,6 +257,7 @@ export async function runSeatLogin(
 
 export interface BrokerStatus {
   signed_in: boolean | null;
+  google_profile?: true;
   /** `refresh_failing`: still signed in, but the broker's last refresh failed (DES §6). */
   state: 'signed_in' | 'signed_out' | 'expired' | 'refresh_failing' | 'unknown';
   expires_at?: number;
@@ -261,6 +267,9 @@ export interface BrokerStatus {
 export function parseBrokerStatus(stdout: string): BrokerStatus {
   try {
     const value = JSON.parse(stdout) as { status?: unknown; detail?: unknown } | null;
+    if (value?.status === 'google_profile') {
+      return { signed_in: true, state: 'signed_in', google_profile: true };
+    }
     if (value?.status === 'signed_in') {
       const detail = value.detail as { expires_at?: unknown } | null;
       if (detail !== null && typeof detail === 'object' &&
@@ -371,6 +380,9 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
   const containerLoginOutcomes = new Map<string, SeatContainerLoginOutcome>();
   const containerSeat = (cli: string): boolean =>
     isContainerSeatFloor() && isContainerLoginCli(cli) && rosterWithStanding().some((seat) => seat.key === cli);
+  const loginSeat = (cli: string): boolean =>
+    containerSeat(cli) || (isNativeAgyHostLogin(cli) && rosterWithStanding().some((seat) => seat.key === cli));
+  const agyCommand = () => probeCommand('agy', process.env['WICKED_WORKER_HOME'])!;
   const loginError = (stderr: string): string => loginDetail(stderr) || 'seat-login failed';
   // One sign-in/sign-out at a time per seat, and a generation every new sign-in and every sign-out
   // bumps (agy crew-r1): an abandoned login terminal that exits later never ingests over a newer
@@ -392,6 +404,7 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
   // released only by its owner (the generation that reserved it).
   const openLogins = new Map<string, {
     generation: number; openedAt: number; terminalId: string | null; exited: boolean;
+    nativeAgy: boolean;
     stop?: () => void;
     /** (crew-0182) A HOST sign-in whose terminal is open: close it and ingest for this same generation. A host CLI
      *  such as pi keeps running after its sign-in finished, so closing the view is how the person ends it. */
@@ -414,7 +427,7 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
         try { await adapter.closeTerminal(session.terminalId); } catch { /* already exited */ }
       }
       // The engine ends the remote half (login pod or host login, and its store) (crew#1523).
-      await endSignIn(cli, seatLoginDeps, (line) => app.log.info(line));
+      if (!session.nativeAgy) await endSignIn(cli, seatLoginDeps, (line) => app.log.info(line));
       return true;
     });
   };
@@ -438,7 +451,7 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
     { config: { manifest: { responseType: '{ closed: boolean; saved?: boolean }', statusCodes: [200, 404] } } },
     async (req, reply) => {
       const { cli } = req.params as { cli: string };
-      if (!containerSeat(cli)) return reply.code(404).send(failureBody(`container login unavailable for seat: ${cli}`, cli));
+      if (!loginSeat(cli)) return reply.code(404).send(failureBody(`terminal login unavailable for seat: ${cli}`, cli));
       return reply.send(await closeLogin(cli));
     },
   );
@@ -455,7 +468,7 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
     },
     async (req, reply) => {
       const { cli } = req.params as { cli: string };
-      if (!containerSeat(cli)) return reply.code(404).send(failureBody(`container login unavailable for seat: ${cli}`, cli));
+      if (!loginSeat(cli)) return reply.code(404).send(failureBody(`terminal login unavailable for seat: ${cli}`, cli));
       const parsed = parseSession(req.body ?? {});
       if (!parsed.success) return reply.code(400).send(failureBody('Invalid request body', cli));
       for (let open = openLogins.get(cli); open !== undefined; open = openLogins.get(cli)) {
@@ -466,22 +479,30 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
       }
       // Reserved BEFORE the first await: a sign-out that lands meanwhile wins.
       const generation = bump(cli);
-      const session = { generation, openedAt: Date.now(), terminalId: null as string | null, exited: false, stop: () => {}, finish: undefined as (() => Promise<void>) | undefined };
+      const nativeAgy = isNativeAgyHostLogin(cli);
+      const session = { generation, openedAt: Date.now(), terminalId: null as string | null, exited: false, nativeAgy, stop: () => {}, finish: undefined as (() => Promise<void>) | undefined };
       openLogins.set(cli, session);
       containerLoginOutcomes.delete(cli);
-      const out = await serial(cli, () => runSeatLogin('argv', cli, seatLoginDeps));
-      if (out.rc !== 0) {
-        release(cli, generation);
-        return reply.code(502).send(failureBody(out.stderr, cli));
-      }
-      clearNamespaceMissing(engineSpotOf(seatLoginDeps).home); // the engine got past the namespace
+      const nativeCommand = nativeAgy ? agyCommand() : null;
       let argv: string[];
       try {
-        const value: unknown = JSON.parse(out.stdout);
-        if (!Array.isArray(value) || value.length === 0 || !value.every((arg: unknown) => typeof arg === 'string' && arg.length > 0)) {
-          throw new Error('seat-login argv must be a non-empty array of non-empty strings');
+        if (nativeCommand !== null) {
+          const home = nativeCommand.env['HOME'] ?? homedir();
+          await mkdir(home, { recursive: true, mode: 0o700 });
+          argv = ['/usr/bin/env', `HOME=${home}`, nativeCommand.cmd, 'login', '--no-browser'];
+        } else {
+          const out = await serial(cli, () => runSeatLogin('argv', cli, seatLoginDeps));
+          if (out.rc !== 0) {
+            release(cli, generation);
+            return reply.code(502).send(failureBody(out.stderr, cli));
+          }
+          clearNamespaceMissing(engineSpotOf(seatLoginDeps).home);
+          const value: unknown = JSON.parse(out.stdout);
+          if (!Array.isArray(value) || value.length === 0 || !value.every((arg: unknown) => typeof arg === 'string' && arg.length > 0)) {
+            throw new Error('seat-login argv must be a non-empty array of non-empty strings');
+          }
+          argv = value as string[];
         }
-        argv = value as string[];
       } catch (err) {
         release(cli, generation);
         return reply.code(502).send(failureBody(message(err), cli));
@@ -506,6 +527,26 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
       const ingest = (): Promise<void> => serial(cli, async () => {
         // A newer sign-in or a sign-out superseded this terminal: nothing to ingest or record.
         if (loginGeneration.get(cli) !== generation) return;
+        if (nativeCommand !== null) {
+          if (silent) return;
+          let ok = false;
+          try {
+            const exec = seatLoginDeps.exec ?? execCapped;
+            const check = await exec(nativeCommand.cmd, nativeCommand.args, { env: nativeCommand.env, timeout: 15_000 });
+            ok = /^Signed in\b/im.test(check.stdout);
+          } catch { /* A closed or failed native terminal may leave the CLI signed out. */ }
+          if (loginGeneration.get(cli) !== generation) return;
+          rosterWithStanding.reprobe?.(cli);
+          if (ok) {
+            seatHealth.clearAuthFailureBefore(cli, session.openedAt);
+            seatHealth.clearRecentBench(cli);
+          }
+          containerLoginOutcomes.set(cli, {
+            cli, ok, at: new Date().toISOString(),
+            ...(!ok ? { error: 'Antigravity did not confirm a saved Google sign-in.' } : {}),
+          });
+          return;
+        }
         if (silent) {
           // Nothing was ever shown, so nothing was typed: no ingest; the remote half ends (the outcome was recorded
           // at the bound, before this cleanup, so a slow cleanup never delays it).
@@ -583,11 +624,11 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
         stop();
         release(cli, generation);
         // No terminal opened, so nothing else will end the session this argv opened (queued before any newer argv).
-        if (loginGeneration.get(cli) === generation) void serial(cli, () => endSignIn(cli, seatLoginDeps, (line) => app.log.info(line)));
+        if (!nativeAgy && loginGeneration.get(cli) === generation) void serial(cli, () => endSignIn(cli, seatLoginDeps, (line) => app.log.info(line)));
         return reply.code(400).send(failureBody(message(err), cli));
       }
       session.terminalId = termId;
-      if (containerSignInOn(cli) === 'host') {
+      if (nativeAgy || containerSignInOn(cli) === 'host') {
         const id = termId;
         session.finish = () => {
           // One close-and-ingest per sign-in, memoized before its first await: a second close waits for the same one.
@@ -635,7 +676,7 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
     { config: { manifest: { responseType: 'SeatContainerLoginOutcome', statusCodes: [200, 404] } } },
     async (req, reply) => {
       const { cli } = req.params as { cli: string };
-      const outcome = containerSeat(cli) ? containerLoginOutcomes.get(cli) : undefined;
+      const outcome = loginSeat(cli) ? containerLoginOutcomes.get(cli) : undefined;
       if (outcome === undefined) return reply.code(404).send({ error: `no container login outcome for seat: ${cli}` });
       return reply.send(outcome);
     },
@@ -680,13 +721,23 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
     { config: { manifest: { responseType: 'SeatContainerLogoutResponse', statusCodes: [200, 404, 502] } } },
     async (req, reply) => {
       const { cli } = req.params as { cli: string };
-      if (!containerSeat(cli)) return reply.code(404).send({ error: `container logout unavailable for seat: ${cli}` });
+      if (!loginSeat(cli)) return reply.code(404).send({ error: `terminal logout unavailable for seat: ${cli}` });
+      const nativeAgy = isNativeAgyHostLogin(cli);
       bump(cli);
       // Both queued before yielding (codex r1): a sign-in opened while this runs queues its argv AFTER the sign-out,
       // so the sign-out can never end it.
       void abandonLogin(cli);
       const out = await serial(cli, async () => {
         containerLoginOutcomes.delete(cli);
+        if (nativeAgy) {
+          const command = agyCommand();
+          try {
+            await (seatLoginDeps.exec ?? execCapped)(command.cmd, ['logout'], { env: command.env, timeout: 15_000 });
+            return { rc: 0, stderr: '' };
+          } catch {
+            return { rc: 1, stderr: 'Antigravity could not sign out of its Google profile.' };
+          }
+        }
         return runSeatLogin('sign-out', cli, seatLoginDeps);
       });
       // Whatever the engine managed before failing, the next reading is the broker's (codex crew-r1).

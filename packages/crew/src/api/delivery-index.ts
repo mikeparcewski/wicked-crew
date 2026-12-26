@@ -88,7 +88,8 @@ export function phaseIdOf(unitId: string): string {
  * to earn them (the board's "nine runs need you" after onboarding). A code-work run launched with
  * `deliver: 'none'` stays a candidate: its work is on `wicked/<id>`, liftable post hoc.
  *
- * A PRESET or USER-PLAN run (seam X2) is judged by what it CONTAINS, never by a def looked up by
+ * App turns land through the Apps store. For other PRESET or USER-PLAN runs (seam X2),
+ * delivery depends on what the plan CONTAINS, never on a def looked up by
  * name: it could deliver when one of its planned units does code work (`executes_code`, not the
  * evaluator's — the same rule as {@link isCodeWorkDef}, over the units the engine planned). With
  * no planned units yet it stays a candidate, and so does a run whose PA is still scoping its plan
@@ -101,8 +102,11 @@ export function runCanDeliver(view: SessionView, def: WorkflowDef | null): boole
   if (units.some((u) => phaseIdOf(u.id) === DELIVER_PHASE_ID || u.catalog === DELIVER_PHASE_ID)) {
     return true;
   }
-  const kind = view.session !== undefined ? runIdentityOf(view).kind : 'unknown';
-  if (kind === 'preset' || kind === 'user_plan') {
+  const identity = view.session !== undefined ? runIdentityOf(view) : null;
+  // An Apps turn retains its builder tree for preview and local acceptance.
+  // Apps owns the result. An explicit deliver unit above still takes priority.
+  if (identity?.kind === 'preset' && (identity.name === 'apps-turn' || identity.name === 'apps-turn-solo')) return false;
+  if (identity?.kind === 'preset' || identity?.kind === 'user_plan') {
     if (units.length === 0 || view.session?.team_plan?.scope != null) return true;
     return units.some((u) => u.executes_code === true && u.role !== 'evaluator');
   }

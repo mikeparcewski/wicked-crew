@@ -412,6 +412,29 @@ describe('issueRefs — `Fixes #N` from a closing verb, everything else as Refs'
     expect(issueRefs('closes wicked-studio#7')).toEqual({ fixes: ['wicked-studio#7'], refs: [] });
   });
 
+  it('leaves HTML character references and CSS colors in the intent without publishing false issue links', () => {
+    const intent = 'Reject style="background:u&#114;l(#local)" and keep color: #224a5e. Also test &#00035; and &#x72;.';
+    expect(issueRefs(intent)).toEqual({ fixes: [], refs: [] });
+    const { body } = composeDeliverText(
+      factsFromWorkflow({ runId: RUN_ID, intent, workflowId: 'bug', repoRef: 'r', phases: [], runUrl: null }),
+    );
+    expect(body).toContain(intent);
+    expect(body).not.toMatch(/^(?:Refs:|Fixes) /m);
+  });
+
+  it('distinguishes a complete HTML entity from a closing-list ampersand in the intent and delivery notes', () => {
+    expect(issueRefs('Fix #1 &#114; then see #2', 'r', ['Close #3&#115;'])).toEqual({
+      fixes: ['#1', '#3'], refs: ['#2'], byNote: ['#3'],
+    });
+    expect(issueRefs('Fix #1&#2 and #3 & #4; see #5')).toEqual({ fixes: ['#1', '#2', '#3', '#4'], refs: ['#5'] });
+  });
+
+  it('keeps genuine issue, tracker and URL references, including the same number as an entity', () => {
+    expect(issueRefs('u&#114;l(#local) #224a5e. Fix r issue #114. See a/b#3, AB#8, https://github.com/o/p/issues/12', 'r')).toEqual({
+      fixes: ['#114'], refs: ['a/b#3', 'AB#8', 'o/p#12'],
+    });
+  });
+
   it('ignores things that only look like refs', () => {
     // A path fragment glued to a hash, a non-numeric anchor, a plain number.
     expect(issueRefs('see /docs/a#b and CLN-2 and version 214 and #x')).toEqual({ fixes: [], refs: [] });

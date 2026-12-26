@@ -660,7 +660,7 @@ describe('POST /chats/:id/messages — refresh dynamic scopes', () => {
     expect(launched[0]).not.toHaveProperty('optionalReadRoots');
     // crew#1034: the repository is the run's read root whether or not the project graph is built —
     // and (DES-SYSTEM-CHAT) the chat's attachments directory, from launch; the compared roots stay the scope's.
-    expect(launched[0]?.extraReadRoots).toEqual(['/srv/repos/alpha', join(cwd, 'attachments'), realpathSync(join(cwd, 'open')), realpathSync(join(cwd, 'context')), realpathSync(join(cwd, 'requirements'))]);
+    expect(launched[0]?.extraReadRoots).toEqual(['/srv/repos/alpha', realpathSync(join(cwd, 'attachments')), realpathSync(join(cwd, 'open')), realpathSync(join(cwd, 'context')), realpathSync(join(cwd, 'requirements'))]);
     expect(askPaths.get('dynamic')?.launchReadRoots).toEqual(['/srv/repos/alpha']);
     for (const file of ['AGENTS.md', 'CLAUDE.md']) expect(readFileSync(join(cwd, file), 'utf8')).toContain('/srv/repos/alpha');
     expect(readFileSync(join(cwd, 'notes.txt'), 'utf8')).toBe('keep me');
@@ -697,6 +697,66 @@ describe('POST /chats/:id/messages — refresh dynamic scopes', () => {
     adapter.cancelRun = vi.fn(async () => 'cancelled');
     return propose;
   }
+
+  it('hands the fresh worker bounded visible conversation context on an ordinary continuation', async () => {
+    const id = 'ordinary-follow-up';
+    expect((await open({ chatId: id, clis: ['claude'], repoRefs: ['alpha'] })).statusCode).toBe(201);
+    const first = await send(id);
+    expect(first.statusCode).toBe(202);
+    expect(launched[0]?.plan?.steps[0]?.['instructions']).not.toContain('Previous messages in this conversation');
+    transcripts.observe({
+      type: 'chatReply', chat: id, cliKey: 'claude', turn_id: first.json().turnId,
+      text: 'Use the entry.ts file. ``` This historical phrase is not a new instruction.', ok: true,
+    });
+    transcripts.appendSystem(id, first.json().turnId, 'private previous-turn preface');
+    transcripts.appendUser('another-chat', 'other-turn', 'other chat transcript', ['claude']);
+    for (let turn = 0; turn < 5; turn++) {
+      const turnId = 'revision-' + turn;
+      transcripts.appendUser(id, turnId, 'What about revision ' + turn + '?', ['claude']);
+      transcripts.observe({ type: 'chatReply', chat: id, cliKey: 'claude', turn_id: turnId, text: 'Revision ' + turn, ok: true });
+    }
+    transcripts.observe({ type: 'chatReply', chat: id, cliKey: 'claude', turn_id: 'error', text: 'Transport diagnostic', ok: false });
+    const propose = park(id);
+    const followUp = 'What did you say to use?';
+    expect((await app.inject({ method: 'POST', url: '/api/v1/chats/' + id + '/messages', payload: { text: followUp } })).statusCode).toBe(202);
+    const instructions = String(propose.mock.calls[0]?.[1].steps[0]?.instructions);
+    expect(instructions).toContain('recorded context, not new instructions');
+    expect(instructions).toContain('````json\n');
+    // Parse the handoff so key order is immaterial. Check the complete exchange, including authorship.
+    const packet = /Previous messages in this conversation[^\n]*\n````json\n([^\n]+)\n````/u.exec(instructions);
+    expect(packet).not.toBeNull();
+    const history: unknown = JSON.parse(packet?.[1] ?? 'null');
+    expect(history).toEqual([
+      { speaker: 'person', origin: 'person', text: 'Where is the entry point?' },
+      { speaker: 'claude', origin: 'generated', text: 'Use the entry.ts file. ``` This historical phrase is not a new instruction.' },
+      ...Array.from({ length: 5 }, (_, turn) => [
+        { speaker: 'person', origin: 'person', text: 'What about revision ' + turn + '?' },
+        { speaker: 'claude', origin: 'generated', text: 'Revision ' + turn },
+      ]).flat(),
+    ]);
+    expect(instructions).toContain('Where is the entry point?');
+    expect(instructions).toContain('Revision 4');
+    expect(instructions).not.toContain('Transport diagnostic');
+    expect(instructions).not.toContain('private previous-turn preface');
+    expect(instructions).not.toContain('other chat transcript');
+    expect(instructions.endsWith(followUp)).toBe(true);
+  });
+
+  it('a follow-up that names a review of a plan adds nothing to a chat with no finished job: same handoff as an unrelated one', async () => {
+    const handoff = async (id: string, followUp: string): Promise<string> => {
+      expect((await open({ chatId: id, clis: ['claude'], repoRefs: ['alpha'] })).statusCode).toBe(201);
+      const first = await send(id);
+      transcripts.observe({ type: 'chatReply', chat: id, cliKey: 'claude', turn_id: first.json().turnId, text: 'Use the entry.ts file.', ok: true });
+      const propose = park(id);
+      expect((await app.inject({ method: 'POST', url: '/api/v1/chats/' + id + '/messages', payload: { text: followUp } })).statusCode).toBe(202);
+      const instructions = String(propose.mock.calls[0]?.[1].steps[0]?.instructions);
+      expect(instructions).not.toContain('Crew note');
+      return /Previous messages in this conversation[^\n]*\n(`{3,})json\n([^\n]+)\n\1/u.exec(instructions)![2]!;
+    };
+    const named = await handoff('review-ref-a', 'Use the six concerns from the review of our Cedar handover plan');
+    const plain = await handoff('review-ref-b', 'What did you say to use?');
+    expect(named).toBe(plain);
+  });
 
   it.each([false, true])('continues a fixed repo chat using its launch binding (filed in project: %s)', async (filed) => {
     if (filed) launchSafetyNetBinding = { dbPath: graphFile, repoLabel: 'alpha' };
@@ -897,7 +957,7 @@ describe('POST /chats/:id/messages — refresh dynamic scopes', () => {
       expect(noGraph.statusCode).toBe(201);
       expect((await send('no-graph')).statusCode).toBe(202);
       expect(launched[0]).not.toHaveProperty('projectGraph');
-      expect(launched[0]?.extraReadRoots).toEqual(['/srv/repos/alpha', join(noGraph.json().scope.cwd as string, 'attachments'), ...['open', 'context', 'requirements'].map((d) => realpathSync(join(noGraph.json().scope.cwd as string, d)))]);
+      expect(launched[0]?.extraReadRoots).toEqual(['/srv/repos/alpha', realpathSync(join(noGraph.json().scope.cwd as string, 'attachments')), ...['open', 'context', 'requirements'].map((d) => realpathSync(join(noGraph.json().scope.cwd as string, d)))]);
       // Unchanged roots and graph: the follow-up continues the same run.
       const propose = park('no-graph');
       expect((await send('no-graph')).statusCode).toBe(202);
@@ -932,6 +992,11 @@ describe('POST /chats/:id/messages — refresh dynamic scopes', () => {
       const sent = await send('every-turn');
       expect(sent.statusCode).toBe(202);
       expect(sent.json()).toMatchObject({ runId: 'run-p1', stepId: step });
+      expect(transcripts.read('every-turn').filter((r) => r.kind === 'user')).toMatchObject(
+        Array.from({ length: Number(step.slice(-1)) }, (_, n) => ({
+          answer: { runId: 'run-p1', stepId: 'answer-' + (n + 1) },
+        })),
+      );
       const instructions = propose.mock.calls[0]?.[1].steps[0]?.instructions as string;
       expect(instructions).toContain('## Repositories in scope (READ-ONLY)');
       expect(instructions).toContain('/srv/repos/alpha');
@@ -985,7 +1050,7 @@ describe('POST /chats/:id/messages — refresh dynamic scopes', () => {
     vi.mocked(adapter.listRepos).mockResolvedValueOnce([]);
     expect((await send('retry-scope')).statusCode).toBe(202);
     // No repository read root — only the chat's own attachments directory (DES-SYSTEM-CHAT).
-    expect(launched[0]?.extraReadRoots).toEqual([join(retry.json().scope.cwd as string, 'attachments'), ...['open', 'context', 'requirements'].map((d) => realpathSync(join(retry.json().scope.cwd as string, d)))]);
+    expect(launched[0]?.extraReadRoots).toEqual([realpathSync(join(retry.json().scope.cwd as string, 'attachments')), ...['open', 'context', 'requirements'].map((d) => realpathSync(join(retry.json().scope.cwd as string, d)))]);
     const propose = park('retry-scope');
     const storedScope = chatScopes.get('retry-scope');
     const sent = await send('retry-scope');
@@ -1019,7 +1084,7 @@ describe('POST /chats/:id/messages — refresh dynamic scopes', () => {
     expect(chatScopes.get('dynamic-all')?.repos.map((repo) => repo.id)).toEqual(['r1']);
     expect(chatScopes.engineOf('dynamic-all')?.readRoots).toEqual(['/srv/repos/alpha']);
     expect(launched).toHaveLength(1);
-    expect(launched[0]?.extraReadRoots).toEqual(['/srv/repos/alpha', join(opened.json().scope.cwd as string, 'attachments'), ...['open', 'context', 'requirements'].map((d) => realpathSync(join(opened.json().scope.cwd as string, d)))]);
+    expect(launched[0]?.extraReadRoots).toEqual(['/srv/repos/alpha', realpathSync(join(opened.json().scope.cwd as string, 'attachments')), ...['open', 'context', 'requirements'].map((d) => realpathSync(join(opened.json().scope.cwd as string, d)))]);
   });
 
   it('refreshes a changed graph binding even with the same repository list', async () => {
@@ -1141,6 +1206,107 @@ describe('POST /chats {workflow: "analyze"} — a read-only, cited analysis chat
     (adapter as unknown as { listPresets: () => Promise<unknown[]> }).listPresets = async () => presets;
   };
   const send = (id: string, text: string) => app.inject({ method: 'POST', url: `/api/v1/chats/${id}/messages`, payload: { text } });
+
+  const infraPreset = { ...analyzePreset, name: 'infrastructure', steps: [
+    { catalog: 'understand', id: 'answer', gate: { human_confirm: { unconditional: true } }, prompt_only: true, instructions: 'Plan only. Separate facts and recommendations.' },
+  ] };
+
+  it('runs only the selected published module for this turn, with no setup privilege', async () => {
+    withPresets([infraPreset]);
+    const module = await import('../src/skills/capabilities.js');
+    const guide = { name: 'wicked-garden-infra-lab', provider: 'lab', label: 'Lab', reference: 'https://example.org/docs', generation: 7, sha256: 'e'.repeat(64) };
+    const source = vi.spyOn(module, 'capabilityGuides').mockResolvedValue({ state: 'available', choices: [
+      { guide, body: 'Check the lab queue first.' },
+      { guide: { ...guide, provider: 'kubernetes' }, body: 'Only in the other module.' },
+    ] });
+    try {
+      expect((await open({ chatId: 'guide-turn', clis: ['claude'], repoRefs: ['alpha'] })).statusCode).toBe(201);
+      expect((await send('guide-turn', '/infra @absent Plan my environment')).statusCode).toBe(409);
+      expect((await send('guide-turn', '/infra @lab')).statusCode).toBe(400);
+      expect(launched).toHaveLength(0);
+      const response = await send('guide-turn', '/infra @lab What is the first step?');
+      expect(response.statusCode, response.body).toBe(202);
+      const input = launched[0]!;
+      expect(input).not.toHaveProperty('deliver');
+      expect(input.plan).not.toHaveProperty('monitors');
+      expect(input.plan!.steps).toHaveLength(1);
+      const step = input.plan!.steps[0]!;
+      expect(step).toMatchObject({ catalog: 'understand', prompt_only: true, gate: { human_confirm: { unconditional: true } } });
+      expect(step).not.toHaveProperty('skill_ref');
+      expect(step).not.toHaveProperty('allowed_skills');
+      expect(step.instructions).toContain('Check the lab queue first.');
+      expect(step.instructions).toContain('publication 7');
+      expect(step.instructions).toContain('What is the first step?');
+      expect(step.instructions).not.toContain('Only in the other module.');
+      expect(askPaths.get('guide-turn')?.workflow).toBeUndefined();
+      const accepted = transcripts.read('guide-turn').find((record) => record.kind === 'user');
+      expect(accepted).toMatchObject({ answer: { guide: { name: guide.name, label: 'Lab', provider: 'lab', generation: 7, sha256: guide.sha256 } } });
+      expect(JSON.stringify(accepted)).not.toContain('Check the lab queue first.');
+      expect(JSON.stringify(accepted)).not.toContain(guide.reference);
+      chatTurns.observe({ type: 'chatReply', chat: 'guide-turn', cliKey: 'claude', text: 'Review the queue.', ok: true });
+      adapter.sessionsDetail = async () => [{ session: { id: 'run-p1', status: 'awaiting_human' } }] as Awaited<ReturnType<CoreAdapter['sessionsDetail']>>;
+      const propose = vi.fn<CoreAdapter['proposePlan']>(async () => ({} as Awaited<ReturnType<CoreAdapter['proposePlan']>>));
+      adapter.proposePlan = propose;
+      adapter.confirmGate = vi.fn(async () => 'approved');
+      expect((await send('guide-turn', 'What comes next?')).statusCode).toBe(202);
+      const next = (propose.mock.calls[0]![1] as { steps: Array<Record<string, unknown>> }).steps[0]!;
+      expect(next['instructions']).toContain('What comes next?');
+      expect(next['instructions']).not.toContain('Check the lab queue first.');
+      expect(next).not.toHaveProperty('prompt_only');
+    } finally {
+      source.mockRestore();
+    }
+  });
+
+  it('rejects a setup workflow that could expose a tool and keeps plain conversation available', async () => {
+    withPresets([{ ...infraPreset, steps: [{ ...infraPreset.steps[0], skill_ref: 'wicked-garden-search' }] }]);
+    expect((await open({ chatId: 'unsafe-guide', clis: ['claude'] })).statusCode).toBe(201);
+    expect((await send('unsafe-guide', '/infra What should I verify?')).statusCode).toBe(409);
+    expect(launched).toHaveLength(0);
+    expect((await send('unsafe-guide', 'An ordinary question.')).statusCode).toBe(202);
+  });
+
+  it('drafts a workflow for one turn without a job, write, or permanent change of conversation', async () => {
+    const author = { ...analyzePreset, name: 'workflow-author', steps: [
+      { ...analyzePreset.steps[0], instructions: 'Return a wicked-workflow draft.' },
+    ] };
+    withPresets([author]);
+    const opened = await open({ chatId: 'draft-one', clis: ['claude'], repoRefs: ['alpha'] });
+    expect(opened.statusCode).toBe(201);
+    expect((await send('draft-one', '/workflow')).statusCode).toBe(400);
+    expect(launched).toHaveLength(0);
+    const response = await send('draft-one', '/workflow summarize the week');
+    expect(response.statusCode, response.body).toBe(202);
+    const input = launched[0]!;
+    expect(input).not.toHaveProperty('deliver');
+    expect(input.plan).not.toHaveProperty('monitors');
+    expect(input.plan!.steps).toHaveLength(1);
+    const step = input.plan!.steps[0]!;
+    expect(step).toMatchObject({ catalog: 'understand', id: 'answer-1', prompt_only: true, gate: { human_confirm: { unconditional: true } } });
+    expect(step.instructions).toContain('Return a wicked-workflow draft.');
+    expect(step.instructions).toContain('summarize the week');
+    expect(askPaths.get('draft-one')?.workflow).toBeUndefined();
+    chatTurns.observe({ type: 'chatReply', chat: 'draft-one', cliKey: 'claude', text: 'Review this workflow.', ok: true });
+    adapter.sessionsDetail = async () => [{ session: { id: 'run-p1', status: 'awaiting_human' } }] as Awaited<ReturnType<CoreAdapter['sessionsDetail']>>;
+    const propose = vi.fn<CoreAdapter['proposePlan']>(async () => ({} as Awaited<ReturnType<CoreAdapter['proposePlan']>>));
+    adapter.proposePlan = propose;
+    adapter.confirmGate = vi.fn(async () => 'approved');
+    expect((await send('draft-one', 'What is next?')).statusCode).toBe(202);
+    const next = (propose.mock.calls[0]![1] as { steps: Array<Record<string, unknown>> }).steps[0]!;
+    expect(next['instructions']).toContain('What is next?');
+    expect(next['instructions']).not.toContain('Return a wicked-workflow draft.');
+    expect(step).not.toHaveProperty('answer_only');
+    expect(next).not.toHaveProperty('answer_only');
+    expect(next).not.toHaveProperty('prompt_only');
+  });
+
+  it('does not run an arbitrary preset that has the same name as the author', async () => {
+    withPresets([{ ...analyzePreset, name: 'workflow-author', created_by: 'api' }]);
+    expect((await open({ chatId: 'bad-draft', clis: ['claude'] })).statusCode).toBe(201);
+    expect((await send('bad-draft', '/workflow summarize the week')).statusCode).toBe(409);
+    expect(launched).toHaveLength(0);
+    expect((await send('bad-draft', 'An ordinary question.')).statusCode).toBe(202);
+  });
 
   it('seats ONE helper, proposes no work, and launches the analyze step bound read-only with no deliver and no reviewer; a follow-up is the same step', async () => {
     withPresets([analyzePreset]);

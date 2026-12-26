@@ -69,6 +69,7 @@ export const ENTRY_GRANT_ACTOR: Actor = Object.freeze({ id: 'editor-entry-grant'
 
 /** The caller a document frame grant stands for (crew#2216): it may read that one rendered document version. */
 export const FRAME_GRANT_ACTOR: Actor = Object.freeze({ id: 'doc-frame-grant', kind: 'system', trust: 'observer' }) as Actor;
+const VIDEO_PALETTE_ACTOR: Actor = Object.freeze({ ...BRIDGE_ACTOR, trust: 'observer' });
 
 const TRUST_RANK: Record<TrustLevel, number> = { observer: 0, operator: 1, admin: 2 };
 const KINDS: ReadonlySet<string> = new Set<ActorKind>(['human', 'agent', 'system', 'plugin']);
@@ -694,8 +695,8 @@ const SOURCE_MANAGEMENT_ROUTES: ReadonlySet<string> = new Set(['catalog', 'descr
 
 const HUMAN_ONLY_RULES = [
   {
-    routes: new Set([`${API_PREFIX}/system/restart`, `${API_PREFIX}/system/cluster/install`]),
-    path: new RegExp(`^${API_PREFIX}/system/(?:restart|cluster/install)$`),
+    routes: new Set([`${API_PREFIX}/system/restart`, `${API_PREFIX}/system/cluster/install`, `${API_PREFIX}/system/cluster/inspect`, `${API_PREFIX}/system/cluster/setup`]),
+    path: new RegExp(`^${API_PREFIX}/system/(?:restart|cluster/(?:install|inspect|setup))$`),
     reason: "restarting the daemon or installing its cluster is a human admin's only",
   },
   {
@@ -781,7 +782,8 @@ export function requiredTrust(method: string, path: string, body: unknown): Trus
   if (path.startsWith(`${API_PREFIX}/governance/`)) return 'admin';
   if (path === `${API_PREFIX}/settings`) return 'admin';
   // Settings' system actions (restart the daemon, install its cluster) are an admin's.
-  if (path === `${API_PREFIX}/system/restart` || path === `${API_PREFIX}/system/cluster/install`) return 'admin';
+  if (path === `${API_PREFIX}/system/restart` || path === `${API_PREFIX}/system/cluster/install`
+    || path === `${API_PREFIX}/system/cluster/inspect` || path === `${API_PREFIX}/system/cluster/setup`) return 'admin';
   if (
     method === 'PATCH' &&
     PROJECT_DETAIL_PATH.test(path) &&
@@ -967,8 +969,9 @@ export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, cons
         if (verdict.status === 401) return deny401(reply, verdict.error);
         return reply.code(403).send({ error: verdict.error });
       }
-      bridge.audit?.(verdict.user, { via: 'bridge', bridge: BRIDGE_ACTOR.id, spawn: verdict.spawn, call: `${req.method} ${path}`, projectId: (req.params as { id?: string } | undefined)?.id });
-      req.actor = BRIDGE_ACTOR as unknown as Actor;
+      const projectId = verdict.paletteProjectId ?? (req.params as { id?: string } | undefined)?.id;
+      bridge.audit?.(verdict.user, { via: 'bridge', bridge: BRIDGE_ACTOR.id, spawn: verdict.spawn, call: `${req.method} ${path}`, projectId });
+      req.actor = verdict.paletteProjectId === undefined ? BRIDGE_ACTOR as unknown as Actor : VIDEO_PALETTE_ACTOR;
       return;
     }
     if (auth.mode === 'off') {

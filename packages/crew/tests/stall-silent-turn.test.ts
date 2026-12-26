@@ -111,6 +111,41 @@ describe('the silent-turn rung (crew#972)', () => {
     expect(reassigns).toHaveLength(1);
   });
 
+  it('a chat turn on managed local inference keeps the regular 15/30 ladder while waiting for first output', async () => {
+    const { wd, frames, reassigns, tick } = build({ run: { id: RUN, ord: 7, cli: 'pi', managedLocalTurn: true } });
+    wd.ingest(ev({ type: 'unitDispatched', session: RUN, ord: 7, attempt: 0 }));
+    tick(8 * MIN);
+    await wd.sweep();
+    expect(frames).toEqual([]);
+    tick(7 * MIN);
+    await wd.sweep();
+    expect(stalledOf(frames)).toHaveLength(1);
+    expect(reassigns).toEqual([]);
+    tick(15 * MIN);
+    await wd.sweep();
+    expect(reassigns).toHaveLength(1);
+    expect(escalatedOf(frames)[0]?.silentTurn).toBeUndefined();
+  });
+
+  it('a completed model step keeps the regular ladder even when the seat has no prose', async () => {
+    const { wd, frames, reassigns, tick } = build({ run: { id: RUN, ord: 7, cli: 'opencode', seats: ['opencode', 'codex'] } });
+    dispatch(wd);
+    tick(4 * MIN);
+    wd.ingest(ev({ type: 'usageProgress', session: RUN, ord: 7, attempt: 0, inputTokens: 25, outputTokens: 2 }));
+    tick(8 * MIN);
+    wd.ingest(ev({ type: 'toolActivity', session: RUN, ord: 7, attempt: 0, state: 'working' }));
+    await wd.sweep();
+    expect(frames).toEqual([]);
+    tick(7 * MIN);
+    await wd.sweep();
+    expect(stalledOf(frames)).toHaveLength(1);
+    expect(reassigns).toEqual([]);
+    tick(15 * MIN);
+    await wd.sweep();
+    expect(escalatedOf(frames)[0]?.silentTurn).toBeUndefined();
+    expect(reassigns).toEqual([{ runId: RUN, ord: 7, cli: 'codex' }]);
+  });
+
   it('never while the run is busy (a test runner on the host or in the seat container)', async () => {
     let busy = true;
     const { wd, frames, reassigns, tick } = build({

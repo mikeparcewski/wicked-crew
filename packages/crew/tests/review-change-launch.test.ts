@@ -18,6 +18,13 @@ import type { CoreAdapter } from '../src/core/adapter.js';
 import type { LaunchRunInput, SessionView } from '../src/core/types.js';
 import { BUILTIN_WORKFLOWS } from './support/builtin-fixtures.js';
 
+// The installed addon decides whether a run can start at a commit; the route's own decision is what is tested here.
+const commitBase = vi.hoisted(() => ({ value: true }));
+vi.mock('../src/core/adapter.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/core/adapter.js')>()),
+  addonSupportsCommitBase: () => commitBase.value,
+}));
+
 const HEAD = 'a'.repeat(40);
 const BODY = { workflow: 'review-change', repoRef: 'repo', problem: 'review #12', power: false };
 const AUTHOR = { key: 'claude', work_eligible: true, council_eligible: true };
@@ -27,6 +34,7 @@ const apps: FastifyInstance[] = [];
 beforeEach(() => {
   vi.stubEnv('GH_TOKEN', '');
   vi.stubEnv('GH_ACCOUNT', '');
+  commitBase.value = true;
 });
 afterEach(async () => {
   for (const app of apps.splice(0)) await app.close();
@@ -257,6 +265,43 @@ describe('review-change launch', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('passes a named review commit to the engine without enabling delivery', async () => {
+    const { post, launched } = buildApp();
+    const res = await post({ problem: `Review commit ${HEAD}` });
+    expect(res.statusCode, res.body).toBe(201);
+    expect(launched[0]).toMatchObject({
+      workflow: 'review-change',
+      baseRef: `commit:${HEAD}`,
+    });
+    expect(launched[0]).not.toHaveProperty('deliver');
+    expect(launched[0]!.autoDeliver).not.toBe(true);
+    expect(launched[0]!.revisesPr).toBeUndefined();
+  });
+
+  it('an engine that cannot start at a commit: the review of a named commit is refused before anything starts, saying what it needs', async () => {
+    commitBase.value = false;
+    const { post, launched, record } = buildApp();
+    for (const extra of [{}, { reducedAssurance: true }]) {
+      const res = await post({ problem: `Review commit ${HEAD}`, ...extra });
+      expect(res.statusCode, res.body).toBe(409);
+      expect(res.json()).toMatchObject({ code: 'engine_too_old', error: expect.stringMatching(/named commit.*Core\.supportsCommitBase.*Nothing was started/) });
+    }
+    expect(launched).toHaveLength(0);
+    expect(record).not.toHaveBeenCalledWith('run.launched', expect.anything(), expect.anything());
+  });
+
+  it('an engine that cannot start at a commit still reviews a pull request, and words whose hash is no commit here', async () => {
+    commitBase.value = false;
+    const pr = buildApp();
+    expect((await pr.post()).statusCode).toBe(201);
+    expect(pr.launched[0]!.baseRef).toBe('wicked/A');
+    const git = vi.fn<GitExec>(async (args) => ({ code: args[0] === 'cat-file' ? 1 : 0, stdout: '', stderr: '' }));
+    const other = buildApp({ git, roster: [REVIEWER] });
+    const res = await other.post({ problem: `Review the change behind ${HEAD}` });
+    expect(res.statusCode, res.body).toBe(201);
+    expect(other.launched[0]!.baseRef).toBeUndefined();
   });
 
   it('leaves an ordinary workflow launch unchanged', async () => {

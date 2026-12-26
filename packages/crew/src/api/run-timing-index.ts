@@ -43,6 +43,8 @@ function isRecoveredLaunch(entry: Pick<AuditEntry, 'detail'>): boolean {
 
 export class RunTimingIndex {
   private readonly runToCreatedAt = new Map<string, number>();
+  /** Owner-only chat runs: runId → the launch entry's own instant, unix MILLIS. Absent for a boot re-record (its `ts` is the boot's). */
+  private readonly runToLaunchedAtMs = new Map<string, number>();
   /** runId → terminal instant, unix SECONDS (`AgentSession.ended_at`; api-types 0.38.0, crew#496). */
   private readonly runToEndedAt = new Map<string, number>();
   /** crew#985: runId → terminal instant DERIVED from the engine event log (unix SECONDS), for runs
@@ -138,12 +140,14 @@ export class RunTimingIndex {
     const previousFrom = this.runToChainedFrom.get(runId);
     if (previousFrom !== undefined && this.chainedRun.get(previousFrom) === runId) this.chainedRun.delete(previousFrom);
     this.runToCreatedAt.delete(runId);
+    this.runToLaunchedAtMs.delete(runId);
     this.runToChannel.delete(runId);
     this.runToLaunchActor.delete(runId);
     this.runToChatSeatCount.delete(runId);
     this.runToChatGrounded.delete(runId);
     this.runToChatId.delete(runId);
-    this.askPathRuns.delete(runId);
+    // Owner-only chat runs: a boot re-record (it names no flag) must not turn a chat's own run into a shared one.
+    if (!recovered) this.askPathRuns.delete(runId);
     this.runToPrincipal.delete(runId);
     this.runToChatWorkflow.delete(runId);
     this.runToChainedFrom.delete(runId);
@@ -159,7 +163,10 @@ export class RunTimingIndex {
     // A boot re-record of a run no real launch entry names: its pick is unknown, whatever the boot read did.
     if (recovered && !knownBefore) this.unknownPickRuns.add(runId);
     else this.unknownPickRuns.delete(runId);
-    if (typeof entry.ts === 'number' && entry.ts > 0) this.set(runId, entry.ts);
+    if (typeof entry.ts === 'number' && entry.ts > 0) {
+      this.set(runId, entry.ts);
+      if (!recovered) this.runToLaunchedAtMs.set(runId, entry.ts);
+    }
     const launcher = entry.actor;
     if (typeof launcher?.id === 'string' && launcher.kind !== 'system') this.setPrincipal(runId, launcher.id);
     const detail = entry.detail as Record<string, unknown> | undefined;
@@ -334,6 +341,11 @@ export class RunTimingIndex {
     return this.runToCreatedAt.get(runId);
   }
 
+  /** Owner-only chat runs: when the run's launch was recorded, unix MILLIS, or `undefined` when no launch entry says. */
+  launchedAtMsFor(runId: string): number | undefined {
+    return this.runToLaunchedAtMs.get(runId);
+  }
+
   /** Record the launch channel for a run (crew#632). */
   setChannel(runId: string, channel: 'studio' | 'cli' | 'api'): void {
     this.runToChannel.set(runId, channel);
@@ -384,6 +396,36 @@ export class RunTimingIndex {
   /** Record that an ask launched the run (crew#854). */
   setAskPath(runId: string): void {
     this.askPathRuns.add(runId);
+  }
+
+  /** Owner-only chat runs: a run this index read a `run.launched` entry for (live or hydrated). */
+  hasLaunchRecord(runId: string): boolean {
+    return this.launchedRuns.has(runId);
+  }
+
+  /** Owner-only chat runs: the boot read of the launch history failed, so a run with no record may be one whose record was lost. */
+  launchHistoryIsUnreadable(): boolean {
+    return this.launchHistoryUnreadable;
+  }
+
+  /** Owner-only chat runs: POSITIVE evidence of an explicit shared job launched from a conversation: its launch entry names the
+   *  chat proposal whose Go started it (`detail.fromProposal`) and is not an ask-path run. */
+  isSharedJobLaunch(runId: string): boolean {
+    return !this.askPathRuns.has(runId) && this.runToLaunchFacts.get(runId)?.fromProposal !== undefined;
+  }
+
+  /** A direct job launch records the original request envelope. A chat answer does not. */
+  isDirectJobLaunch(runId: string): boolean {
+    return typeof this.envelopeOf(runId)?.words === 'string';
+  }
+
+  /** Older daemons only recorded a chat launch in the audit trail. Protect even a partial link. */
+  privateLaunchCandidates(): Set<string> {
+    const candidates = new Set([...this.askPathRuns, ...this.runToChatId.keys(), ...this.runToChatWorkflow.keys()]);
+    for (const run of candidates) {
+      if (!this.isAskPath(run) && (this.isSharedJobLaunch(run) || this.isDirectJobLaunch(run))) candidates.delete(run);
+    }
+    return candidates;
   }
 
   /** Did an ask launch the run (crew#854)? */

@@ -34,6 +34,7 @@ describe('a chat job Start chooses power (server, real job launcher)', () => {
   let settingsReads = 0;
   /** A system preset (not builtin, not listed in the catalog's saved map) the launch still accepts. */
   let systemPreset = false;
+  let toolPreset = false;
   /** How many power-mode reads answer yes before the engine stops answering yes (`null`: never). */
   let powerReadsLeft: number | null = null;
   let powerReads = 0;
@@ -73,7 +74,7 @@ describe('a chat job Start chooses power (server, real job launcher)', () => {
     catalog: async () => [],
     // A saved system-stamped row shadows the card's built-in like any other (crew#1445 coord F1): it keeps the built-in's
     // instruments, so the card stays on and this tests only that the launch accepts it.
-    listPresets: async () => presets.map((name) => ({ name, scope: 'global', steps: [{ id: 'fix' }], created_by: systemPreset ? 'operator' : 'builtin', ...(systemPreset ? { system: true, required_instruments: ['distinct_evaluator', 'judge', 'qe_acceptance'] } : {}), updated_at: 1 })),
+    listPresets: async () => presets.map((name) => ({ name, scope: 'global', steps: [{ id: 'fix', ...(toolPreset ? { executor: { type: 'tool' } } : {}) }], created_by: systemPreset ? 'operator' : 'builtin', ...(systemPreset ? { system: true, required_instruments: ['distinct_evaluator', 'judge', 'qe_acceptance'] } : {}), updated_at: 1 })),
     supportsPowerMode: () => {
       powerReads += 1;
       if (powerReadsLeft === null) return powerMode;
@@ -117,6 +118,7 @@ describe('a chat job Start chooses power (server, real job launcher)', () => {
     powerReadsLeft = null;
     settingsLeft = null;
     systemPreset = false;
+    toolPreset = false;
   });
 
   let n = 0;
@@ -167,6 +169,18 @@ describe('a chat job Start chooses power (server, real job launcher)', () => {
     expect((await start(p.chatId, p.pid, { power: true })).statusCode).toBe(200);
     expect(launches.length).toBe(before + 1);
     expect(launches.at(-1)!.power).toBe(true);
+  });
+
+  it('a preset made of host tool steps offers plan review and rejects an outdated power request', async () => {
+    toolPreset = true;
+    const p = await proposed();
+    expect(p.powerChoice).toBeUndefined();
+    expect(p.stops).toBe('Asks you to approve the plan first.');
+    const before = launches.length;
+    const refused = await start(p.chatId, p.pid, { power: true });
+    expect(refused.statusCode, refused.body).toBe(409);
+    expect(refused.json()).toMatchObject({ code: 'power_unavailable', error: expect.stringContaining('host tools') });
+    expect(launches.length).toBe(before);
   });
 
   it('the setting turned off by the time the engine is called: refused, never started as a power run', async () => {

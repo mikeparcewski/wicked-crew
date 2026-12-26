@@ -64,6 +64,7 @@ describe('chat visibility under auth: required (crew#1669)', () => {
     listPresets: async () => [{ name: 'bug', scope: 'global', steps: [{ id: 'fix' }], created_by: 'builtin', updated_at: 1 }],
     supportsPowerMode: () => false,
     chatClose: async () => undefined,
+    cancelRun: async () => undefined,
     chatList: async () => [],
     onboardedRepoOf: () => undefined,
   }) as unknown as CoreAdapter;
@@ -240,6 +241,19 @@ describe('chat visibility under auth: required (crew#1669)', () => {
     const owner = await app.inject({ method: 'GET', url, ...auth() });
     expect(owner.statusCode, owner.body).toBe(200);
     expect.soft(owner.body).not.toBe(hidden.body);
+
+    // The operator can open the same link after live transcripts have been
+    // cleared. A different operator and a made-up turn remain invisible.
+    const end = await app.inject({ method: 'POST', url: '/api/v1/chats/' + chatId + '/close', ...auth() });
+    expect(end.statusCode, end.body).toBe(200);
+    const kept = await app.inject({ method: 'GET', url, ...auth() });
+    expect(kept.statusCode, kept.body).toBe(200);
+    expect(kept.json().subject).toEqual(owner.json().subject);
+    const other = await app.inject({ method: 'GET', url, ...auth('other-token') });
+    expect(other.statusCode).toBe(404);
+    expect(other.body).toBe(hidden.body);
+    const wrong = await app.inject({ method: 'GET', url: url.replace(turnId, 'missing'), ...auth() });
+    expect(wrong.statusCode).toBe(404);
   });
 
   it.each([

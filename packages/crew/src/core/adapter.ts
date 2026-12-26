@@ -1085,8 +1085,25 @@ export function addonSupportsPowerModeStatic(): boolean {
 
 /** (J6 K1) Does the installed addon carry a `domain-extraction` run's scope (`LaunchOptions.scopeJson`,
  *  wicked-core#1922)? Asked of the addon, never inferred from its version. */
+export function addonSupportsHelperGates(): boolean {
+  const probe = (Core as unknown as { supportsHelperGates?: () => boolean }).supportsHelperGates;
+  return typeof probe === 'function' && probe.call(Core) === true;
+}
+
+export function addonSupportsRigorProfiles(): boolean {
+  const probe = (Core as unknown as { supportsRigorProfiles?: () => boolean }).supportsRigorProfiles;
+  return typeof probe === 'function' && probe.call(Core) === true;
+}
+
 export function addonSupportsDomainScope(): boolean {
   const probe = (Core as unknown as { supportsDomainScope?: () => boolean }).supportsDomainScope;
+  return typeof probe === 'function' && probe() === true;
+}
+
+/** Does the installed addon start a run at one named commit (`baseRef: 'commit:<sha>'`, wicked-core#2292)? Asked of the
+ *  addon, never inferred from its version: an addon without it takes the base for a branch name and refuses the run. */
+export function addonSupportsCommitBase(): boolean {
+  const probe = (Core as unknown as { supportsCommitBase?: () => boolean }).supportsCommitBase;
   return typeof probe === 'function' && probe() === true;
 }
 
@@ -1480,6 +1497,8 @@ export interface LaunchNotice {
   /** The workflow id a NEW run launches (`LaunchRunInput.workflow` — the base id, before any per-run
    *  composition). Absent on a resume, a gate answer, a campaign, and a launch naming no workflow. */
   workflow?: string;
+  /** Present only after Core accepted a new run and filed it into this project. */
+  projectId?: string;
 }
 export type LaunchListener = (notice: LaunchNotice) => void;
 
@@ -1531,6 +1550,17 @@ export function readLaunchBench(
 
 /** The engine's one-seat Apps turn preset (no review step). */
 export const ONE_SEAT_PRESET = 'apps-turn-solo';
+
+/** The fields of the engine's transcript record (`unitTranscript`) that the output endpoint reads. */
+export interface UnitTranscriptRecord {
+  unit_id: string;
+  resolution: string;
+  partial: boolean;
+  phase_status?: string;
+  output?: string;
+  attempt?: number;
+  attempts?: number[];
+}
 
 export class CoreAdapter {
   private readonly core: CoreHandleFull;
@@ -2136,9 +2166,10 @@ export class CoreAdapter {
     kind: LaunchNotice['kind'],
     id: string,
     call: () => Promise<T>,
-    workflow?: string,
+    launch?: Pick<LaunchRunInput, 'workflow' | 'projectId'>,
     resumesWork = true,
   ): Promise<T> {
+    const { workflow, projectId } = launch ?? {};
     // No gate, no extra turn: a launch without one is handed exactly as before.
     if (this.launchGate !== null) await this.launchGate();
     if (resumesWork && this.drainSince !== null) throw new MaintenanceDrainError();
@@ -2155,7 +2186,11 @@ export class CoreAdapter {
       this.releaseAfterFailure(kind, id, err);
       throw err;
     }
-    this.announceAccepted({ kind, id, status: 'accepted', ...(workflow !== undefined ? { workflow } : {}) });
+    this.announceAccepted({
+      kind, id, status: 'accepted',
+      ...(workflow !== undefined ? { workflow } : {}),
+      ...(projectId !== undefined ? { projectId } : {}),
+    });
     return out;
   }
 
@@ -2449,6 +2484,12 @@ export class CoreAdapter {
             'base and the run would open a second pull request instead of revising the first',
         );
       }
+      if (input.baseRef.startsWith('commit:') && !addonSupportsCommitBase()) {
+        throw new Error(
+          'a review of a named commit needs a wicked-core-ts that can start a run at that commit ' +
+            '(Core.supportsCommitBase); the installed addon would refuse the base as a branch name',
+        );
+      }
       (opts as LaunchOptions & { baseRef?: string }).baseRef = input.baseRef;
     }
     if (input.projectId !== undefined) {
@@ -2491,6 +2532,14 @@ export class CoreAdapter {
       }
       opts.excludeSeats = input.excludeSeats;
     }
+    if (input.rigorProfile !== undefined) {
+      if (!addonSupportsRigorProfiles()) throw new Error('The installed engine does not support rigor profiles.');
+      (opts as typeof opts & { rigorProfile?: typeof input.rigorProfile }).rigorProfile = input.rigorProfile;
+    }
+    if (input.helperGateSeats !== undefined) {
+      if (!addonSupportsHelperGates()) throw new Error('The installed engine does not support helper gates.');
+      (opts as typeof opts & { helperGateSeats?: string[] }).helperGateSeats = input.helperGateSeats;
+    }
     if (input.reducedAssurance === true) {
       // Fail CLOSED on an old addon (napi ignores undeclared fields): an addon before the assurance
       // contract has no refusal to opt out of, so the caller's explicit waiver would be recorded
@@ -2509,9 +2558,10 @@ export class CoreAdapter {
       if (!this.supportsStandIns()) {
         throw new Error('stand-in checks need a wicked-core-ts that carries them (Core.independencePreflight and grantStandIns); upgrade the engine');
       }
-      const o = opts as LaunchOptions & { standInAware?: boolean; standInJson?: string };
+      const o = opts as LaunchOptions & { standInAware?: boolean; standInJson?: string; standInModelsJson?: string };
       o.standInAware = true;
       if (input.standIn !== undefined) o.standInJson = JSON.stringify(input.standIn);
+      if (input.standInReviewModels !== undefined) o.standInModelsJson = JSON.stringify(input.standInReviewModels);
     }
     // (program DES-POWER-MODE) Fail CLOSED on an addon without power mode (napi ignores an undeclared
     // field): the run would launch phased while its launcher reported power mode on.
@@ -2784,7 +2834,7 @@ export class CoreAdapter {
         throw new Error('this wicked-core addon cannot take a demo root (evidenceRoot, wicked-core-ts >= 0.7.35): upgrade it to record a demo');
       }
       (opts as LaunchOptions & { evidenceRoot?: string }).evidenceRoot = input.demoRoot;
-      return await this.handedToEngine('run', input.sessionId, () => this.core.launchRun(opts), input.workflow);
+      return await this.handedToEngine('run', input.sessionId, () => this.core.launchRun(opts), input);
     }
     const evidenceRoot =
       input.repoRef !== undefined && isPlainRunId(input.sessionId) && this.evidenceRootsSupported()
@@ -2807,7 +2857,7 @@ export class CoreAdapter {
     }
     try {
       if (evidenceRoot !== null) await mkdir(join(evidenceRoot, WALKTHROUGH_AUTHOR_SUBDIR), { recursive: true });
-      return await this.handedToEngine('run', input.sessionId, () => this.core.launchRun(opts), input.workflow);
+      return await this.handedToEngine('run', input.sessionId, () => this.core.launchRun(opts), input);
     } catch (err) {
       if (evidenceRoot !== null && mintedHere) await rm(evidenceRoot, { recursive: true, force: true }).catch(() => undefined);
       throw err;
@@ -3480,6 +3530,17 @@ export class CoreAdapter {
   /** A unit's captured transcript (string, or `null`). */
   async workOutput(unitId: string): Promise<string | null> {
     return JSON.parse(await this.core.workOutput(unitId)) as string | null;
+  }
+
+  /**
+   * (core#791) A unit's transcript RECORD, optionally of ONE attempt: `{ unit_id, resolution, partial, phase_status?,
+   * output?, attempt?, attempts? }`. A failed or superseded attempt keeps its own bytes here, flagged `partial`, which
+   * `workOutput` never returns. `undefined` when the engine binding predates the call (the caller then falls back to
+   * attributing the stored bytes by length), `null` when the unit or attempt left no record.
+   */
+  async unitTranscript(unitId: string, attempt?: number): Promise<UnitTranscriptRecord | null | undefined> {
+    if (typeof this.core.unitTranscript !== 'function') return undefined;
+    return JSON.parse(await this.core.unitTranscript(unitId, attempt ?? null)) as UnitTranscriptRecord | null;
   }
 
   // ── Presets (DES-TEAMING-002 §8.4, seam C2) ─────────────────────────────────

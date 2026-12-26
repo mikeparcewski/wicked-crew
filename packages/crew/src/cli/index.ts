@@ -31,6 +31,7 @@ import {
   GOVERNANCE_DB_ENV,
   GOVERNANCE_DB_FLAG,
   GovernanceStoreError,
+  isUrlSpec,
   legacyHomeOutboxPath,
   resolveGovernanceStore,
   type GovernanceStoreLocation,
@@ -631,6 +632,19 @@ async function main(): Promise<void> {
     return;
   }
 
+  // Crew derives state, sidecars and service arguments from --db before opening Core.
+  // Reject URLs here so credentials never become directories, logs or service configuration.
+  if (command === 'serve' || command === 'start' || command === 'resume') {
+    for (const [i, arg] of argv.entries()) {
+      const value = arg === '--db' ? argv[i + 1] : arg.startsWith('--db=') ? arg.slice(5) : undefined;
+      if (value !== undefined && isUrlSpec(value.trim())) {
+        console.error('[crew] --db requires a local Core file or :memory:. For team governance use WICKED_RUNTIME=team and WICKED_STORE_URL.');
+        process.exitCode = 2;
+        return;
+      }
+    }
+  }
+
   if (command === 'serve') {
     if (hasFlag(argv, '--help') || hasFlag(argv, '-h')) {
       console.log(
@@ -643,7 +657,7 @@ async function main(): Promise<void> {
         '  --host <addr>                   Address to bind (default 127.0.0.1: this machine only). Opt-in: a non-loopback\n' +
         '                                  address is refused unless WICKED_CREW_AUTH=required (or WICKED_RUNTIME=team) is on\n' +
         '                                  and at least one token is registered (docs/auth.md, "Reaching the daemon")\n' +
-        '  --db <path>                     Core database path (default: ~/.wicked-crew/core.db)\n' +
+        '  --db <path>                     Local Core database path (default: ~/.wicked-crew/core.db)\n' +
         '  --bus-db <path>                 The daemon\'s ONE bus (env: WICKED_BUS_DB): the engine, --engine-exec, the\n' +
         '                                  interactive/project seams, the /ws relay and the bridge crew spawns\n' +
         '                                  (default: $WICKED_BUS_DATA_DIR/bus.db, else <core db>.bus/bus.db)\n' +

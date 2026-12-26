@@ -221,6 +221,8 @@ export interface ExecutingRun {
   /** The cursor unit's assigned seat — the seat a reassign moves AWAY from. Absent = unknown
    *  (a reassign then lets the engine's council pick). */
   cli?: string;
+  /** A gate review requires this exact CLI. */
+  selectedReviewer?: string;
   /** The run's own seat pool (`session.clis`), in roster order — the failover candidates a
    *  reassign may route to (perf#4). Absent/empty = no pool known: reassign in place. */
   seats?: string[];
@@ -239,6 +241,8 @@ export interface ExecutingRun {
    *  there is no seat to fail over to, so the escalation stage NOTIFIES instead of reassigning.
    *  Absent = unknown (older engine views): today's ladder. */
   executor?: 'tool' | 'agent';
+  /** True when the chat's current answering seat uses managed local inference. */
+  managedLocalTurn?: boolean;
 }
 
 /**
@@ -335,6 +339,8 @@ export class WorkerStallWatchdog {
   private readonly evidenceAt = new Map<string, { at: number; source: 'relay' | 'process' }>();
   /** run id → last unit ord any of its events named. */
   private readonly lastOrd = new Map<string, number>();
+  /** Latest dispatched attempt by run and unit. Superseded workers can still drain their output. */
+  private readonly dispatchedAttempts = new Map<string, Map<number, number>>();
   /** Per-run notification/action latches for the CURRENT quiet period (cleared by any event). */
   private readonly quietPeriods = new Map<string, QuietPeriodState>();
   /** run id → automatic reassigns consumed (the crew#341 budget). Pruned with the run. */
@@ -348,14 +354,15 @@ export class WorkerStallWatchdog {
    */
   private readonly stalledSeats = new Map<string, Set<string>>();
   /**
-   * run id → the ord whose worker RETURNED (`unitOutputCaptured`) and whose gate evaluation is in
-   * flight (crew#581). Cleared by the next dispatch. A reassign here would start a second creator
-   * over finished work, so the watchdog notifies instead.
+   * Run id → the unit whose executor returned and whose result is still under review or in the
+   * gate fold. Cleared by the next dispatch. Notify rather than running the executor again.
    */
   private readonly evaluating = new Map<string, number>();
   /** run id → `unitOutputDelta` frames since the last dispatch: ≤ 1 is a startup banner, no work
    *  (crew#638), which is how an exhausted budget names a seat that produced nothing. */
   private readonly outputSinceDispatch = new Map<string, number>();
+  /** Runs whose current attempt reported model usage, even if the seat has emitted no prose. */
+  private readonly modelProgress = new Set<string>();
   /** crew#2007: run id → the unclosed reconnect text its last delta ended with (the next delta continues it). */
   private readonly reconnectOpen = new Map<string, string>();
   /** crew#2057: the same for the run's `cliOutputDelta` copies, which arrive cut where the seat's writes were. */
@@ -385,6 +392,19 @@ export class WorkerStallWatchdog {
     if (session === undefined) return;
     // A heartbeat is not output: it never stamps the clock, never re-arms a quiet period.
     if (isHeartbeatFrame(event as { type?: unknown; state?: unknown; kind?: unknown })) return;
+    const { attempt } = event as { attempt?: unknown };
+    if (typeof event.ord === 'number' && typeof attempt === 'number' && Number.isInteger(attempt)) {
+      const attempts = this.dispatchedAttempts.get(session);
+      const current = attempts?.get(event.ord);
+      if (current !== undefined && attempt < current) return;
+      if (event.type === 'unitDispatched' || event.type === 'unitReassigned') {
+        if (attempts === undefined) {
+          this.dispatchedAttempts.set(session, new Map([[event.ord, attempt]]));
+        } else {
+          attempts.set(event.ord, attempt);
+        }
+      }
+    }
     // crew#2057: a `cliOutputDelta` is the raw copy of a seat's output, sent as it comes in. Core sends each chunk again
     // as a `unitOutputDelta` after its per-unit throttle, which has no timer (core src/output_throttle.rs:90-99): a
     // chunk that comes under 500 ms after the last release waits for a later chunk or the fold, however long that is.
@@ -424,16 +444,17 @@ export class WorkerStallWatchdog {
     if (event.type === 'unitDispatched' || event.type === 'unitReassigned') {
       this.evaluating.delete(session);
       this.outputSinceDispatch.set(session, 0);
+      this.modelProgress.delete(session);
     } else if (event.type === 'unitOutputDelta') {
       this.outputSinceDispatch.set(session, (this.outputSinceDispatch.get(session) ?? 0) + 1);
+    } else if (event.type === 'usageProgress') {
+      this.modelProgress.add(session);
     } else if (
-      (event.type === 'unitOutputCaptured' || event.type === 'acpTurnSettled') &&
+      (event.type === 'unitReviewStarted' || event.type === 'unitOutputCaptured' || event.type === 'acpTurnSettled') &&
       typeof event.ord === 'number'
     ) {
-      // core#762: `acpTurnSettled` is the engine saying a complete final message existed and it
-      // ended the wedged turn itself, keeping the output as the attempt's result: the worker
-      // returned, exactly as for a captured output. A stall after it is the fold, never a dead
-      // worker, so the escalation notifies (`evaluating`) instead of reassigning finished work.
+      // QE runs its isolated reviewer before folding the executor's output, so the engine
+      // explicitly marks that transition. ACP can also settle an executor before the fold.
       this.evaluating.set(session, event.ord);
     }
     // The engine's own turn ceiling fired (perf#4: `stepStatus: "timed_out"` — a NEW value; the
@@ -545,11 +566,13 @@ export class WorkerStallWatchdog {
           this.lastEventAt.delete(key);
           this.evidenceAt.delete(key);
           this.lastOrd.delete(key);
+          this.dispatchedAttempts.delete(key);
           this.quietPeriods.delete(key);
           this.escalationCount.delete(key);
           this.stalledSeats.delete(key);
           this.evaluating.delete(key);
           this.outputSinceDispatch.delete(key);
+          this.modelProgress.delete(key);
         }
       }
       // A noise-only run (a restart mid-reconnect) has no clock entry yet: prune its reconnect state on its own keys.
@@ -769,13 +792,14 @@ export class WorkerStallWatchdog {
   }
 
   /**
-   * (crew#972) Whether `run`'s cursor seat has streamed NOTHING since its dispatch: an agent unit
+   * (crew#972) Whether `run`'s cursor seat has shown no model progress or output since its dispatch: an agent unit
    * (never a tool command), dispatched while this process watched (a count of 0 — unknown after a
    * restart reads as not silent), whose worker has not returned (no gate evaluation in flight).
    */
   private silentTurn(run: ExecutingRun): boolean {
-    if (run.executor === 'tool') return false;
-    if (this.evaluating.has(run.id)) return false;
+    // Queueing and the first local inference can legitimately outlast the early silent-turn rung.
+    if (run.executor === 'tool' || run.managedLocalTurn) return false;
+    if (this.evaluating.has(run.id) || this.modelProgress.has(run.id)) return false;
     return this.outputSinceDispatch.get(run.id) === 0;
   }
 
@@ -814,6 +838,11 @@ export class WorkerStallWatchdog {
       // crew#581: the worker returned and its gate evaluation (floor, validator, judge) is in
       // flight. A reassign would start a second creator over finished work in the same worktree.
       frame = { ...base, action: 'notify', outcome: 'ok', needsYou: true, reason: 'evaluating' };
+    } else if (run.selectedReviewer !== undefined) {
+      frame = {
+        ...base, action: 'notify', outcome: 'ok', needsYou: true, reason: 'selected_reviewer',
+        previousCli: run.selectedReviewer,
+      };
     } else if (escalation.action === 'notify') {
       // The fail-loud rung: surface for a human, touch nothing. No budget — notifying is free.
       frame = { ...base, action: 'notify', outcome: 'ok', needsYou: true };
@@ -927,6 +956,8 @@ export class WorkerStallWatchdog {
               ].join('; ')})`
           : frame.reason === 'evaluating'
             ? ' (the worker returned; its gate evaluation is in flight)'
+            : frame.reason === 'selected_reviewer'
+              ? ` (this gate requires the selected reviewer ${run.selectedReviewer})`
             : '';
       this.log(
         `[stall-watchdog] ESCALATED ${where}: ${quiet} — action notify (fail-loud)${why}: ` +

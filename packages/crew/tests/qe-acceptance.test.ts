@@ -11,6 +11,8 @@
 import { describe, expect, it } from 'vitest';
 import type { Verdict } from 'wicked-ledger';
 import {
+  type AcceptanceView,
+  explainSuiteLedger,
   acceptancePhaseIds,
   resolveAcceptanceGate,
   runWindowFromEvents,
@@ -78,6 +80,19 @@ describe('acceptancePhaseIds', () => {
 });
 
 describe('resolveAcceptanceGate', () => {
+  it('holds an open QE attempt when the displayed PASS predates it', () => {
+    const previous = stateWith('PASS');
+    const dispatchedAt = Date.parse('2026-08-12T00:05:00Z');
+    const pending = resolveAcceptanceGate(true, previous, undefined, dispatchedAt);
+    expect(pending).toMatchObject({ required: true, satisfied: false, verdict: null, runStatus: null });
+    expect(pending.reason).toContain('an earlier attempt');
+    expect(resolveAcceptanceGate(true, previous).satisfied).toBe(true);
+    expect(resolveAcceptanceGate(true, stateWith('FAIL'), undefined, dispatchedAt).verdict).toBe('FAIL');
+    const current = stateWith('PASS');
+    current.verdict!.created_at = '2026-08-12T00:06:00Z';
+    expect(resolveAcceptanceGate(true, current, undefined, dispatchedAt).satisfied).toBe(true);
+  });
+
   it('is vacuously satisfied when nothing is required — and says so', () => {
     const res = resolveAcceptanceGate(false, null);
     expect(res).toMatchObject({ required: false, satisfied: true });
@@ -495,5 +510,94 @@ describe('resolveAcceptanceGate — the linkage rides the reason (review of #539
     expect(res.reason).toContain('2 QE runs are attributed to this run');
     expect(res.reason).toContain('deny-dominates across their newest verdicts');
     expect(res.reason).toContain('scenario X');
+  });
+});
+
+describe('Separate QE ledger for completed suite health jobs', () => {
+  function example() {
+    const steps = [{ id: 'verify', catalog: 'test' }];
+    const view = {
+      session: {
+        id: 'run-1', workflow_id: 'suite-health', status: 'completed',
+        run_identity: { kind: 'preset', name: 'suite-health', system: false, user_plan: false },
+        assurance: { mode: 'full', required: ['distinct_evaluator', 'judge'] },
+        team_plan: {
+          preset: 'suite-health', rev: 2, accepted_rev: 2,
+          accepted: { rev: 2, floor_override: null, steps: { steps } },
+        },
+      },
+      units: [{
+        id: 'run-1:verify', ord: 1, catalog: 'test', status: 'done',
+        repo_checks_floor: true, repo_checks: { passed: true, skipped: [] },
+      }],
+    };
+    const read = {
+      runId: 'run-1',
+      gate: { required: true, satisfied: false, verdict: null, runStatus: null, reason: 'missing verdict' },
+      requirement: { declared: true, phases: ['verify'] },
+      acceptance: {
+        found: true, error: undefined, ledgerVerdicts: 0, attributedVerdicts: 0,
+        attribution: { kind: 'none' }, qeRun: null, verdict: null,
+      },
+      summary: { required: true, satisfied: false, line: 'Not accepted yet', walkthrough: null },
+    };
+    return { view, read, session: view.session, unit: view.units[0]!, step: steps[0]! };
+  }
+  type Input = ReturnType<typeof example>;
+  function explain({ view, read }: Input) {
+    return explainSuiteLedger(view as unknown as SessionView, read as unknown as AcceptanceView);
+  }
+  it('only clarifies the summary and preserves the exact negative gate', () => {
+    const input = example();
+    const before = structuredClone(input);
+    const result = explain(input);
+    expect(result).toEqual({
+      ...before.read,
+      summary: { ...before.read.summary, separateQeLedger: true, line: expect.stringContaining('The job completed.') },
+    });
+    expect(result.gate).toBe(input.read.gate);
+    expect(input).toEqual(before);
+  });
+  const other: Record<string, (x: Input) => void> = {
+    'wrong run': ({ read }) => { read.runId = 'elsewhere'; },
+    'unfinished job': ({ session }) => { session.status = 'executing'; },
+    'unknown identity': ({ session }) => { session.run_identity.kind = 'unknown'; },
+    'user-authored plan': ({ session }) => { session.run_identity.user_plan = true; },
+    'different preset': ({ session }) => { session.run_identity.name = 'bug'; },
+    'system job': ({ session }) => { session.run_identity.system = true; },
+    'different workflow': ({ session }) => { session.workflow_id = 'release'; },
+    'reduced review': ({ session }) => { session.assurance.mode = 'reduced'; },
+    'required QE': ({ session }) => { session.assurance.required.push('qe_acceptance'); },
+    'operator decision': ({ session }) => { Object.assign(session.assurance, { qe: { kind: 'skipped' } }); },
+    'overridden floor': ({ session }) => { Object.assign(session.assurance, { floorOverrides: [{}] }); },
+    'overridden plan': ({ session }) => { Object.assign(session.team_plan.accepted, { floor_override: {} }); },
+    'plan still changing': ({ session }) => { session.team_plan.rev++; },
+    'plan not readable': ({ session }) => { Object.assign(session.team_plan.accepted, { steps: null }); },
+    'plan demands evidence': ({ step }) => { Object.assign(step, { verified_evidence: true }); },
+    'plan requires QE (requires_qe)': ({ session }) => { Object.assign(session.team_plan, { requires_qe: true }); },
+    'plan has a pending change': ({ session }) => { Object.assign(session.team_plan, { pending: { rev: 3 } }); },
+    'plan still being scoped (scope)': ({ session }) => { Object.assign(session.team_plan, { scope: { touch: [] } }); },
+    'unit carries qe_acceptance': ({ unit }) => { Object.assign(unit, { qe_acceptance: { decision: 'required' } }); },
+    'step asks for qe_acceptance': ({ step }) => { Object.assign(step, { qe_acceptance: true }); },
+    'no accepted record': ({ session }) => { delete (session.team_plan as { accepted?: unknown }).accepted; },
+    'unexpected step': ({ step }) => { step.id = 'other'; },
+    'rejected step': ({ unit }) => { unit.status = 'rejected'; },
+    'QE recorded': ({ unit }) => { Object.assign(unit, { qe_review: { verdict: 'FAIL' } }); },
+    'failed checks': ({ unit }) => { unit.repo_checks.passed = false; },
+    'skipped check': ({ unit }) => { Object.assign(unit.repo_checks, { skipped: ['test'] }); },
+    'waived check': ({ unit }) => { Object.assign(unit.repo_checks, { waived: ['test'] }); },
+    'different phases': ({ read }) => { read.requirement.phases.push('extra'); },
+    'ledger missing': ({ read }) => { read.acceptance.found = false; },
+    'ledger error': ({ read }) => { Object.assign(read.acceptance, { error: 'could not read' }); },
+    'older ledger verdict': ({ read }) => { read.acceptance.ledgerVerdicts = 1; },
+    'QE run underway': ({ read }) => { Object.assign(read.acceptance, { qeRun: {} }); },
+    'negative verdict': ({ read }) => { Object.assign(read.gate, { verdict: 'FAIL' }); },
+    'satisfied gate': ({ read }) => { read.gate.satisfied = true; },
+    'walkthrough': ({ read }) => { Object.assign(read, { walkthrough: {} }); },
+  };
+  it.each(Object.keys(other))('preserves the original response for %s', (name) => {
+    const input = example();
+    other[name]!(input);
+    expect(explain(input)).toBe(input.read);
   });
 });

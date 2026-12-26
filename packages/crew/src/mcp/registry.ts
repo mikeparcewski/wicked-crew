@@ -1102,6 +1102,11 @@ export class McpRegistry {
     return s === undefined ? null : configOf(s);
   }
 
+  /** Check for an existing OS credential entry without reading its value. */
+  async hasSavedSecret(ref: string): Promise<boolean> {
+    return parseSecretRef(ref)?.kind === 'keychain' && secretIsSet(ref, this.deps.secrets);
+  }
+
   /**
    * The secret a call to `config` is made with, resolved at the moment of the call and nowhere
    * else. `missing` = the server names a secret that resolves to nothing: the call is not made

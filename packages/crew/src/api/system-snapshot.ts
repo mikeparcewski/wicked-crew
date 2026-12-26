@@ -136,7 +136,7 @@ const iso = (ms: number): string => new Date(ms).toISOString();
 export type ExecLike = (
   file: string,
   args: string[],
-  opts: { timeout: number; cwd?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal; killSignal?: NodeJS.Signals; maxBuffer?: number; killProcessTree?: boolean },
+  opts: { timeout: number; cwd?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal; killSignal?: NodeJS.Signals; maxBuffer?: number; killProcessTree?: boolean; captureFailureStdout?: boolean },
 ) => Promise<{ stdout: string; stderr: string }>;
 
 const LABELS: Record<SystemInfraKey, string> = {

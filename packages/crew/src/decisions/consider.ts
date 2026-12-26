@@ -82,7 +82,7 @@ export interface ConsiderationDeps {
   /** Crew's own pending candidates (`offered`) become `not_confirmed` set-asides. Absent = none. */
   ledger?: DecisionLedger;
   /** The chat turn's persisted replies. Absent = no chat considerations. */
-  transcripts?: ChatTranscriptStore;
+  transcripts?: Pick<ChatTranscriptStore, 'read'>;
   projectOf: (id: string) => string | undefined;
   emit?: DecisionBusEmit | null;
   log?: (msg: string) => void;

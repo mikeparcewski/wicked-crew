@@ -103,6 +103,57 @@ describe('extractCitations — what is a citation, and what is prose', () => {
     expect(got[3]?.repo).toBe('wicked-crew');
   });
 
+  it('keeps bare version and prose tokens out of the path list', () => {
+    const text = 'Version 2.0.beta, v1.2.rc1, V12.10.4.preview and 1.2.3.dev. See Mr.Smith.ok or a.b.c.com.';
+    expect(extractCitations(text, roots)).toEqual([]);
+  });
+
+  it('keeps the existing exclusions for versions, sentence endings, and abbreviations', () => {
+    expect(extractCitations('0.7.33 end.Next e.g i.e e.g.Foo a.b.c ...ts', roots)).toEqual([]);
+  });
+
+  it('retains dotted files with explicit paths, ranges, and versioned names', () => {
+    const text = 'tests/1.2.beta 1.2.beta:2-3 path/a.b.com a.b.com:Build api.v2.test.ts 2.test.js types.d.ts file.1.2.js foo.test.js.bak2';
+    expect(extractCitations(text, roots).map((c) => c.raw)).toEqual(text.split(' '));
+  });
+
+  it('keeps multi-dot filenames and their ranges and symbols intact', () => {
+    const got = extractCitations(
+      '`tests/slow.test.js`, `tests/slow.test.js:5-7`, `types/index.d.ts:ReadResult`, ' +
+        '`src/ui.mobile.spec.tsx:21` and tests/slow.test.js.',
+      roots,
+    );
+    expect(got).toEqual([
+      { raw: 'tests/slow.test.js', kind: 'path', path: 'tests/slow.test.js' },
+      { raw: 'tests/slow.test.js:5-7', kind: 'line', path: 'tests/slow.test.js', line: 5, lineEnd: 7 },
+      { raw: 'types/index.d.ts:ReadResult', kind: 'symbol', path: 'types/index.d.ts', symbol: 'ReadResult' },
+      { raw: 'src/ui.mobile.spec.tsx:21', kind: 'line', path: 'src/ui.mobile.spec.tsx', line: 21 },
+    ]);
+  });
+
+  it('does not mistake a shorter sibling for a multi-dot file or accept an invalid final extension', () => {
+    const refs = extractCitations('tests/a.test.js:9 tests/a.test.JS tests/a.test.42 tests/a.test.x', roots);
+    expect(refs.map((c) => c.raw)).toEqual(['tests/a.test.js:9']);
+  });
+
+  it('checks the real multi-dot file through the end of the cited range', async () => {
+    const got = await verifyCitations(
+      '`tests/slow.test.js:5-7` and `tests/slow.test.js:5-8`.',
+      roots.slice(0, 1),
+      {
+        ...chatCitationDeps(),
+        fileExists: (abs) => abs.endsWith('slow.test.js'),
+        readLines: () => Array<string>(7).fill('content'),
+        listFiles: async () => ['tests/slow.test.js'],
+      },
+      BIG_BUDGET,
+    );
+    expect(got.items.map((item) => [item.raw, item.status])).toEqual([
+      ['tests/slow.test.js:5-7', 'verified'],
+      ['tests/slow.test.js:5-8', 'unverified'],
+    ]);
+  });
+
   it('reads the symbol a line ref is introduced by, so the ref can be corrected against it', () => {
     const got = extractCitations('`build_worker_command` is at `execute_wrapped.rs:2086`', roots);
     expect(got).toHaveLength(1);

@@ -13,7 +13,7 @@
  * empty and every run's coverage says watching is off. Nothing here can allow, approve or block.
  */
 
-import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { WatchHealth, WatchKind } from 'wicked-crew-api-types';
 import type { Actor } from '../core/types.js';
 import type { WatchRegistry, WatchRunFacts } from '../watch/registry.js';
@@ -61,6 +61,8 @@ export function registerWatchRoutes(
     audit: AuditLog;
     /** crew#828: whether a run has ended and how many events it recorded; `null` = unknown run. */
     runFacts?: (runId: string) => Promise<WatchRunFacts | null>;
+    /** Owner-only chat runs: whether a record names a run or chat the requester may not see (the `/ws` rule for the same finding). */
+    hiddenFrom?: (req: FastifyRequest, record: unknown) => boolean;
   },
 ): void {
   const actorOf = (req: { actor?: Actor }): Actor => req.actor ?? LOCAL_ACTOR;
@@ -72,11 +74,13 @@ export function registerWatchRoutes(
       const q = req.query as Record<string, string | string[] | undefined>;
       const project = one(q['project']);
       const kind = one(q['kind']);
-      const run = one(q['run']);
+      const asked = one(q['run']);
       const sinceRaw = one(q['since']);
       const limitRaw = one(q['limit']);
       if (project !== undefined && project.trim() === '') return bad(reply, '`project` must not be empty');
-      if (run !== undefined && run.trim() === '') return bad(reply, '`run` must not be empty');
+      if (asked !== undefined && asked.trim() === '') return bad(reply, '`run` must not be empty');
+      // A run the requester may not see is read as '', which no run is called: the answer of an unknown run.
+      const run = asked !== undefined && deps.hiddenFrom?.(req, { run: asked }) === true ? '' : asked;
       if (kind !== undefined && !KINDS.has(kind)) return bad(reply, `\`kind\` must be one of ${[...KINDS].join('|')}`);
       const since = sinceRaw === undefined ? undefined : Number(sinceRaw);
       if (since !== undefined && (!Number.isInteger(since) || since < 0)) return bad(reply, '`since` must be Unix millis');
@@ -97,6 +101,7 @@ export function registerWatchRoutes(
         ...(run !== undefined ? { run } : {}),
         ...(since !== undefined ? { since } : {}),
         ...(limit !== undefined ? { limit } : {}),
+        hidden: (finding) => deps.hiddenFrom?.(req, finding) === true,
       });
     },
   );
@@ -127,7 +132,7 @@ export function registerWatchRoutes(
       if (registry === null || !registry.armed) {
         return reply.code(503).send({ error: 'watching is off on this daemon; nothing to dismiss' });
       }
-      const result = await registry.dismiss(watchId, actor.id);
+      const result = await registry.dismiss(watchId, actor.id, (finding) => deps.hiddenFrom?.(req, finding) === true);
       if (result === 'not_found') return reply.code(404).send({ error: `no watch finding ${watchId}` });
       if (result === 'already_cleared') return reply.code(409).send({ error: `${watchId} is already cleared` });
       if (result === 'emit_failed') return reply.code(502).send({ error: `the dismissal of ${watchId} could not be recorded on the event bus` });

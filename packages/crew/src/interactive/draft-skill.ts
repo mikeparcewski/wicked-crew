@@ -160,7 +160,7 @@ export function draftQualityClause(
   outPath: string,
   budget: PageBudget,
   snapshotDirs: readonly string[],
-  opts: { revision?: boolean; style?: string; notes?: string; runId?: string } = {},
+  opts: { revision?: boolean; style?: string; notes?: string; runId?: string; repoGrounded?: boolean } = {},
 ): string {
   const pagesFlag =
     budget.pages !== null
@@ -179,7 +179,9 @@ export function draftQualityClause(
       ? `${snapshotDirs.map((d) => `--repo ${d}`).join(' ')} (the repository snapshot${snapshotDirs.length === 1 ? '' : 's'} every number, URL and product claim must trace to)`
       : opts.revision === true
         ? '(no repository snapshot rides a revision — the claims scan checks placeholders and labels only)'
-        : `(no repository snapshot is available — cite the estate tool results ${PROCESS_NOTES_WHERE}, and label every mock visibly)`;
+        : opts.repoGrounded === false
+          ? '(brief and supplied materials are the sources; cite them in process notes and label every mock visibly)'
+          : `(no repository snapshot is available — cite the estate tool results ${PROCESS_NOTES_WHERE}, and label every mock visibly)`;
   const modeFlag = opts.style === 'web' ? ' --mode screen --min-font-pt 0' : '';
   // A6: the notes file is required and the run's own id must not appear in the document (the leak scan reads it).
   const honest = `${opts.notes !== undefined ? ` --notes ${opts.notes}` : ''}${opts.runId !== undefined ? ` --run-id ${opts.runId}` : ''}`;

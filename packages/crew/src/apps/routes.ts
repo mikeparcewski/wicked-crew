@@ -689,7 +689,9 @@ export function registerAppRoutes(app: FastifyInstance, deps: AppRoutesDeps): vo
       return {
         runId: turnOf(req), app: slug, state: 'awaiting_acceptance', base: c.base, head: c.head, headMoved: c.head !== c.base, acceptable: c.head === c.base && !c.truncated,
         candidate: { tree: c.tree, commit: c.commit, digest, spec: c.files.spec, queries: c.files.spec.queries.map((q) => ({ id: q.id, kind: q.kind, source: q.source, ...(q.description !== undefined ? { description: q.description } : {}) })), queryText: truncated ? {} : texts, check: c.check, truncated },
-        lands: { receipt: 'accepted', reviewer: null, label: 'accepted by the person, no independent review' },
+        // `lands` says what WILL be recorded if the person accepts: the preview is shown before any acceptance, so the label is
+        // conditional (wording only; the receipt written on acceptance is unchanged).
+        lands: { receipt: 'accepted', reviewer: null, label: 'if you accept: recorded as accepted by the person, with no independent review' },
         builder: c.builder, summary: c.summary, change: c.change,
       };
     } catch (err) {

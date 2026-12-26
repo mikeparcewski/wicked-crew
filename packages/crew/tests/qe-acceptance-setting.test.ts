@@ -22,7 +22,9 @@ import { CoreAdapter, addonSupportsQeOverride } from '../src/core/adapter.js';
 import { DEFAULT_SETTINGS } from '../src/core/types.js';
 import {
   QE_OFF_REASON,
+  QE_PRESETS,
   launchRequiresQe,
+  mayRequireQe,
   qeAcceptanceMode,
   qeSettingSkipReason,
 } from '../src/core/qe-acceptance-setting.js';
@@ -165,7 +167,7 @@ describe('the settings file: a hand-edited value other than required|off reads a
 });
 
 describe('the routes', () => {
-  function build(qeAcceptance: unknown) {
+  function build(qeAcceptance: unknown, authorSteps?: string[]) {
     const launched: Array<Record<string, unknown>> = [];
     const updates: unknown[] = [];
     const a = Fastify({ logger: false });
@@ -179,7 +181,11 @@ describe('the routes', () => {
       }
     });
     registerRoutes(a, {
-      getWorkflow: defs,
+      getWorkflow: (id: string) => id === 'qe-author-tests' && authorSteps
+        ? { id, phases: authorSteps.map((step) => ({ id: step })) } : defs(id),
+      ...(authorSteps ? { presetNamed: async (name: string) => ({
+        name, created_by: 'builtin', steps: authorSteps.map((id) => ({ id })),
+      }) } : {}),
       listWorkflows: () => BUILTIN_WORKFLOWS,
       getSettings: async () => ({ ...DEFAULT_SETTINGS, ...(qeAcceptance !== undefined ? { qeAcceptance } : {}) }),
       updateSettings: vi.fn(async (patch: Record<string, unknown>) => { updates.push(patch); return { ...DEFAULT_SETTINGS, ...patch }; }),
@@ -188,6 +194,49 @@ describe('the routes', () => {
     } as unknown as CoreAdapter, new GateCache(), new ElicitationCache());
     return { a, launched, updates };
   }
+
+  it('uses the installed test-authoring graph and fails closed for unknown or shadowed recipes', async () => {
+    const name = 'qe-author-tests';
+    expect(QE_PRESETS.has(name)).toBe(true);
+    const steps = ['recon', 'author', 'verify', 'review'].map((id) => ({ id }));
+    const legacy = { getWorkflow: () => ({ phases: steps, required_instruments: [] }) };
+    const current = { getWorkflow: () => ({ phases: [...steps, { id: 'acceptance' }], required_instruments: ['qe_acceptance'] }) };
+    expect(await launchRequiresQe(legacy, name)).toBe(false);
+    expect(await launchRequiresQe(current, name)).toBe(true);
+    expect(mayRequireQe(legacy, name, false)).toBe(false);
+    expect(mayRequireQe({ getWorkflow: () => null }, name, false)).toBe(true);
+    const shadow = { ...current, presetNamed: async () => ({ name, created_by: 'user', required_instruments: [] }) };
+    expect(await launchRequiresQe(shadow, name)).toBe(false);
+    expect(mayRequireQe(shadow, name, false)).toBe(true);
+    for (const src of [legacy, current]) {
+      const acceptance = src === current;
+      const graph = src.getWorkflow().phases;
+      const resolved = await launchRequiresQe({ ...src, presetNamed: async () => ({ name, created_by: 'builtin', steps: graph }) }, name);
+      expect(resolved).toBe(acceptance);
+      expect(qeSettingSkipReason('off', {}, resolved)).toBe(acceptance ? QE_OFF_REASON : undefined);
+      expect(await launchRequiresQe({ ...src, presetNamed: async () => { throw new Error('unavailable'); } }, name)).toBe(acceptance);
+    }
+  });
+
+  it('checks unattended test-authoring delivery against the active recipe and the current setting', async () => {
+    for (const acceptance of [false, true]) {
+      const steps = ['recon', 'author', 'verify', 'review', ...(acceptance ? ['acceptance'] : [])];
+      for (const mode of ['off', 'required']) {
+        const { a, launched } = build(mode, steps);
+        try {
+          const expectedSkip = acceptance && mode === 'off' && addonSupportsQeOverride();
+          const blocked = acceptance && !expectedSkip;
+          const r = await a.inject({ method: 'POST', url: '/api/v1/runs', payload: {
+            problem: 'Test my changes', workflow: 'qe-author-tests', deliverGate: 'auto', clisJson: '[]',
+          } });
+          expect(r.statusCode, r.body).toBe(blocked ? 400 : 201);
+          expect(launched).toHaveLength(blocked ? 0 : 1);
+          if (!blocked) expect(launched[0]?.['skipQeAcceptanceReason']).toBe(expectedSkip ? QE_OFF_REASON : undefined);
+          else expect(r.json().error).toMatch(/requires QE acceptance/);
+        } finally { await a.close(); }
+      }
+    }
+  });
 
   it("deliverGate 'auto' on a QE workflow: 400 under 'required', 201 under 'off', 400 under 'off' with a force", async () => {
     const req = build('required');

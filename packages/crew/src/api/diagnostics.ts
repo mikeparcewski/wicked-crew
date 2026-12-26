@@ -239,7 +239,12 @@ export async function probeSeatVersionPins(roster: unknown[], exec: ExecLike): P
  */
 export function defaultSeatVersionPinSource(): SeatVersionPinSource | null {
   if (process.env['VITEST'] !== undefined || process.env['NODE_ENV'] === 'test') return null;
-  return async () => probeSeatVersionPins(CoreAdapter.roster(), execCapped as ExecLike);
+  return async () => {
+    // A wrapped worker's login helper can have a different version. Do not
+    // attach legacy host-pin warnings to worker diagnostics.
+    if (process.env['WICKED_CORE_EXE'] && process.env['WICKED_SEAT_FLOOR']?.trim().toLowerCase() === 'container') return [];
+    return probeSeatVersionPins(CoreAdapter.roster(), execCapped as ExecLike);
+  };
 }
 
 /**

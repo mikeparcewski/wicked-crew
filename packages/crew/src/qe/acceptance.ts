@@ -238,6 +238,67 @@ function stepsDeclaringVerified(view: SessionView): Set<string> | null {
   return out;
 }
 
+/**
+ * A built-in suite-health job requires a judge and an evaluator. Its test step also
+ * triggers the separate catalog-based ledger read. Explain an empty ledger only on
+ * an unambiguous, completed job. Never change the ledger, evidence or gate result.
+ */
+export function explainSuiteLedger(view: SessionView, result: AcceptanceView): AcceptanceView {
+  const { session, units } = view;
+  const { run_identity: identity, team_plan: plan, assurance } = session;
+  const { requirement, acceptance, gate, summary } = result;
+  if (
+    session.id !== result.runId || session.status !== 'completed' || session.workflow_id !== 'suite-health' ||
+    identity?.kind !== 'preset' || identity.name !== 'suite-health' || identity.user_plan !== false || identity.system !== false ||
+    assurance?.mode !== 'full' || !Array.isArray(assurance.required) || assurance.required.length !== 2 ||
+    !assurance.required.includes('distinct_evaluator') || !assurance.required.includes('judge') ||
+    assurance.qe !== undefined || (assurance.floorOverrides?.length ?? 0) !== 0 ||
+    plan?.preset !== 'suite-health' || plan.scope != null || plan.rev !== plan.accepted_rev || !(plan.accepted_rev > 0)
+  ) return result;
+
+  // Keep the same conservative read for older, edited or unreadable plans.
+  const saved = plan as typeof plan & {
+    requires_qe?: unknown;
+    pending?: unknown;
+    accepted?: { rev?: number; floor_override?: unknown; steps?: { steps?: unknown } };
+  };
+  const steps = saved.accepted?.steps?.steps;
+  if (
+    saved.pending != null || saved.requires_qe === true || saved.accepted?.rev !== plan.accepted_rev ||
+    saved.accepted.floor_override !== null || !Array.isArray(steps) || steps.length !== units.length ||
+    stepsDeclaringVerified(view)?.size !== 0 ||
+    units.some((unit, index) => {
+      const step: unknown = steps[index];
+      return unit.status !== 'done' || unit.repo_checks?.waived?.length ||
+        ('qe_acceptance' in unit && unit.qe_acceptance != null) || ('qe_review' in unit && unit.qe_review != null) ||
+        !step || typeof step !== 'object' || !('id' in step) || step.id !== unitPhaseId(unit.id) ||
+        !('catalog' in step) || step.catalog !== unit.catalog ||
+        ('qe_acceptance' in step && step.qe_acceptance !== false) ||
+        ('verified_evidence' in step && step.verified_evidence !== false);
+    })
+  ) return result;
+  const verify = units.find((unit) => unitPhaseId(unit.id) === 'verify');
+  if (
+    verify?.catalog !== 'test' || !verify.repo_checks_floor || verify.repo_checks?.passed !== true ||
+    !Array.isArray(verify.repo_checks.skipped) || verify.repo_checks.skipped.length !== 0 ||
+    !requirement.declared || requirement.phases.length !== 1 || requirement.phases[0] !== 'verify' ||
+    !gate.required || gate.satisfied !== false || gate.verdict !== null || gate.runStatus !== null ||
+    !summary.required || summary.satisfied !== false || summary.walkthrough !== null || result.walkthrough !== undefined ||
+    acceptance?.found !== true || acceptance.error !== undefined || acceptance.qeRun !== null ||
+    acceptance.verdict !== null || acceptance.attribution.kind !== 'none' ||
+    acceptance.ledgerVerdicts !== 0 || acceptance.attributedVerdicts !== 0
+  ) return result;
+
+  return {
+    ...result,
+    summary: {
+      ...summary,
+      separateQeLedger: true,
+      line: 'The job completed. Its plan required an evaluator and a judge. A separate QE verdict was neither required by the plan nor recorded in the ledger.',
+    },
+  };
+}
+
 /** The gate's resolution of one run's acceptance requirement. */
 export interface AcceptanceGateResolution {
   /** Whether the run's workflow declares an acceptance requirement at all. */
@@ -269,6 +330,7 @@ export function resolveAcceptanceGate(
   required: boolean,
   state: QeAcceptanceState | null,
   failClosed?: string,
+  openAttemptStartedAt?: number,
 ): AcceptanceGateResolution {
   const verdictValue = state?.verdict?.verdict ?? null;
   const verdict = verdictValue !== null ? asVerdict(verdictValue) : null;
@@ -344,6 +406,16 @@ export function resolveAcceptanceGate(
       ...base,
       satisfied: false,
       reason: `verdict ${state.verdict.id} carries an out-of-enum value '${verdictValue}' (unrecognized ⇒ deny)`,
+    };
+  }
+  if (verdict === 'PASS' && openAttemptStartedAt !== undefined &&
+      !(Date.parse(state.verdict.created_at) >= openAttemptStartedAt)) {
+    return {
+      required: true,
+      satisfied: false,
+      verdict: null,
+      runStatus: null,
+      reason: 'The current QE attempt has no recorded verdict. The displayed PASS belongs to an earlier attempt.',
     };
   }
 
@@ -701,7 +773,12 @@ export async function readAcceptanceLedger(
   // verdict the repo ledger DOES attribute to this run still counts — a FAIL there denies.
   // An unreadable repo ledger counts too: it cannot say whether it attributes a denial (Copilot on #759).
   const repoCounts = repoRequired || (walkIds.size > 0 && (state?.verdict != null || state?.error !== undefined));
-  const gate = combineWalkthroughGates(resolveAcceptanceGate(repoCounts, state, failClosed), walkGates, opts.requirement.declared, failClosed);
+  const latestAttempt = 'run' in subject ? subject.run?.qeAttempts?.at(-1) : undefined;
+  const openAttemptStartedAt = latestAttempt?.end === null ? latestAttempt.start : undefined;
+  const gate = combineWalkthroughGates(
+    resolveAcceptanceGate(repoCounts, state, failClosed, openAttemptStartedAt),
+    walkGates, opts.requirement.declared, failClosed,
+  );
   return { eventRows, state, gate };
 }
 
@@ -833,12 +910,12 @@ export function acceptanceSummary(
   const yours = walkthrough !== null && walkthrough.ownedByYou > 0 ? `; ${walkthrough.ownedByYou} left to your own testing` : '';
   let line: string;
   if (!gate.required) {
-    line = `Nothing had to be proved before delivery${yours}.`;
+    line = `No acceptance evidence was required${yours}.`;
   } else if (gate.satisfied && walkthrough !== null && newest !== undefined) {
     const at = walkthrough.tree !== null ? ` at ${walkthrough.tree.slice(0, 7)}` : '';
     line = `Checked by a walkthrough: ${walkthrough.checked} of ${walkthrough.steps} step${walkthrough.steps === 1 ? '' : 's'}${at}${yours}.`;
   } else if (gate.satisfied) {
-    line = `Accepted: the checks this run had to pass have passed${yours}.`;
+    line = `Required acceptance checks passed${yours}.`;
   } else {
     // The deliver text never names a path (§7 N6): ledger reasons carry the ledger root; drop them.
     const pathless = gate.reason.replace(/(?:[A-Za-z]:)?[\\/](?:[^\s`'"(),;]+[\\/])+[^\s`'"(),;]*/g, '…');

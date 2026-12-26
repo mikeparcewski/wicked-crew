@@ -204,6 +204,17 @@ describe('AskRelay — the reply', () => {
     expect(h.emitted.filter((f) => f.type === 'chatReply')).toEqual([]);
   });
 
+  it('explains a terminal model-access rejection without exposing provider output', async () => {
+    const h = harness({
+      pa: 'codex',
+      units: [{ id: 'run-1:answer-1', ord: 1, status: 'rejected', assigned_cli: 'codex', modelUnavailable: true }],
+    });
+    await h.relay.onCoreEvent({ type: 'sessionFailed', session: 'run-1', ord: 1 } as CoreEvent);
+    expect(h.emitted.filter((frame) => frame.type === 'chatReply')).toEqual([
+      expect.objectContaining({ ok: false, text: expect.stringContaining('Select another model or use the CLI default.') }),
+    ]);
+  });
+
   it('codex on #810 r1 (6) + r2 (1): a RUN-terminal frame with no fold (sessionFailed / runCancelled) ends the turn with ok:false — once; stepFailed / unitDenied alone do NOT (the engine fails over or escalates)', async () => {
     const h = harness({ pa: 'codex' });
     await h.relay.onCoreEvent({ type: 'stepFailed', session: 'run-1', ord: 1, attempt: 1, detail: 'timed out; failing over', failureKind: 'timeout' } as CoreEvent);
@@ -222,6 +233,23 @@ describe('AskRelay — the reply', () => {
     const cancelled = harness({ pa: 'codex' });
     await cancelled.relay.onCoreEvent({ type: 'runCancelled', session: 'run-1', tool_children_killed: 0 } as CoreEvent);
     expect(cancelled.emitted.filter((f) => f.type === 'chatReply').map((f) => [f['ord'], f['ok']])).toEqual([[1, false]]);
+  });
+
+  it.each([
+    [2, 'the CLI timed out before completing its answer'],
+    [3, 'the run failed at this step'],
+  ] as const)('reports the cause of a terminal run failure for active attempt %i', async (activeAttempt, reason) => {
+    const h = harness({ pa: 'codex' });
+    await h.relay.onCoreEvent({ type: 'unitOutputCaptured', session: 'run-1', ord: 1, attempt: 2, outputBytes: 0, stepStatus: 'timed_out', governed: false } as CoreEvent);
+    await h.relay.onCoreEvent({ type: 'stepFailed', session: 'run-1', ord: 1, attempt: 2, failureKind: 'timeout' } as CoreEvent);
+    if (activeAttempt > 2) {
+      await h.relay.onCoreEvent({ type: 'unitDispatched', session: 'run-1', ord: 1, attempt: activeAttempt } as CoreEvent);
+    }
+    expect(h.emitted).toEqual([]);
+    await h.relay.onCoreEvent({ type: 'sessionFailed', session: 'run-1', ord: 1 } as CoreEvent);
+    expect(h.emitted.filter((frame) => frame.type === 'chatReply')).toEqual([
+      expect.objectContaining({ ok: false, text: `codex did not answer: ${reason}` }),
+    ]);
   });
 
   it('codex on #810 r2 (1): the F2 failover — capture timed_out → path.repicked → stepFailed(attempt 1, "failing over") → attempt 2 on the new seat → ONE reply, the retry\'s, ok:true', async () => {

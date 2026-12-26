@@ -5,10 +5,10 @@
 // run's read roots, and answers with each file's size — the bytes the seat could actually read.
 process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 
-import { accessSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import type {
   ChatAttachmentUploadResponse,
@@ -48,9 +48,11 @@ describe('system chat: history, close, attachments (server)', () => {
   const seatRead = new Map<string, number>();
   /** Runs whose cancel the fake engine refuses. */
   const failCancel = new Set<string>();
+  const settledAnswers = new Map<string, string>();
   let seq = 0;
 
   beforeAll(async () => {
+    vi.stubEnv('WICKED_CHAT_SWITCH_PREVIEW', '1');
     scratch = mkdtempSync(join(tmpdir(), 'chat-system-routes-'));
     home = join(scratch, 'state-home');
     mkdirSync(home);
@@ -83,6 +85,10 @@ describe('system chat: history, close, attachments (server)', () => {
         return `run-sys-${++seq}`;
       },
       sessionsDetail: async () => launches.map((_, i) => ({ session: { id: `run-sys-${i + 1}`, status: 'awaiting_human', repo_ref: null }, units: [] })),
+      runView: async (id: string) => settledAnswers.has(id) ? {
+        session: { id, status: 'awaiting_human' },
+        units: [{ id: `${id}:${settledAnswers.get(id)}`, status: 'done' }],
+      } : null,
       workOutput: async () => '',
       proposePlan: async () => ({ ok: true }),
       confirmGate: async () => 'awaiting_human',
@@ -110,6 +116,7 @@ describe('system chat: history, close, attachments (server)', () => {
 
   afterAll(async () => {
     await app.close();
+    vi.unstubAllEnvs();
     setCrewStateHome(armedStateHome);
     if (chatCwdParent !== undefined) removeScratch(chatCwdParent);
     removeScratch(scratch);
@@ -199,7 +206,10 @@ describe('system chat: history, close, attachments (server)', () => {
     const instructions = (launches[0]!.plan as unknown as { steps: Array<{ instructions: string }> }).steps[0]!.instructions;
     expect(instructions).toContain('build 42 failed at step lint'); // the text, extracted
     for (const path of seatRead.keys()) {
-      expect(path.startsWith(join(home, 'chats'))).toBe(false); // never the canonical store
+      // A container sees canonical read roots even if the host's temporary path has an alias.
+      expect(path).toBe(realpathSync(path));
+      expect(launches[0]!.extraReadRoots).toContain(dirname(path));
+      expect(path.startsWith(join(realpathSync(home), 'chats'))).toBe(false); // never the canonical store
       if (process.platform !== 'win32') expect(() => accessSync(path, fsConstants.W_OK)).toThrow(); // read-only
     }
     // The run's title stays the operator's words.
@@ -272,5 +282,49 @@ describe('system chat: history, close, attachments (server)', () => {
     expect(list.items!.map((i) => i.id)).not.toContain('sys-1');
     await app.inject({ method: 'DELETE', url: '/api/v1/chats/sys-2' });
     await app.inject({ method: 'DELETE', url: '/api/v1/chats/sys-3' });
+  });
+
+  it('hands one conversation between managed seats with separate defaults on the same CLI', async () => {
+    const createSeat = async (name: string, model: string, effort: 'low' | 'high'): Promise<string> => {
+      const saved = await app.inject({
+        method: 'POST', url: '/api/v1/seat-defaults',
+        payload: { name, model, effort, provider: { kind: 'cli', key: 'codex' } },
+      });
+      expect(saved.statusCode, saved.body).toBe(201);
+      return saved.json().key;
+    };
+    const first = await createSeat('Fast', 'gpt-6.2-sol', 'low');
+    const second = await createSeat('Review', 'gpt-6.3-astra', 'high');
+    const chatId = 'managed-handoff';
+    const chatPath = `/api/v1/chats/${chatId}`;
+    const opened = await app.inject({
+      method: 'POST', url: '/api/v1/chats', payload: { chatId, clis: [first], primary: first, scopeKind: 'system' },
+    });
+    expect(opened.statusCode, opened.body).toBe(201);
+    const kickoff = await app.inject({ method: 'POST', url: chatPath + '/messages', payload: { text: 'Remember CEDAR.' } });
+    expect(kickoff.statusCode, kickoff.body).toBe(202);
+    const { runId, stepId } = kickoff.json();
+    settledAnswers.set(runId, stepId);
+    emit({ type: 'chatReply', chat: chatId, cliKey: first, ok: true, text: 'CEDAR' } as unknown as CoreEvent);
+    await expect.poll(async () => {
+      const view = await app.inject({ method: 'GET', url: chatPath + '/messages' });
+      return view.json().messages.some((message: { kind: string; cliKey?: string }) =>
+        message.kind === 'seat' && message.cliKey === first);
+    }).toBe(true);
+
+    const handoff = await app.inject({
+      method: 'POST', url: `/api/v1/rigor/jobs/${chatId}/handoff`, payload: { to: second, at: 'next_safe' },
+    });
+    expect(handoff.statusCode, handoff.body).toBe(200);
+    expect(handoff.json()).toMatchObject({ state: 'done', conversationId: chatId, lead: second, new_chat: null });
+    expect(handoff.json().leadChange.seatsRemainingIndependent).not.toContain(first);
+    const followUp = await app.inject({ method: 'POST', url: chatPath + '/messages', payload: { text: 'What was the word?' } });
+    expect(followUp.statusCode, followUp.body).toBe(202);
+    const [firstLaunch, secondLaunch] = launches.slice(-2);
+    expect(firstLaunch?.primary).toBe(first);
+    expect(firstLaunch?.clisJson).toContain('--model=gpt-6.2-sol -c model_reasoning_effort=low');
+    expect(secondLaunch?.primary).toBe(second);
+    expect(secondLaunch?.clisJson).toContain('--model=gpt-6.3-astra -c model_reasoning_effort=high');
+    expect(JSON.stringify(secondLaunch?.plan)).toContain('Remember CEDAR.');
   });
 });

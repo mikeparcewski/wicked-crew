@@ -12,11 +12,12 @@ afterEach(() => { vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: tru
 describe('a fresh state home: the daemon namespace is not installed (the known first-run gap)', () => {
   // kubectl's own words, as the engine's seat-login passes them through
   const MISSING = 'wicked-core seat-login: Error from server (NotFound): namespaces "wicked-sys-w1ece3474c38c" not found';
-  it('says what is missing and names the install command with a placeholder folder (the 502 body has every path taken out)', () => {
+  it('points at the existing-runtime review without leaking paths', () => {
     const f = signInFailure(MISSING, 'claude', { exe: '/opt/core/wicked-core', home: '/srv/state' });
     expect(f.code).toBe('no_cluster');
     expect(f.error).toContain("own Kubernetes namespace isn't set up yet");
-    expect(f.error).toContain("wicked-core cluster install --admin-context rancher-desktop --home <this daemon's state home>");
+    expect(f.error).toContain('Open Seats → Runtime and choose Connect an existing runtime.');
+    expect(f.error).not.toContain('cluster install');
     expect(f.error).not.toContain('/srv/state');
     // What the wire does to a 5xx body (server-error-body.ts) leaves the sentence whole.
     const wire = sanitizeServerErrorBody(502, JSON.stringify({ error: f.error }), 'req-1');
@@ -50,8 +51,8 @@ describe('signInFailure', () => {
       expect(signInFailure(said(kind), 'claude').error).not.toMatch(/Docker Desktop/);
     }
     expect(signInFailure(said('cluster_unreachable'), 'claude').error).toBe("Kubernetes isn't answering, so the Claude sign-in can't start. Start Rancher Desktop with Kubernetes on, then try again.");
-    expect(signInFailure(said('no_cluster'), 'copilot').error).toContain('wicked-core cluster install --admin-context');
-    expect(signInFailure(said('controller_missing'), 'copilot').error).toContain('wicked-core cluster install --admin-context');
+    expect(signInFailure(said('no_cluster'), 'copilot').error).toContain('Open Seats → Runtime');
+    expect(signInFailure(said('controller_missing'), 'copilot').error).toContain('Open Seats → Runtime');
     expect(signInFailure(said('pids_unlimited'), 'claude').error).toContain('pod-max-pids to 4096');
     expect(signInFailure(said('image_unavailable'), 'copilot').error).toContain('`wicked-core seat-image build copilot`');
     // The cluster's own words ride a policy refusal, scrubbed like any sign-in diagnostic.
@@ -76,8 +77,10 @@ describe('signInFailure', () => {
     const said = (kind: string) => `wicked-core seat-login: ${kind}: the reason`;
     const engine = { exe: '/opt/wicked/bin/wicked-core', home: '/var/crew' };
     const none = signInFailure(said('no_cluster'), 'codex', engine).error;
-    expect(none).toContain("run `/opt/wicked/bin/wicked-core cluster install --admin-context rancher-desktop --home /var/crew` (rancher-desktop is Rancher Desktop's cluster; for a different cluster, use its context), then try again.");
-    expect(signInFailure(said('controller_missing'), 'codex', engine).error).toContain('`/opt/wicked/bin/wicked-core cluster install --admin-context rancher-desktop --home /var/crew`');
+    expect(none).toContain('Open Seats → Runtime');
+    expect(none).toContain('`/opt/wicked/bin/wicked-core cluster inspect --admin-context rancher-desktop --home /var/crew`');
+    expect(none).not.toContain('cluster install');
+    expect(signInFailure(said('controller_missing'), 'codex', engine).error).toContain('`/opt/wicked/bin/wicked-core cluster inspect --admin-context rancher-desktop --home /var/crew`');
     expect(signInFailure(said('image_unavailable'), 'codex', engine).error).toContain('`/opt/wicked/bin/wicked-core seat-image build codex`');
     for (const kind of ['no_cluster', 'controller_missing', 'image_unavailable']) expect(signInFailure(said(kind), 'codex', engine).error).not.toMatch(/<[^>]+>/);
     // The engine and state home a sign-in runs with: the gateway dir's parent, as runSeatLogin hands it.

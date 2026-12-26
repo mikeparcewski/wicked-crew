@@ -98,6 +98,19 @@ describe('the v2 wire', () => {
     expect(resolveOption('risk', null, served)!.resolved).toMatchObject({ requiresQe: false, gate: ['cited-findings'] });
   });
 
+  it('the test-authoring card asks for QE acceptance only when the installed recipe has that step', () => {
+    const shipped = presets.find((p) => p.name === 'qe-author-tests')!;
+    const four = shipped.steps.filter((s) => s.id !== 'acceptance');
+    const five = [...four, { catalog: 'test', id: 'acceptance' }] as PresetStep[];
+    for (const [steps, requiresQe] of [[four, false], [five, true]] as const) {
+      const recipe = presets.map((p) => (p === shipped ? { ...shipped, steps } : p));
+      const served = servedState({ defs, presets: recipe, entries });
+      const card = resolveOption('write-tests', null, served)!;
+      expect(card.workflow).toBe('qe-author-tests');
+      expect(card.resolved.requiresQe, String(steps.length)).toBe(requiresQe);
+    }
+  });
+
   it('(crew#1375) Retro and Review recent work claim R≠: the review preparer leaves out the seats that ran the work', () => {
     const served = servedState({ defs, presets, entries });
     for (const id of ['retro', 'review-recent-work']) expect(resolveOption(id, null, served)!.resolved.seats.notRunSeat, id).toBe(true);

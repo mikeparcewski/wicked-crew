@@ -899,6 +899,9 @@ export interface JobTurnContext {
   heldPlan?: { runId: string; pid: string; label: string; version: number; lead: string | null };
   /** The chat's job, running (past its plan). */
   running?: { runId: string; label: string };
+  /** The chat's newest job, finished, when its evaluators flagged follow-ups: only the fact and the run id; the run's
+   *  brief (which carries the follow-ups) reaches the seat only when the person names the run. */
+  finished?: { runId: string; label: string; status: string; followUps: number };
 }
 
 /** The per-message job block's budget (§2.3: it rides every chat turn). */
@@ -925,6 +928,9 @@ export function chatJobTurnLines(mode: 'cards' | 'prose', ctx: JobTurnContext): 
       state.push(`The job \`${h.runId}\` (${cap(h.label, 60)}, proposal \`${h.pid}\`) is waiting at its plan, version ${h.version}${h.lead !== null ? `, by ${cap(h.lead, 40)}` : ''}. A change to the plan is \`{"planEdit":"${h.runId}"}\`; a change of the kind of job is a revision block naming \`${h.pid}\`.`);
     } else if (ctx.running !== undefined) {
       state.push(`The job \`${ctx.running.runId}\` (${cap(ctx.running.label, 60)}) is running in this chat: a request to add to it is answered in prose, pointing at its plan Edit. New work is started in a new thread.`);
+    } else if (ctx.finished !== undefined) {
+      const f = ctx.finished;
+      state.push(`The job \`${f.runId}\` (${cap(f.label, 60)}) finished (${cap(f.status, 20)}); its reviewers flagged ${f.followUps} follow-up${f.followUps === 1 ? '' : 's'}. You cannot see them unless the person names the run: to apply them, ask the person to name run ${f.runId} (or open its page); never guess their text.`);
     }
   }
   const preface = ctx.preface !== undefined && ctx.preface.trim() !== '' ? [ctx.preface.trim(), ''] : [];
@@ -942,7 +948,7 @@ export function chatJobTurnLines(mode: 'cards' | 'prose', ctx: JobTurnContext): 
   // The state alone over budget (ids are bounded, so only prose can be): its sentences after the first are dropped,
   // ids kept.
   if (bytes(out) > JOB_TURN_MAX_BYTES) {
-    for (let i = 0; i < state.length; i += 1) state[i] = state[i]!.replace(/\. (?:A change|New work|A request)[^]*$/u, '.');
+    for (let i = 0; i < state.length; i += 1) state[i] = state[i]!.replace(/\. (?:A change|New work|A request|You cannot see)[^]*$/u, '.');
     out = render(digest === '' ? '' : `${digest}…`);
   }
   return out;
@@ -1416,6 +1422,12 @@ export function chatScopeStatement(
     'or "Relevant Files" sections), no tool monologue, no compaction notices. Cite files relative',
     'to their repository root (e.g. `alpha/src/foo.ts`, not the host path). If a claim could not',
     'be grounded, say so in one line rather than asserting it.',
+    // The daemon marks ordinary Studio chat turns explicitly. Preserve the host template and workflow reports.
+    ...(opts.analysis === false ? [
+      'The person may hear this reply read aloud. Begin directly with the requested content.',
+      'Keep the worker role, step identifiers, reporting instructions and internal counts out of the answer.',
+      'For a request for one phrase or a short greeting, give only the requested words.',
+    ] : []),
     // crew#1497: the four-planes answer said a document "lives outside any git repo" after its only search failed.
     CHAT_FAILED_SEARCH_LINE,
     '',

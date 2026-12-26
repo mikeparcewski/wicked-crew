@@ -9,7 +9,7 @@
 process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CoreAdapter } from '../../src/core/adapter.js';
@@ -92,6 +92,36 @@ describe('studio serving (static + SPA fallback alongside API/WS)', () => {
 
     const fallback = await app.inject({ method: 'GET', url: '/deep/link' });
     expect(fallback.headers['cache-control']).toBe('no-cache');
+  });
+
+  it('serves the updated shell to returning browsers when two releases share size and timestamp', async () => {
+    const entry = join(studioRoot, 'index.html');
+    const timestamp = new Date('2026-12-21T12:00:00Z');
+    const updated = SHELL.replace('abc123', 'def456');
+    // Earlier daemons generated their validators solely from file metadata.
+    const tag = `W/"${Buffer.byteLength(SHELL).toString(16)}-${timestamp.getTime().toString(16)}"`;
+    const date = timestamp.toUTCString();
+    expect(Buffer.byteLength(updated)).toBe(Buffer.byteLength(SHELL));
+    try {
+      utimesSync(entry, timestamp, timestamp);
+      expect((await app.inject({ method: 'GET', url: '/' })).body).toBe(SHELL);
+      writeFileSync(entry, updated);
+      utimesSync(entry, timestamp, timestamp);
+      for (const url of ['/', '/index.html', '/?workspace=example', '/runs/abc']) {
+        for (const headers of [
+          { 'if-none-match': tag },
+          { 'if-modified-since': date },
+          { 'if-none-match': tag, 'if-modified-since': date },
+        ]) {
+          const result = await app.inject({ method: 'GET', url, headers });
+          expect(result.statusCode, url).toBe(200);
+          expect(result.body, url).toBe(updated);
+          expect(result.headers['cache-control']).toBe('no-cache');
+        }
+      }
+    } finally {
+      writeFileSync(entry, SHELL);
+    }
   });
 
   it('EP-C1 (§8.2): the shell and its SPA fallback carry the frame-src policy for the request\'s own origin; assets and the API do not', async () => {

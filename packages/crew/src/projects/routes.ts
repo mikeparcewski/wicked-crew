@@ -153,6 +153,10 @@ export interface ProjectRoutesDeps {
    *  route-level unit tests keep their existing two-line deps; `registerRoutes` always supplies
    *  the SAME instance the interactive proxy reads. */
   settings?: ProjectSettingsStore;
+  /** Owner-only plain-chat runs: true when the run is a plain chat's run the requester may not see. Absent = nothing hidden. */
+  runHiddenFrom?: (req: { actor?: Actor }, runId: string) => boolean;
+  /** Owner-only chats: true when the chat is one the requester does not own (its `crew.chat` membership id stays out too). */
+  chatHiddenFrom?: (req: { actor?: Actor }, chatId: string) => boolean;
 }
 
 /** Why a repo attach was refused, as the member route answers it. */
@@ -304,15 +308,23 @@ export function registerProjectRoutes(
   }
 
   /** Resolve a project's run/chat member refs (real or synthesized default). */
-  async function memberRunRefs(projectId: string): Promise<string[] | null> {
+  async function memberRunRefs(projectId: string, req?: { actor?: Actor }): Promise<string[] | null> {
     if (projectId === DEFAULT_PROJECT_ID) {
-      return (await defaultMembers()).map((m) => m.member_ref);
+      return (await defaultMembers()).filter((m) => req === undefined || !memberHidden(req, m)).map((m) => m.member_ref);
     }
     const project = await adapter.projectGet(projectId);
     if (project === null) return null;
     return (await adapter.projectMembers(projectId))
       .filter((m) => m.member_kind === 'crew.run' || m.member_kind === 'crew.chat')
+      .filter((m) => req === undefined || !memberHidden(req, m))
       .map((m) => m.member_ref);
+  }
+
+  /** Owner-only chats: a `crew.run` member that is a private chat's run, or a `crew.chat` member the requester does not own. */
+  function memberHidden(req: { actor?: Actor }, m: ProjectMember): boolean {
+    if (m.member_kind === 'crew.run') return deps.runHiddenFrom?.(req, m.member_ref) === true;
+    if (m.member_kind === 'crew.chat') return deps.chatHiddenFrom?.(req, m.member_ref) === true;
+    return false;
   }
 
   // ── CRUD ─────────────────────────────────────────────────────────────────────
@@ -349,11 +361,11 @@ export function registerProjectRoutes(
     const { id } = req.params as { id: string };
     try {
       if (id === DEFAULT_PROJECT_ID) {
-        return { project: withSettings(defaultProject()), members: await defaultMembers() };
+        return { project: withSettings(defaultProject()), members: (await defaultMembers()).filter((m) => !memberHidden(req, m)) };
       }
       const project = await adapter.projectGet(id);
       if (project === null) return reply.code(404).send({ error: `Project ${id} not found` });
-      return { project: withSettings(project), members: await adapter.projectMembers(id) };
+      return { project: withSettings(project), members: (await adapter.projectMembers(id)).filter((m) => !memberHidden(req, m)) };
     } catch (err) {
       return reply.code(engineErrorStatus(err)).send({ error: message(err) });
     }
@@ -429,10 +441,11 @@ export function registerProjectRoutes(
   app.get(`${V}/projects/:id/members`, async (req, reply) => {
     const { id } = req.params as { id: string };
     try {
-      if (id === DEFAULT_PROJECT_ID) return { projectId: id, members: await defaultMembers() };
+      const shown = (ms: ProjectMember[]): ProjectMember[] => ms.filter((m) => !memberHidden(req, m));
+      if (id === DEFAULT_PROJECT_ID) return { projectId: id, members: shown(await defaultMembers()) };
       const project = await adapter.projectGet(id);
       if (project === null) return reply.code(404).send({ error: `Project ${id} not found` });
-      return { projectId: id, members: await adapter.projectMembers(id) };
+      return { projectId: id, members: shown(await adapter.projectMembers(id)) };
     } catch (err) {
       return reply.code(engineErrorStatus(err)).send({ error: message(err) });
     }
@@ -526,7 +539,7 @@ export function registerProjectRoutes(
     const { cursor, limit } = req.query as { cursor?: string; limit?: string };
     const pageSize = Math.min(Math.max(Number(limit ?? 50) || 50, 1), 200);
     try {
-      const refs = await memberRunRefs(id);
+      const refs = await memberRunRefs(id, req);
       if (refs === null) return reply.code(404).send({ error: `Project ${id} not found` });
       const { entries, nextCursor } = await buildActivityPage(
         adapter,
@@ -546,7 +559,7 @@ export function registerProjectRoutes(
   app.get(`${V}/projects/:id/prompts`, async (req, reply) => {
     const { id } = req.params as { id: string };
     try {
-      const refs = await memberRunRefs(id);
+      const refs = await memberRunRefs(id, req);
       if (refs === null) return reply.code(404).send({ error: `Project ${id} not found` });
       // Per-member queries, not a daemon-wide scan filtered in-process: the cost scales with
       // THIS project's members, never with global open-prompt volume (Copilot, #243).

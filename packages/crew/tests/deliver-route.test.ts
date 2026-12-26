@@ -11,6 +11,7 @@
 // the real council roster.
 
 import Fastify from 'fastify';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -59,6 +60,7 @@ type MockAdapter = {
   launchRun: Mock;
   getSettings: Mock;
   getWorkflow: Mock;
+  listRepos?: Mock;
 };
 
 function buildApp(mockAdapter: MockAdapter): FastifyInstance {
@@ -124,7 +126,7 @@ describe('POST /runs deliver option (crew#293)', () => {
       // (or with an explicit skip) — a def that requires nothing is the opt-out's subject here.
       payload: { problem: 'ship it', clisJson: '[]', workflow: 'code-chore', deliver: 'pr', deliverGate: 'auto' },
     });
-    expect(res.statusCode).toBe(201);
+    expect(res.statusCode, res.body).toBe(201);
     const input = mockAdapter.launchRun.mock.calls[0]![0] as LaunchRunInput;
     expect(input.deliver).toBe('pr');
     expect(input.autoDeliver).toBe(true);
@@ -216,6 +218,13 @@ describe('POST /runs deliver option (crew#293)', () => {
 });
 
 describe('POST /runs deliver DEFAULT for repo-scoped launches (crew#393)', () => {
+  let repo: string;
+  beforeEach(() => {
+    repo = mkdtempSync(join(tmpdir(), 'crew-delivery-default-'));
+    execFileSync('git', ['init', '--quiet', repo]);
+    execFileSync('git', ['-C', repo, 'remote', 'add', 'origin', join(repo, 'local-only.git')]);
+  });
+  afterEach(() => removeScratch(repo));
   let mockAdapter: MockAdapter;
   let app: FastifyInstance;
 
@@ -224,6 +233,7 @@ describe('POST /runs deliver DEFAULT for repo-scoped launches (crew#393)', () =>
       launchRun: vi.fn().mockResolvedValue('run-1'),
       getSettings: vi.fn().mockResolvedValue({ graphNodeLimit: 150, deliverDefault: 'pr' }),
       getWorkflow: vi.fn().mockReturnValue(CODE_WORK_DEF),
+      listRepos: vi.fn().mockResolvedValue([{ id: 'repo-1', root_path: repo }]),
     };
     app = buildApp(mockAdapter);
     await app.ready();
@@ -243,9 +253,17 @@ describe('POST /runs deliver DEFAULT for repo-scoped launches (crew#393)', () =>
       workflow: 'feature',
       repoRef: 'repo-1',
     });
-    expect(res.statusCode).toBe(201);
+    expect(res.statusCode, res.body).toBe(201);
     const input = mockAdapter.launchRun.mock.calls[0]![0] as LaunchRunInput;
     expect(input.deliver).toBe('pr');
+  });
+
+  it('keeps work local by default when a registered repository has no origin', async () => {
+    execFileSync('git', ['-C', repo, 'remote', 'remove', 'origin']);
+    const res = await launch({ problem: 'fix the bug locally', clisJson: '[]', workflow: 'feature', repoRef: 'repo-1' });
+    expect(res.statusCode, res.body).toBe(201);
+    const input = mockAdapter.launchRun.mock.calls[0]![0] as LaunchRunInput;
+    expect('deliver' in input).toBe(false);
   });
 
   it('OVERRIDE OFF: an explicit deliver:"none" beats the default — no deliver on the input', async () => {
@@ -285,7 +303,7 @@ describe('POST /runs deliver DEFAULT for repo-scoped launches (crew#393)', () =>
       workflow: 'feature',
       repoRef: 'repo-1',
     });
-    expect(res.statusCode).toBe(201);
+    expect(res.statusCode, res.body).toBe(201);
     const input = mockAdapter.launchRun.mock.calls[0]![0] as LaunchRunInput;
     expect(input.deliver).toBe('pr');
   });
@@ -363,7 +381,7 @@ describe('POST /runs deliver DEFAULT for repo-scoped launches (crew#393)', () =>
       repoRef: 'repo-1',
       deliver: 'pr',
     });
-    expect(res.statusCode).toBe(201);
+    expect(res.statusCode, res.body).toBe(201);
     const input = mockAdapter.launchRun.mock.calls[0]![0] as LaunchRunInput;
     expect(input.deliver).toBe('pr');
   });
@@ -400,7 +418,7 @@ describe('GET /health capabilities (F-E2E-030)', () => {
     // crew#619: `chatIdOnLaunch` is a crew-side constant so it is always false when engineCapabilities throws.
     // C1: `runChatId` is served by the daemon's own launch index, so it is true whatever the engine.
     // ASK-C1: `askPath` is the core-ts floor (0.7.38) — unknown engine, no capability.
-    expect(res.json().capabilities).toEqual({ deliverGate: false, revisesPr: false, chatIdOnLaunch: false, seatChipOnCreate: false, runChatId: true, linkedIssuesExclude: true, trackerLinks: true, walkthroughRoots: false, askPath: false, reducedAssurance: false, standIns: false, qeAcceptanceOverride: false, qeAcceptance: 'required', launchPrimary: true, system: true, attentionRanked: true, chatList: false, chatAttachments: true, chatWorkflows: [], defaultEvals: true, insights: false, schedules: false, workingDoc: false, powerMode: false, gateActions: false, planGateNote: false, voice: true, workflowCatalog: true, workflowCatalogV2: true, launchShape: true, detectShape: true, chatJobProposals: true, chatJobPower: true, reshapeRun: true, memoryRestore: true, knowledgeForget: true, chatArtifacts: { context: true, instructions: true, proposals: true, create: false, refine: false, theme: true, demo: false, onboard: true, cutInView: true, cut: true } });
+    expect(res.json().capabilities).toEqual({ deliverGate: false, revisesPr: false, chatIdOnLaunch: false, seatChipOnCreate: false, runChatId: true, linkedIssuesExclude: true, trackerLinks: true, walkthroughRoots: false, askPath: false, reducedAssurance: false, standIns: false, qeAcceptanceOverride: false, qeAcceptance: 'required', launchPrimary: true, system: true, attentionRanked: true, chatList: false, chatAttachments: true, chatWorkflows: [], chatAnswerContext: true, studioUsage: false, defaultEvals: true, insights: false, schedules: false, workingDoc: false, powerMode: false, gateActions: false, planGateNote: false, voice: true, workflowCatalog: true, workflowCatalogV2: true, launchShape: true, detectShape: true, chatJobProposals: true, chatJobPower: true, reshapeRun: true, memoryRestore: true, knowledgeForget: true, chatArtifacts: { context: true, instructions: true, proposals: true, create: false, refine: false, theme: true, demo: false, onboard: true, cutInView: true, cut: true } });
     await app.close();
   });
 });

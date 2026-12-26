@@ -39,12 +39,14 @@ import {
 import { SEAT_ANSWER_WINDOW_MS, type SeatHealthTracker, type SeatLastAnswer } from './seat-health.js';
 import { signedInHeuristic } from './seat-signin.js';
 import { SeatProbe, type SeatProbeReading } from './seat-probe.js';
-import { SeatContainerStatus, containerSignInOn, isContainerLoginCli, isContainerSeatFloor, isHostSeatFloor, type BrokerReading } from './seat-container-login.js';
+import { SeatContainerStatus, containerSignInOn, isContainerLoginCli, isContainerSeatFloor, isHostSeatFloor, isNativeAgyHostLogin, type BrokerReading } from './seat-container-login.js';
 import { seatGovernanceModes, type GovernanceScopeKind, type SeatGovernanceMode } from './seat-governance.js';
 import { LOCAL_MODEL_SEATS, localModelsServing } from '../local-models/store.js';
 import { HOST_FLOOR_UNKNOWN_COPY, recentBenchReason, seatStanding, chatSeatAdmission, type StandingSeat, type SeatStanding } from './seat-standing.js';
 import { seatVersion, seatVersions, type SeatVersionCache } from './seat-version.js';
 import { SeatImageReading, seatImageStatusVia, type UnbuildableSeatImage } from './seat-images.js';
+import type { WorkerChecks } from './seat-compatibility.js';
+import type { ManagedSeats } from './managed-seats.js';
 
 // The adapter loads this same addon module. Keep the optional 0.11.1 static local until the
 // adapter's surface catches up; detect it at read time, not when the daemon factory is built.
@@ -82,7 +84,7 @@ const ANSWER_WINDOW_MIN = SEAT_ANSWER_WINDOW_MS / 60_000;
  */
 export function containerLoginReading(broker: BrokerReading, last: SeatLastAnswer | null): SeatProbeReading {
   const words = broker.reason ?? `broker credential ${broker.state}`;
-  if (broker.signed_in !== true) return { signedIn: broker.signed_in, check: 'status', probedAt: broker.probedAt, detail: words };
+  if (broker.signed_in !== true) return { signedIn: broker.signed_in, check: 'status', probedAt: broker.probedAt, detail: words, via: 'broker' };
   if (last === null) {
     return { signedIn: true, check: 'status', probedAt: broker.probedAt, detail: `${words}; no step has run on it in the last ${ANSWER_WINDOW_MIN} minutes`, via: 'broker' };
   }
@@ -96,6 +98,7 @@ export function containerLoginReading(broker: BrokerReading, last: SeatLastAnswe
  *  missing or stale login check, so an expired login reads `signed_out` before work is routed. */
 export type RosterWithStanding = ((opts?: { launch: true }) => RosterSeat[]) & {
   containerStatus?: SeatContainerStatus;
+  workerChecks?: WorkerChecks;
   close?: () => void;
   ready?: () => Promise<void>;
   /** crew#615: re-run one seat's credential probe now (after a sign-in / sign-out terminal). */
@@ -115,12 +118,14 @@ export type RecheckOutcome = 'probed' | 'timed_out' | 'not_probed';
 export const ROSTER_REFRESH_WAIT_MS = 20 * 1000;
 
 export interface RosterStandingDeps {
+  managedSeats?: ManagedSeats;
   /** Cached runtime reachability; null disables background checks for isolated callers. */
   runtimeState?: RuntimeStateReader | null;
   /** The daemon's state home (its store's parent), where the engine reads its cluster credential;
    *  the same home `/system` and the sign-in routes read. Default: crew's configured state home. */
   stateHome?: string;
   containerStatus?: SeatContainerStatus;
+  workerChecks?: WorkerChecks;
   /** The daemon's per-seat runtime health + council evidence (councilSeatFailed, auth refusals). */
   seatHealth: SeatHealthTracker;
   /** Seat sign-in presence probe — injectable so tests never read the developer's dotfiles.
@@ -186,8 +191,14 @@ export interface RosterStandingDeps {
 export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithStanding {
   const { seatHealth } = deps;
   const signedIn = deps.signedIn ?? signedInHeuristic;
-  const registry = deps.registry ?? (() => CoreAdapter.roster());
   const env = deps.env ?? process.env;
+  const readRegistry = deps.registry ?? (() => CoreAdapter.roster());
+  // Builds can pause AGY until managed sign-in and a first response work together.
+  // Filter before probes and managed seats so connections and new launches see the same providers.
+  const registry = (): RosterSeat[] => {
+    const seats = readRegistry() as RosterSeat[];
+    return env['WICKED_AGY_PAUSED'] === '1' ? seats.filter((seat) => seat.key !== 'agy') : seats;
+  };
   const skillsLanded = (): boolean =>
     (deps.skillsLanded?.() ?? true) && !isPublishingPlaceholder(env['WICKED_SKILLS_SNAPSHOT'] ?? '');
   const containerMode = (): boolean => isContainerSeatFloor(env);
@@ -212,7 +223,7 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
     // One refresh per container-login seat on each reachability transition, even with no roster requests
     // (only those read the broker; pi r1).
     try {
-      for (const key of new Set((registry() as RosterSeat[]).map((seat) => String(seat.key)).filter(isContainerLoginCli))) {
+      for (const key of new Set(registry().map((seat) => String(seat.key)).filter(isContainerLoginCli))) {
         containerStatus.invalidate(key);
         void containerStatus.refresh(key);
       }
@@ -327,7 +338,7 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
   const accessor: RosterWithStanding = (opts): RosterSeat[] => {
     const root = liveRoot();
     const container = containerMode();
-    const seats = registry() as RosterSeat[];
+    const seats = registry();
     const admissions = qeAdmissions(seats.map((seat) => ({
       key: String(seat.key),
       ...(typeof seat.headless_invocation === 'string' ? { invocation: seat.headless_invocation } : {}),
@@ -368,7 +379,9 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
       const reason = runtimeState?.reason?.() ?? RUNTIME_DOWN_REASON;
       let health = runtimeDown ? { status: 'inactive' as const, message: reason, since: runtimeChangedAt } : seatHealth.healthFor(key);
       // (crew#1097) This seat's image is missing and cannot be built: it cannot run anything here.
-      const imageCannot = runtimeDown ? undefined : unbuildable?.get(key.split('#', 1)[0] ?? key);
+      const baseCli = key.split(/[#~]/, 1)[0] ?? key;
+      const imageCannot = runtimeDown ? undefined : unbuildable?.get(baseCli);
+      const compatibility = container ? deps.workerChecks?.read(baseCli) : undefined;
       // crew#630: the seat's own auth-status answer (cached; never awaited here). A probed seat
       // whose probe has not answered yet does not read `signed_in` off its file — a credential
       // file is not a working login (a moved worker home keeps `.claude.json` and loses the
@@ -448,7 +461,9 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
       // (`toEngineSeat`), so distribution, judging and launch coverage keep work off it; the chat, work and QE
       // admissions refuse it from `seat_image_unavailable`. A signed-out seat needs no image until it is signed
       // in (as the `seat_images` row says), and an ineligible field keeps its own reason.
-      const imageReason = imageCannot !== undefined && standing.auth !== 'signed_out' ? imageCannot.reason : null;
+      const incompatible = !runtimeDown && compatibility?.status === 'failed'
+        ? compatibility.reason ?? 'The active worker failed its compatibility check.' : null;
+      const imageReason = standing.auth === 'signed_out' ? null : imageCannot?.reason ?? incompatible;
       if (imageReason !== null) {
         if (standing.council_eligible === true) Object.assign(standing, { council_eligible: false, council_ineligible_reason: imageReason });
         if (standing.work_eligible === true) Object.assign(standing, { work_eligible: false, work_ineligible_reason: imageReason });
@@ -460,18 +475,24 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
       // client-side copy of the rule). Additive on the wire (`RosterSeat` index signature until
       // api-types 0.39.0 types it).
       const hostFloor = benchedOnHost?.get(key) ?? null;
+      const googleTextOnly = key === 'agy' && broker?.google_profile === true;
+      if (googleTextOnly) {
+        const reason = 'the managed Google profile can answer a text-only chat without workspace access';
+        Object.assign(standing, { work_eligible: false, work_ineligible_reason: reason,
+          council_eligible: false, council_ineligible_reason: reason });
+      }
       const standingSeat = {
         ...(seat as unknown as StandingSeat),
+        ...(googleTextOnly ? { managed_google_text_only: true as const } : {}),
         ...(hostFloor !== null ? { host_floor_bench: hostFloor } : {}),
         ...(hostFloorUnknown !== null ? { host_floor_unknown: hostFloorUnknown } : {}),
         ...(imageReason !== null ? { seat_image_unavailable: imageReason } : {}),
         // crew#1071: an ask does not seat a seat under the engine's active bench.
         ...(recentBench !== null ? { recent_bench: recentBenchWire(recentBench) } : {}),
       };
-      // core#581: a pinned seat whose binary no longer matches the build its ACP admission was
-      // proven against says so here (read from the cache; a stale cache refreshes in the
-      // background). Absent for an unpinned seat and until the first probe answers.
-      const versionPin = versionPins?.read(key);
+      // On the container floor the CLI on PATH is only for sign-in. Its old ACP
+      // pin cannot describe the active worker. Keep it for legacy and host reads.
+      const versionPin = compatibility ? undefined : versionPins?.read(key);
       // IG1-crew-1: the mode each scope kind runs this seat under, read from the engine's
       // `governance_class` plus the pin reading above (seat-governance.ts).
       const governanceMode = seatGovernanceModes({
@@ -491,7 +512,10 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
         }
       }
       // A1: every seat's installed version, beside the pin reading.
-      const version = seatVersion(seat as { acp?: { verified_version?: unknown } | null }, versions?.read(key), versionPin);
+      // Keep the host executable reading for CLI sign-in, separately from container checks.
+      const version = seatVersion(
+        compatibility ? {} : seat as { acp?: { verified_version?: unknown } | null }, versions?.read(key), versionPin,
+      );
       const account = seatAccount(standing.auth, probed?.account);
       // A4: the engine's QE skill admission for this seat (`null` when it cannot answer).
       const skillAdmitted = admissions.get(key) ?? null;
@@ -516,7 +540,11 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
         ...seat,
         health,
         signed_in: signed,
-        ...(containerSeat ? { sign_in: 'container' as const, sign_in_on: containerSignInOn(key) } : {}),
+        ...(isNativeAgyHostLogin(key, env) ? { sign_in: 'container' as const, sign_in_on: 'host' as const }
+          : containerSeat ? { sign_in: 'container' as const, sign_in_on: containerSignInOn(key) } : {}),
+        ...(key === 'agy' && containerSeat && env['WICKED_AGY_MANAGED_GOOGLE_LOGIN'] === '1'
+          ? { sign_in_method: 'google_oauth' as const } : {}),
+        ...(googleTextOnly ? { managed_google_text_only: true as const } : {}),
         ...(hostFloor !== null ? { host_floor_bench: hostFloor } : {}),
         ...(hostFloorUnknown !== null ? { host_floor_unknown: hostFloorUnknown } : {}),
         ...(imageReason !== null ? { seat_image_unavailable: imageReason } : {}),
@@ -528,6 +556,7 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
         // a single-repo ask (bound run — standing only). The picker offers from these.
         governance_mode: governanceMode,
         chat_admission: chatAdmission,
+        ...(compatibility ? { compatibility } : {}),
         ...(version !== undefined ? { version } : {}),
         ...(account !== undefined ? { account } : {}),
         ...(recentBench !== null ? { recent_bench: recentBenchWire(recentBench) } : {}),
@@ -543,7 +572,7 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
     // (`defaultLaunchRoster`), so this follows the same rule (codex r1 on #996).
     const qeKnown = decorated.some((s) => s.qe_reviewer !== undefined);
     const rosterQe = !qeKnown ? undefined : defaultLaunchRoster(decorated).some((s) => (s.qe_reviewer as QeReviewer | undefined)?.ok === true);
-    return decorated.map((s) => ({
+    const roster = decorated.map((s) => ({
       ...s,
       issues: seatIssues({
         key: String(s.key),
@@ -566,14 +595,16 @@ export function rosterWithStandingFactory(deps: RosterStandingDeps): RosterWithS
         ...(deps.home !== undefined ? { home: deps.home } : {}),
       }),
     }));
+    return deps.managedSeats?.addToRoster(roster) ?? roster;
   };
   accessor.containerStatus = containerStatus;
+  if (deps.workerChecks) accessor.workerChecks = deps.workerChecks;
   accessor.close = () => { stopRuntime?.(); ownedRuntime?.close(); ownedImages?.close(); };
   if (probe !== null || containerMode()) {
     accessor.ready = async () => {
       let keys: string[];
       try {
-        keys = (registry() as RosterSeat[]).map((s) => String(s.key));
+        keys = registry().map((s) => String(s.key));
       } catch {
         return; // no roster: the launch reads (and reports) the same failure itself
       }

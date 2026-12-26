@@ -2,7 +2,7 @@
 // the fixture cards, the render-unavailable rule, and the apps-check --publish evidence paths. The render harness
 // has mandatory browser-free driver probes and an end-to-end fake fixture run when conformance Python is present.
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -465,19 +465,32 @@ describe('apps-render.py', () => {
     expect(run(['--dir', empty, '--out', join(empty, 'out')])).toBe(2); // dir has none of the fixture assets
   });
 
-  it('reports a missing playwright as exit 3 (the system python3 has none)', () => {
+  function renderArgs(pages: AppSpec['pages']): string[] {
     const dir = mkTmp();
     for (const f of ['runtime.js', 'runtime.css', 'fixture.html', 'fixture.js']) writeFileSync(join(dir, f), readFileSync(join(FIXTURE_DIR, f)));
-    writeFileSync(join(dir, 'fixture.json'), JSON.stringify({ spec: specOf([]), cards: {} }));
-    let code = 0;
-    try {
-      execFileSync('python3', [RENDER_SCRIPT, '--dir', dir, '--out', join(dir, 'out')], { stdio: 'pipe' });
-    } catch (e) {
-      code = (e as { status?: number }).status ?? -1;
-    }
-    // 3 = no playwright in the system interpreter. If the system python happens to have playwright, it renders (0).
-    expect([0, 3]).toContain(code);
+    writeFileSync(join(dir, 'fixture.json'), JSON.stringify({ spec: specOf([], pages), cards: {} }));
+    return [RENDER_SCRIPT, '--dir', dir, '--out', join(dir, 'out')];
+  }
+
+  it('reports a missing playwright as exit 3 even when the host has the package', () => {
+    // Isolate only this dependency probe from site packages.
+    const result = spawnSync('python3', ['-I', '-S', ...renderArgs([])], { encoding: 'utf8' });
+    expect(result.status).toBe(3);
+    expect(result.stderr).toContain('playwright is not available');
   });
+
+  it('a working renderer draws the declared page and rejects an empty app', () => {
+    const run = (pages: AppSpec['pages']) => spawnSync('python3', renderArgs(pages), { encoding: 'utf8', timeout: 60_000 });
+    const page = run([{ id: 'main', title: 'Main', components: [] }]);
+    if (page.status === 3) {
+      expect(page.stderr).toMatch(/playwright is not available|could not launch Chromium/);
+      return;
+    }
+    expect(page.status, page.stderr).toBe(0);
+    const empty = run([]);
+    expect(empty.status, empty.stderr).toBe(4);
+    expect(empty.stderr).toContain('the runtime did not expose every declared page');
+  }, 125_000);
 
   const py = conformancePython();
   (py === null ? it.skip : it)('renders the fake fixture end-to-end with crew\'s conformance Python', async () => {

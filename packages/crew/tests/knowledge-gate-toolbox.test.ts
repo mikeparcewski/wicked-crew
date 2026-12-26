@@ -175,7 +175,7 @@ async function rig({ deadlineMs = 1_500, ...memory }: Pick<SupervisorDeps, 'memo
   let failRecord: ((e: { outcome: string }) => boolean) | null = null;
   const recordSink = {
     append: (e: Parameters<SourceReadLog['append']>[0]) => (failRecord !== null && failRecord(e) ? Promise.reject(new Error('disk full')) : record.append(e)),
-    recent: (n: string, k?: number) => record.recent(n, k),
+    recent: (...args: Parameters<SourceReadLog['recent']>) => record.recent(...args),
     dataUse: (id: string) => record.dataUse(id),
   };
   let onBrokerRecord: (() => Promise<void>) | null = null;

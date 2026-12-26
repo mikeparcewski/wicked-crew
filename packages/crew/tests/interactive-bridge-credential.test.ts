@@ -57,6 +57,8 @@ async function daemon(mode: 'required' | 'off', credentials?: BridgeCredentials)
   );
   registerProjectRoutes(app, adapter, { bus: null, index: new MembershipIndex(), log: () => {}, settings: new ProjectSettingsStore(join(work, 'settings.json')) });
   app.get('/api/v1/runs', async () => ({ runs: ['leak'] }));
+  app.get('/api/v1/appearance/video-palette', async (req) => ({ trust: req.actor.trust }));
+  app.post('/api/v1/appearance/video-palette', async () => ({ changed: true }));
   await app.listen({ host: '127.0.0.1', port: 0 });
   origin = boundOrigin(app.server.address() as AddressInfo) as string;
 }
@@ -110,6 +112,130 @@ afterEach(async () => {
   await app.close();
   for (const sv of servers.splice(0)) sv.close();
   removeScratch(work);
+});
+
+describe('the video palette on a signed-in bridge', () => {
+  const palette = '/api/v1/appearance/video-palette';
+  const cut = '/d/demo-1/api/demo/cut';
+  const setup = async (credentials = new BridgeCredentials()) => {
+    await daemon('required', credentials);
+    const root = rootOf['proj_a']!;
+    const key = credentials.mint(root);
+    const base = origin + '/_bridge/' + key;
+    const pool = new InteractiveBridgePool({ credentials });
+    const open = (method = 'GET', target = cut, user = USER) => pool.openVideoPalette(root, 'proj_a', user, method, target);
+    return { credentials, root, key, base, open };
+  };
+
+  it('delegates one observer read to the live project during a cut and audits the grant owner', async () => {
+    const { credentials, base, key, open } = await setup();
+    expect((await bridgeCall(origin, palette)).status).toBe(401);
+    expect((await bridgeCall(base, palette)).status).toBe(403);
+    const done = open('GET', cut + '?version=2');
+    expect((await bridgeCall(base, '/api/v1/runs')).status).toBe(403);
+    expect((await bridgeCall(base, '/api/v1/projects/proj_a')).status).toBe(403);
+    expect((await bridgeCall(base, '/api/v1/projects/proj_a/members', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ kind: 'interactive.doc', ref: 'demo-1' }),
+    })).status).toBe(403);
+    expect((await bridgeCall(base, palette, { method: 'POST' })).status).toBe(403);
+    expect((await bridgeCall(base, palette, { method: 'HEAD' })).status).toBe(403);
+    const read = await bridgeCall(base, palette);
+    expect(read.status).toBe(200);
+    expect(await read.json()).toEqual({ trust: 'observer' });
+    expect((await bridgeCall(base, palette)).status).toBe(403);
+    done?.();
+    expect(audited).toEqual([{ user: USER, detail: {
+      via: 'bridge', bridge: 'interactive-bridge', spawn: credentials.spawnIdOf(key), call: 'GET ' + palette, projectId: 'proj_a',
+    } }]);
+    expect(JSON.stringify(audited)).not.toContain(key);
+  });
+
+  it('separates video reads from document creation, other projects and non-loopback requests', async () => {
+    const { credentials, base, key, open } = await setup();
+    const endCreate = credentials.beginCreate('proj_a', USER);
+    expect((await bridgeCall(base, palette)).status).toBe(403);
+    const endVideo = open();
+    const other = origin + '/_bridge/' + credentials.mint(rootOf['proj_b']!);
+    expect((await bridgeCall(other, palette)).status).toBe(403);
+    expect((await judgeBridgeCall({ credentials, isLive: () => true, rootFor: async (id) => rootOf[id] ?? null },
+      { key, route: palette, method: 'GET', peer: '192.0.2.1', projectId: '' })).ok).toBe(false);
+    expect((await bridgeCall(base, palette)).status).toBe(200);
+    expect((await bridgeCall(base, '/api/v1/projects/proj_a')).status).toBe(200);
+    endVideo?.();
+    endCreate?.();
+  });
+
+  it('rechecks the project root and closes grants on completion, expiry, crash and key replacement', async () => {
+    let clock = 0;
+    const { credentials, root, base, open } = await setup(new BridgeCredentials(() => clock, 50));
+    const finish = open('PUT', '/d/demo-1/api/demo/style');
+    finish?.();
+    expect((await bridgeCall(base, palette)).status).toBe(403);
+    const stale = open();
+    clock = 50;
+    expect((await bridgeCall(base, palette)).status).toBe(403);
+    stale?.();
+    const changed = open();
+    rootOf['proj_a'] = rootOf['proj_b']!;
+    expect((await bridgeCall(base, palette)).status).toBe(403);
+    changed?.();
+    rootOf['proj_a'] = root;
+    open();
+    const replacement = origin + '/_bridge/' + credentials.mint(root);
+    expect((await bridgeCall(base, palette)).status).toBe(401);
+    expect((await bridgeCall(replacement, palette)).status).toBe(403);
+    open();
+    alive = false;
+    expect((await bridgeCall(replacement, palette)).status).toBe(401);
+    expect(audited).toHaveLength(0);
+  });
+
+  it('cannot use a later request if the originating one finishes while resolving the project', async () => {
+    const { credentials, root, key, open, base } = await setup();
+    const close = open();
+    const call = { key, route: palette, method: 'GET', peer: '127.0.0.1', projectId: '' };
+    const bad = await judgeBridgeCall({ credentials, isLive: () => true, rootFor: async () => { throw new Error('Unavailable'); } }, call);
+    expect(bad.ok).toBe(false);
+    const stale = await judgeBridgeCall({ credentials, isLive: () => true, rootFor: async () => {
+      close?.();
+      open();
+      return root;
+    } }, call);
+    expect(stale.ok).toBe(false);
+    expect((await bridgeCall(base, palette)).status).toBe(200);
+    expect((await bridgeCall(base, palette)).status).toBe(403);
+  });
+
+  it('admits only the canonical cut and render routes with the correct method', async () => {
+    const { open, base } = await setup();
+    for (const [method, tail] of [['GET', 'cut'], ['PUT', 'style'], ['POST', 'takes'], ['POST', 'recut'], ['POST', 'restore'], ['POST', 'import']] as const) {
+      const done = open(method, '/d/demo-1/api/demo/' + tail);
+      expect((await bridgeCall(base, palette)).status).toBe(200);
+      done?.();
+    }
+    for (const [method, target] of [['PUT', cut], ['POST', '/api/docs'], ['GET', '/d/../api/demo/cut'], ['GET', '/d/demo/api/demo/cut/'],
+      ['GET', '/d/demo/api/demo/recording/take.mp4'], ['GET', '/d/demo/api/demo/%63ut'], ['PUT', '/d/demo/api/demo/import/chapter']] as const) {
+      expect(open(method, target)).toBeUndefined();
+      expect((await bridgeCall(base, palette)).status).toBe(403);
+    }
+  });
+
+  it('does not attribute a callback to the wrong person during overlapping work', async () => {
+    const { base, open } = await setup();
+    const first = open();
+    const second = open('GET', cut, { ...USER, id: 'bob' });
+    expect((await bridgeCall(base, palette)).status).toBe(403);
+    first?.();
+    expect((await bridgeCall(base, palette)).status).toBe(200);
+    second?.();
+    expect(audited.map((x) => x.user.id)).toEqual(['bob']);
+    const a = open();
+    const b = open();
+    const attempts = await Promise.all([bridgeCall(base, palette), bridgeCall(base, palette), bridgeCall(base, palette)]);
+    expect(attempts.map((r) => r.status).sort()).toEqual([200, 200, 403]);
+    a?.();
+    b?.();
+  });
 });
 
 describe('the bridge on an auth-required daemon (crew#2206)', () => {
