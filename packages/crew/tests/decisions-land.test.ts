@@ -213,6 +213,15 @@ async function list(h: Harness, headers: Record<string, string> = HUMAN, q = '')
 }
 
 describe('DC-S4a structured hosts → ledger → one landing path', () => {
+  it('a gate answer that asks for nothing more is announced once it is recorded, by id only', async () => {
+    const h = await harness();
+    await gateNote(h, 'r1', 'looks fine to me');
+    const [d] = await list(h);
+    expect(d!.state).toBe('recorded');
+    const said = h.frames.filter((f) => (f as { type: string }).type === 'decisionChanged');
+    expect(said).toEqual([{ type: 'decisionChanged', id: d!.id, state: 'recorded', project_id: d!.project_id }]);
+  });
+
   it('under required, a human gate note "always X" auto-remembers for EVERY project (reach operator) with ORIGIN', async () => {
     const h = await harness();
     await gateNote(h, 'r1', ALWAYS);

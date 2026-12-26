@@ -162,6 +162,11 @@ export class DecisionService {
     });
   }
 
+  /** A decision was just recorded: the people who may see it hear of it, whether or not anything follows. */
+  recorded(id: string): void {
+    this.changed(id);
+  }
+
   private outcome(o: Omit<DecisionOutcome, 'op' | 'at'>): void {
     this.deps.ledger.appendOutcome({ op: 'outcome', at: this.now(), ...o });
     this.changed(o.id);

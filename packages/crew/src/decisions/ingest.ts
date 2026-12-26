@@ -115,6 +115,7 @@ export async function ingestDecision(service: DecisionService, input: HostWords)
       ...(d.rule_ref !== undefined ? { rule_ref: d.rule_ref } : {}),
     };
     ledger.appendRecord(record);
+    service.recorded(record.id);
     const emit = service.deps.emit;
     if (emit !== null && emit !== undefined) {
       await emit(

@@ -47,7 +47,7 @@ import type {
 } from '../core/types.js';
 import { resolveCursorUnit } from '../core/cursor.js';
 import { HISTORY_UNREADABLE, historyUnreadableBody, lastIndexOf, lostAfter, lostFrom, readRunHistory, RunHistoryLost, RunHistoryUnreadable, wholeFrom } from '../core/run-history.js';
-import type { InteractionRequest, Preset, WorkflowCatalogResponse } from '../core/types.js';
+import type { InteractionRequest, Preset, SharedChangedFrame, WorkflowCatalogResponse } from '../core/types.js';
 
 /** Create `dir` (private) when missing and answer it — a read root must exist when a run launches. */
 function ensureDir(dir: string): string {
@@ -503,6 +503,8 @@ import { API_PREFIX } from './api-prefix.js';
 import { landPolicyRule, policyProposalToRule, withdrawLandedRule } from './policy-landing.js';
 import { DecisionLedger } from '../decisions/ledger.js';
 import { DecisionError, DecisionService } from '../decisions/land.js';
+import { decisionVisibleTo } from '../decisions/visibility.js';
+import { announcingEstate } from './shared-changes.js';
 import { ingestDecision } from '../decisions/ingest.js';
 import { registerDecisionRoutes } from '../decisions/routes.js';
 import { ChatDecisionRecorder } from '../decisions/chat-recorder.js';
@@ -2340,7 +2342,8 @@ export function registerRoutes(
   // The estate MCP client behind `/proposals*` AND `/memory*` (DES-MEM-FACETED-001) — one seam. The
   // default is the real spawn-per-call `wicked-estate-mcp` client; route tests inject a stub so no
   // process is ever spawned.
-  const estateTool = runtime.callEstateTool ?? callEstateTool;
+  const announceShared = (frame: SharedChangedFrame): void => runtime.broadcast?.(frame as unknown as CoreEvent);
+  const estateTool = announcingEstate(runtime.callEstateTool ?? callEstateTool, announceShared);
   // DC-S4a: decision capture over the structured hosts (gate note, elicitation, inject). Words are
   // recorded post-commit, off the request path, and only from a human actor (decisions/ingest.ts).
   const decisions: DecisionService | null =
@@ -2361,15 +2364,11 @@ export function registerRoutes(
       : null;
   // Owner-only chats: the typed words of a chat turn (and a decision taken in a chat's own run) are its opener's only.
   if (decisions !== null) {
-    registerDecisionRoutes(app, decisions, (req, { origin, at }) => {
-      if (origin.run_id !== undefined && runHiddenFrom(req, origin.run_id)) return false;
-      if (origin.chat_id === undefined || security.authMode !== 'required') return true;
-      const actor = actorOf(req).id;
-      if (chatHistory === null || origin.auth_mode !== 'required' || origin.actor?.id !== actor) return false;
-      if (origin.chat_instance === undefined) return chatHistory.ownedAt(origin.chat_id, actor, at);
-      const id = chatHistory.idOfInstance(origin.chat_id, origin.chat_instance);
-      return id !== null && chatHistory.ownedBy(id, actor);
-    }, () => security.authMode === 'required');
+    registerDecisionRoutes(app, decisions, (req, record) => decisionVisibleTo({
+      authMode: () => security.authMode,
+      runHidden: (runId) => runHiddenFrom(req, runId),
+      chatHistory: () => chatHistory,
+    }, record, actorOf(req).id), () => security.authMode === 'required');
   }
   // DC-S4b: the studio chat host. The recorder writes the transcript's `decisions` record and the
   // `chatDecisions` frame, so without the store or the /ws fan-out there is no chat host at all.
@@ -5345,6 +5344,7 @@ export function registerRoutes(
       const found = await adapter.archiveRun(id, parsed.data.archived, parsed.data.note);
       if (!found) return reply.code(404).send({ error: 'Run not found' });
       if (parsed.data.archived) freeStagedDocuments(id, true);
+      announceShared({ type: 'sharedChanged', kind: 'run', session: id });
       return { runId: id, archived: parsed.data.archived };
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -5426,7 +5426,10 @@ export function registerRoutes(
     for (const id of parsed.data.ids) {
       try {
         const found = await adapter.archiveRun(id, true, parsed.data.note);
-        if (found) freeStagedDocuments(id, true);
+        if (found) {
+          freeStagedDocuments(id, true);
+          announceShared({ type: 'sharedChanged', kind: 'run', session: id });
+        }
         results.push(found ? { id, ok: true } : { id, ok: false, error: 'not found' });
       } catch (e: unknown) {
         results.push({ id, ok: false, error: e instanceof Error ? e.message : String(e) });
@@ -8056,7 +8059,7 @@ export function registerRoutes(
     async (req) => {
       const q = req.query as { includeRetired?: string | string[] };
       const flag = Array.isArray(q.includeRetired) ? q.includeRetired[0] : q.includeRetired;
-      return listInteractiveDocs({
+      const listing = await listInteractiveDocs({
         adapter,
         settings: projectSettings,
         docRuns,
@@ -8064,6 +8067,8 @@ export function registerRoutes(
         ...(runtime.docGrounding !== undefined ? { groundingStore: runtime.docGrounding } : {}),
         includeRetired: flag === '1' || flag === 'true',
       });
+      // The document is the project's; the id of a private chat's run that worked on it is its opener's only.
+      return { ...listing, docs: listing.docs.map((d) => ({ ...d, runs: d.runs.filter((id) => !runHiddenFrom(req, id)) })) };
     },
   );
 

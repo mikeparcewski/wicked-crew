@@ -17981,13 +17981,29 @@ export interface SameDecisionBody {
   same: boolean;
 }
 
-/** `/ws` frame: a decision's state changed (no words). */
+/** `/ws` frame: a decision was recorded or its state changed (no words). Sent only to people who may read it. */
 export interface DecisionChangedFrame {
   type: 'decisionChanged';
   id: string;
   state: DecisionState;
   rule_id?: string;
   project_id: string | null;
+}
+
+/**
+ * `/ws` frame (api-types next): one shared record was added, changed or removed. It says which list to read again and never carries a
+ * name, a text or a count. A record of a private chat's run or chat reaches only the person who opened that chat.
+ */
+export interface SharedChangedFrame {
+  type: 'sharedChanged';
+  kind: 'run' | 'project' | 'member' | 'schedule' | 'learn_schedule' | 'rule' | 'app' | 'proposal' | 'memory' | 'knowledge';
+  /** The record's id, when the change names one record. */
+  id?: string;
+  /** The job the record belongs to (`run`, and a `proposal` a job filed). */
+  session?: string;
+  /** `member` only: what was filed in, or removed from, the project. */
+  member?: { kind: string; ref: string };
+  project_id?: string;
 }
 
 /**
