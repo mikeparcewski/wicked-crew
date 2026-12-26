@@ -12,6 +12,7 @@ mentioned only where a daemon release depends on them.
 
 ### Fixed
 
+- **Write tests follows the installed engine’s acceptance requirement.** Crew checks the built-in recipe for an acceptance step. If Crew cannot confirm the older four-step recipe, it refuses automatic delivery at launch unless the operator explicitly skips acceptance with a reason or the configured acceptance skip applies.
 - **Internal groundwork for drafting workflows and planning infrastructure from chat; this change alone adds no feature you can use.** With wicked-core-ts 0.19.2, an otherwise valid `POST /chats` with `workflow` set to `workflow-author` or `infrastructure` is still refused, but now with a 409 (the engine lacks that workflow) instead of a 400. The 400 message `a chat cannot run workflow ...`, sent for names such as `bug` or `feature`, now lists those two next to `analyze`, although this engine cannot run them.
 - **An agent that has reported token usage for its current attempt but printed no text no longer triggers the early silent-worker limit.** With default settings and no further activity, wicked-crew now warns after 15 minutes, and after 30 it retries the step or asks for your help, instead of doing both as early as 8. After a step is retried, its events marked with an older attempt number no longer reset the stall timer, but late text from the replaced worker still can.
 - **This change has no effect for users of the product.** It adds and updates tests, and adds an internal option that no product feature uses yet.

@@ -15,7 +15,7 @@
  */
 import type { CatalogEntry, Preset, PresetStep } from 'wicked-crew-api-types';
 import type { PhaseDef, WorkflowDef } from './types.js';
-import { QE_PRESETS } from './qe-acceptance-setting.js';
+import { builtinRequiresQe } from './qe-acceptance-setting.js';
 import { isSystemWorkflow } from './run-identity.js';
 
 /** What the engine's built-in QE presets require (wicked-core `catalog::builtin_preset_instruments`). */
@@ -110,7 +110,7 @@ export function builtinDefs(presets: readonly Preset[], entries: readonly Catalo
     }
     // A built-in preset carries no `required_instruments` on the wire (the engine reads its own table),
     // so the served def says it: readers (the composer's QE choice, the deliver checks) see what runs.
-    out.push(QE_PRESETS.has(p.name) ? { ...def, required_instruments: [...BUILTIN_QE_INSTRUMENTS] } : def);
+    out.push(builtinRequiresQe(p.name, p.steps) ? { ...def, required_instruments: [...BUILTIN_QE_INSTRUMENTS] } : def);
   }
   return out;
 }
