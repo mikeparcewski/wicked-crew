@@ -472,6 +472,7 @@ export const CATALOG_EXCLUDED: Readonly<Record<string, string>> = {
  * that app; DES-CATALOG-002 Q12 leaves them out of v2 too.
  */
 export const CATALOG_EXCLUDED_DEFS: Readonly<Record<string, string>> = {
+  'workflow-author': 'drafts a workflow in chat, started from Workflows or /workflow',
   'apps-turn': "runs one message of an app's chat, started from that app's chat",
   'apps-publish': "publishes an app, started from that app's Share",
 };

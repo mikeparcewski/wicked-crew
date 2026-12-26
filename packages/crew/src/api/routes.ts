@@ -186,7 +186,7 @@ import { TestSetIndex } from '../qe/test-sets.js';
 import { estateExe, parseEstateTotals, projectGraphRefreshDiagnostics, readBlastRadiusPages, resolveProjectGraphBinding } from '../projects/graph.js';
 import { attachRepoToProject, createProjectRecorded, registerProjectRoutes, type ProjectRoutesDeps } from '../projects/routes.js';
 import { registerProjectAggregateRoutes } from './project-aggregates.js';
-import { composeLaunch, composePreflight, registerProductRoutes } from './product.js';
+import { composeLaunch, composePreflight, registerProductRoutes, requirementsMapEvidence } from './product.js';
 import { registerProductPublishRoutes } from './product-publish.js';
 import { buildWorkflowCatalogV2, parseCommand, resolveOption } from '../workflow-catalog/build-v2.js';
 import { DEFAULT_PROJECT_ID } from '../projects/default-project.js';
@@ -4990,6 +4990,7 @@ export function registerRoutes(
     if (resolved === null || resolved.workflow === null) return `${p.what.label} has no workflow to run; ${askPlan}`;
     const scoped = projectId !== null && projectId !== DEFAULT_PROJECT_ID ? projectId : undefined;
     if (!(await namesPreset(resolved.workflow, scoped))) return `${p.what.label} can't run as a power run (its workflow is not a preset); ${askPlan}`;
+    if (await presetIsToolOnly(resolved.workflow, scoped)) return `its steps run as host tools, with no agent session to lead; ${askPlan}`;
     return null;
   };
   /**
@@ -5039,9 +5040,20 @@ export function registerRoutes(
           domainScope = s.scope;
         }
         const lines = inputLines(p);
+        const requirementInput = p.inputs?.['requirements'];
+        let mapEvidence: string | undefined;
+        if (resolved.workflow === 'map-requirements' && requirementInput?.kind === 'requirements') {
+          const repo = (await adapter.listRepos()).find((entry) => entry.id === p.repoRefs?.[0]);
+          if (repo === undefined) throw new Error('Pick a repository to map');
+          mapEvidence = await requirementsMapEvidence(adapter, repo, requirementInput.refs);
+        }
         const out = await launchRun(
           {
-            problem: [words === '' ? p.what.label : words, ...(lines.length > 0 ? [`Inputs:\n${lines.map((l) => `- ${l}`).join('\n')}`] : [])].join('\n\n'),
+            problem: [
+              words === '' ? p.what.label : words,
+              ...(lines.length > 0 ? [`Inputs:\n${lines.map((l) => `- ${l}`).join('\n')}`] : []),
+              ...(mapEvidence !== undefined ? [mapEvidence] : []),
+            ].join('\n\n'),
             workflow: resolved.workflow,
             ...(domainScope !== undefined ? { domainScope } : {}),
             ...(p.repoRefs?.[0] !== undefined ? { repoRef: p.repoRefs[0] } : {}),
@@ -6591,6 +6603,15 @@ export function registerRoutes(
         if (entry === undefined) return `${p.repos[0] ?? repoRef} is no longer registered on this daemon`;
         const missing = repoFolderMissing(entry);
         if (missing !== null) return String((repoFolderMissingBody(missing) as { error?: unknown }).error ?? `${entry.name}'s folder is missing`);
+        if (p.shape?.card === 'map-requirements') {
+          const req = p.inputs?.['requirements'];
+          if (req?.kind !== 'requirements') return 'pick the requirements first';
+          try {
+            await requirementsMapEvidence(adapter, entry, req.refs);
+          } catch (err) {
+            return err instanceof Error ? err.message : String(err);
+          }
+        }
       }
       if (p.launch !== 'compose') return null;
       const req = p.inputs?.['requirements'];
@@ -6611,7 +6632,13 @@ export function registerRoutes(
     powerPresets: async (projectId) => {
       if (!powerSupported() || ((await adapter.getSettings()).powerModeDefault ?? true) === false || typeof adapter.listPresets !== 'function') return null;
       // The launch's own source (namesPreset): this project's presets, else the global ones.
-      return new Set((await adapter.listPresets(projectId !== null && projectId !== DEFAULT_PROJECT_ID ? projectId : undefined)).map((p) => p.name));
+      const presets = await adapter.listPresets(projectId !== null && projectId !== DEFAULT_PROJECT_ID ? projectId : undefined);
+      const effective = new Map<string, Preset>();
+      for (const preset of presets) {
+        const previous = effective.get(preset.name);
+        if (previous === undefined || previous.scope === 'global' && preset.scope !== 'global') effective.set(preset.name, preset);
+      }
+      return new Set([...effective.values()].filter((preset) => !isToolOnly(preset)).map((preset) => preset.name));
     },
     acceptsJobs: (chatId) => chatAccepts.get(chatId) === true,
     standInsFor: (workflow) => typeof adapter.supportsStandIns === 'function' && adapter.supportsStandIns() && noStandInsKind(workflow) === null,
@@ -9103,15 +9130,20 @@ export function registerRoutes(
   async function presetIsToolOnly(workflow: string, projectId: string | undefined): Promise<boolean> {
     if (typeof adapter.listPresets !== 'function') return false;
     try {
-      const preset = (await adapter.listPresets(projectId)).find((p) => p.name === workflow);
-      const steps = preset?.steps ?? [];
-      return steps.length > 0 && steps.every((s) => {
-        const ex = s['executor'];
-        return typeof ex === 'object' && ex !== null && (ex as { type?: unknown }).type === 'tool';
-      });
+      const presets = (await adapter.listPresets(projectId)).filter((preset) => preset.name === workflow);
+      const preset = presets.find((candidate) => candidate.scope !== 'global') ?? presets[0];
+      return preset !== undefined && isToolOnly(preset);
     } catch {
       return false;
     }
+  }
+
+  function isToolOnly(preset: Preset): boolean {
+    const steps = preset.steps ?? [];
+    return steps.length > 0 && steps.every((step) => {
+      const executor = step['executor'];
+      return typeof executor === 'object' && executor !== null && (executor as { type?: unknown }).type === 'tool';
+    });
   }
 
   /** The linked engine runs power mode (an adapter double without the method does not). Hoisted. */
@@ -9139,7 +9171,9 @@ export function registerRoutes(
       //     phase that writes, not chat/onboarding/recon, and not domain-extraction, whose only
       //     code phase is the `coverage` EVALUATOR, which executes code solely to write its own
       //     report into the tree for its validator — nothing to deliver) ⇒ the
-      //     daemon's `deliverDefault` setting ('pr' unless the operator flipped it) — the default
+      //     daemon's `deliverDefault` setting ('pr' unless the operator flipped it). A verified
+      //     repository with no origin stays local, so an automatic PR phase cannot strand its work. The default
+      //     for repositories with an origin is the one
       //     that keeps run 83052f0b's work from stranding invisibly again. The code-work guard is
       //     the issue's own scope ("default deliver:'pr' for CODE-WORK launches"): a read-only
       //     workflow leaves a clean worktree, and the deliver script FAILS a clean worktree loudly
@@ -9151,12 +9185,15 @@ export function registerRoutes(
       //     a legal launch into a 400).
       // The adapter input spells 'none' as an omitted field; the audit entry below records the
       // RESOLVED value either way, plus whether it was defaulted.
-    deliverDefault: async (workflow) => {
+    deliverDefault: async (workflow, repoRef) => {
       // Unknown def ⇒ no default (the launch fails at workflow resolution with its own error —
       // defaulting 'pr' onto it would swap that for a misleading deliver-flavored one).
       const def = adapter.getWorkflow(workflow);
-      const codeWork = def !== null && def.phases.some((p) => p.executes_code === true && p.role !== 'evaluator');
-      return codeWork && (await adapter.getSettings()).deliverDefault !== 'none' ? 'pr' : 'none';
+      if (def === null || !def.phases.some((p) => p.executes_code === true && p.role !== 'evaluator')) return 'none';
+      if ((await adapter.getSettings()).deliverDefault === 'none') return 'none';
+      const root = await repoRootOf(repoRef);
+      if (root !== undefined && await readDeliverOriginUrl(root) === '') return 'none';
+      return 'pr';
     },
     // crew#1418 / crew#1585: prepared reviews, evals and maps never deliver.
     preparationDropsDelivery: (workflow) => workflow === REVIEW_CHANGE_WORKFLOW || reviewPrepared(workflow) ||

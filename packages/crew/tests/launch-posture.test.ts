@@ -3,6 +3,7 @@
 // is what the launch does — and both are what the launch route did before the decision was lifted out of it
 // (`mainSays`, the rules restated here independently of the code under test).
 
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -133,6 +134,36 @@ describe('POST /runs/preview == POST /runs (studio#1150)', () => {
   for (const supports of [true, false])
     for (const setting of [undefined, true, false])
       for (const deliverDefault of ['pr', 'none'] as const) daemons.push({ supports, setting, deliverDefault });
+
+  it.each(['editor-plugin', 'modernize', 'scaffold'])('keeps %s local when the selected repository has no origin', async (workflow) => {
+    const { app, adapter } = await daemon({ supports: true, setting: false, deliverDefault: 'pr' });
+    const root = mkdtempSync(join(tmpdir(), 'local-install-posture-'));
+    try {
+      execFileSync('git', ['init', '-q', root]);
+      adapter.listRepos!.mockResolvedValue([{ id: 'repo-1', name: 'r', root_path: root, default_branch: 'main', registered_at: 0 }]);
+      const phases = workflow === 'editor-plugin'
+        ? [...CODE_DEF.phases, { id: 'install-plan', gate: 'auto' }, { id: 'install', gate: 'consent_before' }]
+        : CODE_DEF.phases;
+      adapter.getWorkflow!.mockReturnValue({ id: workflow, phases });
+      const payload = { workflow, repoRef: 'repo-1', power: false };
+      const preview = (options = {}) => app.inject({
+        method: 'POST', url: '/api/v1/runs/preview', payload: { ...payload, ...options },
+      });
+      expect((await preview()).json().posture).toMatchObject({ deliver: 'none', autoDeliver: false });
+      expect((await preview({ deliver: 'pr' })).json().posture.deliver).toBe('pr');
+      const launch = await app.inject({
+        method: 'POST', url: '/api/v1/runs', payload: { ...payload, problem: 'build a local editor', clisJson: '[]' },
+      });
+      expect(launch.statusCode).toBe(201);
+      expect(adapter.launchRun!.mock.calls[0]![0]).toMatchObject({ workflow });
+      expect(adapter.launchRun!.mock.calls[0]![0]).not.toHaveProperty('deliver');
+      if (workflow === 'editor-plugin') expect(phases.at(-1)).toMatchObject({ gate: 'consent_before' });
+      execFileSync('git', ['remote', 'add', 'origin', join(root, 'fixture-origin.git')], { cwd: root });
+      expect((await preview()).json().posture.deliver).toBe('pr');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it.each(daemons)('every body agrees on %o', async (d) => {
     const { app, adapter } = await daemon(d);

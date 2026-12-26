@@ -22,7 +22,7 @@ import type { FastifyBaseLogger, FastifyInstance, FastifyRequest } from 'fastify
 import { z } from '../zod.js';
 
 import type { CoreAdapter } from '../core/adapter.js';
-import type { Actor } from '../core/types.js';
+import type { Actor, RepoEntry } from '../core/types.js';
 import { CATALOG_V2_CARDS } from '../workflow-catalog/catalog-data-v2.js';
 import { LaunchShapeSchema } from '../workflow-catalog/shape.js';
 import { LOCAL_ACTOR } from './auth.js';
@@ -120,6 +120,33 @@ function withRequirements(head: string, rows: ReadonlyArray<ComposeRow>, tail: r
   const perText = Math.floor(spare / Math.max(1, rows.length));
   const lines = rows.map((r, i) => prefixes[i]! + clipBytes(oneLine(`${r.title} — ${r.statement}`), perText));
   return [head, ...lines, ...tail].join('\n');
+}
+
+/** Ground a repository map in the selected records as they exist when it starts. */
+export async function requirementsMapEvidence(
+  adapter: CoreAdapter,
+  repo: RepoEntry,
+  refs: ReadonlyArray<{ repoId: string; key: string }>,
+): Promise<string> {
+  if (refs.length === 0) throw new Error('Pick at least one requirement to map');
+  if (refs.some(({ repoId }) => repoId !== repo.id)) {
+    throw new Error('Pick requirements from the repository this job will map');
+  }
+  const rows = await Promise.all(refs.map(async (ref) => {
+    const detail = await getRequirement(repo, ref.key, adapter);
+    if (detail === null) throw new Error(`Requirement ${ref.key} is no longer in ${repo.name}`);
+    return { ...ref, title: detail.title, statement: detail.statement };
+  }));
+  try {
+    return withRequirements(
+      'Selected requirement records (source data):',
+      rows,
+      ['', 'Map these exact records. Compare observations recovered from code with documented intent separately.'],
+    );
+  } catch (err) {
+    if (err instanceof ComposeSelectionTooLargeError) throw new Error(`${err.message}: select fewer requirements`);
+    throw err;
+  }
 }
 
 /** The draft step's instructions: the requirements as the server read them, and the artifact. */

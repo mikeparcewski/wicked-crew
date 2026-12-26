@@ -89,6 +89,9 @@ export function registerPresetRoutes(
     }
   });
 
+  // The guided editor creates, while the manual editor can update. Keep the
+  // existence check and write ordered for two tabs saving the same name.
+  const writing = new Set<string>();
   app.put<{ Params: { name: string } }>(`${V}/presets/:name`, async (req, reply) => {
     const parsed = PutPresetSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -99,7 +102,16 @@ export function registerPresetRoutes(
     if (FENCED_WORKFLOWS.has(req.params.name)) {
       return reply.code(409).send({ code: 'reserved_name', error: `\`${req.params.name}\` is crew's own system workflow; save your preset under another name` });
     }
+    const key = JSON.stringify([parsed.data.projectId ?? null, req.params.name]);
+    if (writing.has(key)) return reply.code(409).send({ error: 'This workflow is already being saved. Try again.' });
+    writing.add(key);
     try {
+      if (req.headers['if-none-match'] === '*') {
+        const existing = await adapter.listPresets(parsed.data.projectId);
+        if (existing.some((p) => p.name === req.params.name)) {
+          return reply.code(412).send({ error: 'This workflow name is already in use. Choose a different name.' });
+        }
+      }
       const preset = await adapter.putPreset(
         req.params.name,
         parsed.data.steps as PresetStep[],
@@ -111,6 +123,8 @@ export function registerPresetRoutes(
       return body;
     } catch (err) {
       return reply.code(presetErrorStatus(err)).send({ error: message(err) });
+    } finally {
+      writing.delete(key);
     }
   });
 
