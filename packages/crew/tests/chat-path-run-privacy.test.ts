@@ -2,7 +2,7 @@
 // Real createServer under `auth: required`, real routes / search / run-timing hydration / review sampler; only the engine adapter is a stub.
 process.env['WICKED_MEMORY_EMBEDDER'] = 'hash';
 
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -516,6 +516,21 @@ describe('plain chat runs are owner-only; explicit jobs stay shared', () => {
       const body = JSON.stringify((await get(url, 'other-token')).json());
       expect(body, url).not.toContain(chatRun);
       expect(body, url).not.toContain(SECRET);
+    }
+  });
+
+  it('AUDIT: a change of helper names its chat as `conversationId`; before the first answer it has no run, and only the owner reads it', async () => {
+    const entry = {
+      ts: Date.now(), action: 'chat.lead.changed', actor: { id: 'maria', kind: 'human', trust: 'operator' },
+      detail: { conversationId: 'maria-chat', checkpoint: 'before-answer', to: { seat: 'private-seat', model: null, modelSource: 'unknown' } },
+    };
+    appendFileSync(join(scratch, 'audit.log'), JSON.stringify(entry) + '\n');
+    const read = async (t: string) => JSON.stringify((await get('/api/v1/audit?action=chat.lead.changed&limit=500', t)).json());
+    expect(await read('owner-token')).toContain('private-seat');
+    for (const t of ['observer-token', 'other-token', 'admin-token']) {
+      const body = await read(t);
+      expect(body, t).not.toContain('private-seat');
+      expect(body, t).not.toContain('maria-chat');
     }
   });
 
