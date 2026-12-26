@@ -72,7 +72,7 @@ interface Rig {
   frames: CoreEvent[];
   audits: string[];
   docsRootCalls: string[];
-  roster: Array<{ key: string; name: string }>;
+  roster: Array<{ key: string; name: string; runs?: string }>;
   hold: { runs: Promise<void> | null };
   attachments: Array<{ id: string; name: string }>;
   /** The one-seat check: the engine takes stand-ins for the workflow, and what the seat's models allow. */
@@ -528,6 +528,32 @@ describe('the accept flow', () => {
     expect(q.helpers?.check).toBeUndefined();
     expect((await two.svc.decide('c1', q.pid, { decision: 'go' }, ME, 'i1')).code).toBe(200);
     expect(two.launcher.launched).toHaveLength(1);
+  });
+
+  // Two names for one CLI write and check nothing between them (`core/seat-login.ts`).
+  const PROFILE = `claude#studio_${'a'.repeat(32)}`;
+  it('two helpers of one CLI are one helper: the card takes the one-helper path, never a second name as the checker', async () => {
+    const r = rig();
+    r.roster = [{ key: 'claude', name: 'Claude Code' }, { key: PROFILE, name: 'Claude review' }];
+    r.oneSeat = { standIns: true, plan: { ok: true, writerModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5' } };
+    const p = (await propose(r, 'c1', chatWith(r, 'c1'), { entry: 'presentation', title: 'Deck' }))!;
+    expect(p.blocked).toBeNull();
+    expect(p.helpers).toMatchObject({ seats: ['claude'], check: { kind: 'same_cli_different_model' } });
+    expect((await r.svc.decide('c1', p.pid, { decision: 'go' }, ME, 'i1')).code).toBe(200);
+    expect(r.launcher.launched[0]!.resolution.helpers?.seats).toEqual(['claude']);
+  });
+
+  it('with a third helper the checker is the one on another CLI, and picking the pair by hand is refused with the reason', async () => {
+    const r = rig();
+    r.roster = [{ key: 'claude', name: 'Claude Code' }, { key: PROFILE, name: 'Claude review' }, { key: 'codex', name: 'Codex' }];
+    const p = (await propose(r, 'c1', chatWith(r, 'c1'), { entry: 'presentation', title: 'Deck' }))!;
+    expect(p.helpers?.seats).toEqual(['claude', 'codex']);
+    const bad = await r.svc.decide('c1', p.pid, { decision: 'go', edits: { helpers: ['claude', PROFILE] } }, ME, 'i1');
+    expect(bad.body).toMatchObject({ error: "Claude review runs the same CLI as Claude Code, so it can't check that work independently: pick a helper that runs a different CLI" });
+    expect(r.launcher.launched).toHaveLength(0);
+    // A record that runs another CLI's program is that CLI too.
+    r.roster = [{ key: 'claude', name: 'Claude Code' }, { key: 'mine', name: 'Mine', runs: 'claude' }, { key: 'codex', name: 'Codex' }];
+    expect((await propose(r, 'c1', chatWith(r, 'c1'), { entry: 'presentation', title: 'Deck 2' }))!.helpers?.seats).toEqual(['claude', 'codex']);
   });
 
   it('one helper with no second model, or an engine that takes no stand-ins for the job, stays blocked with the reason (never a same-model check)', async () => {

@@ -17,6 +17,7 @@ import { createHash } from 'node:crypto';
 
 import { coverageNote, sharingNotes, type JudgeCoverage } from '../core/assurance.js';
 import { SEAT_STANDING_FIELDS } from '../core/engine-roster.js';
+import { oneSeatPerLogin, shareLogin } from '../core/seat-login.js';
 import type {
   ArtifactProposal,
   CatalogGateId,
@@ -173,7 +174,7 @@ export interface JobContext {
   seat: string;
   chat: JobChat;
   served: ServedState & { rev: string };
-  roster: ReadonlyArray<{ key: string; name: string }>;
+  roster: ReadonlyArray<{ key: string; name: string; runs?: string }>;
   /** (F1/F2) The seats a job is drawn from when nobody named one (`core/job-seats.ts`); absent = the whole roster. */
   pool?: ReadonlyArray<{ key: string; name: string }>;
   projectLabel: string;
@@ -411,13 +412,16 @@ export function seatRemovalNote(asked: readonly string[] | undefined, before: re
   return notes;
 }
 
-function seatsOf(facts: JobFacts, ctx: JobContext, r: ResolvedOption): { seats: ProposalSeats; short: boolean } {
+/** The card's seats: at most one per CLI, as its Start will launch it (`core/seat-login.ts`), the lead first. */
+function seatsOf(facts: JobFacts, ctx: JobContext, r: ResolvedOption): { seats: ProposalSeats; short: boolean; leftOut: import('wicked-crew-api-types').SeatLeftOut[] } {
   const can = new Set(ctx.roster.map((s) => s.key));
   const name = (k: string): string => ctx.roster.find((s) => s.key === k)?.name ?? k;
   const ordered = drawOrder(facts.lead, ctx).filter((k) => can.has(k));
   const keys = facts.seats !== null ? facts.seats.filter((k) => can.has(k)) : ordered;
   const lead = facts.lead !== null && keys.includes(facts.lead) ? facts.lead : (keys[0] ?? null);
-  const rest = keys.filter((k) => k !== lead);
+  const one = oneSeatPerLogin(keys.map((k) => ({ ...ctx.roster.find((s) => s.key === k)!, display_name: name(k) })), lead === null ? [] : [lead]);
+  const on = new Set(one.seats.map((s) => (s as { key: string }).key));
+  const rest = keys.filter((k) => k !== lead && on.has(k));
   const others = rest.map(name);
   const label = lead === null
     ? 'no seat that can work now'
@@ -426,7 +430,7 @@ function seatsOf(facts: JobFacts, ctx: JobContext, r: ResolvedOption): { seats: 
       : facts.lead !== null && facts.seats === null
         ? `${name(lead)}, with ${list(others)} checking it`
         : list([name(lead), ...others]);
-  return { seats: { lead, keys: lead === null ? [] : [lead, ...rest], label }, short: (lead === null ? 0 : 1 + rest.length) < seatsRequired(r, ctx) };
+  return { seats: { lead, keys: lead === null ? [] : [lead, ...rest], label }, short: (lead === null ? 0 : 1 + rest.length) < seatsRequired(r, ctx), leftOut: one.leftOut };
 }
 
 function inputValueLabel(v: ProposalInputValue): string {
@@ -641,7 +645,8 @@ export function resolveJob(facts: JobFacts, ctx: JobContext, opts: { allowHidden
     facts = { ...facts, inputs: { ...facts.inputs, sources: { kind: 'sources', ids } } };
   }
   const repo = repoOf(facts, ctx.chat);
-  const { seats, short } = seatsOf(facts, ctx, r);
+  const { seats, short, leftOut } = seatsOf(facts, ctx, r);
+  notes.push(...leftOut.map((s) => s.why));
   const needs = needsOf({ ...facts, repoRef: repo?.id ?? null }, ctx, r);
   const qeOffHere = ctx.qeOff === true && facts.skipQe === null && r.resolved.gate.includes('qe-acceptance');
   const gate = checksOf(r, facts.skipQe).filter((g) => !(qeOffHere && g === 'qe-acceptance'));
@@ -741,7 +746,9 @@ export function resolveJob(facts: JobFacts, ctx: JobContext, opts: { allowHidden
   for (const seat of ctx.roster) {
     // Adding a named helper is a choice, so eligible opt-in seats belong here even when the
     // default drawing pool leaves them out.
-    if (!seats.keys.includes(seat.key)) swapChoices.push({ label: `Add ${seat.name}`, edit: { addSeats: [seat.key] } });
+    // A second name for a CLI that is on the job can lead in its place, but adds no helper.
+    if (!seats.keys.includes(seat.key) && ctx.roster.some((s) => seats.keys.includes(s.key) && shareLogin(s, seat))) swapChoices.push({ label: `${seat.name} leads`, edit: { lead: seat.key } });
+    else if (!seats.keys.includes(seat.key)) swapChoices.push({ label: `Add ${seat.name}`, edit: { addSeats: [seat.key] } });
     else if (seat.key !== seats.lead) swapChoices.push({ label: `${seat.name} leads`, edit: { lead: seat.key } });
   }
   const seatsTok = t({

@@ -15,6 +15,7 @@
 import { randomBytes } from 'node:crypto';
 
 import type { LaunchRunInput, SessionView, WorkflowDef } from '../../core/types.js';
+import { sameCliKeys } from '../../core/seat-login.js';
 import { extractReviewReport, reportMarker, rosterWithout } from '../../interactive/review-events.js';
 import { boundedRequest, redactSensitive, REVIEW_REQUEST_MAX, type StageReviewInput, type StageReviewReceipt, type StageReviewResult, type StageReviewer } from './stages.js';
 
@@ -125,7 +126,8 @@ export class RunStageReviewer implements StageReviewer {
     // No request on record = nothing to judge the write AGAINST: the review cannot pass on "fits the request" and does not guess.
     if (i.resolved === null) return { unavailable: 'what the write resolves to (its preview) is not available, so a review cannot judge the real request' };
     if (i.request === null) return { unavailable: "the person's original request for this version of the app is not on record, so a review cannot judge whether the write fits it" };
-    const eligible = rosterWithout(await this.deps.roster(), i.exclude);
+    const roster = await this.deps.roster();
+    const eligible = rosterWithout(roster, i.exclude);
     if (eligible.length === 0) return { unavailable: 'no signed-in helper other than the ones that built this app is available to review it' };
     if (!this.registered) {
       await this.deps.engine.registerWorkflow(stageReviewWorkflowDef());
@@ -133,7 +135,7 @@ export class RunStageReviewer implements StageReviewer {
     }
     const marker = reportMarker();
     const runId = `apps-stage-review-${randomBytes(6).toString('hex')}`;
-    await this.deps.engine.launchRun({ problem: stageReviewProblem(i, marker), sessionId: runId, clisJson: JSON.stringify(eligible), workflow: STAGE_REVIEW_WORKFLOW, humanConfirm: 'none', excludeSeats: i.exclude });
+    await this.deps.engine.launchRun({ problem: stageReviewProblem(i, marker), sessionId: runId, clisJson: JSON.stringify(eligible), workflow: STAGE_REVIEW_WORKFLOW, humanConfirm: 'none', excludeSeats: sameCliKeys(i.exclude, roster) });
     const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
     const now = this.deps.now ?? Date.now;
     const started = now();

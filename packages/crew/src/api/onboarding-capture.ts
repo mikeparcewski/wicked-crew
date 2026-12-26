@@ -23,6 +23,7 @@
 import { randomUUID } from 'node:crypto';
 import type { CoreAdapter } from '../core/adapter.js';
 import { benchUnverifiedSeats, hasUnverifiedSeat } from '../core/engine-roster.js';
+import { oneSeatPerLoginJson } from '../core/seat-login.js';
 import { consentFor, preflightRefusal, readPreflight } from '../core/stand-in.js';
 import type { Actor, CoreEvent } from '../core/types.js';
 import type { AuditLog } from './audit.js';
@@ -182,6 +183,8 @@ export class OnboardingCaptureChain {
     projectId: string | undefined,
   ): Promise<{ clisJson: string; aware: boolean; consent?: NonNullable<ReturnType<typeof consentFor>> } | { skip: string }> {
     const { adapter } = this.deps;
+    // One seat per CLI, as the launch will have it, so the question is asked of the helpers the run really gets.
+    clisJson = oneSeatPerLoginJson(clisJson).clisJson;
     if (typeof adapter.supportsStandIns !== 'function' || typeof adapter.independencePreflight !== 'function' || !adapter.supportsStandIns()) {
       return { clisJson, aware: false };
     }

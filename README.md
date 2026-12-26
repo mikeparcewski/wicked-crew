@@ -202,6 +202,13 @@ answers `409 stand_in_choice` before anything is created. A person consents for 
 fresh session of a helper on the job, labelled on the job, every gate, the delivery and the pull request, and never
 counted as an independent review.
 
+**Two seats of one CLI are one helper.** A named Studio seat, a configured second instance (`claude#2`) and a custom
+seat that runs the same program directly are the same CLI under another name, so none of them reviews the others' work.
+A full-assurance launch keeps one seat per CLI (the lead, when you name one). When `POST /runs` starts the job or asks the
+stand-in question, `leftOut` lists the usable seats it dropped, with the reason. Crew compares CLIs, not accounts: it
+does not count two accounts of one CLI as two helpers, and it cannot see that two different CLIs use one provider
+account, so check that yourself before you rely on one to review the other.
+
 **QE acceptance.** A run of a built-in workflow that makes application changes (`feature`, `bug`,
 `migration`, `mcp-server`, `editor-plugin`) requires real functional QE acceptance: garden's three-agent `wicked-garden-qe accept`
 pipeline, whose verdict lands in the QE ledger stamped with the run. Delivery is refused (`409

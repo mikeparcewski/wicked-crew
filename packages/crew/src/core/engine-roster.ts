@@ -206,7 +206,7 @@ export function benchUnverifiedSeats(clisJson: string, keep?: string): string {
  * `unknown` means the login was looked for and not found. A custom seat or a named instance has no such rule, so its
  * `unknown` is "nothing can tell" and says nothing against it: it keeps counting as it did.
  */
-const BUILTIN_SIGNIN_SEATS: ReadonlySet<string> = new Set(['claude', 'codex', 'copilot', 'opencode', 'pi', 'agy']);
+export const BUILTIN_SIGNIN_SEATS: ReadonlySet<string> = new Set(['claude', 'codex', 'copilot', 'opencode', 'pi', 'agy']);
 
 function isUnverifiedBuiltin(s: Record<string, unknown>): boolean {
   return s['auth'] === 'unknown' && typeof s['key'] === 'string'

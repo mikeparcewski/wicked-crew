@@ -81,6 +81,8 @@ import { REVIEW_CHANGE_WORKFLOW, REVIEW_PROVENANCE_WINDOW_DAYS } from './review-
  *  repository lately because crew could not read who made it (`unknown` says why). */
 export interface ReviewAuthors {
   seats: readonly string[];
+  /** The other installed seats that run an author's CLI (`core/seat-login.ts`): they are left off too. */
+  sameCli?: readonly string[];
   unknown?: string;
 }
 import {
@@ -127,6 +129,7 @@ import { catalogDigest, detect, detectable } from '../workflow-catalog/detect.js
 import { OnboardBlock, resolveOnboard, type OnboardBlockBody, type OnboardResolveDeps } from './proposal-onboard.js';
 import { CUT_BLOCKING, CutBlock, cutInterruptedWords, resolveCut, type CutBlockBody, type CutResolveDeps } from './proposal-cut.js';
 import { crewAppOf, demoAppTarget } from './recording.js';
+import { shareLogin } from '../core/seat-login.js';
 import { STAND_IN_CARD_ASK, STAND_IN_CHOICE_ASK } from '../core/stand-in.js';
 import { lostFrom } from '../core/run-history.js';
 import type { SameSeatPlan } from '../interactive/review-models.js';
@@ -737,7 +740,7 @@ export interface ChatProposalDeps {
   /** Seats that can work now and that work may NAME, in roster order (enabled for council, work-eligible, not signed
    *  out), opt-in seats included (`proposalRoster` in routes.ts, F43, crew#1590): the default launch rule applies to the
    *  pool drawn from when nobody chose (`jobSeatPool`). */
-  rosterEligible(): ReadonlyArray<{ key: string; name: string }>;
+  rosterEligible(): ReadonlyArray<{ key: string; name: string; runs?: string }>;
   /** (c-xmodel-review) With ONE eligible seat: can it write on one model and check on another? Absent = a document still needs two helpers. */
   sameSeatCheck?(seat: string): Promise<SameSeatPlan>;
   /** (F1/F2) The `newWorkSeats` setting: the seats new work is drawn from (`core/job-seats.ts`); `null` or absent =
@@ -1436,23 +1439,33 @@ export class ChatProposals {
     return null;
   }
 
-  /** The two helpers (DES §4.2): the lead seat, then another of the chat's seats, else the roster's next. */
+  /** The two helpers (DES §4.2): the lead seat, then another of the chat's seats, else the roster's next. One writes and
+   *  the other checks, so two seats of one CLI are never the two (`core/seat-login.ts`). */
   helpers(chat: Pick<ProposalChat, 'lead' | 'seats'>, chosen?: readonly string[], pool?: readonly { key: string }[]): ProposalHelpers | null {
     const roster = this.deps.rosterEligible();
     const can = new Set(roster.map((s) => s.key));
     const name = (k: string): string => roster.find((s) => s.key === k)?.name ?? k;
+    const same = (a: string, b: string): boolean => this.oneLogin(a, b);
     let seats: string[];
     if (chosen !== undefined) {
       seats = [...new Set(chosen)];
-      if (seats.length !== 2 || seats.some((k) => !can.has(k))) return null;
+      if (seats.length !== 2 || seats.some((k) => !can.has(k)) || same(seats[0]!, seats[1]!)) return null;
     } else {
       // The chat's lead and seats that are in the pool new work is drawn from, then the rest of it (F1/F2).
       const drawn = (pool ?? roster).map((s) => s.key);
       const order = [...[chat.lead, ...chat.seats].filter((k) => k !== null && drawn.includes(k)), ...drawn].filter((k): k is string => k !== null && can.has(k));
-      seats = [...new Set(order)].slice(0, 2);
-      if (seats.length < 2) return null;
+      const other = order.find((k) => !same(k, order[0]!));
+      if (other === undefined) return null;
+      seats = [order[0]!, other];
     }
     return { seats, label: `${name(seats[0]!)} and ${name(seats[1]!)}: one writes, the other checks` };
+  }
+
+  /** Whether two of the seats that can work now run one CLI. */
+  private oneLogin(a: string, b: string): boolean {
+    const roster = this.deps.rosterEligible();
+    const of = (key: string) => roster.find((s) => s.key === key) ?? key;
+    return a === b || shareLogin(of(a), of(b));
   }
 
   /** The runs this chat may use as sources or include in time and cost estimates. */
@@ -2294,7 +2307,13 @@ export class ChatProposals {
       const { pool, refusal } = await this.seatPool();
       if (refusal !== undefined) throw new JobRefusal(refusal.code, refusal.message, 409);
       const helpers = this.helpers(chat, edits.helpers, pool);
-      if (helpers === null) throw new EditRefusal('pick two different helpers that can work now');
+      if (helpers === null) {
+        const [a, b] = [...new Set(edits.helpers)];
+        const name = (k: string): string => this.deps.rosterEligible().find((s) => s.key === k)?.name ?? k;
+        throw new EditRefusal(a !== undefined && b !== undefined && this.oneLogin(a, b)
+          ? `${name(b)} runs the same CLI as ${name(a)}, so it can't check that work independently: pick a helper that runs a different CLI`
+          : 'pick two different helpers that can work now');
+      }
       // Two helpers lift the block a person can lift: a missing second helper, or none drawn while the setting was bad.
       next = { ...next, helpers, blocked: isNeedsHelper(next.blocked) ? null : next.blocked };
     }
@@ -2849,19 +2868,22 @@ export class ChatProposals {
     const { pool, refusal } = await this.seatPool();
     const eligible = new Set(this.deps.rosterEligible().map((s) => s.key));
     let seats = chosen === undefined ? undefined : [...new Set(chosen)].filter((k) => eligible.has(k)).slice(0, 2);
+    // Two named seats of one CLI are one helper: the first is kept, and the other is drawn as if it was not named.
+    if (seats?.length === 2 && this.oneLogin(seats[0]!, seats[1]!)) seats = [seats[0]!];
     // crew#1737: one helper named: the other is the one the card would draw, never the same seat again. A named writer
     // writes; a seat named only to check (no writer named, or the one named can't work now) checks.
     if (seats !== undefined && seats.length === 1) {
       const drawn = [...(this.helpers(chat, undefined, pool)?.seats ?? []), ...pool.map((s) => s.key)];
-      const other = drawn.find((k) => k !== seats![0] && eligible.has(k));
+      const other = drawn.find((k) => eligible.has(k) && !this.oneLogin(k, seats![0]!));
       if (other !== undefined) seats = writerNamed && chosen?.[0] === seats[0] ? [seats[0]!, other] : [other, seats[0]!];
     }
     const helpers = this.helpers(chat, seats, pool);
     const only = pool.filter((s) => eligible.has(s.key));
-    if (helpers === null && only.length === 1 && eligible.size === 1 && this.deps.sameSeatCheck !== undefined && oneSeat !== null && this.deps.standInsFor?.(PROPOSAL_WORKFLOWS[oneSeat]) === true) {
+    const solo = only.length === 0 ? undefined : seats?.[0] ?? only[0]!.key;
+    if (helpers === null && solo !== undefined && [...eligible].every((k) => this.oneLogin(k, solo)) && this.deps.sameSeatCheck !== undefined && oneSeat !== null && this.deps.standInsFor?.(PROPOSAL_WORKFLOWS[oneSeat]) === true) {
       // The engine must take labelled stand-ins for this workflow; a job whose checks must be independent never gets here.
-      // One signed-in helper: it may write on one model and check on another, said plainly, or the card says why not.
-      const key = only[0]!.key;
+      // One CLI, under one name or several: that helper may write on one model and check on another, said plainly, or the card says why not.
+      const key = solo;
       const name = this.deps.rosterEligible().find((s) => s.key === key)?.name ?? key;
       const plan = await this.deps.sameSeatCheck(key).catch((): SameSeatPlan => ({ ok: false, blocker: `${name}'s models could not be read` }));
       if (plan.ok) {
@@ -2967,15 +2989,19 @@ export class ChatProposals {
       for (const [k, v] of this.reviewAuthorsSeen) if (now - v.at > 30_000) this.reviewAuthorsSeen.delete(k);
       this.reviewAuthorsSeen.set(key, authors);
     }
-    const { seats, unknown } = authors.authors;
-    const roster = ctx.roster.filter((s) => !seats.includes(s.key));
+    const { seats, sameCli = [], unknown } = authors.authors;
+    const isOff = (s: { key: string }): boolean => seats.includes(s.key) || sameCli.includes(s.key);
+    const roster = ctx.roster.filter((s) => !isOff(s));
     if (roster.length === 0 || roster.length === ctx.roster.length) return ctx;
     // crew#1803: the card names the seats it left off and why, in a note of its own (`notes` refuses a seat edit).
-    const off = ctx.roster.filter((s) => seats.includes(s.key)).map((s) => s.name).join(', ');
+    const names = (of: (s: { key: string }) => boolean): string => ctx.roster.filter(of).map((s) => s.name).join(', ');
+    const wrote = names((s) => seats.includes(s.key));
+    const twins = names((s) => isOff(s) && !seats.includes(s.key));
+    const off = names(isOff);
     const reviewNote = unknown === undefined
-      ? `${off} left off: authors of this change don't review it`
+      ? [wrote === '' ? '' : `${wrote} left off: authors of this change don't review it`, twins === '' ? '' : `${twins} left off: a seat that runs the same CLI as an author doesn't review the change`].filter((w) => w !== '').join('. ')
       : `${off} left off: crew could not read who made this change (${unknown}), so seats that worked in this repository in the last ${REVIEW_PROVENANCE_WINDOW_DAYS} days don't review it`;
-    return { ...ctx, roster, reviewNote, ...(ctx.pool !== undefined ? { pool: ctx.pool.filter((s) => !seats.includes(s.key)) } : {}) };
+    return { ...ctx, roster, reviewNote, ...(ctx.pool !== undefined ? { pool: ctx.pool.filter((s) => !isOff(s)) } : {}) };
   }
 
   /** (crew#2001) A revision whose checks read this chat's delivered pull requests: of a job that makes one (before or

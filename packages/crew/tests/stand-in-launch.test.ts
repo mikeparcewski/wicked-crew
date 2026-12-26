@@ -173,6 +173,51 @@ describe('POST /runs asks the stand-in question (T-K1, T-K2)', () => {
     expect(launched[0]!.standIn!.at).toBeGreaterThanOrEqual(before);
   });
 
+  // Two names for one CLI are one helper (`core/seat-login.ts`): the question is asked of, and the run launched on, one.
+  describe('two seats of one CLI', () => {
+    const PROFILE = `claude#studio_${'a'.repeat(32)}`;
+    const mk = (key: string, display_name: string) => ({ key, display_name, council_eligible: true, work_eligible: true });
+    const two = JSON.stringify([mk('claude', 'Claude'), mk(PROFILE, 'Claude review')]);
+    const why = "Claude review runs the same CLI as Claude, so Crew does not count it as an independent reviewer and it is not on this job.";
+    const seatsOf = (input: LaunchRunInput) => (JSON.parse(input.clisJson) as Array<{ key: string }>).map((s) => s.key);
+
+    it('is the stand-in choice, saying why, with every way through', async () => {
+      const res = await post({ clisJson: two });
+      expect(res.statusCode, res.body).toBe(409);
+      expect(res.json()).toMatchObject({ code: 'stand_in_choice', retryWith: { standIns: true }, leftOut: [{ seat: PROFILE, sharesWith: 'claude', why }] });
+      expect(res.json().error.startsWith(`${why} This job's helpers can't check it independently`)).toBe(true);
+      expect(res.json().choices.map((c: { id: string }) => c.id)).toEqual(['job', 'always', 'sign_in', 'cancel']);
+      expect(seatsOf(preflights[0]!)).toEqual(['claude']);
+      expect(launched).toEqual([]);
+    });
+
+    it('asks the same of a configured second instance (`claude#2`), before the work is paid for', async () => {
+      const res = await post({ clisJson: JSON.stringify([mk('claude', 'Claude'), mk('claude#2', 'Claude 2')]) });
+      expect(res.statusCode, res.body).toBe(409);
+      expect(res.json()).toMatchObject({ code: 'stand_in_choice', retryWith: { standIns: true }, leftOut: [{ seat: 'claude#2', sharesWith: 'claude' }] });
+      expect(seatsOf(preflights[0]!)).toEqual(['claude']);
+      expect(launched).toEqual([]);
+    });
+
+    it('with the person\'s consent it launches on the one helper, labelled stand-ins allowed, and says who was left out', async () => {
+      const res = await post({ clisJson: two, primary: PROFILE, standIns: true });
+      expect(res.statusCode, res.body).toBe(201);
+      expect(seatsOf(launched[0]!)).toEqual([PROFILE]);
+      expect(launched[0]).toMatchObject({ primary: PROFILE, standInAware: true, standIn: { scope: 'job' } });
+      expect(res.json().leftOut).toMatchObject([{ seat: 'claude', sharesWith: PROFILE }]);
+    });
+
+    it('a reduced launch keeps both, and a launch that leaves none out says nothing', async () => {
+      const reduced = await post({ clisJson: two, reducedAssurance: true });
+      expect(seatsOf(launched[0]!)).toEqual(['claude', PROFILE]);
+      expect(reduced.json().leftOut).toBeUndefined();
+      preflight = JSON.stringify({ ...JSON.parse(ONE_HELPER), short: false });
+      const res = await post({ clisJson: JSON.stringify([mk('claude', 'Claude'), mk('codex', 'Codex')]) });
+      expect(res.statusCode, res.body).toBe(201);
+      expect(res.json().leftOut).toBeUndefined();
+    });
+  });
+
   it('standIns from a worker\'s bearer is 403 and nothing is launched', async () => {
     const res = await post({ standIns: true }, 'agent/operator');
     expect(res.statusCode, res.body).toBe(403);

@@ -3926,6 +3926,16 @@ export interface IndependencePreflight {
   };
 }
 
+/** (api-types next) A seat a full-assurance launch left out because it runs the same CLI as one that stays: the two are
+ *  one helper for every check, whichever accounts they use. A configured second instance (`claude#2`) is one of these. */
+export interface SeatLeftOut {
+  seat: string;
+  /** The seat of the same CLI that is on the job. */
+  sharesWith: string;
+  /** One sentence to show as is. */
+  why: string;
+}
+
 /** (api-types 0.231.0, §4, §5.2) `409 stand_in_choice`: the roster is short and nobody consented. Nothing was
  *  created. Re-send the SAME request merged with `retryWith` for this job; `always` is the `standInReview` setting
  *  (`PUT /settings`, human only) and then the same request again. */
@@ -3935,6 +3945,8 @@ export interface StandInChoiceRefusal {
   preflight: IndependencePreflight;
   choices: Array<{ id: 'job' | 'always' | 'sign_in' | 'cancel'; label: string }>;
   retryWith: { standIns: true };
+  /** (api-types next) The seats left out for running the same CLI as another; `error` already says so. Absent when there are none. */
+  leftOut?: SeatLeftOut[];
 }
 
 /** (api-types 0.231.0, §2.5, §4) `409 no_usable_helper`: no signed-in helper can fill a role, even as a stand-in.
@@ -3943,6 +3955,8 @@ export interface NoUsableHelperRefusal {
   code: 'no_usable_helper';
   error: string;
   preflight: IndependencePreflight;
+  /** (api-types next) As {@link StandInChoiceRefusal.leftOut}. */
+  leftOut?: SeatLeftOut[];
 }
 
 /** (api-types 0.135.0) The label an overridden floor carries on the run, the gate and the delivery. */
@@ -7239,6 +7253,9 @@ export interface LaunchRunResponse {
   /** (crew ≥ 0.9.0; wicked-core#850) PRESENT when a full-assurance launch's usable seats are all one
    *  CLI: the run will wait at a gate for a distinct seat. ABSENT otherwise. */
   assuranceNotice?: LaunchAssuranceNotice;
+  /** (api-types next) The seats this launch left out for running the same CLI as one that is on the job. Absent when
+   *  there are none, and on a reduced-assurance launch, which leaves none out. */
+  leftOut?: SeatLeftOut[];
   /** (api-types 0.149.0) PRESENT (`true`) when the run launched in power mode; absent means phased. */
   power?: boolean | undefined;
   /** (api-types 0.149.0) Power mode was wanted (the launch or the setting) but the run is phased: why, in one line. */

@@ -38,6 +38,7 @@ import { emitOnBus, requireEngineBus, tapBus, type BusEvent } from '../core/bus.
 import type { CoreEvent, LaunchRunInput, SessionView, WorkflowDef } from '../core/types.js';
 import { resolveProjectGraphBinding, type ProjectGraphBinding } from '../projects/graph.js';
 import { crewStateHome } from '../projects/state-home.js';
+import { runsCliOf, sameCliKeys } from '../core/seat-login.js';
 import { readDocReviewVerdicts, type DocReviewLedgerRow } from '../qe/ledger.js';
 import type { InteractiveBridgePool } from './bridge-pool.js';
 import { busSubscriberErrorReporter } from './bus-subscriber-errors.js';
@@ -466,13 +467,11 @@ export function authoringRunsFromLedgers(sources: readonly AuthoringLedgerSource
   return [...out];
 }
 
-/** `roster` without the seats in `excluded` (by cli key). Entries with no string `key` are kept. */
-export function rosterWithout(roster: readonly unknown[], excluded: readonly string[]): unknown[] {
-  const out = new Set(excluded.map(seatKey));
-  return roster.filter((seat) => {
-    const key = typeof seat === 'object' && seat !== null ? (seat as { key?: unknown }).key : undefined;
-    return typeof key !== 'string' || !out.has(seatKey(key));
-  });
+/** `roster` without the seats in `excluded`, by cli key, and without a record that runs an excluded seat's program (it is
+ *  the same CLI under another name). `known` is every seat whose record can say what an excluded one runs. Entries with
+ *  no string `key` are kept. */
+export function rosterWithout(roster: readonly unknown[], excluded: readonly string[], known: readonly unknown[] = roster): unknown[] {
+  return roster.filter((seat) => typeof (seat as { key?: unknown } | null)?.key !== 'string' || !runsCliOf(seat as { key: string }, excluded, known));
 }
 
 // ── The subscriber ─────────────────────────────────────────────────────────────────────────────
@@ -1003,7 +1002,7 @@ export async function startInteractiveReviewSubscriber(
         ...(projectGraphBinding !== null ? { projectGraph: projectGraphBinding } : {}),
         // The unit's boundary: where the handoff and the saved version are READ. The phase has no write tools.
         extraWriteRoots: [runDir],
-        ...(reviewExcluded.length > 0 ? { excludeSeats: reviewExcluded } : {}),
+        ...(reviewExcluded.length > 0 ? { excludeSeats: sameCliKeys(reviewExcluded, fullRoster) } : {}),
       };
       await adapter.launchRun(input);
     } catch (err) {

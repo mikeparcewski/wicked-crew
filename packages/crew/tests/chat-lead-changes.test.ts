@@ -272,6 +272,14 @@ it('only quotes a whole line of a selected authorized neutral answer, checked ag
     output: async id => id.endsWith(':check') ? 'Checked.\nVERDICT: PASS\n' : key.quote,
   };
   expect(await verifyAnswerQuote(records, scope, withProof, key)).toBe('reviewed');
+  // An older run's receipt can call a second name for the author's own CLI independent: that is not proof.
+  const sameLogin = `${job.units[0]!.assigned_cli}#studio_${'a'.repeat(32)}`;
+  expect(await verifyAnswerQuote(records, scope, { ...withProof, run: async () => {
+    const view = (await withProof.run('job-a')) as unknown as { units: Array<Record<string, unknown>> };
+    const check = view.units[1] as { assurance: { roles: Array<Record<string, unknown>> } };
+    const assurance = { ...check.assurance, roles: check.assurance.roles.map((role) => ({ ...role, seat: sameLogin })) };
+    return { ...view, units: [view.units[0], { ...check, assigned_cli: sameLogin, assurance }] } as unknown as Awaited<ReturnType<Input[2]['run']>>;
+  } }, key)).toBe('saved');
   expect(await verifyAnswerQuote(records, scope, { ...withProof, matchesAttempts: async () => false }, key)).toBe('saved');
   for (const caveat of ['It is not yet confirmed.', 'I cannot verify that balance.', 'Opening stock missing.']) {
     expect(await verifyAnswerQuote(records, scope, { ...withProof,
