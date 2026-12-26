@@ -48,8 +48,20 @@ describe('backgroundSeatPool: each rule alone and combined', () => {
     const unknown = await backgroundSeatPool(ROSTER, picks(['nope']));
     expect(unknown.seats).toEqual([]); expect(unknown.why).toMatch(/nope/);
   });
-  it('exclusions and standing: council_eligible false, work_eligible false, health not active, no key', async () => {
-    for (const [name, over] of [['council', { council_eligible: false }], ['work', { work_eligible: false }], ['health', { health: { status: 'down' } }]] as const) {
+  it('a picked seat that may work but not vote is used; the right to vote decides only when the right to work is not given (crew#2369)', async () => {
+    const workOnly = seat('agy', { council_eligible: false, council_ineligible_reason: 'not enabled for council' });
+    expect(keys(await backgroundSeatPool([seat('claude'), workOnly], picks(['agy'])))).toEqual(['agy']);
+    expect(seatExclusion({ key: 'agy', council_eligible: false, council_ineligible_reason: 'signed out' })).toBe('signed out');
+  });
+  it('a seat that may not work is left out with its own reason, also when it may vote (crew#2369)', async () => {
+    const voter = seat('codex', { work_eligible: false, work_ineligible_reason: 'not eligible for work (a reviewer-only seat)' });
+    const pool = await backgroundSeatPool([voter], picks(['codex']));
+    expect(pool.seats).toEqual([]); expect(pool.why).toContain('codex: not eligible for work (a reviewer-only seat)');
+    const out = { council_eligible: false, council_ineligible_reason: 'signed out', work_eligible: false, work_ineligible_reason: 'signed out' };
+    expect(seatExclusion(seat('claude', out))).toBe('signed out');
+  });
+  it('exclusions and standing: no role, work_eligible false, health not active, no key', async () => {
+    for (const [name, over] of [['no role', { council_eligible: false, work_eligible: false }], ['work', { work_eligible: false }], ['health', { health: { status: 'down' } }]] as const) {
       expect(keys(await backgroundSeatPool([seat('claude', over), seat('codex')])), name).toEqual(['codex']);
     }
     expect(seatExclusion({ council_eligible: true })).toBe('no seat key');
@@ -131,11 +143,15 @@ describe('distil seat selection (learnings/service.ts)', () => {
     const h = distillRig([seat('claude'), seat('opencode')]); await end(h);
     expect(h.launches).toHaveLength(0); expect(parkedOf(h).parked).toMatch(/built this run/);
   });
-  it('exclusions: a seat the person turned off (work or council) or that is unhealthy is never launched', async () => {
-    for (const over of [{ work_eligible: false }, { council_eligible: false }, { health: { status: 'down' } }]) {
+  it('exclusions: a seat the person turned off for work or that is unhealthy is never launched', async () => {
+    for (const over of [{ work_eligible: false }, { council_eligible: false, work_eligible: false }, { health: { status: 'down' } }]) {
       const h = distillRig([seat('claude'), seat('codex', over), seat('opencode')]); await end(h);
       expect(h.launches, JSON.stringify(over)).toHaveLength(0); expect(parkedOf(h).parked).toBeTruthy();
     }
+  });
+  it('a picked seat that may work but not vote collects the learnings (crew#2369)', async () => {
+    const h = distillRig([seat('claude'), seat('agy', { council_eligible: false })], { newWorkSeats: picks(['agy']) }); await end(h);
+    expect(seatOf(h.launches[0]!)).toEqual(['agy']);
   });
   it('unreadable settings fail closed: parked with the reason, nothing launched', async () => {
     const h = distillRig(ROSTER, { newWorkSeats: async () => { throw new Error('settings file unreadable'); } }); await end(h);
@@ -187,8 +203,12 @@ describe('scheduled Learn seat selection (learn/scheduler.ts)', () => {
     const r = learnRig([seat('claude', { work_eligible: false }), seat('codex'), seat('opencode')]); await r.scheduler.sweep();
     expect(clisOf(r.launches[0]!)).toEqual(['codex']);
   });
+  it('a picked seat that may work but not vote takes the refresh (crew#2369)', async () => {
+    const r = learnRig([seat('claude'), seat('agy', { council_eligible: false })], picks(['agy'])); await r.scheduler.sweep();
+    expect(clisOf(r.launches[0]!)).toEqual(['agy']);
+  });
   it('unreadable settings, or no allowed seat: REFUSED with the reason (row, backoff, activity trail), nothing launched', async () => {
-    for (const mk of [() => learnRig(ROSTER, async () => { throw new Error('settings file unreadable'); }), () => learnRig([seat('claude', { council_eligible: false }), seat('codex', { work_eligible: false })])] as const) {
+    for (const mk of [() => learnRig(ROSTER, async () => { throw new Error('settings file unreadable'); }), () => learnRig([seat('claude', { council_eligible: false, work_eligible: false }), seat('codex', { work_eligible: false })])] as const) {
       const r = mk(); await r.scheduler.sweep();
       expect(r.launches).toHaveLength(0);
       const row = r.store.get('r1:a')!;

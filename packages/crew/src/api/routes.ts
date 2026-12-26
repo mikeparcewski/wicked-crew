@@ -10234,7 +10234,7 @@ export function registerRoutes(
         await adapter.reassignUnit(id, ord, requestedCli);
       } catch (err) {
         // The engine refused the seat with the run untouched: nothing was approved.
-        return reply.code(409).send({ error: `${message(err)}. Nothing was approved; the gate is still open.` });
+        return reply.code(409).send({ error: `${message(err).replace(/\.$/u, '')}. Nothing was approved; the gate is still open.` });
       }
       try {
         await approve();

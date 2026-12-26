@@ -96,6 +96,11 @@ export class StudioUsage {
     return out.sort();
   }
 
+  /** Remove the daily files past the limit. */
+  prune(): void {
+    this.files(this.now());
+  }
+
   private read(file: string): Totals {
     const path = join(this.dir, file);
     if (!existsSync(path)) return { bins: {}, dropped: 0 };
@@ -153,6 +158,8 @@ export function registerStudioUsage(app: FastifyInstance, catalog: Catalog | nul
   const path = API_PREFIX + '/insights/usage';
   const canUse = (req: { actor?: Actor }): boolean => isHumanOperator(req.actor ?? LOCAL_ACTOR);
   const enabled = catalog !== null && process.env['WICKED_STUDIO_USAGE'] !== 'off';
+  // The 30-day limit holds with counting off too, and when nobody uses Studio (crew#2372). Never stops the start.
+  try { store.prune(); } catch { /* tried again at the next start */ }
   if (enabled) app.decorate('studioUsageEnabled', true);
   app.get(path, { config: { manifest: { responseType: 'StudioUsageResponse', statusCodes: [200, 400, 403, 503] } } },
     async (req, reply) => {
