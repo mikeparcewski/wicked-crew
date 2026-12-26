@@ -41,6 +41,7 @@ import {
   spawnLineage,
   tokenLineage,
   type BridgePoolIo,
+  resolveInteractiveSpec,
 } from '../../src/interactive/bridge-pool.js';
 import { removeScratch } from '../setup/scratch.js';
 
@@ -765,7 +766,16 @@ describe('crew#1288 bridge version adoption', () => {
     mkdirSync(root);
     const pid = await operatorBridge(root);
     belowFloor(root);
-    await expect(poolWith({ origin: 'http://127.0.0.1:60785', bus: null }).ensure(root)).rejects.toMatchObject({ hint: expect.stringContaining(`kill ${pid}`) });
+    const spawnsBefore = spawns.length;
+    const err = await poolWith({ origin: 'http://127.0.0.1:60785', bus: null }).ensure(root).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BridgeUnavailableError);
+    const hint = (err as BridgeUnavailableError).hint;
+    expect(hint).toContain(`Wicked Interactive 0.14.1 is already running for this folder (pid ${pid})`);
+    expect(hint).toContain(`this Crew needs ${resolveInteractiveSpec().range}`);
+    expect(hint).not.toContain('kill');
+    expect(hint.indexOf('Save open work')).toBeGreaterThan(-1);
+    expect(hint.indexOf('Save open work')).toBeLessThan(hint.indexOf('to stop it'));
+    expect(spawns.length).toBe(spawnsBefore);
     expect(pidAlive(pid)).toBe(true);
   });
 });
