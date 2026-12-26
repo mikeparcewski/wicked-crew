@@ -13,6 +13,7 @@
  * run (wicked-core `assurance.rs` `with_qe_override`: "there is nothing to skip").
  */
 
+import { QE_AUTHOR_TESTS_WORKFLOW } from '../qe/author-workflow.js';
 import type { WorkflowDef } from 'wicked-crew-api-types';
 
 /** The contract token whose enforcement the engine leaves to the launcher. */
@@ -38,7 +39,16 @@ export const QE_PRESETS: ReadonlySet<string> = new Set([
   'refactor',
   'release',
   'scaffold',
+  QE_AUTHOR_TESTS_WORKFLOW,
 ]);
+
+/** The test-authoring preset gained QE in the same version family. Check the installed
+ * recipe before sending an override. The earlier four-step engine rejects an extra skip. */
+export function builtinRequiresQe(name: string, steps: unknown): boolean {
+  if (name !== QE_AUTHOR_TESTS_WORKFLOW) return QE_PRESETS.has(name);
+  return Array.isArray(steps) && steps.some((step: unknown) =>
+    typeof step === 'object' && step !== null && 'id' in step && step.id === 'acceptance');
+}
 
 export type QeAcceptanceMode = 'required' | 'off';
 
@@ -53,7 +63,7 @@ export const QE_OFF_REASON = "QE acceptance is off on this daemon (Settings: QE 
 /** Where the predicate reads a workflow name from: the def crew serves under it and, when the
  *  engine has presets, the preset it resolves to for the launch's project (`CoreAdapter.presetNamed`). */
 export interface QeWorkflowSource {
-  getWorkflow: (id: string) => Pick<WorkflowDef, 'required_instruments'> | null | undefined;
+  getWorkflow: (id: string) => (Pick<WorkflowDef, 'required_instruments'> & { phases?: readonly { id: string }[] }) | null | undefined;
   presetNamed?: (name: string, projectId?: string) => Promise<{ name: string; created_by: string; [k: string]: unknown } | null>;
 }
 
@@ -76,12 +86,18 @@ export async function launchRequiresQe(src: QeWorkflowSource, workflow: string |
   if (typeof src.presetNamed === 'function') {
     try {
       const preset = await src.presetNamed(workflow, projectId);
-      if (preset !== null) return preset.created_by === 'builtin' ? QE_PRESETS.has(preset.name) : declaresQe(preset['required_instruments']);
+      if (preset !== null) {
+        if (preset.created_by !== 'builtin') return declaresQe(preset['required_instruments']);
+        if (preset.name !== QE_AUTHOR_TESTS_WORKFLOW || Array.isArray(preset['steps'])) {
+          return builtinRequiresQe(preset.name, preset['steps']);
+        }
+        // No step metadata on this read. Use the definition built from the installed catalog.
+      }
     } catch {
       /* the fallback below */
     }
   }
-  if (QE_PRESETS.has(workflow)) return true;
+  if (workflow !== QE_AUTHOR_TESTS_WORKFLOW && QE_PRESETS.has(workflow)) return true;
   return declaresQe(src.getWorkflow(workflow)?.required_instruments);
 }
 
@@ -95,7 +111,13 @@ export async function launchRequiresQe(src: QeWorkflowSource, workflow: string |
 export function mayRequireQe(src: Pick<QeWorkflowSource, 'getWorkflow'>, workflow: string | undefined, resolved: boolean): boolean {
   if (resolved) return true;
   if (workflow === undefined) return false;
-  return QE_PRESETS.has(workflow) || declaresQe(src.getWorkflow(workflow)?.required_instruments);
+  if (workflow !== QE_AUTHOR_TESTS_WORKFLOW) return QE_PRESETS.has(workflow) || declaresQe(src.getWorkflow(workflow)?.required_instruments);
+  const def = src.getWorkflow(workflow);
+  // Only the known legacy definition dispenses with the verdict. Missing metadata, a
+  // shadowing project preset or a different recipe must not authorize unattended delivery.
+  const ids = ['recon', 'author', 'verify', 'review'];
+  const legacy = def?.phases?.length === ids.length && def.phases.every((p, i) => p.id === ids[i]);
+  return !legacy || declaresQe(def?.required_instruments);
 }
 
 /**

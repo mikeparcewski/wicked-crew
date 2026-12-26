@@ -34,7 +34,7 @@ import type {
   WorkflowDef,
 } from '../core/types.js';
 import { phaseOfStep } from '../core/builtin-catalog.js';
-import { QE_ACCEPTANCE, QE_PRESETS } from '../core/qe-acceptance-setting.js';
+import { QE_ACCEPTANCE, builtinRequiresQe } from '../core/qe-acceptance-setting.js';
 import { DEFAULT_PROJECT_ID } from '../projects/default-project.js';
 import type { CatalogRun } from './build.js';
 import { CATALOG_EXCLUDED, CATALOG_EXCLUDED_DEFS, CATALOG_SEEDS } from './catalog-data.js';
@@ -475,7 +475,7 @@ export function resolveOption(cardId: string, optionId: string | null, served: S
     const builtin = served.builtins.get(workflow);
     const def = served.defs.get(workflow);
     const shadow = served.saved.get(workflow);
-    const builtinInstruments = builtin !== undefined && QE_PRESETS.has(workflow) ? BUILTIN_QE_INSTRUMENTS : (def?.required_instruments ?? []);
+    const builtinInstruments = builtin !== undefined && builtinRequiresQe(workflow, builtin.steps) ? BUILTIN_QE_INSTRUMENTS : (def?.required_instruments ?? []);
     // A saved row with no built-in or def behind it is not a shadow: the card's own workflow is not served (agy r1).
     if (card.category === 'yours' && shadow !== undefined) {
       source = 'saved';
@@ -502,7 +502,7 @@ export function resolveOption(cardId: string, optionId: string | null, served: S
       }
     } else if (builtin !== undefined) {
       steps = builtin.steps;
-      requiresQe = QE_PRESETS.has(workflow);
+      requiresQe = builtinRequiresQe(workflow, builtin.steps);
     } else if (def !== undefined) {
       source = 'crew';
       steps = stepsOfDef(def);
@@ -718,7 +718,7 @@ export function buildWorkflowCatalogV2(input: CatalogV2Inputs): WorkflowCatalogV
     if (def.is_system === true || claimed.has(def.id) || V2_EXCLUDED.has(def.id) || served.saved.has(def.id)) continue;
     claimed.add(def.id);
     const builtin = served.builtins.get(def.id);
-    cards.push(yours(def.id, builtin?.steps ?? stepsOfDef(def), builtin !== undefined && QE_PRESETS.has(def.id) ? BUILTIN_QE_INSTRUMENTS : (def.required_instruments ?? []), def.title ?? def.id, def.summary ?? '', builtin !== undefined ? 'builtin' : 'crew'));
+    cards.push(yours(def.id, builtin?.steps ?? stepsOfDef(def), builtin !== undefined && builtinRequiresQe(def.id, builtin.steps) ? BUILTIN_QE_INSTRUMENTS : (def.required_instruments ?? []), def.title ?? def.id, def.summary ?? '', builtin !== undefined ? 'builtin' : 'crew'));
   }
   const keyed: Array<{ key: string; launches: number; last: string }> = [];
   for (const c of cards) {

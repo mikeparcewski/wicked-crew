@@ -101,6 +101,11 @@ async function trail(pred: (entries: AuditEntry[]) => boolean, ms = 5_000): Prom
 }
 
 describe('POST /testing/author', () => {
+  const authorChain = (): string[] => {
+    const shipped = adapter.getWorkflow(QE_AUTHOR_TESTS_WORKFLOW);
+    const withAcceptance = shipped?.phases.some((p) => p.id === 'acceptance');
+    return ['recon', 'author', 'verify', 'review', ...(withAcceptance ? ['acceptance'] : [])];
+  };
   it('launches the qe-author-tests WORKFLOW over one repo: intake gate, engine delivery, label group, and the plan on the 201', async () => {
     const { status, body } = await post('/api/v1/testing/author', { problem: 'functional tests for the run lifecycle UI', repoRefs: ['repo-alpha'] });
     expect(status).toBe(201);
@@ -112,7 +117,7 @@ describe('POST /testing/author', () => {
     expect(body['runs']).toEqual([{ runId: body['runId'], repoRef: 'repo-alpha', label: 'qe-tests-alpha' }]);
     const plan = body['plan'] as { workflow: string; phases: Array<{ id: string; executor: string; role: string; engine?: boolean }>; seats: string[] };
     expect(plan.workflow).toBe(QE_AUTHOR_TESTS_WORKFLOW);
-    expect(plan.phases.map((p) => p.id)).toEqual(['recon', 'author', 'verify', 'review', 'deliver']);
+    expect(plan.phases.map((p) => p.id)).toEqual([...authorChain(), 'deliver']);
     expect(plan.phases.find((p) => p.id === 'deliver')).toMatchObject({ executor: 'tool', engine: true });
     expect(Array.isArray(plan.seats)).toBe(true);
 
@@ -147,7 +152,7 @@ describe('POST /testing/author', () => {
     expect(body['deliver']).toBe('none');
     expect(launches[0]).toMatchObject({ humanConfirm: 'none' });
     expect('deliver' in launches[0]!).toBe(false);
-    expect((body['plan'] as { phases: Array<{ id: string }> }).phases.map((p) => p.id)).toEqual(['recon', 'author', 'verify', 'review']);
+    expect((body['plan'] as { phases: Array<{ id: string }> }).phases.map((p) => p.id)).toEqual(authorChain());
   });
 
   it('with NO explicit deliver the daemon’s deliverDefault decides, exactly as POST /runs — "none" launches without delivery and the trail says the default was applied (review M-2 of #536)', async () => {
@@ -159,7 +164,7 @@ describe('POST /testing/author', () => {
       expect(body['deliver']).toBe('none');
       expect(launches).toHaveLength(1);
       expect('deliver' in launches[0]!).toBe(false);
-      expect((body['plan'] as { phases: Array<{ id: string }> }).phases.map((p) => p.id)).toEqual(['recon', 'author', 'verify', 'review']);
+      expect((body['plan'] as { phases: Array<{ id: string }> }).phases.map((p) => p.id)).toEqual(authorChain());
       const isOurs = (e: AuditEntry) => e.action === 'run.launched' && e.runId === body['runId'];
       const launched = (await trail((entries) => entries.some(isOurs))).filter(isOurs);
       expect(launched[0]!.detail).toMatchObject({ deliver: 'none', deliverDefaulted: true });
