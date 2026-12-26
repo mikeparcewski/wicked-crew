@@ -346,7 +346,7 @@ export function seatIssues(i: IssueInputs): SeatIssue[] {
 
   if (st.auth === 'signed_in' && st.login_check === 'status') {
     const checked = st.probed_at !== undefined ? { checked_at: st.probed_at } : {};
-    if (i.containerCheck === undefined) {
+    if (i.containerCheck === undefined && i.key !== 'agy') {
       add('live_check_failed', 'warning', `${name}'s status command says signed in, but its one live request did not answer`, checked, signIn);
     } else if (i.containerCheck === 'no_answer') {
       add('live_check_failed', 'warning', `${name}'s credential broker says signed in, but its last step on the container floor did not answer`, checked, signIn);

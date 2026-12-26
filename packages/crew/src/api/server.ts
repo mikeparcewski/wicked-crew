@@ -157,7 +157,9 @@ import {
 } from './stall-frame-index.js';
 import { SeatHealthTracker } from './seat-health.js';
 import { auditSeatBenchStore, readSeatBenchEntries } from './seat-bench-trail.js';
+import { workerChecksFor } from './seat-compatibility.js';
 import { rosterWithStandingFactory } from './roster-standing.js';
+import { ManagedSeats } from './managed-seats.js';
 import { registerLoginCleanup, SeatContainerStatus, seatLoginDepsFor, stateHomeOfStore } from './seat-container-login.js';
 import { ChatTurnIndex } from './chat-turns.js';
 import { ChatTranscriptStore } from './chat-transcripts.js';
@@ -687,8 +689,17 @@ export async function createServer(
   // so a seat signed in from the Agents page is eligible on the very next launch.
   // wicked-crew#1705: hold roster admissions from setup until the background ladder settles.
   let skillsLanded = options?.skills?.disabled === true || options?.skills?.background !== true;
+  const seatHome = stateHomeOfStore((adapter as { dbPath?: unknown }).dbPath) ?? crewStateHome();
+  const managedSeats = new ManagedSeats(seatHome);
+  const workerChecks = workerChecksFor(process.env, seatHome);
+  if (workerChecks) {
+    app.addHook('onReady', async () => { workerChecks.start(); });
+    app.addHook('onClose', async () => { workerChecks.close(); });
+  }
   const rosterWithStanding = rosterWithStandingFactory({
     seatHealth,
+    ...(workerChecks ? { workerChecks } : {}),
+    managedSeats,
     skillsLanded: () => skillsLanded,
     ...(options?.seats?.signedIn !== undefined ? { signedIn: options.seats.signedIn } : {}),
     // The broker status cache reads the gateway the ENGINE arms (beside this adapter's store),
@@ -2260,6 +2271,7 @@ export async function createServer(
           ord: u.ord,
           status: String(u.status),
           assigned_cli: u.assigned_cli ?? null,
+          modelUnavailable: u.denial_reason?.includes('model_not_in_accessible_catalog') === true,
           ...(typeof la === 'number' ? { last_attempt: la } : {}),
         };
       });
@@ -3139,6 +3151,7 @@ export async function createServer(
       },
       // The SAME standing accessor the seams and the adapter launch with (F-RECON-002/003).
       rosterWithStanding,
+      managedSeats,
       retryIndex,
       groupIndex,
       runTimingIndex,

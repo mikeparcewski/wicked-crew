@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { rosterWithStandingFactory } from '../src/api/roster-standing.js';
 import { SeatContainerStatus, type ExecLike } from '../src/api/seat-container-login.js';
+import type { WorkerChecks } from '../src/api/seat-compatibility.js';
 import { SeatHealthTracker } from '../src/api/seat-health.js';
 import { chatSeatAdmission, type StandingSeat } from '../src/api/seat-standing.js';
 import { probeSeatImages, SEAT_IMAGE_READING_TTL_MS, SeatImageReading, unbuildableSeatImages, type SeatImageStatus, type UnbuildableSeatImage } from '../src/api/seat-images.js';
@@ -77,7 +78,7 @@ const close: Array<() => void> = [];
 beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'seat-image-unusable-')); vi.stubEnv('HOME', home); vi.stubEnv('WICKED_CORE_EXE', '/fixture/core'); });
 afterEach(() => { for (const fn of close.splice(0)) fn(); vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); });
 
-function rosterFixture(reading: ReadonlyMap<string, UnbuildableSeatImage> | null, floor = 'container', images?: { unbuildable(): ReadonlyMap<string, UnbuildableSeatImage> | null }) {
+function rosterFixture(reading: ReadonlyMap<string, UnbuildableSeatImage> | null, floor = 'container', images?: { unbuildable(): ReadonlyMap<string, UnbuildableSeatImage> | null }, workerChecks?: WorkerChecks) {
   // The container broker answers per seat: pi is signed out, every other seat signed in.
   const exec = vi.fn<ExecLike>(async (_file, args) => ({
     stdout: args.some((a) => a === 'pi' || a.startsWith('pi')) ? '{"status":"signed_out","detail":{}}' : '{"status":"signed_in","detail":{"expires_at":null}}',
@@ -91,6 +92,7 @@ function rosterFixture(reading: ReadonlyMap<string, UnbuildableSeatImage> | null
     env: { HOME: home, WICKED_SEAT_FLOOR: floor }, home, hostBoundary: () => null, containerStatus,
     worktreeBench: () => new Map(), qeAdmitted: () => true,
     seatImages: images ?? { unbuildable: () => reading },
+    ...(workerChecks ? { workerChecks } : {}),
   });
   close.push(() => roster.close?.());
   return { roster, containerStatus };
@@ -101,6 +103,38 @@ async function primed(reading: ReadonlyMap<string, UnbuildableSeatImage> | null,
   return f.roster;
 }
 const seatOf = (rows: ReturnType<ReturnType<typeof rosterWithStandingFactory>>, key: string) => rows.find((r) => r.key === key)!;
+
+it('keeps a supported fallback eligible and blocks a failed active image on the primary and every alias', async () => {
+  let failed = false;
+  const checks: WorkerChecks = {
+    running: () => false, refresh: () => true,
+    read: (key) => key === 'codex' ? {
+      busy: false, status: failed ? 'failed' : 'supported', reason: failed ? 'Worker did not pass.' : null,
+      version: failed ? null : '0.179.0', checks: failed ? [] : ['binary identity'], checked_at: new Date().toISOString(),
+      update: 'failed', update_error: 'Package unavailable.', latest: '0.180.0', update_at: new Date().toISOString(),
+    } : undefined,
+  };
+  const { roster, containerStatus } = rosterFixture(null, 'container', undefined, checks);
+  await containerStatus.refresh('codex');
+  await containerStatus.refresh('codex#2');
+  for (const key of ['codex', 'codex#2']) {
+    const active = seatOf(roster(), key);
+    expect(active.compatibility?.version).toBe('0.179.0');
+    expect(active.version_pin).toBeUndefined();
+    expect(active['seat_image_unavailable']).toBeUndefined();
+    expect(toEngineSeat(active)).not.toHaveProperty('compatibility');
+  }
+  failed = true;
+  for (const key of ['codex', 'codex#2']) {
+    const held = seatOf(roster(), key);
+    expect(held).toMatchObject({ auth: 'signed_in', council_eligible: false, work_eligible: false, seat_image_unavailable: 'Worker did not pass.' });
+    expect(held).toMatchObject({ chat_admission: { scoped_bound: { ok: false, reason: 'Worker did not pass.' } } });
+  }
+  expect(seatOf(roster(), 'claude')['seat_image_unavailable']).toBeUndefined();
+  const host = rosterFixture(null, 'host', undefined, checks).roster();
+  expect(seatOf(host, 'codex').compatibility).toBeUndefined();
+});
+
 const usable = (seat: unknown): unknown => (toEngineSeat(seat) as { health?: unknown }).health;
 
 describe('the roster: a seat whose image cannot be built is unusable, and the engine is handed it unusable', () => {

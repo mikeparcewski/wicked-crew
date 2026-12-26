@@ -19,10 +19,11 @@
  *   claude — `claude auth status --json` with `CLAUDE_CONFIG_DIR=<root>/claude` → `loggedIn`.
  *            It resolves the keychain entry for THAT config dir, so the moved-home case reads false.
  *   codex  — `codex login status` with `CODEX_HOME=<root>/codex` → exit 0 = signed in.
+ *   agy    — `agy login --status` with `HOME=<root>/agy` → installed CLI reports its login.
  *
  * # A status command is not a session (crew#645, reopened)
  *
- * Both status commands read what is STORED; neither asks the provider. An OAuth login whose access
+ * Status commands read what is STORED. For Claude and Codex, a separate probe asks the provider. An OAuth login whose access
  * token expired and whose refresh is refused ("OAuth session expired and could not be refreshed")
  * still reads `loggedIn: true`. So when the status command says signed in, the probe makes ONE
  * live, authenticated round-trip on the seat's cheapest path ({@link verifyCommand}), which is the
@@ -34,7 +35,7 @@
  *  - anything else (timeout, quota, network) cannot tell → the status answer stands as
  *    `check: 'status'`, and the roster says the login was not verified live.
  *
- * Seats with no status command (pi, copilot, opencode, agy) are not probed: their reading stays the
+ * Seats with no status command (pi, copilot, opencode) are not probed: their reading stays the
  * credential-file heuristic plus the seat's own refusal (`seat-health.ts`), and the roster says the
  * login is unverified (`seat-standing.ts`).
  *
@@ -57,7 +58,7 @@ import { join } from 'node:path';
 import { childEnvWithBootEstateDb } from '../core/governance-store.js';
 import { isAuthRefusal } from './seat-health.js';
 import { engineWorkerHome } from './seat-signin.js';
-import { accountFromStatus, liveSummary, statusSummary, type SeatAccount } from './seat-scrub.js';
+import { accountFromStatus, agySignInFromStatus, liveSummary, statusSummary, type SeatAccount } from './seat-scrub.js';
 
 /** A probe process's outcome, as the runner reports it. `error` is set when it never ran to exit
  *  (not installed, timed out, killed). */
@@ -124,10 +125,16 @@ function excerpt(s: string): string {
 
 type Command = { cmd: string; args: string[]; env: NodeJS.ProcessEnv };
 
+const CONFIG_HOME_BY_SEAT = new Map([
+  ['claude', 'CLAUDE_CONFIG_DIR'],
+  ['codex', 'CODEX_HOME'],
+  ['agy', 'HOME'],
+]);
+
 /** The seat's configuration-home variable, as the engine sets it on the seat's workers. */
 function seatEnv(seatKey: string, workerRoot: string | undefined, env: NodeJS.ProcessEnv, home: string): NodeJS.ProcessEnv | null {
-  const name = seatKey === 'claude' ? 'CLAUDE_CONFIG_DIR' : seatKey === 'codex' ? 'CODEX_HOME' : null;
-  if (name === null) return null;
+  const name = CONFIG_HOME_BY_SEAT.get(seatKey);
+  if (name === undefined) return null;
   // The engine's one hatch: set, every seat runs on the operator's own CLI homes (no override).
   if (env['WICKED_WORKER_INHERIT_OPERATOR_CONFIG'] !== undefined) return { ...env };
   const root = engineWorkerHome(workerRoot, home);
@@ -143,6 +150,7 @@ export function probeCommand(
 ): Command | null {
   const e = seatEnv(seatKey, workerRoot, env, home);
   if (e === null) return null;
+  if (seatKey === 'agy') return { cmd: 'agy', args: ['login', '--status'], env: e };
   return seatKey === 'claude'
     ? { cmd: 'claude', args: ['auth', 'status', '--json'], env: e }
     : { cmd: 'codex', args: ['login', 'status'], env: e };
@@ -156,7 +164,7 @@ export function verifyCommand(
   home: string = homedir(),
 ): Command | null {
   const e = seatEnv(seatKey, workerRoot, env, home);
-  if (e === null) return null;
+  if (e === null || seatKey === 'agy') return null;
   return seatKey === 'claude'
     ? {
         cmd: 'claude',
@@ -177,6 +185,7 @@ export function classifyProbe(seatKey: string, out: ProbeOutput): boolean | null
       /* not JSON: fall through to the exit code */
     }
   }
+  if (seatKey === 'agy') return agySignInFromStatus(out);
   if (out.code === 0) return true;
   return /not logged in|logged out|not authenticated/i.test(`${out.stdout}\n${out.stderr}`) ? false : null;
 }

@@ -19,6 +19,7 @@ mentioned only where a daemon release depends on them.
 
 ### Added
 
+- **Named Studio seats can use the same CLI with different settings.** The roster reports seat readiness and worker compatibility separately. Profiles can share a sign-in, so a different seat name alone cannot prove an independent review.
 - **A change review can target a specific commit on a compatible engine.** Crew describes the delivery choice and ties stored output to the attempt it can identify. Ambiguous output can have no attempt label.
 - **Chat and document drafting runs follow the conversation’s access rules in team mode.** Crew filters search results and decision records by access. Shared weekly system totals exclude runs Crew identifies as private chat work. Draft, revision and demo estimates exclude runs hidden from the person who opened the chat. Jobs launched from chat, scheduled jobs and campaign runs keep their existing sharing rules.
 - **Crew can resume watching a document creation that was waiting for a decision.** A retry prioritizes the person’s sources and can omit an earlier draft that is too large. An interrupted edit may still need to be repeated.

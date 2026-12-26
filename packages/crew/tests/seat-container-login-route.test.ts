@@ -213,7 +213,7 @@ describe('container seat login routes', () => {
 
   it('returns 404 for unknown or unsupported seats without spawning', async () => {
     const { app, exec, openTerminal } = build();
-    for (const cli of ['nope', 'agy']) {
+    for (const cli of ['nope', 'bash']) {
       for (const action of ['container-login', 'container-logout']) {
         expect((await app.inject({ method: 'POST', url: `/api/v1/seats/${cli}/${action}` })).statusCode).toBe(404);
       }

@@ -61,6 +61,22 @@ describe('skills landing before roster admission (wicked-crew#1705)', () => {
 });
 
 describe('rosterWithStandingFactory', () => {
+  it('keeps paused Antigravity out of connections, sign-in checks and launches without changing the registry', () => {
+    const seats = [...REGISTRY, { key: 'agy', display_name: 'Antigravity', binary: 'agy', enabled_for_council: true }];
+    const signedIn = vi.fn<(key: string) => boolean>(() => true);
+    const env: NodeJS.ProcessEnv = { WICKED_AGY_PAUSED: '1' };
+    const roster = rosterWithStandingFactory({
+      seatHealth: new SeatHealthTracker(), registry: () => seats, signedIn, env,
+    });
+    for (const view of [roster(), roster({ launch: true })]) {
+      expect(view.map((seat) => seat.key)).toEqual(REGISTRY.map((seat) => seat.key));
+    }
+    expect(signedIn.mock.calls.map(([key]) => key)).not.toContain('agy');
+    expect(signedIn.mock.calls.map(([key]) => key)).toContain('codex');
+    delete env['WICKED_AGY_PAUSED'];
+    expect(roster().map((seat) => seat.key)).toEqual(['claude', 'codex', 'opencode', 'agy']);
+  });
+
   it('includes every reading added over the registry in SEAT_STANDING_FIELDS (crew#1606)', () => {
     const tracker = new SeatHealthTracker();
     tracker.hydrateBenches([{
