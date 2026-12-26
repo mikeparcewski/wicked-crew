@@ -163,7 +163,7 @@ async function runDeliver(fx: Fx, script: DeliverScriptOptions, env: Record<stri
         cwd: fx.workdir,
         encoding: 'utf8',
         maxBuffer: 16 * 1024 * 1024,
-        env: { ...process.env, HOME: fx.home, GL_STUB_RECORD: glabRec, GH_STUB_RECORD: ghRec, GL_STUB_STATE: fx.state, GH_ACCOUNT: '', GH_TOKEN: '', GIT_SSH_COMMAND: fx.ssh, WICKED_DELIVER_VERIFIED_BASE: '', WICKED_DELIVER_CHECKS_TIMEOUT_SECS: '5', ...env },
+        env: { ...process.env, HOME: fx.home, GIT_CONFIG_GLOBAL: join(fx.home, '.gitconfig'), GL_STUB_RECORD: glabRec, GH_STUB_RECORD: ghRec, GL_STUB_STATE: fx.state, GH_ACCOUNT: '', GH_TOKEN: '', GIT_SSH_COMMAND: fx.ssh, WICKED_DELIVER_VERIFIED_BASE: '', WICKED_DELIVER_CHECKS_TIMEOUT_SECS: '5', ...env },
       },
       (err, stdout, stderr) => {
         const code = (err as { code?: unknown } | null)?.code;

@@ -277,7 +277,7 @@ describe('buildTurnContext', () => {
     const open = join(scratch, 'chat-root', 'open');
     expect(readdirSync(open).sort()).toEqual(['mikes__domain-deck-v1.html', 'mikes__domain-deck-v2.html']);
     expect(readFileSync(join(open, 'mikes__domain-deck-v1.html'), 'utf8')).toBe(DECK_V1);
-    if (process.platform !== 'win32') expect(statSync(join(open, 'mikes__domain-deck-v1.html')).mode & 0o777).toBe(0o444);
+    if (process.platform !== 'win32') expect(statSync(join(open, 'mikes__domain-deck-v1.html')).mode & 0o777).toBe(0o444 & ~process.umask());
     expect(ctx.binding?.artifact).toEqual({
       ref: 'mikes/domain-deck', title: 'Domain coverage for new engineers', kind: 'slides', viewed: 1, head: 2, projectId: 'mikes',
       copies: ['open/mikes__domain-deck-v1.html', 'open/mikes__domain-deck-v2.html'], anchors: ['slide-3-heading-1'],

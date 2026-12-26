@@ -66,6 +66,7 @@ describe('GET /roster with seat sign-in (seat sign-in)', () => {
     await app?.close();
     app = undefined;
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     if (savedWorkerHome === undefined) delete process.env['WICKED_WORKER_HOME'];
     else process.env['WICKED_WORKER_HOME'] = savedWorkerHome;
   });
@@ -124,6 +125,8 @@ describe('GET /roster with seat sign-in (seat sign-in)', () => {
       { key: 'opencode', display_name: 'opencode', binary: 'opencode', enabled_for_council: true },
       { key: 'agy', display_name: 'Antigravity', binary: 'agy', enabled_for_council: false },
     ]);
+    // A shell that pauses agy would take the seat out of the roster this test reads it from.
+    vi.stubEnv('WICKED_AGY_PAUSED', undefined);
     // The fresh rig: claude signed in; codex / opencode / agy not observable as signed in.
     app = buildApp((seatKey) => (seatKey === 'claude' ? true : seatKey === 'agy' ? null : false));
     await app.ready();
