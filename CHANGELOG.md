@@ -12,6 +12,7 @@ mentioned only where a daemon release depends on them.
 
 ### Fixed
 
+- **An agent that has reported token usage for its current attempt but printed no text no longer triggers the early silent-worker limit.** With default settings and no further activity, wicked-crew now warns after 15 minutes, and after 30 it retries the step or asks for your help, instead of doing both as early as 8. After a step is retried, its events marked with an older attempt number no longer reset the stall timer, but late text from the replaced worker still can.
 - **This change has no effect for users of the product.** It adds and updates tests, and adds an internal option that no product feature uses yet.
 - **`semver` is now a runtime dependency of wicked-crew.** A production install (`npm install wicked-crew` without dev dependencies) now has it; the resolved version and every Wicked pin are unchanged.
 

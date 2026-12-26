@@ -2105,7 +2105,8 @@ export async function createServer(
           const routing = cursorUnit?.routing;
           const avoid = [
             ...new Set([
-              ...(cursor?.role === 'evaluator' ? seatsOfRole('creator') : []),
+              ...(v.cursor_review_excluded_seats
+                ?? (cursor?.role === 'evaluator' ? seatsOfRole('creator') : [])),
               ...(cursor?.role === 'creator' ? seatsOfRole('evaluator') : []),
               ...(routing?.method === 'evaluator_distinct' ? [routing.was] : []),
             ]),
@@ -2114,6 +2115,7 @@ export async function createServer(
             id: v.session.id,
             ord: cursor?.ord ?? v.session.unit_ix,
             ...(cursor?.cli !== undefined ? { cli: cursor.cli } : {}),
+            ...(cursorUnit?.reviewer_seat ? { selectedReviewer: cursorUnit.reviewer_seat } : {}),
             ...(Array.isArray(v.session.clis) ? { seats: v.session.clis } : {}),
             ...(avoid.length > 0 ? { avoid } : {}),
             // crew#833: the seats THIS RUN benched (`benched_seats`, engine ≥ wave 6) are never a
