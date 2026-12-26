@@ -12,7 +12,7 @@ import { join, resolve } from 'node:path';
 import { crewStateHome } from '../projects/state-home.js';
 import { CoreAdapter } from '../core/adapter.js';
 import { auditTeamDbSpec } from '../core/governance-store.js';
-import { decisionsCoverage, expectedIdsByFile, shipSources, type TeamRecordKind } from '../team/shipper.js';
+import { anchorHolds, countLinesFrom, decisionsCoverage, expectedIdsByFile, relocateAnchor, shipSources, type TeamRecordKind } from '../team/shipper.js';
 
 export const AUDIT_USAGE =
   'Usage: wicked-crew audit ship --dry-run [--state-home <dir>]\n' +
@@ -29,9 +29,10 @@ export interface DryRunRow {
 }
 
 export function auditDryRun(stateHome: string): DryRunRow[] {
-  let cursors: Record<string, { offset?: number }> = {};
+  type Cur = { offset?: number; anchor?: { len: number; sha: string } };
+  let cursors: Record<string, Cur> = {};
   try {
-    cursors = (JSON.parse(readFileSync(join(stateHome, 'daemon-shipper-cursors.json'), 'utf8')) as { files?: Record<string, { offset?: number }> }).files ?? {};
+    cursors = (JSON.parse(readFileSync(join(stateHome, 'daemon-shipper-cursors.json'), 'utf8')) as { files?: Record<string, Cur> }).files ?? {};
   } catch {
     /* no cursor file: nothing has been shipped */
   }
@@ -40,10 +41,15 @@ export function auditDryRun(stateHome: string): DryRunRow[] {
     const abs = join(stateHome, src.file);
     if (!existsSync(abs)) continue;
     const size = statSync(abs).size;
-    const offset = cursors[src.file]?.offset ?? 0;
-    const from = size < offset ? 0 : offset;
-    const text = readFileSync(abs).subarray(from).toString('utf8');
-    const lines = text.split('\n').slice(0, -1).filter((l) => l.trim() !== '').length;
+    const cur = cursors[src.file] ?? {};
+    const offset = cur.offset ?? 0;
+    // The shipper's own rules, so the dry run says what a start would send: a shorter file starts over; the broker ledger (the writer
+    // compacts it) continues after its anchor line when the anchor moved. Counted in pieces: never the whole file in memory.
+    let from = size < offset ? 0 : offset;
+    if (src.kind === 'broker_call' && offset > 0 && !anchorHolds(abs, { offset, ...(cur.anchor !== undefined ? { anchor: cur.anchor } : {}) }, size)) {
+      from = relocateAnchor(abs, cur);
+    }
+    const lines = countLinesFrom(abs, from);
     rows.push({ file: src.file, kind: src.kind, unshippedLines: lines, unshippedBytes: Math.max(0, size - from) });
   }
   return rows;
