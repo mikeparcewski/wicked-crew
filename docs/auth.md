@@ -207,6 +207,10 @@ the exception: they answer `human_only` at any trust.
 - approving a steering-author run once it has drafted its rules, with `POST /runs/:id/gate` or `POST /runs/:id/resume`,
   because that puts the rules in force (`proposal_approve_human_only`). Starting such a run, approving its plan,
   rejecting its draft and sending the draft back stay open;
+- taking a check off a job when it starts (`human_operator_only`): `skipQeAcceptance` or `reducedAssurance: true` on `POST /runs`,
+  and `reducedAssurance: true` on `POST /projects/:id/capture` and `POST /projects/:id/demo`. Nothing is started, and
+  the refusal is audited as `run.launch_refused`. The same launch without the field stays open. Skipping QE acceptance
+  at a gate and consenting to stand-ins (`standIns`) are a person's too, with the same code;
 - terminals (`human_only`), and starting, driving or closing an MCP inspector session (no code), see [Terminals](#terminals);
 - trackers: `GET`, `POST` and `DELETE /tracker-links`, `GET /tracker-links/issues` and
   `GET /sources/:name/trackers` (`tracker_links_human_only`); `GET` and `POST /runs/:id/tracker-actions`
@@ -468,6 +472,7 @@ actor provenance is recorded crew-side:
   `GET /api/v1/audit` (`?runId=` / `?action=` / `?limit=`, newest first).
   Recorded actions, by family (`?action=` takes the full name):
   - runs and gates: `run.launched`, `run.cancelled`, `run.resumed`, `run.injected`, `run.reassigned`,
+    `run.launch_refused`,
     `run.resolved`, `run.delivered`, `run.ended`, `run.landing_failed`, `run.rigor.raised`,
     `run.power_mode.toggled`, `run.power_mode.paused`, `gate.decided` (including approve-via-resume),
     `gate.qe_skipped`, `elicitation.resolved`, `guidance.set`, `unit.inspected`;
