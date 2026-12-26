@@ -78,7 +78,7 @@ describe('generated API suite (endpoint-manifest sample)', () => {
       const res = await app.inject({ method: "POST", url: "/api/v1/runs/run-fixture-gated/gate", payload: {"approve":true} });
       expect(res.statusCode).toBe(200);
       // The manifest declares this route's codes — the positive must be one of them.
-      expect([200,400,404,409,501,503]).toContain(res.statusCode);
+      expect([200,400,403,404,409,501,503]).toContain(res.statusCode);
     });
 
     it('POST /api/v1/runs/:id/gate — 400 on a body the schema refuses', async () => {

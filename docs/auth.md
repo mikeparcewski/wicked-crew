@@ -150,7 +150,7 @@ Minimal by design: three rungs, `admin` > `operator` > `observer`.
 | Trust | May do |
 |---|---|
 | `observer` | The reads: GETs, the `/ws` event stream, the audit trail. A few reads need a human operator (`GET /knowledge/map`, `GET /mcp/registry/generations`, an app's action record), and a non-human actor gets some reads in an agent-safe view (see [Non-human actors](#non-human-actors)). |
-| `operator` | The work: launch/steer/cancel runs, answer gates and elicitations, open chats and terminals, register repos and workflows, project CRUD and membership. |
+| `operator` | The work: launch/steer/cancel runs, answer gates and elicitations, open chats, register repos and save workflows, project CRUD and membership. A person can also open terminals; see [Non-human actors](#non-human-actors) for what else is a person's only. |
 | `admin` | The governance surface: policy/rule writes and retirements, `PUT /settings`, project **archive/restore**. |
 
 Unlisted routes follow the default rule — reads need `observer`, mutations
@@ -220,13 +220,54 @@ database, login, URL, command, path, address, secret reference or connection des
 the `mcp.*`, `apps.source.*`, `apps.action.*` and `knowledge.source.*` families keep only an allowlist of
 their fields. The trail on disk is unchanged, and a person reads every line whole.
 
-**Known open risk (crew#1323).** In required mode, a non-human token with `operator` trust can make crew run a
-program it chooses on the daemon host. An `mcp-stdio` preview (`POST /mcp/servers/preview` with
-`kind: "mcp-stdio"`) starts the command it names as the daemon's user, before any MCP handshake, and
-`/ws/terminals` opens a terminal at `operator` trust. Either can read that user's files and keychain and reach
-the network. Until the fix lands, give agent and CI tokens `observer` trust unless they need operator work,
-and treat an `operator` token as host access. Local mode is not affected: every caller is the local person, and
-governed workers hold unit tokens, not bearers.
+**Programs on the daemon host (crew#1323).** Only a person may name a command that runs on the daemon host, or
+approve an install there. In required mode every other actor is refused these, whatever its trust. It can still launch
+work that runs code on the host; see "What an `operator` token can still do" below.
+
+Whole requests refused with `human_only`:
+
+- terminals: `/terminals` and `/ws/terminals`;
+- saving a script (`POST /scripts`), and opening a file with the host's default application (`POST /open`);
+- signing a seat in or out: `POST /seats/:cli/logout`, `POST` and `DELETE /seats/:cli/container-login`, and
+  `POST /seats/:cli/container-logout`.
+
+Requests refused with `host_program_human_only`:
+
+- previewing or testing an `mcp-stdio` server, or switching one on (switching one off is allowed);
+- a plan step or a preset step that carries an `executor` (its own command): `POST /runs`, `POST /runs/:id/plan`,
+  `POST /runs/:id/gate` and `PUT /presets/:name`;
+- approving a consent gate, the one before a job installs an MCP server or an editor plugin or publishes an app. A plain
+  approve counts, and so does every request that approves a gate: `POST /runs/:id/gate`, `resume`, `reassign` and `plan`,
+  a chat message that continues a paused run, and a standing order. A gate whose kind crew cannot read is refused too.
+  Declining stays allowed, and each refusal is audited as `gate.consent_refused`;
+- a campaign with a `tool` scenario (`POST /campaigns`);
+- changing `worker_config_root` in `PUT /settings`, because a worker's CLI can run hooks from that folder.
+
+A `clisJson` from a non-human actor only picks seats. Crew looks up each seat by its `key` and uses its own record, so
+a changed command, model or other field is ignored; a role the caller turned off stays off. A seat that is not on the
+roster is a 400.
+
+**What an `operator` token can still do.** It can launch governed work: crew's own seats, workflows that are already
+saved, and an agent campaign. It can also register the repository that work runs on. **Treat an `operator` token as able
+to run code on the daemon host**, because repository code can run there on any seat floor:
+
+- The repository's checks run in a host sandbox on Linux, and on macOS when the checks container cannot start. Setting
+  `WICKED_FLOOR_RUNNER=container` keeps them off the host: they run in the container or not at all.
+- The test step of the `qe-author-tests` workflow runs the repository's tests on the host without a sandbox.
+  `WICKED_FLOOR_RUNNER` does not change that step.
+
+Give `operator` only to a token you trust with that; a token that only watches needs `observer`.
+
+**Upgrading.** A workflow, campaign, paused run or document that a non-human token saved with its own command before
+this rule keeps that command. Review the `preset.saved`, `campaign.launched` and `run.launched` audit entries whose
+actor is not `human`, and delete or cancel what you do not recognise. A non-human token could also approve an install:
+look for `gate.decided` entries whose actor is not `human` and whose run is an `mcp-server` or `editor-plugin` job. A
+`choice` that starts with `consent:` names one, but a plain `approve` or a `via` of `resume` or `reassign` could be one
+too. Then remove any MCP server, plugin or CLI configuration entry that you do not recognise. A pipeline that needs a command can use a
+workflow that a person saved once: the token launches it by name.
+
+Local mode is not affected, because every caller is the local person. Governed workers are not affected either: they
+hold unit tokens, not bearers.
 
 ### Deny semantics
 

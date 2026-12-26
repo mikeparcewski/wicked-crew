@@ -448,7 +448,7 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
 
   app.delete(
     `${V}/seats/:cli/container-login`,
-    { config: { manifest: { responseType: '{ closed: boolean; saved?: boolean }', statusCodes: [200, 404] } } },
+    { config: { manifest: { responseType: '{ closed: boolean; saved?: boolean }', statusCodes: [200, 403, 404] } } },
     async (req, reply) => {
       const { cli } = req.params as { cli: string };
       if (!loginSeat(cli)) return reply.code(404).send(failureBody(`terminal login unavailable for seat: ${cli}`, cli));
@@ -459,7 +459,7 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
   app.post(
     `${V}/seats/:cli/container-login`,
     {
-      config: { manifest: { requestType: 'SeatSessionBody', responseType: 'SeatContainerLoginResponse', statusCodes: [201, 400, 404, 409, 500, 502] } },
+      config: { manifest: { requestType: 'SeatSessionBody', responseType: 'SeatContainerLoginResponse', statusCodes: [201, 400, 403, 404, 409, 500, 502] } },
       errorHandler: (error, req, reply) => {
         const { cli } = req.params as { cli: string };
         const status = error.statusCode ?? 500;
@@ -718,7 +718,7 @@ export function registerSeatContainerLoginRoutes(app: FastifyInstance, input: Se
 
   app.post(
     `${V}/seats/:cli/container-logout`,
-    { config: { manifest: { responseType: 'SeatContainerLogoutResponse', statusCodes: [200, 404, 502] } } },
+    { config: { manifest: { responseType: 'SeatContainerLogoutResponse', statusCodes: [200, 403, 404, 502] } } },
     async (req, reply) => {
       const { cli } = req.params as { cli: string };
       if (!loginSeat(cli)) return reply.code(404).send({ error: `terminal logout unavailable for seat: ${cli}` });

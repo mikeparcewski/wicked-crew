@@ -45,6 +45,8 @@ import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { documentCsp, INLINE_ONLY_POLICY, requestOrigin } from '../editors/csp.js';
 import { guardBundle, MAX_INLINE_SCRIPTS } from '../editors/webrtc-guard.js';
 import { API_PREFIX } from '../api/api-prefix.js';
+import { LOCAL_ACTOR } from '../api/auth.js';
+import { rosterForActor } from '../api/host-program.js';
 import { FRAME_DOC, FRAME_GRANT_TTL_MS, FRAME_PATH, FRAME_VERSION, mintFrameGrant, withoutGrant } from './frame-grant.js';
 import { keepFrameGuard } from '../api/frame-guard.js';
 import { internalErrorBody, sanitizeServerErrorBody } from '../api/server-error-body.js';
@@ -203,6 +205,8 @@ export interface InteractiveProxyDeps {
   proposalGrant?: (chatId: string, proposalId: string, actorId: string) => ProposalGrant | null;
   /** The caller's actor id (the route's `actorOf`); absent = the local person. */
   actorOf?: (req: FastifyRequest) => string;
+  /** The caller itself (crew#1323: a non-human's seat records are the daemon's own); absent = the local person. */
+  callerOf?: (req: FastifyRequest) => Actor;
   log?: (msg: string) => void;
 }
 
@@ -818,6 +822,12 @@ export function registerInteractiveProxy(app: FastifyInstance, adapter: CoreAdap
         if (create.binding?.clisJson !== undefined && deps.roster !== undefined) {
           const seatErr = proxyValidateClisJson(create.binding.clisJson, deps.roster());
           if (seatErr !== null) return reply.code(400).send({ error: seatErr });
+        }
+        // (crew#1323) A seat record names the program the engine launches: a non-human's is the daemon's own record.
+        if (create.binding?.clisJson !== undefined) {
+          const seats = rosterForActor(deps.callerOf?.(req) ?? LOCAL_ACTOR, create.binding.clisJson, deps.roster ?? (() => []));
+          if ('refusal' in seats) return reply.code(400).send(seats.refusal);
+          create.binding.clisJson = seats.clisJson;
         }
         // The seams may see this doc's `doc.created` before the bridge has answered with its
         // name: mark the create in flight so they wait for the binding (doc-grounding.ts).

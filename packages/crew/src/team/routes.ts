@@ -34,6 +34,7 @@ import { API_PREFIX } from '../api/api-prefix.js';
 import { AuditLog } from '../api/audit.js';
 import { LOCAL_ACTOR } from '../api/auth.js';
 import { PlanSchema, toLaunchPlan } from '../api/plan-schema.js';
+import { planProgramRefusal } from '../api/host-program.js';
 
 const V = API_PREFIX;
 
@@ -193,7 +194,7 @@ export function registerTeamRoutes(
   // it runs inside `exclusive`, so nothing acquires the lock twice.
   gateDecisions: {
     exclusive: <T>(runId: string, fn: () => Promise<T>) => Promise<T>;
-    judge: (run: SessionView, namedOrd: number | undefined) => Promise<{ refusal: { code: number; body: unknown } } | { ord: number | undefined; gateSeq?: number }>;
+    judge: (run: SessionView, namedOrd: number | undefined, actor: Actor) => Promise<{ refusal: { code: number; body: unknown } } | { ord: number | undefined; gateSeq?: number }>;
     /** (crew#1698) `gateSeq`: the opening the record showed, so the engine refuses an answer to a later one. */
     expect: (ord: number | undefined, gateSeq?: number) => { ord: number; gateSeq?: number } | undefined;
     changed: (id: string, err: unknown) => Promise<{ code: number; body: unknown } | null>;
@@ -233,7 +234,7 @@ export function registerTeamRoutes(
           responseType: 'EditPlanResponse',
           // 409: the engine refused the edit (its reason); 501: the addon lacks the gate edit or
           // Core.proposePlan; 503: the open gate cannot be told now (its run's log is unreadable, crew#2024).
-          statusCodes: [200, 400, 404, 409, 501, 503],
+          statusCodes: [200, 400, 403, 404, 409, 501, 503],
         },
       },
     },
@@ -243,6 +244,8 @@ export function registerTeamRoutes(
       if (!parsed.success) {
         return reply.code(400).send({ error: 'Invalid request body', details: parsed.error.issues });
       }
+      const program = planProgramRefusal(actorOf(req), parsed.data.plan.steps);
+      if (program !== null) return reply.code(403).send(program);
       // A plan edit at a gate confirms it: under the per-run decision lock from this first read of
       // the run, and judged by the record before anything is proposed or confirmed (crew#1083 round 7).
       return gateDecisions.exclusive(id, async () => {
@@ -252,7 +255,7 @@ export function registerTeamRoutes(
       const readOnly = gateDecisions.readOnlyRefusal?.(id, parsed.data.plan as { steps: Array<{ catalog: string; [k: string]: unknown }> }) ?? null;
       if (readOnly !== null) return reply.code(readOnly.code).send(readOnly.body);
       if (run.session.status === 'awaiting_human') {
-        const decided = await gateDecisions.judge(run, parsed.data.ord);
+        const decided = await gateDecisions.judge(run, parsed.data.ord, actorOf(req));
         if ('refusal' in decided) return reply.code(decided.refusal.code).send(decided.refusal.body);
         try {
           // The edit IS the gate answer (T3): the engine proposes it (`plan.proposed{by:"human",
