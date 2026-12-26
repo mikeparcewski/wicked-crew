@@ -227,7 +227,7 @@ describe('a job crew launches for a person keeps the person\'s choice', () => {
     // The job waits at its first plan; the person starts it again as another job.
     held = launches[0]!.sessionId!;
     await emitOnBus(join(scratch, 'state-home', 'bus.db'), {
-      event_type: 'wicked.team.gate.opened', domain: 'wicked-core', subdomain: 'team', idempotency_key: 'waive-gate-1',
+      event_type: 'wicked.team.gate.opened', domain: 'core-fixture', subdomain: 'team', idempotency_key: 'waive-gate-1',
       payload: { run_id: held, gate_id: 'g1', kind: 'plan_approval', plan_rev: 1 },
     } as unknown as Parameters<typeof emitOnBus>[1]);
     const again = { card: 'feature', requestId: 'again-1' };
