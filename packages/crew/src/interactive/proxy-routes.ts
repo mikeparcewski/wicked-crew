@@ -847,10 +847,17 @@ export function registerInteractiveProxy(app: FastifyInstance, adapter: CoreAdap
         }
         buffered = { body: raw, contentType: req.headers['content-type'] ?? 'application/json' };
       }
-      const send = (b: LiveBridge): Promise<void> =>
-        buffered !== null
-          ? forwardCreate(req, reply, b, target, prefix, buffered, create !== null ? grounding : undefined, root, deps.log)
-          : forward(req, reply, b, target, prefix);
+      const send = async (b: LiveBridge): Promise<void> => {
+        if (buffered !== null) return forwardCreate(req, reply, b, target, prefix, buffered, create !== null ? grounding : undefined, root, deps.log);
+        // Only after front-door auth, project resolution and the working-document guard. A restarted
+        // bridge must acquire a fresh grant for the new spawn, so scope this to one forward attempt.
+        const endVideo = req.actor ? pool.openVideoPalette?.(root, projectId, req.actor, req.method, target) : undefined;
+        try {
+          await forward(req, reply, b, target, prefix);
+        } finally {
+          endVideo?.();
+        }
+      };
 
       // crew#2206: the bridge's call back into an auth-required daemon is honoured only while this create is open.
       const endCreate = isDocCreate(req.method, target) ? pool.openCreate(projectId, (req as { actor?: Actor }).actor ?? DAEMON_ACTOR) : undefined;

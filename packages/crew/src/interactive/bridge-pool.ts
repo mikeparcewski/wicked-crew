@@ -858,6 +858,15 @@ export class InteractiveBridgePool {
     return this.io.credentials === undefined ? () => undefined : this.io.credentials.beginCreate(projectId, user);
   }
 
+  /** Only the cut read or a render may call back for Studio's derived palette. Stage uploads and
+   *  playback requests never need it. The caller closes this grant when the response arrives. */
+  openVideoPalette(root: string, projectId: string, user: Actor, method: string, target: string): (() => void) | undefined {
+    if (this.io.credentials === undefined) return undefined;
+    const match = /^\/d\/[a-z0-9][a-z0-9-]{0,63}\/api\/demo\/(cut|style|takes|recut|restore|import)$/u.exec(target.split('?')[0] ?? '');
+    if (!match || method !== (match[1] === 'cut' ? 'GET' : match[1] === 'style' ? 'PUT' : 'POST')) return undefined;
+    return this.io.credentials.beginVideoPalette(root, projectId, user);
+  }
+
   /** Live bridges, for tests and future operator introspection. */
   keys(): string[] {
     return [...this.live.keys()];

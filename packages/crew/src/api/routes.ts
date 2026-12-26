@@ -13218,7 +13218,15 @@ export function registerRoutes(
     // here, for the person it acts for, so the bridge's credential never opens without one (no broader grant). The
     // bridge writes the base it dialled (key included) into the new document's breadcrumb: scrubbed after, as there.
     return async (method, path, body, opts) => {
-      if (method !== 'POST' || path !== '/api/docs') return send(method, path, body, opts);
+      if (method !== 'POST' || path !== '/api/docs') {
+        // Native imports and chat recuts call Interactive directly, with the same palette scope as the proxy.
+        const endVideo = interactiveBridges.openVideoPalette?.(root, projectId, actor ?? { id: 'daemon', kind: 'system', trust: 'operator' }, method, path);
+        try {
+          return await send(method, path, body, opts);
+        } finally {
+          endVideo?.();
+        }
+      }
       const end = interactiveBridges.openCreate(projectId, actor ?? { id: 'daemon', kind: 'system', trust: 'operator' });
       if (end === null) return { status: 503, body: { code: 'create_in_progress', error: 'another document is being created in this project right now; nothing was created, retry in about 5 seconds' } };
       const startedAt = Date.now() - 2000;

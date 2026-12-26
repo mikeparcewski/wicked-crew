@@ -69,6 +69,7 @@ export const ENTRY_GRANT_ACTOR: Actor = Object.freeze({ id: 'editor-entry-grant'
 
 /** The caller a document frame grant stands for (crew#2216): it may read that one rendered document version. */
 export const FRAME_GRANT_ACTOR: Actor = Object.freeze({ id: 'doc-frame-grant', kind: 'system', trust: 'observer' }) as Actor;
+const VIDEO_PALETTE_ACTOR: Actor = Object.freeze({ ...BRIDGE_ACTOR, trust: 'observer' });
 
 const TRUST_RANK: Record<TrustLevel, number> = { observer: 0, operator: 1, admin: 2 };
 const KINDS: ReadonlySet<string> = new Set<ActorKind>(['human', 'agent', 'system', 'plugin']);
@@ -967,8 +968,9 @@ export function registerAuthHooks(app: FastifyInstance, auth: ResolvedAuth, cons
         if (verdict.status === 401) return deny401(reply, verdict.error);
         return reply.code(403).send({ error: verdict.error });
       }
-      bridge.audit?.(verdict.user, { via: 'bridge', bridge: BRIDGE_ACTOR.id, spawn: verdict.spawn, call: `${req.method} ${path}`, projectId: (req.params as { id?: string } | undefined)?.id });
-      req.actor = BRIDGE_ACTOR as unknown as Actor;
+      const projectId = verdict.paletteProjectId ?? (req.params as { id?: string } | undefined)?.id;
+      bridge.audit?.(verdict.user, { via: 'bridge', bridge: BRIDGE_ACTOR.id, spawn: verdict.spawn, call: `${req.method} ${path}`, projectId });
+      req.actor = verdict.paletteProjectId === undefined ? BRIDGE_ACTOR as unknown as Actor : VIDEO_PALETTE_ACTOR;
       return;
     }
     if (auth.mode === 'off') {
