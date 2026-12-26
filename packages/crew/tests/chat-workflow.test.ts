@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { Preset } from 'wicked-crew-api-types';
 
 import { verifyCitations } from '../src/api/chat-citations.js';
-import { CHAT_WORKFLOWS, chatTurnStep, readOnlyStepRefusal, resolveChatWorkflow, servedChatWorkflows } from '../src/api/chat-workflow.js';
+import { CHAT_WORKFLOWS, workflowBrief, chatTurnStep, readOnlyStepRefusal, resolveChatWorkflow, servedChatWorkflows } from '../src/api/chat-workflow.js';
 
 const analyze: Preset = {
   name: 'analyze', scope: 'global', created_by: 'builtin', updated_at: 1,
@@ -15,8 +15,18 @@ const analyze: Preset = {
 const withStep = (patch: Record<string, unknown>): Preset => ({ ...analyze, steps: [{ ...analyze.steps[0]!, ...patch }] });
 
 describe('chat workflows (crew#1157)', () => {
-  it('runs only analyze, only as the built-in read-only one-step preset', () => {
-    expect([...CHAT_WORKFLOWS]).toEqual(['analyze']);
+  it('recognizes only the explicit draft command and leaves other launches alone', () => {
+    expect(workflowBrief(' /workflow  plan a sprint\nwith handoff ')).toBe('plan a sprint\nwith handoff');
+    expect(workflowBrief('/workflow')).toBe('');
+    for (const s of ['/workflow-bug', '/workflows', 'talk about /workflow', 'continue']) expect(workflowBrief(s)).toBeNull();
+    const preset = { ...analyze, name: 'workflow-author' };
+    expect(servedChatWorkflows([analyze, preset])).toEqual(['analyze', 'workflow-author']);
+    expect(servedChatWorkflows([{ ...preset, created_by: 'api' }])).toEqual([]);
+    expect(servedChatWorkflows([{ ...preset, steps: [{ catalog: 'build', id: 'write' }] }])).toEqual([]);
+  });
+
+  it('allows only named built-in read-only workflows and requires a safe analysis step', () => {
+    expect([...CHAT_WORKFLOWS]).toEqual(['analyze', 'workflow-author', 'infrastructure']);
     expect(resolveChatWorkflow('analyze', [analyze])).toEqual({
       ok: true, workflow: { name: 'analyze', instructions: 'Answer READ-ONLY, cited.', skillRef: 'wicked-garden-search' },
     });
@@ -37,6 +47,17 @@ describe('chat workflows (crew#1157)', () => {
   ])('refuses a step that could write or says nothing: %j', (patch, why) => {
     expect(readOnlyStepRefusal({ ...analyze.steps[0]!, ...patch })).toMatch(why);
     expect(resolveChatWorkflow('analyze', [withStep(patch)])).toMatchObject({ ok: false, status: 409 });
+  });
+
+  it('advertises infrastructure only when the engine declares a tool-free answer', () => {
+    const infra = { ...analyze, name: 'infrastructure', steps: [{
+      id: 'answer', catalog: 'understand', instructions: 'Plan only.', prompt_only: true,
+      gate: { human_confirm: { unconditional: true } },
+    }] };
+    expect(servedChatWorkflows([analyze, infra])).toEqual(['analyze', 'infrastructure']);
+    for (const override of [{ skill_ref: 'other' }, { prompt_only: false }, { allowed_skills: ['other'] }]) {
+      expect(servedChatWorkflows([{ ...infra, steps: [{ ...infra.steps[0]!, ...override }] }])).toEqual([]);
+    }
   });
 
   it('serves what the engine carries', () => {
