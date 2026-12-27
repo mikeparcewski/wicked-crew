@@ -207,8 +207,10 @@ const INTERACTIVE_PACKAGE = 'wicked-interactive';
  * 0.17.0 (wicked-interactive#351, studio#1140 (a)): the recut takes chapter ops with `expect_head` and `request_id`,
  * answers a request's version (or that it is still rendering), and `GET cut` says the document's head: what a chat's
  * cut card needs. An older bridge this daemon owns is recycled to it; one nobody recorded is told apart by its answers.
+ * 0.18.0 (wicked-interactive#367, #378): a document's `artifact_kind` (its editor) is saved and listed, and a PDF export
+ * contacts no outside host unless the request says `allow_remote`. 0.17.0 saved no editor, and its export contacted those hosts.
  */
-export const INTERACTIVE_DEFAULT_RANGE = '^0.17.0';
+export const INTERACTIVE_DEFAULT_RANGE = '^0.18.0';
 /** The env override of the RANGE (not the package). */
 export const INTERACTIVE_SPEC_ENV = 'WICKED_INTERACTIVE_SPEC';
 /** The default spec — what the daemon spawns with no override. */
@@ -381,10 +383,12 @@ function serveCommand(root: string): string {
   return `npx ${interactiveSpec()} serve --root ${root}`;
 }
 
-/** The three variables crew hands the bridge it spawns (F-042/F-043, BC-50). Absent = not set —
+/** The variables Crew hands the bridge it spawns (F-042/F-043, BC-50). Absent = not set —
  *  the bridge falls back to its own defaults, which is exactly the pre-fix behavior this exists to
  *  end (since interactive 0.9.3 an unset `WICKED_CREW_API` fails CLOSED there — R-L7-a). */
 export interface BridgeEnv {
+  /** Only a single-user daemon can enable the host folder picker in a managed service. */
+  WICKED_BRIDGE_LOCAL_PICKER?: '1';
   /** The daemon's own origin — where the bridge validates/registers project bindings. */
   WICKED_CREW_API?: string;
   /** The directory holding the `bus.db` this daemon's interactive seams read. */
@@ -429,6 +433,7 @@ export interface CrewSidecar {
 
 /** Injectable IO — the integration suite substitutes a fake bridge for the real `npx` spawn. */
 export interface BridgePoolIo {
+  allowLocalFilePicker?: boolean;
   /** The spawn; the second argument is the FULL child env (the daemon's, plus {@link BridgeEnv}). */
   spawn?: (root: string, env: NodeJS.ProcessEnv) => ChildProcess;
   /** Signal delivery for a recycle (tests inject a refusal). Default `process.kill`. */
@@ -472,10 +477,11 @@ export interface BridgePoolIo {
 
 /** The {@link BridgeEnv} this pool hands a bridge it starts, from its io. Only DEFINED values ride;
  *  the browsers path always does — it is crew's placement, under the daemon's own state home. */
-export function bridgeEnvFor(io: Pick<BridgePoolIo, 'studioOrigin' | 'busDataDir' | 'credentials'>, root?: string): BridgeEnv {
+export function bridgeEnvFor(io: Pick<BridgePoolIo, 'studioOrigin' | 'busDataDir' | 'credentials' | 'allowLocalFilePicker'>, root?: string): BridgeEnv {
   const origin = io.studioOrigin?.() ?? null;
   const busDir = io.busDataDir ?? null;
   return {
+    ...(io.allowLocalFilePicker === true && io.credentials === undefined ? { WICKED_BRIDGE_LOCAL_PICKER: '1' as const } : {}),
     ...(origin !== null ? { WICKED_CREW_API: origin } : {}),
     ...(busDir !== null ? { WICKED_BUS_DATA_DIR: busDir } : {}),
     PLAYWRIGHT_BROWSERS_PATH: recorderBrowsersPath(),
@@ -490,6 +496,7 @@ export { busDataDirOf } from './bus-location.js';
  *  that carries a live bridge onto interactive 0.9.3 (see the 0.9.3 note above). */
 export function bridgeEnvMatches(a: BridgeEnv, b: BridgeEnv): boolean {
   return (
+    a.WICKED_BRIDGE_LOCAL_PICKER === b.WICKED_BRIDGE_LOCAL_PICKER &&
     a.WICKED_CREW_API === b.WICKED_CREW_API &&
     a.WICKED_BUS_DATA_DIR === b.WICKED_BUS_DATA_DIR &&
     a.PLAYWRIGHT_BROWSERS_PATH === b.PLAYWRIGHT_BROWSERS_PATH &&
@@ -503,6 +510,7 @@ export function readCrewSidecar(root: string): CrewSidecar | null {
     const raw = JSON.parse(readFileSync(join(root, CREW_SIDECAR_NAME), 'utf8')) as Partial<CrewSidecar>;
     if (typeof raw.pid !== 'number' || typeof raw.env !== 'object' || raw.env === null) return null;
     const env: BridgeEnv = {
+      ...(raw.env.WICKED_BRIDGE_LOCAL_PICKER === '1' ? { WICKED_BRIDGE_LOCAL_PICKER: '1' as const } : {}),
       ...(typeof raw.env.WICKED_CREW_API === 'string' ? { WICKED_CREW_API: raw.env.WICKED_CREW_API } : {}),
       ...(typeof raw.env.WICKED_BUS_DATA_DIR === 'string' ? { WICKED_BUS_DATA_DIR: raw.env.WICKED_BUS_DATA_DIR } : {}),
       ...(typeof raw.env.PLAYWRIGHT_BROWSERS_PATH === 'string' ? { PLAYWRIGHT_BROWSERS_PATH: raw.env.PLAYWRIGHT_BROWSERS_PATH } : {}),
@@ -1133,6 +1141,7 @@ export class InteractiveBridgePool {
       // (crew#2206) the origin plus the per-spawn credential, in the path: the bridge appends `/api/v1/...` to it.
       ...(key !== undefined && exported.WICKED_CREW_API !== undefined ? { WICKED_CREW_API: `${exported.WICKED_CREW_API}${BRIDGE_PATH_PREFIX}${key}` } : {}),
       [SPAWN_TOKEN_ENV]: spawnToken,
+      WICKED_BRIDGE_LOCAL_PICKER: bridgeEnv.WICKED_BRIDGE_LOCAL_PICKER ?? '0',
     };
     const child = (this.io.spawn ?? defaultSpawn)(root, env);
     const childPid = child.pid; // undefined when the spawn failed synchronously — its 'error' follows
@@ -1293,7 +1302,7 @@ const BRIDGE_ENV_ALLOW: readonly RegExp[] = [
   // Windows plumbing.
   /^(SystemRoot|SYSTEMROOT|SystemDrive|windir|COMSPEC|ComSpec|PATHEXT|USERPROFILE|APPDATA|LOCALAPPDATA|HOMEDRIVE|HOMEPATH|ProgramData|ProgramFiles|ProgramFiles\(x86\)|ProgramW6432|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|OS)$/,
   // The bridge's own: the per-spawn key and token crew hands it, its bus directory and its interactive settings.
-  /^(WICKED_CREW_API|WICKED_BUS_DATA_DIR|WICKED_BRIDGE_SPAWN_TOKEN)$/,
+  /^(WICKED_CREW_API|WICKED_BUS_DATA_DIR|WICKED_BRIDGE_SPAWN_TOKEN|WICKED_BRIDGE_LOCAL_PICKER)$/,
   /^WICKED_INTERACTIVE_[A-Z_]+$/,
   // The bridge's own settings (wicked-interactive reads `WI_*`, e.g. the directories an export may read assets from).
   /^WI_[A-Z_]+$/,

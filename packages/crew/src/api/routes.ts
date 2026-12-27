@@ -14072,6 +14072,7 @@ export function registerRoutes(
   const interactiveBridges =
     runtime.interactiveBridges ??
     new InteractiveBridgePool({
+      allowLocalFilePicker: security.authMode === 'off',
       log: (m) => app.log.warn(m),
       debug: (m) => app.log.debug(m),
       // #298: the daemon's own origin, read LAZILY off the bound server — the pool is built
@@ -14763,6 +14764,7 @@ export function registerRoutes(
   // DES-CHAT-ARTIFACTS-001 §5.2 (A3): a create's `chat_id` + `proposal_id` counts only through the caller's accepted record.
   const proposalGrant = (chatId: string, pid: string, actorId: string) => (CHAT_ID.test(chatId) ? chatProposals.grantFor(chatId, pid, actorId) : null);
   registerInteractiveProxy(app, adapter, {
+    allowLocalFilePicker: security.authMode === 'off',
     settings: projectSettings,
     pool: interactiveBridges,
     ...(runtime.docGrounding !== undefined ? { grounding: runtime.docGrounding } : {}),
