@@ -88,7 +88,9 @@ jobs:
         include:
           - os: ubuntu-latest
             check_name: lint · typecheck · build · test
-          - os: macos-latest
+          # Use the Intel pool for PRs and keep native Apple silicon coverage
+          # on main. Both runners build the engine and run the full Mac suite.
+          - os: ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-latest' }}
             check_name: macOS · build · test
     steps:
       - name: Checkout wicked-crew
