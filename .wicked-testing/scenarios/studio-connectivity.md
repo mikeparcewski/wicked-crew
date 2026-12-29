@@ -1,46 +1,51 @@
 ---
 id: studio-connectivity
-title: Studio WebSocket connect within 5s + disconnected state graceful
+title: Studio WebSocket connection and recovery after disconnection
 maps_to: [SC-S01, SC-S05]
 trust_level: local-dev
 tags: [studio, websocket, connectivity, error-state, react]
 status: active
 ---
 
-## Goal
-
-wicked-studio connects to the daemon WebSocket within 5 seconds of mounting (SC-S01). When the daemon is unavailable, the studio shows a graceful disconnected state — no crash, no blank screen, no unhandled React error boundary (SC-S05).
+**Example · Not tried yet.** SC-S01 and SC-S05 check the live connection
+and the disconnected view. The `connection-status` element is the
+lost-connection alert. It disappears when Studio connects.
 
 ## Preconditions
 
-- Daemon running in-process (for SC-S01). No daemon running (for SC-S05, mock WebSocket that immediately closes).
+Use an isolated Studio test harness with its own Crew service or controlled
+API and WebSocket fixtures. Finish test sign-in first. A token prompt
+suppresses the connection alert. Attach console, page-error and WebSocket
+listeners before mounting Studio.
 
-## Steps
+## SC-S01 — Connect
 
-### SC-S01 — Connect within 5s
+1. Record `t0` as the app mounts. Observe the active `/ws` socket.
+2. Record `t1` when it opens. Check that it stays open, the app is usable
+   and the lost-connection alert is absent. The alert can also be absent
+   while connecting, so verify the socket itself.
 
-1. Render `App` component. Record `t0 = Date.now()`.
-2. Wait for `ConnectionStatus` to show "connected" state (data-testid: `connection-status`, text or aria-label: "connected").
-3. Record `t1 = Date.now()`.
+## SC-S05 — Disconnect
 
-### SC-S05 — Disconnected state graceful
+3. In the harness, close the active socket and keep replacement sockets
+   unavailable. Leave the mounted page visible. To model a stopped daemon,
+   also make `/api/v1/health` unavailable to this page.
+4. Inspect `[data-testid="connection-status"]`. Expect an alert labelled
+   `disconnected` that explains the lost connection and how to recover.
+   If only the socket is unavailable and health still answers, expect the
+   message about paused live updates after the next health check.
+5. Check that the page remains usable and reports the interruption.
+   Restore the fixture and observe a new open socket and the alert clearing.
 
-4. Mount `App` with a mock WebSocket that immediately fires `close` event.
-5. Attach `console.error` spy in `beforeEach`.
-6. Assert `ConnectionStatus` shows "disconnected" (not blank, not thrown error).
-7. Assert session list shows empty state or reconnecting indicator.
-8. Assert `console.error` was NOT called with a string containing "React".
+## Assertions and evidence
 
-## Assertions
-
-- A1 (SC-S01): `t1 - t0 < 5000` — connected within 5s.
-- A2 (SC-S01): WebSocket `readyState === WebSocket.OPEN` (or mock equivalent).
-- A3 (SC-S05): `ConnectionStatus` renders with state "disconnected" — element is present in DOM.
-- A4 (SC-S05): No React error boundary triggered (`console.error` spy: no calls containing "React").
-- A5 (SC-S05): Session list area is visible and shows either empty state or reconnecting indicator (not empty/blank DOM).
-
-## Evidence
-
-- `connect-timing.json` — `{ t0, t1, durationMs: t1 - t0 }`
-- `disconnected-ui.png` — screenshot of disconnected state
-- `console-error-log.json` — spy call log (must be empty or contain non-React entries only)
+- A1 (SC-S01). Compare `t1 - t0` with the five-second target. Record both
+  observations in `connect-timing.json`.
+- A2 (SC-S01). The active socket reaches `WebSocket.OPEN`.
+- A3 (SC-S05). Save the visible disconnected alert in `disconnected-ui.png`.
+- A4 (SC-S05). Inspect `console-error-log.json` and page errors for
+  uncaught exceptions or React error boundaries. Distinguish expected
+  failed connection attempts from application crashes.
+- A5 (SC-S05). The page stays visible, shows reconnection guidance and
+  clears the alert on reconnect. An empty job list is unnecessary when
+  the app has saved work.

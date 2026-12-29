@@ -21,7 +21,7 @@ it.skipIf(process.platform === 'win32')('closes only detached interactive server
     return child;
   };
   const serve = ['serve', '--root', root];
-  const wrapped = ['--yes', 'wicked-interactive@^0.17.0', ...serve];
+  const wrapped = ['--yes', 'wicked-interactive@^0.18.0', ...serve];
   const stop = trackHermeticBridges(root);
   try {
     const direct = await start('wicked-interactive', serve);

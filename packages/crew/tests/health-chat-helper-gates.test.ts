@@ -62,7 +62,7 @@ describe('GET /health capabilities.chatHelperGates', () => {
     expect(await capabilities()).toMatchObject({ chatJobProposals: true, chatHelperGates: false });
   });
 
-  it('says what the installed engine says: false when it has no such read (published 0.19.2)', async () => {
+  it('says what the installed engine says: false when it has no such read (0.19.2 and older)', async () => {
     const { Core } = createRequire(import.meta.url)('wicked-core-ts') as { Core: { supportsHelperGates?: () => boolean } };
     const says = typeof Core.supportsHelperGates === 'function' && Core.supportsHelperGates() === true;
     expect((await capabilities())?.chatHelperGates).toBe(says);

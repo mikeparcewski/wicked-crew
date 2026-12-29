@@ -188,6 +188,8 @@ export function rewriteLocation(location: string, bridge: LiveBridge, prefix: st
 }
 
 export interface InteractiveProxyDeps {
+  /** The daemon must explicitly opt in. Caller identity is checked on each request. */
+  allowLocalFilePicker?: boolean;
   settings: ProjectSettingsStore;
   pool: InteractiveBridgePool;
   /** The daemon state home the DEFAULT docs root hangs off (crew ≥ 0.7.35, D-L7-1; tests point it at a scratch dir). */
@@ -735,6 +737,15 @@ export function forwardedHosts(headers: IncomingHttpHeaders): string[] {
 /** The words a refused frame shows. */
 export const CROSS_SITE_FRAME_REFUSED = 'This document opens only in studio, not from inside another page or an editor plugin.';
 
+// The picker lives on each mounted document. Match the resource independently of its
+// mount, before touching project storage. Keep the forwarded request itself unchanged.
+function requestsLocalPicker(target: string): boolean {
+  const path = (target.split(/[?#]/u, 1)[0] ?? '')
+    .replace(/%([0-9a-f]{2})/giu, (_, pair: string) => String.fromCharCode(parseInt(pair, 16)))
+    .replaceAll('\\', '/');
+  return /\/api\/+fs\/*(?:[;?#]|$)/iu.test(path);
+}
+
 export function registerInteractiveProxy(app: FastifyInstance, adapter: CoreAdapter, deps: InteractiveProxyDeps): void {
   const { settings, pool } = deps;
   // Strips exactly the mount prefix off the RAW url, leaving the remainder + query untouched.
@@ -778,6 +789,14 @@ export function registerInteractiveProxy(app: FastifyInstance, adapter: CoreAdap
       }
       const prefix = `${API_PREFIX}/projects/${encodeURIComponent(projectId)}/interactive`;
 
+      // A frame grant is the daemon's to read. Keep it out of every forwarded path.
+      const rawTarget = (req.raw.url ?? '').replace(prefixRe, '') || '/';
+      const target = withoutGrant(rawTarget);
+      if (requestsLocalPicker(target) &&
+          (deps.allowLocalFilePicker !== true || deps.callerOf?.(req) !== LOCAL_ACTOR)) {
+        return reply.code(403).send({ code: 'local_only', error: 'Choose a folder in a local session on this computer.' });
+      }
+
       const root = await rootFor(projectId);
       if (root === null) return reply.code(404).send({ error: `Project ${projectId} not found` });
 
@@ -788,9 +807,6 @@ export function registerInteractiveProxy(app: FastifyInstance, adapter: CoreAdap
         return unavailable(reply, err, deps.log);
       }
 
-      // crew#2216: a frame grant is the daemon's to read; the bridge never sees it.
-      const rawTarget = (req.raw.url ?? '').replace(prefixRe, '') || '/';
-      const target = withoutGrant(rawTarget);
       // crew#2206: the bridge's router reads many spellings as one route; the daemon's lock and its create checks read
       // ONE. A write that is not spelled canonically is refused here and never forwarded.
       if (isNonCanonicalWrite(req.method, target)) {

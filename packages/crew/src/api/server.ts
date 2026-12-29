@@ -2018,6 +2018,7 @@ export async function createServer(
   // crew#2206: a key a crashed run left in a document's project.json does not outlive the next boot.
   if (bridgeCredentials !== undefined) sweepStaleKeys(defaultInteractiveRoot());
   const interactiveBridges = new InteractiveBridgePool({
+    allowLocalFilePicker: auth.mode === 'off',
     log: (m) => app.log.warn(m),
     debug: (m) => app.log.debug(m),
     studioOrigin: () => boundOrigin(app.server.address()),

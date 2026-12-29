@@ -1,24 +1,15 @@
 # A control plane for coding agents: what wicked-crew is and why it exists
 
-*Status: experimental. Everything below has been exercised end-to-end against real CLI
-agents — but the project is young, local-first, and evolving. Treat it as a working
-research vehicle, not a finished product.*
+> **Historical article, July 2026.** The runs and fault-injection exercises
+> below describe the system at the time. Current Crew routes work by skill
+> and can convene a council for a dispute. Power mode can change which steps
+> run. An eligible job short of reviewers may offer a labelled stand-in or
+> reduced assurance. For current behavior, see [Running jobs](../running-jobs.md)
+> and [What’s tested](../whats-tested.md). These historical examples give no
+> release test credit.
 
-*A note from 2026-11: this article was first written in 2026-07, and two of the mechanisms it
-describes have changed since. Councils no longer vote on every unit: a unit is routed by skills, and a
-council is convened only to settle a concrete dispute, such as a reviewer's finding the builder
-declines. And a job no longer "degrades" to whatever agents it finds: by default a different agent
-reviews the work, and when none can, the job stops unless you launch it as "reduced assurance", which
-is labelled on the job, every gate and the delivery. The passages below that say otherwise are kept as
-the record of what was tried.*
-
-*Two kinds of verification appear in this article, and they are not the same thing.
-Claims tagged *(observed)* are backed by incidents from real working runs. Claims tagged
-*(fault-injected)* are backed by deliberately broken configurations built to test a
-mechanism. Fault injection proves the mechanism fires; only observation proves it
-matters.*
-
----
+The article distinguishes observations in working runs from deliberately
+injected failures used to exercise a response.
 
 ## The problem
 
@@ -79,8 +70,9 @@ Under the hood there are three pieces:
 
 Agents run as workers in their CLI's own headless mode, inside a hardened seat container
 (the container floor: only the worktree is mounted, and the seat's only egress is the model
-gateway). Each agent is signed in once, from the Agents tab, in a login container: the
-gateway holds the credential and the seat gets a placeholder. The CLIs come from their
+gateway). Each agent is signed in once, under **Governance → Helpers**. The gateway holds
+the credential and the seat usually gets a placeholder. A Claude Code worker on a Claude
+subscription receives the real sign-in token; see [helper sign-in](../seats.md). The CLIs come from their
 publishers; crew builds the seat images on first use.
 Cross-agent context is injected automatically: when unit 4 runs on a
 different CLI than unit 3, it receives unit 3's output as labeled context.
@@ -116,7 +108,7 @@ A worked example *(observed)*: a four-phase `collab` workflow
 discussion — the critic read the actual source to ground its numbered findings, the
 proposer answered each finding explicitly, and the final verdict was an honest "FAIL as
 written, but narrowly" with the residuals named. No engine changes — one JSON file,
-now a built-in.
+which was a built-in for a time and has since been removed.
 
 ## Independence
 
@@ -237,32 +229,10 @@ state — assignments, transcripts, gate outcomes, assumptions, usage, files. No
 it is invented after the fact, because it is not a report about execution; it is a
 product of it.
 
-## What it is not
+## Trying Crew today
 
-- **Not a hosted service.** Local-first, single host, your machine, your keys.
-- **Not a model or an agent.** Bring your own CLIs; crew is the process around them.
-- **Not finished.** Interfaces move, and some surfaces (campaigns, remote execution)
-  are scaffolding. It has survived weeks of adversarial end-to-end testing, and the
-  failures found along the way became engine fixes.
-
-## When to reach for it
-
-- You want the **same process** every time a task class runs, regardless of which agent
-  does the work.
-- You need **review that isn't self-review**, mechanically guaranteed.
-- You want to **watch and steer** long agent workflows instead of discovering the
-  outcome at the end.
-- You need to show someone **what happened and what it cost** — per run, per agent,
-  per token.
-
-## Trying it
-
-```sh
-git clone https://github.com/mikeparcewski/wicked-crew
-cd wicked-crew && npm install && npm run build:with-studio
-node packages/crew/dist/cli/index.js serve
-# open http://127.0.0.1:7701
-```
-
-Sign in whichever agent CLIs you want on the roster; crew works with any subset. With only one, a job
-stops at review unless you launch it as "reduced assurance", because no other agent can review it.
+Use the [current installation guide](../../README.md#install--quickstart)
+for prerequisites and a named account. A team can share one service with
+[authenticated access](../auth.md). Separate installations can continue work
+from a pull request and a new brief. See [how reviews work](../../README.md#choose-the-review)
+before deciding which helpers to sign in.

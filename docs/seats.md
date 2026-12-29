@@ -1,26 +1,46 @@
-# Seats: sign-in, the roster, and governed work
+# Sign in a helper and check its eligibility
 
-A **seat** is one coding-agent CLI (claude, codex, pi, copilot, opencode, agy) that the daemon runs
-as a worker. This page covers two questions the daemon answers before it routes any work to a seat:
-whether the seat can authenticate, and whether it enforces governance on its tool calls.
+A **seat** is a configured instance of an agent CLI. Several seats can use
+the same CLI. For independent review of an ordinary Crew job, those seats
+count as one helper. A teammate's [Crew identity](auth.md) and an agent's
+provider login serve different purposes.
 
-Builds that set `WICKED_AGY_PAUSED=1` at startup omit Antigravity
-from CLI connections, sign-in checks and new work. This leaves stored credentials and earlier
-run records intact. Remove the temporary pause once a managed sign-in and the first chat
-response have been verified together. Other builds keep their existing roster by default.
+OpenCode is opt in. Crew uses it when you choose it for a job, or when no other agent can work.
+
+## Choose your helpers
+
+Start in Studio on the helper’s sign-in page. On a shared service, an
+authorized person sets up the agents on the service computer. A teammate
+who only opens Studio needs an identity on Crew and [a connection to it](auth.md#give-a-teammate-access).
+
+| Helper | Where **Sign in** runs with the default container setup | What to prepare |
+|---|---|---|
+| Claude Code | A temporary login container | Use the account flow offered there. An existing host profile alone does not sign in the worker. |
+| GitHub Copilot | A temporary login container | Finish the device authorization for the account intended for Copilot. A separate `gh` login handles delivery. |
+| Codex | The service host | Make `codex` available to Crew. Complete the browser flow where its loopback callback can reach that host. |
+| Pi | The service host | Make `pi` available to Crew. Use `/login`, finish the provider flow, then exit Pi. Required sign-in mode normally needs a human admin for this step. |
+| OpenCode | The service host | Make `opencode` available to Crew and choose the provider. Select OpenCode explicitly if another helper can work. |
+
+The [login handler](../packages/crew/src/api/seat-container-login.ts#L75)
+chooses where login happens. For the three host logins it uses a temporary
+profile. The agent’s subsequent governed work still uses the selected worker
+runtime. A callback to localhost in a browser on another machine can land on
+the wrong computer. Finish that flow at the service host. The tunnel to Studio
+only forwards the port it names.
+
+Check `GET /api/v1/roster` after sign-in. Try a short request before relying
+on the helper for a job. For a code change, have a second eligible CLI and
+provider ready. A judge or council may need additional agents. See
+[what happens when there aren’t enough helpers](running-jobs.md#when-there-arent-enough-helpers).
 
 ## Where a seat's login lives
 
-**Default (container floor, `WICKED_SEAT_FLOOR=container`):** sign each agent in once from studio →
-Agents → **Sign in**, which opens that CLI's own login. Claude Code and GitHub Copilot sign in in a
-disposable login container. Codex, Pi and OpenCode sign in with the host's own CLI and a throwaway
-home under the gateway directory, because their browser logins call back to a loopback port that
-only a host-side login can receive (wicked-core `src/seat_login.rs`, `host_login`). On a daemon that requires
-sign-in, Pi's needs a human admin by default ([Terminals](auth.md#terminals)). Either way the
-credential goes to the gateway's broker and every governed seat gets a placeholder, with one
-exception: a Claude Code seat on a Claude subscription receives its sign-in token, and a guard fails
-the step or refuses the delivery that contains it (wicked-core `src/seat_secret_guard.rs`). Nothing below
-applies to it: a host login (`claude /login` on the host) does not sign a container seat in.
+On the default container setup (`WICKED_SEAT_FLOOR=container`), the gateway
+broker receives the login. Workers generally use placeholders. A Claude Code
+worker on a Claude subscription receives the sign-in token itself. Core checks
+for that token in the work before the step or delivery can succeed. Treat
+worker output as private. See [terminal permissions](auth.md#terminals)
+for Pi and other host operations.
 
 On this floor the roster's `auth` is the broker's status, and the daemon sends no live request of
 its own. The live check is the seat's own work on the floor: its last unit in the past 30 minutes
@@ -31,9 +51,9 @@ that window reads `status` with no warning, and its `login_note` says only the b
 step the seat refused for want of a credential signs it out, as on the host floor. An environment
 refusal (a trust prompt, a missing terminal) changes nothing: it came before any request.
 
-**Interim host floor (`WICKED_SEAT_FLOOR=host`)** — the rest of this section:
+### Interim host setup
 
-The engine runs every seat under its own configuration home inside the worker home
+With `WICKED_SEAT_FLOOR=host`, the engine uses a configuration directory for each CLI inside the worker home
 (`WICKED_WORKER_HOME`, default `~/.wicked-worker`, or `worker_config_root` in the system settings):
 
 | Seat | Configuration home | Credential |
@@ -45,28 +65,48 @@ The engine runs every seat under its own configuration home inside the worker ho
 | opencode | `XDG_DATA_HOME=<worker home>/opencode/data` | `opencode/auth.json` |
 | agy (Antigravity) | `HOME=<worker home>/agy` (agy has no configuration-home variable) | `.gemini/antigravity-cli/` under that home |
 
-Each seat's roster record carries `login_invocation`, the exact command that signs that seat in
-under its own home. Studio's Agents page shows it with a Copy button.
+When the CLI’s roster record includes `login_invocation`, Studio shows the
+command for signing in under its own home. A named helper shares the CLI’s
+sign-in. Choosing **Sign in** for that helper opens the underlying CLI’s setup.
 
 ### Antigravity (agy)
 
-Antigravity, Google's agy CLI, is an official work seat from the wicked-core release containing
-wicked-core#2220: it can build (a creator seat, on the OS-sandbox floor like codex and copilot) once it is
-signed in. Council and judge duty follows once agy has a read-only lever; until then it is not asked for
-ballots, judging, validation or triage. Governance names no model. Before that release the engine keeps agy
-benched and routes nothing to it; the sign-in below works either way.
+Check the actual roster before relying on this helper. A service with
+[`WICKED_AGY_PAUSED=1`](../packages/crew/src/api/roster-standing.ts#L200)
+omits it. By default, the container setup prompts for a Gemini API key
+when this helper is available. The interim host setup uses the installed `agy` and the
+worker profile above. Availability for one role does not establish eligibility
+for a review, judge or council.
 
-- **Container floor (default):** sign in from studio, Agents, **Sign in** on Antigravity. The login
-  container has no network and asks you to paste a Gemini API key from Google AI Studio; agy itself
-  never runs there. The key goes to the broker and a governed agy seat gets only a placeholder, sent
-  through the gateway's Gemini route. The seat image pins agy 1.6.1 (`wicked-core seat-image build agy`).
-- **Interim host floor:** the daemon runs whatever `agy` is on `PATH` under `HOME=<worker home>/agy`.
-  Copy the **Sign in** command from Studio to run `agy login --no-browser` under that worker home.
-  Open the Google authorization URL it prints and enter the one-time code in the same terminal.
-  Crew checks that profile with `agy login --status`. The host floor uses the installed version of agy.
-- Once admitted, a signed-out or unproven agy is never seated, and a failover never moves work onto an agy seat.
+### Third-party CLI terms of service
 
-### Claude: the keychain entry is keyed by the config dir
+Crew drives the coding-agent CLIs you install, under your own accounts and subscriptions.
+**It is your responsibility to confirm that driving a given CLI programmatically is
+permitted by its terms of service.** For **Antigravity (`agy`)** the answer depends on
+which credential the seat runs under, not on the fact that it is driven programmatically:
+
+| Credential | Notes |
+|---|---|
+| Consumer Google account sign-in (OAuth) | The restricted path — do not run a governed seat this way |
+| Gemini API key (`GEMINI_API_KEY`) | Terms differ by whether the project is billing-enabled; a free-tier and a paid-tier key are the same env var |
+| Vertex AI (GCP project) | Enterprise terms; the clean path for programmatic use |
+
+Crew **cannot detect which tier a key belongs to** — a free-tier and a paid-tier
+`GEMINI_API_KEY` are indistinguishable at the seat. Configuring the seat's credential is
+an assertion you are making, not a fact crew verifies. Review Google's current terms
+before enabling that seat, and remove it from your roster if in doubt. The engine works
+identically with any subset of the roster.
+
+### When a seat runs as another user
+
+The directories crew creates follow
+the daemon's umask, as directories do in general: under umask `077` they are `0700`, and `0500` once published, so
+only the daemon's own user can read the skills. If a seat or tool runs as another user and reads the published
+skills, start the daemon under umask `022` before it first creates the skills root. Directories created earlier keep
+their modes, because crew reuses a published generation at restart. To open an existing root, stop the daemon and
+run `chmod -R go+rX ~/.wicked-crew/skills`; the published generation still verifies afterwards.
+
+### Moving a Claude Code profile on macOS
 
 Claude Code stores its OAuth token in the OS keychain (macOS: a generic password) under the service
 name `Claude Code-credentials-<first 8 hex chars of sha256(CLAUDE_CONFIG_DIR)>`. `.claude.json` in
@@ -77,18 +117,15 @@ copied config dir), `.claude.json` comes along but the token does not: the new p
 different service name. Every headless `claude` under the new dir then prints
 `Not logged in · Please run /login`, while the file still looks signed in.
 
-The remedy is to sign in once under the new dir, with the seat's `login_invocation`:
+Use the Claude Code roster entry’s `login_invocation` to sign in under its configured directory. For this host example, set `WORKER_HOME` to the actual worker directory shown in Studio.
 
 ```sh
-CLAUDE_CONFIG_DIR="<worker home>/claude" claude    # then /login
+CLAUDE_CONFIG_DIR="${WORKER_HOME:?Set the actual worker home}/claude" claude    # then /login
 ```
-
-(Re-keying the old keychain item to the new service name in Keychain Access also works. Do not
-script it through `security … -w`: that prints the token and puts it on a command line.)
 
 No daemon restart is needed. The seat's next check picks up the new entry.
 
-## How the roster decides `auth`
+## How the host roster decides `auth`
 
 `GET /api/v1/roster` reports each seat's `auth` (`signed_in`, `signed_out`, `not_required`,
 `unknown`) and says where the reading came from in `auth_source`. In order of precedence:
@@ -102,7 +139,7 @@ No daemon restart is needed. The seat's next check picks up the new entry.
    (`claude auth status`) and codex (`codex login status`), the daemon runs the CLI's own check
    under the seat's configuration home. The check runs in the background, never on the request
    path. A signed-in answer is re-checked after 5 minutes and any other answer after 30 seconds, so
-   a seat signed in from the System page turns green within a poll or two. Changing the worker home
+   a change can take several polls to appear. Changing the worker home
    discards every answer. Until the first check answers, a probed seat reads `unknown`, not
    `signed_in`, because a credential file is not a working login.
 
@@ -115,9 +152,10 @@ No daemon restart is needed. The seat's next check picks up the new entry.
    `auth_evidence`. If the request times out or fails for another reason, the status answer stands.
    Antigravity uses `agy login --status` in the worker's home. A recognized response reports the
    worker's saved sign-in status. A model turn is checked separately.
-3. **The credential file** (no `auth_source`). For seats with no status command (pi, copilot,
-   opencode), the daemon checks that a credential-shaped file exists. A file can prove that a
-   login happened, not that it still works; the seat's own refusal (1) is what catches that.
+3. **Local sign-in evidence** (no `auth_source`). For Pi and OpenCode, the daemon looks
+   for a credential-shaped file. For Copilot, it checks for a token in the environment or
+   a recorded user in `config.json`. These checks cannot confirm that the login still works.
+   A refusal from the seat itself (1) takes precedence.
 
 `login_check` says how far the reading was verified. `live` means the seat answered (or refused) an
 authenticated request. `status` means only the status command answered. `unverified` means nothing
@@ -125,7 +163,7 @@ asked the seat: it has no status command, or its check has not answered or could
 the check is `live`, `login_note` explains why, starting "login unverified".
 
 A launch (`POST /runs` with no `clisJson`, the adapter's own launches and `wicked-crew start`) first
-waits, for up to 20 seconds, for any seat whose check is missing or stale. So an expired login reads
+waits up to 20 seconds for a missing or stale check. An expired login can read
 `signed_out` before the launch routes work. A probed seat whose check still has not answered is
 `council_eligible: false` ("login not verified yet"). Its `auth` stays `unknown`, so a chat still
 offers it.
@@ -135,37 +173,43 @@ engine such a seat as benched (`health.usable: false`), so no unit is routed to 
 leaves an evaluator unit with no seat distinct from its creator, the engine refuses the plan and
 the run parks at a gate. It does not plan a self-graded run.
 
-## Governed work goes to seats that enforce governance
+## Check how the work was constrained
 
-A seat **enforces input governance** when every tool call it makes is put to the engine's policy
-gate before it runs:
+Signing in establishes account access. For a governed build, Core also
+considers whether the seat can enforce the required policy. A check before
+a tool call and restrictions imposed by a sandbox are different controls.
+A sandbox alone does not mean every command had a separate policy decision.
 
-- a seat that runs claude (the PreToolUse gate-hook is claude-only). The ACP-era admission
-  (`acp_input_governance`) went with ACP; see the CHANGELOG.
-
-Any other seat (today pi, codex, copilot, opencode and agy) runs a governed unit with its tool calls
-unchecked, and the engine emits `governanceUnenforced` for it.
-
-When the engine distributes a run, a **build** unit (the stage that writes) goes to a seat that
-enforces governance whenever one is eligible, even if an ungoverned seat comes first in the roster.
-Review and test units are unaffected: the evaluator-distinct rule moves them off the builder's seat,
-and they run with a read-only write posture. If no eligible seat that enforces governance admits a
-build unit, it is still routed, and its `unitDistributed.degradedReason` names the unit and the
-ungoverned seat, so the operator sees it at the intake gate.
+With `WICKED_SEAT_FLOOR=host`, governed steps need Claude Code with its
+gate hook active or Codex with a bounded sandbox. A repository-bound job
+also excludes Codex, including for judging. For independent review of
+repository work, use the container setup. Chat availability alone cannot
+establish eligibility. Check the roster, the actual attempt and
+any refusal or `governanceUnenforced` event. A seat that lacks the required
+controls may need the container setup. If the job stops, use the options
+the job offers and check the next attempt’s record. For the engine’s rules
+see [routing](https://github.com/mikeparcewski/wicked-core/blob/eef91c3d557b29ad5b75e4bfbf0353c940d8d8d1/src/distribute.rs#L265)
+and [the host check](https://github.com/mikeparcewski/wicked-core/blob/eef91c3d557b29ad5b75e4bfbf0353c940d8d8d1/src/execute_wrapped.rs#L5865).
 
 ## Seat images
 
 On the container floor each seat runs in its own image. The engine builds a missing image on first
 use (a unit that needs it waits minutes while it builds); an operator's own image
 (`WICKED_SEAT_IMAGE_<CLI>`) is never built, so a missing one is yours to rebuild or pull. `GET
-/api/v1/system` reports them in the `seat_images` infra row, read from the engine's `seat-image
-status --json`: whether each roster seat's image, the floor image and the operator's base are
-present and held against the container runtime's image cleanup, plus the runtime VM's disk. The row
-is degraded when an image is missing, not yet held on a runtime that can hold images
-(`holdSupported`), the base is missing, or the VM disk reaches 75%; it is down when a missing image
-cannot be built or the disk reaches 92%. A missing or unheld image the engine can build is a
-needs-you item whose action is `rebuild_seat_images` ("Rebuild seat images"); the action is not
-offered while a rebuild runs, while the VM disk is at or past 75% (free the disk first), or when a
-missing image cannot be built (an operator's own image, or a base with no recipe). That calls `POST
-/api/v1/system/seat-images/rebuild`: a person's only, one rebuild at a time, its live output on the
-row.
+/api/v1/system` reports image presence in the `seat_images` row using the
+engine's `seat-image status --json`. Check the seats in use, the floor image
+and any required base. An image missing only for an idle seat can appear
+under `idleMissing` without degrading the row. A missing required image can
+degrade the row or mark it down if it cannot be built.
+
+The current engine doesn't report protection against image cleanup or VM disk
+usage in this row. Check free space separately. When an engine supplies those
+readings, an unheld image on a runtime that supports holding can degrade the
+row. Reported disk usage degrades it at 75% and marks it down at 92%.
+
+**Rebuild seat images** (`rebuild_seat_images`) is available for problems a
+rebuild can fix. Crew hides it during a rebuild, at reported disk usage of
+75% or higher, or when an operator image or a base without a recipe is missing.
+A human operator or administrator can request
+`POST /api/v1/system/seat-images/rebuild`. Only one rebuild runs at a time.
+Follow its output on the row.

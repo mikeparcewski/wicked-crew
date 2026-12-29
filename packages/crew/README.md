@@ -1,221 +1,162 @@
 # wicked-crew
 
-**The harness for your agent harnesses** — run the coding-agent CLIs you already use as governed
-workers through durable, multi-agent workflows. Intent in, gated work out: gates are
-deny-dominates, "done" is re-derived from evidence instead of asserted, and by default review goes to
-an agent other than the one that built the work. When none can review it, the run stops unless you
-launch it as "reduced assurance", which is labelled on the run, every gate and the delivery; crew never
-turns that on for you.
+Crew is the job engine. It routes work to the agent CLIs your team uses and
+records the steps, checks, decisions and exceptions. Open **Studio**, the team
+workspace bundled with Crew, to follow that record in your browser.
+You can also start jobs through the REST API or from the terminal.
 
-Apps and data, through one gate: register your databases, files, APIs and issue trackers (GitHub
-Issues, Jira), build dashboards over them by chat, and let agents read your databases only where you
-allow it. An agent's read of a database is one checked, read-only query with a 10 s deadline and at
-most 200 rows, marked as untrusted data and cited.
+Start with a bug fix and ask for a test that reproduces it. Build an app over
+the corrected data, or use **Interactive**, the editorial engine, to make a
+presentation in Studio. A request to review a page sends that version to Crew.
+A later edit needs its own review.
+Each workflow has its own checks. Review the evidence appropriate to the
+result before you share it.
 
-Local-first: loopback only, no accounts, no billing, no model reselling. Crew drives the agents
-*you* already pay for, on *your* auth and *your* plan.
+[Complete guide](https://github.com/mikeparcewski/wicked-crew/blob/main/README.md) · [Architecture and storage](https://github.com/mikeparcewski/wicked-crew/blob/main/docs/architecture.md) · [Job walkthrough](https://github.com/mikeparcewski/wicked-crew/blob/main/docs/running-jobs.md) · [What’s tested](https://github.com/mikeparcewski/wicked-crew/blob/main/docs/whats-tested.md)
 
 ## Requirements
 
-- **Node.js 22.12 or newer** / npm (uploading a file or a SQLite database as a data source needs 24.12, 25.1 or later).
-- **uv** — the daemon builds its skills environment with `uv sync` (once per skills baseline); without
-  uv every job launch is refused (`venv-failed`). The family installer installs it for you (see below).
-- **git** — crew spawns it for every repository operation.
-- **A local Kubernetes cluster** (Rancher Desktop with the kubelet's pod process limit (`pod-max-pids`) set to
-  4096 or less; the install guide shows how. Docker Desktop can't set the pod PID limit wicked needs, and the
-  installer reports it as not ready), running and
-  installed once for crew: `npx wicked-installer` (0.10.0 or later) runs the install, or by hand
-  `"$(npm root -g)/wicked-crew/node_modules/wicked-core-ts-<platform>/wicked-core" cluster install
-  --admin-context rancher-desktop --home ~/.wicked-crew`. On Rancher Desktop, choose the dockerd (moby)
-  container engine (Preferences → Container Engine). With containerd, crew's floor images aren't visible to the
-  kubelet and seats won't start (wicked-core#1449). Governed agents work in a hardened seat pod,
-  and you sign each one in from studio's Helpers page. Claude Code and GitHub Copilot sign in through a login
-  pod, Codex, Pi and OpenCode with their host CLIs. `WICKED_SEAT_FLOOR=host` keeps the labelled interim host
-  floor instead; there, only Claude Code and Codex get governed work.
-- **Two coding-agent CLIs** you can sign in (Claude Code, Codex, GitHub Copilot, OpenCode or Pi), so a
-  different one reviews the work; the install guide uses Claude Code and Codex. With one, a job that changes or
-  reviews code waits at a gate unless you launch it as "reduced assurance".
-- **Voice mode (optional)** — needs whisper.cpp on the daemon's machine: on macOS `brew install whisper-cpp`;
-  on Linux from your package manager or a build, so `whisper-cli` is on PATH (or set `WICKED_CREW_WHISPER_BIN`).
-  Studio asks before it downloads the 142 MiB speech model.
-- **wicked-estate** — the `wicked-estate` / `wicked-estate-mcp` binaries on PATH. Crew requires it:
-  adding a repository in Studio runs onboarding's index phase on the `wicked-estate` tool, and it
-  powers code graphs, memory and (from wicked-estate 0.32.0) the knowledge store that holds your data
-  sources' structure — never their values. `npx wicked-installer install wicked-estate`
-  downloads a sha256-verified prebuilt binary into `~/.local/bin` (about 20 s) on macOS, glibc Linux
-  (x64/arm64) and Windows x64; on other platforms it builds with cargo, which needs a Rust toolchain.
-- **wicked-garden ≥ 12.68.0**, the skills every governed worker follows (including the Apps skill an
-  app's chat builds with). crew does not vendor it, and without it every launch is refused:
-  `npx wicked-installer install wicked-garden`, then restart `wicked-crew serve`.
+The [installation guide](https://github.com/mikeparcewski/wicked-installer/blob/main/docs/INSTALL.md)
+walks through the Mac setup. Prepare the computer that will run the service.
 
-The family installer installs estate and garden (and, when uv is missing, uv itself) for you.
+- Node.js **22.12.0 or newer**, npm, Git with name and email, and Python 3.10
+  through 3.15 for Garden. File and SQLite data source uploads require Node 24.12+ on the 24
+  line, 25.1+ on the 25 line, or a later major.
+- A single-node local Kubernetes cluster for workers. On Rancher Desktop,
+  enable Kubernetes, choose **dockerd (moby)** and set the kubelet's
+  `pod-max-pids` to a positive value no greater than **4096**.
+- For repository work, check the
+  [service host requirements](https://github.com/mikeparcewski/wicked-core/blob/main/README.md#platform-support).
+  Native Windows cannot run container workers or governed jobs requiring
+  repository checks. On WSL2 clone inside the distribution. On Linux install
+  `bubblewrap` for host checks. Before starting a job, review
+  [which checks can run on the service machine](https://github.com/mikeparcewski/wicked-crew/blob/main/docs/auth.md).
+- `uv`, `wicked-estate`, `wicked-vault` and **wicked-garden 12.68.0 or newer**.
+  The family installer handles dependencies and checks readiness. Installing
+  the Crew npm package alone leaves setup work.
+- Your own coding agent accounts. One signed-in helper can answer a chat.
+  For independent review of code changes, use different CLIs and providers.
+  Some jobs also need a separate judge or council. Use the service machine's
+  code host account for delivery. On the default worker setup, Codex, Pi and
+  OpenCode need a CLI on the service host for login. Claude Code and GitHub
+  Copilot use a temporary login container. A Claude subscription worker
+  receives the sign-in token. Give helpers access only to code and tools
+  you trust with that account. See [helper setup](https://github.com/mikeparcewski/wicked-crew/blob/main/docs/seats.md).
 
 ## Quick start
 
-```bash
+```sh
 npx -y wicked-installer@latest install wicked-crew wicked-interactive
-wicked-crew serve           # start the daemon
-# then open http://127.0.0.1:7701 in your browser
+export PATH="$HOME/.local/bin:$(npm prefix -g)/bin:$PATH"
+wicked-crew version
 ```
 
-That also installs crew's requirements (wicked-estate, wicked-garden, wicked-vault, and uv when missing).
-The [install guide](https://github.com/mikeparcewski/wicked-installer/blob/main/docs/INSTALL.md) has the full path.
+The installer selects current packages. This README describes Crew **0.29.0**,
+`wicked-core-ts` **0.20.0** and Studio **0.25.0**. For the document service
+on macOS and Linux, including WSL2, Crew checks the first `wicked-interactive`
+executable on `PATH` against `^0.18.0`. It can fetch a compatible version with
+`npx` when needed. Native Windows skips the `PATH` check and tries `npx` directly.
+`WICKED_INTERACTIVE_SPEC` accepts a full version, caret or tilde range,
+or space-separated comparisons with three-part versions. Check the
+startup line for the selected range.
 
-The installer puts estate's prebuilt binaries (and uv, when astral's installer places it) in `~/.local/bin`,
-which is **not** on macOS's default PATH. Put the directory on PATH so the daemon and your shell find
-them:
+Create the first administrator once as the service user. Replace the sample
+ID. Store the token privately when printed. It is shown only once.
 
-- **macOS (zsh):** `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile`, then open a new terminal.
-- **Linux (bash):** the same line into `~/.profile`.
-- **Windows:** `%USERPROFILE%\.local\bin` — astral's uv installer adds it to the user PATH; otherwise add it via Environment Variables.
-
-If your shell can't find `wicked-crew` itself, npm's global bin directory is not on PATH: add
-`$(npm prefix -g)/bin` (macOS, Linux) or the directory `npm prefix -g` prints (Windows).
-
-If a garden older than 12.68.0 is already installed, the installer may keep it; crew's blocking `skills.garden`
-finding then names its version and where it was found. Update that copy (for the npm package,
-`npm install -g wicked-garden@latest`) and restart `wicked-crew serve`.
-
-Or install crew by hand (advanced). It needs uv and the requirements above, including
-**wicked-garden 12.68.0 or later** (crew refuses every launch until it finds one):
-
-```bash
-npx wicked-installer install wicked-estate wicked-garden
-npm install -g wicked-crew
-wicked-crew serve
-# then open http://127.0.0.1:7701
+```sh
+wicked-crew token create --label "First administrator" --actor alex --kind human --trust admin
+WICKED_CREW_AUTH=required wicked-crew serve
 ```
 
-Crew uses the first usable garden source in this order (automatic sources need version ≥ 12.68.0):
+Leave the daemon running. Open <http://127.0.0.1:7701> with your token.
+In **Helpers**, sign in to Claude Code, Codex, GitHub Copilot, Pi or OpenCode.
+Choose OpenCode explicitly if another helper is available. Check the roster
+for current work and review eligibility. Register a repository on the daemon's
+machine and wait for onboarding.
 
-1. `WICKED_CREW_SKILLS_SOURCE`, an explicit plugin root.
-2. The Claude marketplace cache under `$CLAUDE_CONFIG_DIR` or `~/.claude` (highest valid version).
-3. The Claude installer copy under those config dirs (`plugins/wicked-garden`).
-4. The npm-global `wicked-garden` package, found through its launcher on PATH, then beside crew.
-5. The Codex plugin cache under `$CODEX_HOME` or `~/.codex` (highest valid version across marketplaces).
+For a shared installation, issue each person a separate ID and token. Use
+HTTPS or an SSH tunnel to loopback. The cluster stays with the daemon.
+Without `WICKED_CREW_AUTH=required` or the team profile, the default local
+service treats ordinary callers as a single human administrator. Read
+[access and storage](https://github.com/mikeparcewski/wicked-crew/blob/main/docs/auth.md)
+before sharing.
 
-At boot, the daemon also appends existing `$XDG_BIN_HOME`, `~/.local/bin` and `~/.cargo/bin` directories to its
-own PATH, so it finds the installer's tools even before your shell does. Commands already on your PATH take
-precedence.
+## Launch a job on the running service
 
-Crew copies the skills into its own skills root, `<state home>/skills` (`~/.wicked-crew/skills` by default), and
-hands each governed worker a read-only published generation from it. Skill files keep their source file's mode, at
-most `0755`, whatever the daemon's umask: an executable script stays executable, and a new file is `0644` (crew#1955).
-Publishing a generation then takes the write bits off its files and directories. The directories crew creates follow
-the daemon's umask, as directories do in general: under umask `077` they are `0700`, and `0500` once published, so
-only the daemon's own user can read the skills. If a seat or tool runs as another user and reads the published
-skills, start the daemon under umask `022` before it first creates the skills root. Directories created earlier keep
-their modes, because crew reuses a published generation at restart. To open an existing root, stop the daemon and
-run `chmod -R go+rX ~/.wicked-crew/skills`; the published generation still verifies afterwards. Every directory
-above the root, the state home included, must also let that user through (crew#1965).
+In a second terminal, check `wicked-crew version` and repeat the `PATH` export
+above if needed. Export `WICKED_CREW_TOKEN` from your secret store in this
+client shell. Run `wicked-crew status` to see jobs and health warnings. Replace
+`billing` with the ID of a registered repository. This request starts a
+phased bug fix that requests confirmation at each step and asks for no push.
 
-Studio's Nerve Center names whichever requirement is missing on a fresh install.
-
-`serve` starts the daemon on `http://127.0.0.1:7701` (override with `--port` or `CREW_PORT`) and
-serves the bundled **wicked-studio** browser console same-origin — open the URL and you have the
-control room: launch and steer runs, answer human gates, browse projects and evidence, watch live
-engine events. Durable state (runs, evidence, event log) lives in `~/.wicked-crew/` (`--db`
-overrides). Governance evidence — conformance claims, phase transitions, rule lifecycle — lands in
-`<core db>.governance/governance.db` (`--governance-db` / `WICKED_CREW_GOVERNANCE_DB` override; an
-inherited `WICKED_ESTATE_DB` is honoured — the emit seam is SQLite-only, so a URL-form value such as
-`postgres://…` in your shell refuses boot until `--governance-db` names a SQLite file); events the
-engine cannot store dead-letter to
-`<core db>.governance/emit-outbox.ndjson` by default (under the state home, not HOME; an explicit
-`WICKED_APPS_EMIT_DEADLETTER` is honoured), are counted on
-`GET /api/v1/diagnostics` → `governance` (a `governance.deadletter` finding), and are drained back
-with `wicked-crew governance replay <outbox>`. The interactive document bridge is spawned on demand
-as `npx wicked-interactive@^0.16.2` (0.16.2 streams a recording from a dot directory; 0.16.1 listens on loopback only; 0.16.0 keeps a demo cut's history and restores an earlier cut; 0.15.0 lands a chat-made draft only on the head it started from; 0.14.1
-carries the demo import crew's demo runs use; 0.12.0
-confined export asset reads to the document's own and approved roots); `WICKED_INTERACTIVE_SPEC` overrides the range (semver range
-only, validated; invalid values are named on the boot line and ignored, a floor below crew's need
-is warned about).
-
-## Launch a run
-
-```bash
-# 1. Start the daemon (leave it running)
-wicked-crew serve
-
-# 2. Launch a governed run — from the console at http://127.0.0.1:7701,
-#    or headless over the API:
-curl -X POST http://127.0.0.1:7701/api/v1/runs \
-     -H 'content-type: application/json' \
-     -d '{"problem": "Add input validation to the signup form", "workflow": "feature"}'
-
-# 3. Watch it move through the workflow's phases; approve or reject at the gates.
+```sh
+printf 'Authorization: Bearer %s\n' "${WICKED_CREW_TOKEN:?Set your client token}" |
+  curl --silent --show-error --fail-with-body --header @- \
+    -H 'Content-Type: application/json' \
+    -d '{"problem":"Reproduce the duplicated month-end refund with a fixture. Fix the export total and retain the test.","repoRef":"billing","workflow":"bug","power":false,"humanConfirm":"all","deliver":"none"}' \
+    http://127.0.0.1:7701/api/v1/runs
 ```
 
-A launch of a preset workflow or a plan on a repository runs in **power mode** by default: a
-workflow's `build` step is one orchestrator seat building the whole change in checkpointed turns, rigor is re-scored from the
-actual diff, and the hand-off runs the review, security and QE steps that rigor calls for. Phased (`power: false`, or a launch power mode
-cannot run, such as one with no repository), one run token moves through the workflow's phases with a gate between every one — e.g.
-for `feature`: clarify → design → build → adversarial-review → test → review. Each phase is executed
-by a versioned skill on an assigned CLI worker; the gates decide, and every decision is audited.
+Read the returned `runId` and follow the job in Studio or with
+`wicked-crew status --run RUN_ID`. Check the requested decisions before
+answering. A gate can require a specific action or plan version.
 
-## The governed-run model
+An agent with `operator` trust can answer ordinary gates, including a delivery
+gate. Check who answered in the job record. If your team requires a second
+person to review a merge, enforce that review on your code host.
 
-- **You own the workflow; the agent owns the work.** The orchestrator sequences phases and holds
-  the gates; the agent does the coding inside a phase.
-- **Workflows are data.** `feature`, `bug` and `migration` ship built-in, beside `domain-extraction`
-  (requirements), `mcp-server`, `editor-plugin`, `analyze` and others; new ones are drop-in JSON files,
-  not code.
-- **Gates are real, and they say what they checked.** A gated transition resolves
-  **deny-dominates** on the layers that ran — a deterministic floor, repo checks, policies, an
-  evaluator seat that reads cold evidence only — and a model may fail a gate, never solely approve
-  one. With no distinct judge seat the floor decides alone ("floor only"); a transition nothing
-  gated reads "approved by default, not verified".
-- **Evidence, not assertion.** "Done" is re-derived from evidence at the gate, never claimed by
-  the agent that did the work.
+- **Power mode** is the default for eligible repository presets and plans.
+  It can adjust the checks to the changed files and overrides launch-level
+  `humanConfirm`. Use `power:false` to keep your chosen phase confirmations.
+- **Review** normally goes to a different agent for code changes. Duplicate
+  seats of one CLI don't count. `409 stand_in_choice` means no job started.
+  Add another eligible helper or allow a labelled fresh session for the job.
+  Reduced assurance permits self-review. Both exceptions require a person's
+  choice with sign-in on. Neither counts as independent review.
+- **Acceptance** is separate from review. When the run contract requires
+  `qe_acceptance`, a passing verdict attributable to the run is required for
+  delivery unless a recorded waiver or skip applies. Check
+  `GET /api/v1/runs/:id/acceptance` and the job's evidence. HTTP success
+  alone says only that the read worked.
 
-The engine underneath is [wicked-core](https://github.com/mikeparcewski/wicked-core) (Rust,
-single-writer), embedded via the `wicked-core-ts` napi bridge — the daemon is a thin REST+WS
-layer over it.
+## Other ways to work
 
-## Apps and data sources
+Studio's document editor uses Crew to reach Interactive. Crew can run an agent
+job to write a draft, apply structural feedback or review a chosen version.
+Interactive manages versions and exports. Use
+[Interactive independently](https://github.com/mikeparcewski/wicked-interactive)
+for direct work through its own CLI or API.
 
-Data sources are Postgres, MySQL, uploads (CSV, XLSX, `.sqlite`), GraphQL, REST and MCP servers, issue
-trackers and crew itself, in one registry with Test connection, and "Ask a question of this data" for
-SQL sources. An app is a dashboard built by chat: each message is one governed job whose change lands
-only after a different agent reviews it. Agents read a database only through the data gate, under three
-switches a person sets on the source (see its structure, query its rows, which projects); rows are
-Postgres-only in this release. A REST or MCP server's tools reach agents as MCP tools, under your MCP
-approvals and policies. Trackers (GitHub Issues, Jira) link to projects and repositories, and a job sees only the
-trackers of its project and repositories. Details: [data sources](https://github.com/mikeparcewski/wicked-crew/blob/main/docs/data-sources.md).
+A normal app turn checks the candidate and requires a distinct reviewer.
+Where a one-seat turn is enabled, the checked candidate waits for a person
+to preview and accept it. An accepted version carries no independent review.
+Grant agent row access separately from structure access and app actions.
+See [data sources and apps](https://github.com/mikeparcewski/wicked-crew/blob/main/docs/data-sources.md).
 
-## The acceptance gate
+## CLI reference
 
-`GET /api/v1/runs/:id/acceptance` answers "does the QE evidence ledger accept this run's work?" —
-crew's machine gate, absorbed from the retired wicked-testing product. <!-- historical --> It reads the repo's
-evidence ledger (a wicked-ledger store at `<repo>/.wicked-qe/`, written by wicked-garden's QE
-skills; legacy `.wicked-testing/` ledgers are still read) and resolves the workflow's acceptance
-requirement **deny-dominates**: only a `PASS` verdict satisfies it. `FAIL`, `CONDITIONAL`,
-`PARTIAL`, `INCONCLUSIVE`, a missing ledger, or a missing verdict each deny with their own named
-reason — no evidence is never a pass. The route always returns 200 for a known run ("no verdict"
-is a real answer about the gate, not an error); `?qeRun=<id>` pins the read to one QE run.
-
-## CLI
-
-```
-wicked-crew serve|start|resume|gate|status|mcp|governance|qe|version
-```
-
-| command | what it does |
+| Command | What it does |
 |---|---|
-| `serve` | run the daemon: REST `/api/v1` + WS `/ws` + the bundled studio console |
-| `start` | boot and launch a run headless (`--problem`, `--workflow`, `--repo`) |
-| `resume` | resume a persisted run (`--session <id>`) |
-| `gate` | answer a pending human gate from the terminal |
-| `status` | inspect run state |
-| `mcp` | stdio MCP server — crew-as-a-tool for coding agents |
-| `governance` | `governance replay <outbox>` drains governance events the engine could not store; `governance migrate --to-team` moves a local governance store to the team database |
-| `qe` | `qe migrate --to-team [--dry-run]` lands each run's QE acceptance ledger on the team database (team profile) |
-| `version` | the versions of this install (wicked-crew, wicked-core-ts, the bundled studio) |
+| `version` | Show the local Crew, Core binding and bundled Studio versions. |
+| `token create` | Create an identity token. Specify trust explicitly. The CLI default is admin. |
+| `serve` | Start the daemon, REST API, `/ws` and bundled Studio. Use `--port` or `CREW_PORT` to change ports. |
+| `start --repo ID --workflow bug --problem "…"` | Boot a daemon and launch a job using the service's delivery defaults. |
+| `resume --session ID` | Boot a daemon and resume a persisted job. |
+| `status [--run ID]` | Read jobs and warnings from a running daemon. |
+| `gate --run ID` | Approve an ordinary pending gate. `--reject` declines. `--amend "…"` alone approves with a note. |
+| `mcp` | Expose Crew as a stdio MCP server backed by the running daemon. |
+| `governance replay FILE --dry-run` | Inspect a governance outbox before replay. |
+| `governance migrate --to-team --dry-run` | Preview copying local governance events into the team store. |
+| `qe migrate --to-team --dry-run` | Preview copying local QE ledgers to the team store. |
+| `audit ship --dry-run` | Inspect the audit records a team installation would send. |
 
-## Links
+`start` and `resume` each boot a service. Don't run them alongside `serve`
+on the same database and port. The primary job store defaults to
+`~/.wicked-crew/core.db`. An explicit `--db` takes a local path or `:memory:`.
+Only a file keeps the job database across restarts. The team profile requires
+sign-in and leaves the job store local. Separate installations can share
+selected context without sharing a queue or pending approvals.
 
-- Repo: <https://github.com/mikeparcewski/wicked-crew>
-- Site & docs: <https://wc.wickedagile.com>
-- Wire contract (every `/api/v1` + `/ws` shape, types-only): [`wicked-crew-api-types`](https://www.npmjs.com/package/wicked-crew-api-types)
-- Engine: [wicked-core](https://github.com/mikeparcewski/wicked-core) · Console: [wicked-studio](https://github.com/mikeparcewski/wicked-studio)
+[Repository](https://github.com/mikeparcewski/wicked-crew) · [API types](https://www.npmjs.com/package/wicked-crew-api-types) · [Engine](https://github.com/mikeparcewski/wicked-core) · [Console](https://github.com/mikeparcewski/wicked-studio)
 
 MIT
