@@ -140,6 +140,22 @@ export type SessionStatus =
   | 'cancelled'
   | 'failed';
 
+/** (item 73) What a person can do with a job in its state: decide what it waits for, send the next chat message, stop it,
+ *  start it again, or archive it. The server can still refuse one for a reason of its own. */
+export type JobAnswer = 'decide' | 'message' | 'stop' | 'retry' | 'archive';
+
+/** (item 73) The one reading of a job's state, derived on `GET /runs` and `GET /runs/:id`. */
+export interface JobState {
+  /** The status this was read from. A reader that holds a newer `status` must not use this reading. */
+  status: SessionStatus;
+  over: boolean;
+  /** `decision`: an open gate. `checkpoint`: a paused power run. `next_message`: an answered question; nothing is asked. */
+  waits_for: 'decision' | 'checkpoint' | 'next_message' | null;
+  /** Who must act now; `null` when nobody must. */
+  who: 'person' | 'agents' | null;
+  answers: JobAnswer[];
+}
+
 /** Per-unit lifecycle status (`UnitStatus`). */
 export type UnitStatus = 'pending' | 'distributed' | 'done' | 'rejected';
 
@@ -310,6 +326,9 @@ export interface HealthCapabilities {
    * older daemon: do not send the fields (its strict schemas 400 on them).
    */
   standIns?: boolean;
+  /** A document or job with ONE agent starts without a question now: nothing is saved and the engine assigns the checker,
+   *  or "every job" is saved. Read per probe. Absent or `false` = as before. */
+  oneAgentStarts?: boolean;
   /**
    * (api-types 0.106.0) `LaunchRunBody.skipQeAcceptance` / `forceQeAcceptance` are accepted (the
    * installed addon carries the QE acceptance decision, wicked-core-ts >= 0.7.49), and receipts
@@ -431,6 +450,8 @@ export interface HealthCapabilities {
    * older daemon: today's flow; send no `accepts`, `planRev` or person proposals.
    */
   chatJobProposals?: boolean;
+  /** `ChatOpenBody.chosen` is taken: the agents a person put into a chat count for its documents. Absent = do not send it. */
+  chatChosenAgents?: boolean;
   /** (api-types 0.247.0) Retained, read-only answers can be quoted as removable context in a later job. */
   chatAnswerContext?: boolean;
   /**
@@ -1203,6 +1224,9 @@ export interface AgentSession {
    * in-run delivery (its receipt is `deliverLiftEvaluated.assurance`) and for an undelivered run.
    */
   delivery_assurance?: DeliveryAssurance;
+  /** The engine recorded that a delivery of this job left without a person's approval, allowed by the organization's setting:
+   *  the sentence to show. ABSENT otherwise. Never derived from the setting as it is now. */
+  sent_without_approval?: string;
   /**
    * (crew#720) The zip of the run's FINAL codebase, taken for every delivery whatever its outcome
    * (delivered, push refused, credentials missing, wrong account, lift conflict, a run that failed
@@ -1295,14 +1319,16 @@ export interface AgentSession {
    */
   outcome?: 'text_only';
   /**
-   * (crew#762; api-types 0.79.0) Was delivery ASKED FOR on this run? A durable fact, so a skin can
+   * (crew#762, api-types 0.79.0, clarified in api-types 0.249.0) Was delivery requested on this run? A skin can
    * tell a run kept locally as asked from one whose delivery was attempted and did not land, also
    * after a reload or a daemon restart. `stranded` with no deliver unit covers both.
-   *   - `true`: the launch resolved `deliver: 'pr'`, OR a post-hoc `POST /runs/:id/deliver` was
-   *     attempted (recorded before the script runs, whatever came of it), OR a delivery is on record.
-   *   - `false`: the launch resolved `deliver: 'none'` and nothing was attempted since.
-   *   - ABSENT: this daemon holds no launch record for the run and no attempt (a pre-field run, or a
-   *     daemon before the field). Never fabricated.
+   *   - `true` when a post-hoc delivery was attempted (even if it failed), a PR or push was
+   *     recorded, or a run outside the ask path launched with `deliver: 'pr'`. Jobs started from chat
+   *     proposals count as jobs. Only the chat's own `ask_path` run gets the exception below.
+   *   - `false` with no attempt or delivery when the launch recorded `deliver: 'none'`, or
+   *     when an `ask_path` launch carried `deliver: 'pr'` for the engine.
+   *   - ABSENT if the launch has no recorded delivery setting and there is no recorded
+   *     attempt or delivery. This includes older launches missing that setting.
    */
   deliver_requested?: boolean;
   /**
@@ -1505,6 +1531,8 @@ export interface AgentSession {
    * gate at a creator or research step, or after Continue in Build, is a real gate.
    */
   ask_turn?: true;
+  /** (item 73) {@link JobState}. ABSENT on older daemons. */
+  job_state?: JobState;
   /**
    * The engine's plan state (wicked-core `TeamPlanState`, DES-TEAMING-002 §8.4-§8.6; api-types
    * 0.46.0 types the engine field) — present on a run launched from a PLAN or a PRESET, ABSENT on
@@ -1616,6 +1644,9 @@ export interface WorkUnit {
   /** (api-types 0.102.0; wicked-core#850, core-ts ≥ 0.7.46) The receipt of this unit's LAST gate,
    *  as `gateEvaluated.assurance` carried it. ABSENT until a gate ran, and on an older engine. */
   assurance?: AssuranceReceipt;
+  /** (api-types 0.249.0) Daemon-resolved: this step's review, finished for display. `null`: nothing to review (crew's own
+   *  machinery ran it). ABSENT on an older daemon. */
+  review?: ReviewResult | null;
   /** (api-types 0.135.0) Every layer other than the repo-checks floor that denied this unit's last
    *  gate, plus any earlier denial over the same tree that gate did not ask again — the record
    *  `operator_judgment` reads (it is refused while any stands). `[]`: known, nothing but the floor
@@ -1827,8 +1858,14 @@ export interface CaptureReport {
 export interface SessionView {
   session: AgentSession;
   units: WorkUnit[];
+  /** (api-types 0.249.0) Daemon-resolved: the whole job's review (its weakest step), finished for display. `null`: no
+   *  agent made anything to review. ABSENT on an older daemon. */
+  review?: ReviewResult | null;
   /** (api-types 0.247.0) Seats Core would refuse when reassigning the executing cursor’s distinct review. */
   cursor_review_excluded_seats?: string[] | null;
+  /** (api-types 0.249.0) How the job went, as counts of what is on record. `GET /runs/:id` ONLY; ABSENT elsewhere and on
+   *  an older daemon. Information beside the review, never part of it. */
+  signals?: RunSignals;
 }
 
 /**
@@ -1838,6 +1875,19 @@ export interface SessionView {
  * carries the clone's own words after it). Any other refusal carries no `code`.
  */
 export type RegisterRepoRefusalCode = 'repo_path_missing' | 'repo_path_relative' | 'repo_clone_denied';
+
+/**
+ * (api-types 0.249.0) Optional cause for a 400 from `POST /api/v1/repos` without a `code`. Git failed to start on the daemon's
+ * computer, the folder is not a git repository, or the repository has no commit yet. Absent from an older daemon and for
+ * any other reason. A reader treats a value it does not know as absent.
+ */
+export type RegisterRepoRefusalCause = 'git_missing' | 'not_a_repository' | 'no_commits';
+
+/**
+ * (api-types 0.249.0) Optional cause for a 422 `base_skill_refused` or `garden_required` response.
+ * A code only, never a path or a tool's output. Absent from an older daemon and while the daemon does not know it.
+ */
+export type SkillsRefusalCause = 'uv_missing' | 'download_failed' | 'setup_failed' | 'publish_blocked' | 'publish_error' | 'garden_missing';
 
 /** `POST /api/v1/maintenance` (api-types 0.220.0). Strict body; drain state lasts until restart. */
 export interface MaintenanceRequest {
@@ -2492,9 +2542,11 @@ export interface SeatRecord {
   cli: string;
   /** Distinct units the seat was dispatched on in the window. */
   units: number;
-  /** Units of this seat with a gate evaluation in the window. */
+  /** Units of this seat with a check in the window. An evaluation the engine marks `ungated` (nothing checked the
+   *  work) is none. */
   gated: number;
-  /** Of `gated`: the FIRST evaluation passed (`gateEvaluated.combined` and no `denial`). */
+  /** Of `gated`: the unit's FIRST evaluation passed (`gateEvaluated.combined` and no `denial`), on the seat's own first
+   *  try at it. */
   firstPass: number;
   /** Units the seat ran first that were dispatched again (a retry or a send-back) or given a `unitReworkAmended`. */
   rework: number;
@@ -2630,6 +2682,17 @@ export interface GateInfo {
    */
   gateKind?: string;
   /**
+   * This run needs a review by another agent ("Require review by another agent"). On a gate of kind `review_required`
+   * it waits for one: change the reviewer or the plan, or stop. No approval and no stand-in takes that reviewer's place.
+   */
+  reviewRequired?: true;
+  /**
+   * On a hand-over (`gateKind: 'deliver'`) the engine takes no approval for: why. `review_required` = another agent's
+   * review is required ("Require review by another agent") and this job's work has none. No agent can join a running job,
+   * so the way on is a new job with another agent. ABSENT when crew cannot name the reason.
+   */
+  deliveryHeld?: 'review_required';
+  /**
    * (api-types 0.132.0; issue #969) The answer tokens the engine offered on this gate — mirrors the
    * opening `awaitingHuman.choices` (e.g. a `team_dispute` gate's
    * `['approve', 'request_changes', 'reject']`), so a client that missed the live frame (reload,
@@ -2710,7 +2773,7 @@ export interface GateAction {
   /**
    * The token: `approve` | `reject` | `request_changes` | `edit_plan` | `reassign` | a {@link GateDecision.action}
    * (`retry_qe`, `rejudge`, `retry_rules`, `skip_rules`, `skip_qe`, `operator_judgment`, `extend`, `targeted`,
-   * `accept_partial`, `accept_suggestion`, `amend_intent`, `consent:<id>`, a loop's choice).
+   * `accept_partial`, `accept_suggestion`, `amend_intent`, `release_review`, `consent:<id>`, a loop's choice).
    */
   action: string;
   /**
@@ -2739,6 +2802,9 @@ export interface GateAction {
   rules?: string[];
   /** A plan gate's answer names the held plan revision it answers (`planRev`) — every one, reject included. */
   needsPlanRev?: true;
+  /** (api-types 0.249.0) `release_review` only: who turned "Require review by another agent" off, and when (epoch ms), from the audit trail; absent when it can't tell. The answer
+   *  lets a job that still waits for that review go on without it. Listed only while the rule is off; a person's alone. */
+  ruleOff?: { by: string; at: number };
   /** (crew) Only a human operator may take it: any other actor is answered 403 `human_operator_only`, or (api-types 0.248.0)
    *  `proposal_approve_human_only` where approving lands a steering-author run's drafted rules. */
   humanOnly?: true;
@@ -3059,6 +3125,21 @@ export interface ReassignRequest {
    * absent; over 8192 UTF-8 bytes is a 400.
    */
   note?: string;
+}
+
+/** Body of `POST /runs/:id/seats/return` (a person only, else 403 `human_operator_only`): an agent that is out of this
+ *  run for its silence ({@link BenchedSeat.source} `silence`) may take later steps again. 409 when it is not out for that,
+ *  or the run has ended. No step moves and no gate is answered. */
+export interface ReturnSeatRequest {
+  /** The roster key. */
+  cli: string;
+}
+
+export interface ReturnSeatResponse {
+  status: 'ok';
+  cli: string;
+  /** Another hold on the agent that still stands (its quota, its sign-in): it is not back yet, for this reason. */
+  stillOut?: string;
 }
 
 /**
@@ -3464,8 +3545,10 @@ export type WorkerStallEscalatedFrame = {
    * the engine already failed over away from) or one evaluator ≠ creator forbids (see `avoided`),
    * so the unit was left for a human rather than dispatched to a seat known to fail.
    * `selected_reviewer` (api-types 0.247.0) — the unit requires the CLI chosen as its gate reviewer.
+   * `open_question` (additive) — the worker asked the person something and still waits: a reminder, nothing is wrong and
+   * nothing was done. `quietForMs` is how long the question has been open.
    */
-  reason?: 'tool_unit' | 'evaluating' | 'evaluator_distinct' | 'no_output' | 'no_eligible_seat' | 'selected_reviewer';
+  reason?: 'tool_unit' | 'evaluating' | 'evaluator_distinct' | 'no_output' | 'no_eligible_seat' | 'selected_reviewer' | 'open_question';
   /**
    * (api-types 0.147.0, crew#972; additive) `true` when the SILENT-TURN rung acted: the cursor
    * unit's seat had streamed no output at all since its dispatch for `workerSilentTurnMinutes`
@@ -3949,6 +4032,14 @@ export interface StandInChoiceRefusal {
   leftOut?: SeatLeftOut[];
 }
 
+/** `409 review_required`: a review by another agent is required and no agent of this launch can do it. Nothing was created. */
+export interface ReviewRequiredRefusal {
+  code: 'review_required';
+  error: string;
+  preflight?: IndependencePreflight;
+  leftOut?: SeatLeftOut[];
+}
+
 /** (api-types 0.231.0, §2.5, §4) `409 no_usable_helper`: no signed-in helper can fill a role, even as a stand-in.
  *  Nothing was created. */
 export interface NoUsableHelperRefusal {
@@ -4043,6 +4134,66 @@ export interface AssuranceReceipt {
   independence?: Independence;
   /** (api-types 0.231.0) The run's stand-in label, when a stand-in took part in this decision. */
   standInLabel?: string;
+  /** (api-types 0.249.0) Every review this gate read, typed. ABSENT on an older engine: read the legacy fields for who
+   *  took part, never as a review. */
+  reviews?: AssuranceReview[];
+}
+
+/**
+ * (api-types 0.249.0) One review of a step's work, as the engine recorded it. It counts only when the gate `accepted` a
+ * `pass`, by a `method` the engine verified, about a named `subject`, on the step's last attempt.
+ */
+export interface AssuranceReview {
+  role: 'evaluator' | 'judge' | 'qe_reviewer';
+  ord: number;
+  attempt: number;
+  seat: string | null;
+  outcome: 'pass' | 'changes_requested' | 'unavailable';
+  /** `different_model`: a fresh session of the same agent on another model, both observed by the engine. */
+  method: 'other_agent' | 'different_model' | 'fresh_session' | 'unverified';
+  accepted: boolean;
+  /** What was reviewed; `null`: not recorded. */
+  subject: string | null;
+}
+
+/**
+ * (api-types 0.249.0) What the review of a step or a job amounts to, finished for display: crew puts the ENGINE's answer
+ * (`workflowBom`, `deliveryReview`) into words with ONE versioned table. A skin shows `words`, `rating` and `explanation` as sent, tints by
+ * `tone`, and holds no level, threshold or wording of its own. It informs only: no gate reads it.
+ */
+export interface ReviewResult {
+  /** The fact the table rated (`another_agent`, `not_reviewed`, …). New facts can be added. */
+  fact: string;
+  /** Whether a finished review accepted the work. */
+  reviewed: boolean;
+  /** Whether ANOTHER agent's finished review accepted it. */
+  independent: boolean;
+  /** Whether any check by an agent is on record, whatever it found: an older record, a judge or a refusal too. `null`: the
+   *  engine gave no answer, which is never "nothing". */
+  checked: boolean | null;
+  /** `null`: this result has no level, only words (a reviewer asked for changes, an older record). */
+  level: number | null;
+  scale: { min: number; max: number };
+  /** What happened, in short words, naming the agent. */
+  words: string;
+  /** The rating written out, for its own place beside `words`; `null` with `level`. Never part of the statement of fact. */
+  rating: string | null;
+  explanation: string;
+  /** The bare result where the review came to one ("Review passed"); `null` where it did not. */
+  verdict: { words: string } | null;
+  tone: 'good' | 'neutral' | 'warn' | (string & {});
+  /** The review the job REQUIRES (`reviewMinimum`) and whether the engine finds it met; `null` when it requires none, or on
+   *  a job from before reviews were recorded in full. Never met by a judge. */
+  required: { met: boolean; words: string } | null;
+  /** The judge's acceptance, apart from the review; `null` when no judge accepted this work. */
+  judge: { words: string } | null;
+  /** The step's attempt its record is about; `null` on a job. */
+  attempt: number | null;
+  /** The attempt the named decision was given on: a later attempt can keep an earlier decision. `null` on a job, without a
+   *  decision, and on an older record. */
+  decidedIn: number | null;
+  /** The table that gave it: the one in force when the job started. */
+  policy: { version: number };
 }
 
 /** (api-types 0.190.0) A steering rule's verdict: `kept` · `broken` · `n_a` (not applicable) ·
@@ -4111,6 +4262,67 @@ export interface RuleVerdict {
    *  never `false` or `null`. */
   waivable?: true;
 }
+
+/**
+ * (api-types 0.249.0) Counts of what a job's record holds (`SessionView.signals`). None says that the work is right, well
+ * supported or good, and they are never put together into one number. No gate reads them. A part the record cannot give is
+ * `null`, with the reason in {@link empty}: never 0. No text, source name or memory id is in here.
+ */
+export interface RunSignals {
+  /** The version of these definitions. */
+  version: number;
+  /** `false`: the counts are what is on record so far. */
+  ended: boolean;
+  /** The steps an agent started; steps that only run a command are left out. */
+  work: {
+    steps: number;
+    /** Steps started more than once. */
+    doneAgain: number;
+    agentChanged: number;
+    /** Send-backs for changes, by a person or by the job itself (the record does not say which). */
+    changesAsked: number;
+    /** `checked`: steps something checked. `passed`: of those, started once and passed at their first check.
+     *  `unchecked`: steps the engine let through with nothing checking them. `null`: an older engine did not say. */
+    firstTry: { passed: number; checked: number; unchecked: number } | null;
+  } | null;
+  /** Only once the job has ended. */
+  time: {
+    elapsedMs: number;
+    /** Each wait counts for 7 days at most. */
+    waitingForPersonMs: number;
+    /** The repository checks; `null` when none ran. */
+    checksMs: number | null;
+  } | null;
+  /** What the agents doing the steps reported: always a LOWER bound for the job. */
+  tokens: {
+    /** With the cached part. `null`: no agent reported any. */
+    input: number | null;
+    cachedInput: number | null;
+    output: number | null;
+    attemptsReported: number;
+    attemptsSilent: number;
+    /** The seat keys that reported nothing at least once. */
+    agentsSilent: string[];
+    /** Calls that only judge the work are not metered. */
+    reviewCallsCounted: false;
+  } | null;
+  /** Reads of databases and the web through crew. `released`: calls whose answer reached the agent (it can be an error the
+   *  source gave). The names are at `GET /runs/:id/data-use`. */
+  sourceReads: { calls: number; released: number; sources: number } | null;
+  /** Approved learnings put into the brief at launch. Not whether one was used, or helped. */
+  learningsInBrief: number | null;
+  empty: RunSignalsEmpty;
+  /** The facts as finished sentences, to show as sent. */
+  lines: string[];
+}
+
+/** Why a part of {@link RunSignals} is `null`; a part that has a value is absent here. */
+export type RunSignalsEmpty = Partial<Record<
+  'work' | 'firstTry' | 'time' | 'tokens' | 'sourceReads' | 'learningsInBrief',
+  /** `not_recorded` nothing on record · `record_incomplete` the log lost records · `record_unreadable` it cannot be read
+   *  now · `still_running`. */
+  'not_recorded' | 'record_incomplete' | 'record_unreadable' | 'still_running' | (string & {})
+>>;
 
 /** (api-types 0.193.0) One side's reading of a rule in a dispute. */
 export interface RulePosition {
@@ -5313,8 +5525,9 @@ export interface BenchedSeat {
   reason: string;
   /** Who benched it: `launcher` (the roster's health probe — crew's `council_eligible`), `ballot`
    *  (a council seat failure), `worker` (a unit's worker failed with an auth refusal), `judge`
-   *  (the seat failed while judging another unit — wicked-core#449 @ 9e11685). */
-  source: 'launcher' | 'ballot' | 'worker' | 'judge' | (string & {});
+   *  (the seat failed while judging another unit — wicked-core#449 @ 9e11685), `silence` (no output for so long that the
+   *  watchdog gave its step to another seat; a person brings it back with `POST /runs/:id/seats/return`). */
+  source: 'launcher' | 'ballot' | 'worker' | 'judge' | 'silence' | (string & {});
 }
 
 // ── Worker injection + reassignment events (core#93) ──────────────────────────
@@ -6766,6 +6979,9 @@ export interface TestingReconResponse {
   /** Present only when the fan was campaign-registered with a `projectId` and filing a sibling
    *  into the project failed — the runs are LIVE; re-attach via POST /projects/:id/members. */
   projectAttachError?: string;
+  /** (api-types 0.249.0) As on {@link LaunchCampaignResponse}. Absent on a 202: the engine has not answered yet. */
+  projectApplied?: boolean;
+  notice?: string;
   /**
    * `true` on a **202**: the engine was still launching the fan when the daemon answered (crew#471 —
    * it plans every node's units before it replies, which held the POST for minutes). The `runIds`
@@ -7443,6 +7659,31 @@ export interface RedeliverRunResult {
   newHead: string;
   checks: { passed: true; count: number; names: string[] };
   conflictsResolved: string[];
+}
+
+/** `POST /runs/:id/deliver` and `/redeliver`: empty, or the question a person answers. Nothing else is accepted. */
+export interface DeliverRunBody {
+  /** From the {@link DeliveryHeldBody} that showed exactly what would be sent. */
+  approvalId?: string;
+}
+
+/** Why finished work was not sent (409; `human_only` 403; `delivery_review_unsupported` 501; unreadable or unsaved 503). */
+export interface DeliveryHeldBody {
+  error: string;
+  code: 'delivery_approval_required' | 'review_required' | 'delivery_moving' | 'human_only' | 'delivery_review_unsupported' | 'delivery_review_unreadable' | 'approval_not_saved';
+  /** `delivery_approval_required`: send it back to approve exactly the state below. */
+  approvalId?: string;
+  /** With it: another agent did review the final state; the person is asked about files only earlier commits still hold. */
+  reviewed?: true;
+  /** What would be sent, read by crew from git. */
+  action?: 'deliver' | 'redeliver' | 'apps_publish';
+  commit?: string;
+  tree?: string;
+  base?: string | null;
+  destination?: string;
+  /** What else the approval is bound to. A delivery: `history` (a digest of every commit sent), `commits` (how many) and
+   *  `onlyInHistory` (a JSON list of files earlier commits bring along and the final state no longer has). */
+  bound?: Record<string, string>;
 }
 
 export interface DeliverRunResult {
@@ -10205,6 +10446,12 @@ export interface ChatOpenBody {
    * (`path.started.selection: "random"`).
    */
   primary?: string;
+  /**
+   * The agents the person pressed for THIS chat, by seat key. They count for its documents, also when one isn't picked
+   * for new work. Never the default list, a choice remembered from another chat, or an agent's suggestion. An unknown key
+   * is dropped, and a caller that is no person has none. Send only when `GET /health.capabilities.chatChosenAgents` is true.
+   */
+  chosen?: string[];
   /** (api-types 0.137.0, DES-SYSTEM-CHAT) The page the chat was started on, for the history list. */
   startedOn?: ChatStartedOn;
   /**
@@ -10587,7 +10834,12 @@ export type ChatTranscriptRecord =
        *  as the person's for a proposal (a demo address, a document they named). ABSENT for any other sender. */
       owner?: true;
     }
-  | { at: number; turnId: string; kind: 'seat'; cliKey: string; text: string; ok: boolean; usage: ChatUsage | null }
+  /** `partial` (additive): with `ok: false` only, the part of the unfinished answer that was shown before it was stopped or
+   *  failed. ABSENT when nothing was shown. `text` says why there is no answer. */
+  | { at: number; turnId: string; kind: 'seat'; cliKey: string; text: string; ok: boolean; usage: ChatUsage | null; partial?: string }
+  /** (additive) The person declined the plan this chat's answer had proposed (`turnId`: the message it answered): nothing of
+   *  it was done, and it is not open work. A skin that does not know this kind ignores it. */
+  | { at: number; turnId: string; kind: 'plan_declined'; by: string; note: string | null }
   /**
    * The citation verdicts of the `seat` record with the same `turnId` + `cliKey` (api-types 0.68.0,
    * crew#561) — a SEPARATE record because the transcript is append-only and verification finishes
@@ -11020,7 +11272,76 @@ export interface ProposalSource {
   /** The project the source belongs to (`null`: Unfiled, or not a project's); absent for `chat` and `page`. A form that
    *  changes the project strikes a chip whose project differs. */
   projectId?: string | null;
+  /** Who put it on the card: the agent whose reply did (its seat and turn), or the person. ABSENT = not on record. */
+  proposed_by?: { kind: 'agent'; seat: string; turn: string } | { kind: 'person' };
 }
+
+/** What a landed change took from an earlier review of the same document. */
+export interface RunMaterialReview {
+  /** The review run, its reviewer (`match`, `a11y`, `copy`, `qe`), the agent that reviewed, and the version it reviewed. */
+  run_id: string;
+  reviewer: string;
+  seat: string | null;
+  version: number;
+  /** The finding's place in that reviewer's list, from 0, and the part it is about (`data-wid`; `null` = none named). */
+  finding: number;
+  part: string | null;
+  /** `content`: the reviewer's own wording is in the result. `finding`: only the fault was named. `unknown`: not shown. */
+  use: 'content' | 'finding' | 'unknown';
+}
+
+/** A source a document's run was given. */
+export interface RunMaterialSource {
+  token: string;
+  /** `unavailable`: the card named it, and its file is gone or never reached the run. */
+  state: 'available' | 'unavailable';
+  /** `null` = not on record. */
+  proposed_by: NonNullable<ProposalSource['proposed_by']> | null;
+  /** The files it brought to this run; `null` = this run's own set is not on record. */
+  files: Array<{ name: string; sha256: string | null }> | null;
+  /** An attachment: its bytes, who uploaded it, and the run that made these exact bytes (`null` = not known). */
+  sha256?: string | null;
+  uploaded_by?: ChatAttachment['uploaded_by'] | null;
+  made_by?: { run_id: string; ref: string } | null;
+}
+
+/**
+ * Something a run made that the engine's own record does not prove: read by crew from its records and the files themselves.
+ * It says nothing about whether a check was independent.
+ */
+export type RunMaterial =
+  /** Records of this kind could not be read. An empty list, without this entry, means the run made nothing on record. */
+  | { kind: 'unavailable'; what: 'documents' | 'apps' }
+  | {
+      kind: 'document';
+      /** `<project or _unfiled>/<document>`. */
+      ref: string;
+      version: number;
+      parent: number | null;
+      /** `generated`, `structural`, `theme`…; `null` = not on record. */
+      made_as: string | null;
+      run_id: string;
+      /** Lowercase hex over the exact bytes of the version's file as it is now, and how that compares with what was recorded
+       *  when it was written. */
+      sha256: string | null;
+      sha256_check: 'matches_record' | 'changed_since' | 'no_record' | 'unreadable';
+      /** `unavailable` = the reviews, this version or the one before it could not be read. */
+      from_review: RunMaterialReview[] | 'unavailable';
+      /** `withheld`: from a chat this viewer may not read. `unavailable`: the chat or its card is gone. `not_recorded`: the run
+       *  was not started from a card. */
+      sources: RunMaterialSource[] | 'withheld' | 'unavailable' | 'not_recorded';
+    }
+  | {
+      kind: 'app';
+      app: string;
+      version: number;
+      /** The git tree of the version. */
+      tree: string;
+      run_id: string;
+      /** Every agent that built it; `null` = only the last one is on record. */
+      builders: string[] | null;
+      last_builder: string | null;
+    };
 
 /** "Codex and Claude Code: one writes, the other checks": two distinct eligible seats (never who writes). */
 export interface ProposalHelpers {
@@ -11148,7 +11469,12 @@ export interface ArtifactProposal {
   words?: string;
   details?: string[];
   /** (api-types 0.247.0) Server-verified source of a removable input. The check covers only the original answer. */
-  priorInput?: { runId: string; quote: string; evidence: 'saved' | 'reviewed' };
+  priorInput?: {
+    runId: string; quote: string; evidence: 'saved' | 'reviewed';
+    /** (api-types 0.249.0) `evidence` was read from the typed review record. ABSENT on a proposal saved before it, whose
+     *  `reviewed` rested on the reviewer's own text: treat that one as `saved`. */
+    typedReview?: true;
+  };
   /** The values given for the job's other inputs (a demo's address, the requirements picked), as Go launches them. */
   inputs?: Record<string, ProposalInputValue>;
   /** A QE skip the person gave (shown in the sentence, carried in the launch). */
@@ -11314,6 +11640,10 @@ export interface ChatProposalDecisionBody {
   /** Accept reduced assurance on a job's Go. Else 400 `reduced_assurance_not_applicable`.
    * A refused launch's `retryWith: { reducedAssurance: true }` can be sent with Go again. */
   reducedAssurance?: boolean;
+  /** (api-types 0.249.0) With `go` on a create or refine whose card has ONE helper (`helpers.check`): the person allows that helper's stand-in
+   *  to check it, for this job. Without it or a saved `standInReview: 'always'`, Go answers 409 `stand_in_choice` with
+   *  `retryWith: { standIns: true }` and starts nothing. On any other card: 400 `stand_ins_not_applicable`. */
+  standIns?: true;
   /**
    * (api-types 0.196.0, operator ruling 2026-11-06) How a JOB's Start runs: `true` = a power run (one orchestrator
    * session, no plan-approval gate; the deliver gate and what policy requires still hold), `false` = it stops at its
@@ -11474,6 +11804,8 @@ export interface ChatAttachment {
   sha256: string;
   /** ISO-8601. */
   createdAt: string;
+  /** Who uploaded it (not who made it). ABSENT on older files. */
+  uploaded_by?: { kind: ActorKind; id: string };
 }
 
 /** The caps an upload and a message are held to (also on every 413). */
@@ -12217,6 +12549,19 @@ export interface CampaignRunSpec {
   /** The registered `WorkflowDef` id this node's Run follows — for a deterministic scenario node,
    *  the per-node composed Tool workflow (`campaign-<campaign>-<node>`). */
   workflow_id?: string | null;
+  /** (api-types 0.249.0) The project this node's Run is launched in: its rules are in force from the first plan on.
+   *  ABSENT = none was named, or an older engine, which launches it unfiled. */
+  project_id?: string | null;
+  /** (engine wire, `Core.supportsCampaignReviewRouting`) This node's work may be checked by a fresh session of the same agent
+   *  when no other can. The daemon sets it from the saved setting alone. All four ABSENT = a command job, a job that keeps
+   *  its own review, or an older engine. */
+  stand_in_aware?: boolean;
+  /** The engine assigns that checker itself. ABSENT on an aware node = it asks at its own gate. Never a consent. */
+  review_routing?: 'automatic' | 'judge_only';
+  /** Each agent's selectable models, so the check can run on another one. */
+  stand_in_models?: Record<string, { defaultModel: string; models: string[] }>;
+  /** Agents that made what this node checks. */
+  parties?: string[];
   /** (api-types 0.122.0; engine wire, QE acceptance) The node's own skip of a required QE acceptance, with its reason
    *  — labelled on the node's run, gates and delivery. Absent unless the def set it (crew's
    *  scenarios do not); refused beside `force_qe_acceptance` and on a workflow that does not
@@ -12433,6 +12778,10 @@ export interface LaunchCampaignBody {
 export interface LaunchCampaignResponse {
   campaignId: string;
   runIds?: string[];
+  /** (api-types 0.249.0) Present with a `projectId`: whether every job was launched in that project. `false` = the engine
+   *  is older and launched them outside any project, as before; {@link notice} says it in words. */
+  projectApplied?: boolean;
+  notice?: string;
 }
 
 /**
@@ -12886,6 +13235,8 @@ export interface GardenRequiredBody {
   error: string;
   /** The minimum wicked-garden version, e.g. `"12.40.0"`. */
   required: string;
+  /** (api-types 0.249.0) Garden is out of date, unpublished, or awaiting a fix described by {@link SkillsRefusalCause}. */
+  cause?: 'garden_too_old' | 'garden_not_published' | Exclude<SkillsRefusalCause, 'garden_missing'>;
 }
 
 /**
@@ -12990,6 +13341,8 @@ export interface BaseSkillRefusedResponse {
   error: string;
   baseSkill: BaseSkillPosture | null;
   remedy: string;
+  /** (api-types 0.249.0) What prevented the skills from becoming available, if known. */
+  cause?: SkillsRefusalCause;
 }
 
 // ── Diagnostics — the state-home classification (additive; wicked-core#411 / wicked-crew#497) ───
@@ -15250,7 +15603,15 @@ export interface WatchEventFrame {
  */
 export type WatchCoverage =
   | { entry_id: string; state: 'checked' }
-  | { entry_id: string; state: 'not_checked'; reason: string };
+  | {
+      entry_id: string;
+      state: 'not_checked';
+      reason: string;
+      /** Finished run without retained Watch state. Whether this check ran is unknown. */
+      history_unavailable?: true;
+      /** No applicable input on a completed run (for example, no delivery). */
+      not_applicable?: true;
+    };
 
 /** `GET /watch?project=&kind=&run=&since=&limit=`: the feed fold, newest first. */
 export interface WatchFeedResponse {
@@ -15261,8 +15622,8 @@ export interface WatchFeedResponse {
    */
   cleared?: WatchFindingCleared[];
   /**
-   * Present with `run=` only. On an ENDED run (crew#828) an entry that saw nothing to judge says
-   * "nothing to check: …", never the in-progress "… yet".
+   * Present with `run=` only. On an ended run, distinguish a retained run with no applicable input
+   * for an entry from `history_unavailable`, where the registry has no retained state for the run.
    */
   coverage?: WatchCoverage[];
   /**
@@ -15725,7 +16086,8 @@ export interface DecidedGatesResponse {
  * `GET|PUT /deliveries/freeze` — the one switch that holds every deliver gate. While `frozen`, an
  * approve of a gate that would run a deliver unit answers 409 `{code: "deliveries_frozen"}` and
  * `POST /runs/:id/deliver` refuses the same way; the gate stays open, so unfreezing lets the same
- * approve through. A run launched with `deliverGate: "auto"` has no gate and is not held.
+ * approve through. It holds every delivery Wicked makes itself, those of a
+ * run launched with `deliverGate: "auto"` too; not a push already under way, nor a workflow step that pushes with its own command.
  * Audited as `deliveries.frozen {reason?}` / `deliveries.unfrozen`; a restart keeps the freeze.
  */
 export interface DeliveryFreezeState {
@@ -15741,6 +16103,39 @@ export interface DeliveryFreezeState {
 export interface PutDeliveryFreezeBody {
   frozen: boolean;
   reason?: string;
+}
+
+// ── Require review by another agent ───────────────────────────────────────────────────────────
+
+/**
+ * `GET|PUT /governance/review-minimum[?projectId=]`: the installation's switch, or one project's. While it counts,
+ * work that cannot get a review by another agent waits. A project can never loosen the installation's switch.
+ * 501 `review_minimum_unsupported`: the engine has no such switch. 503 `review_minimum_unreadable`: treat as required.
+ */
+export interface ReviewMinimum {
+  /** What this scope itself says. */
+  required: boolean;
+  /** Counts up with every change of this scope; a write must name the one it read. */
+  sequence: number;
+  /** What counts here: this scope or the installation. */
+  effectiveRequired: boolean;
+}
+
+/**
+ * `GET|PUT /governance/delivery-approval`, for the whole installation: a person approves before work that no other agent
+ * reviewed is pushed, opened as a pull request or published. `required: false` is the bypass, off on every new and
+ * upgraded installation. "Require review by another agent" and every gate a person must answer still win over it.
+ * 501 `delivery_approval_unsupported`, 503 `delivery_approval_unreadable`: never read either as a bypass.
+ */
+export interface DeliveryApproval {
+  required: boolean;
+  sequence: number;
+}
+
+/** `PUT` of either switch. A human admin's only (403 `human_only`); 409 `review_policy_stale` when changed since. */
+export interface PutGovernanceSwitchBody {
+  required: boolean;
+  expectedSequence: number;
 }
 
 // ── MCP tools registry (DES-MCP-TOOLS-001 §5, §8, slice S2; api-types 0.58.0) ─────────────────
@@ -20239,9 +20634,15 @@ export interface AppReceipt {
    */
   restoredFrom?: { version: number; originKind: 'you' | 'reviewed' | 'accepted'; originVersion: number };
   /** `accepted`: a one-seat turn the person accepted: the run, the seat that built it and who accepted it. No reviewer exists. */
-  acceptance?: { runId: string; builder: string; acceptedBy: string };
+  acceptance?: { runId: string; builder: string; acceptedBy: string; /** As on `review`. */ builders?: string[] };
   /** `reviewed`: the turn's run and the seats that built and reviewed it (always distinct). */
-  review?: { runId: string; builder: string; reviewer: string };
+  review?: {
+    runId: string;
+    builder: string;
+    reviewer: string;
+    /** Every seat that built it, `builder` (the last one) included. ABSENT on receipts from before it: then only the last is known. */
+    builders?: string[];
+  };
   /** `published`: the publish run, the manifest digest and each produced artifact's digest. */
   publish?: { runId: string; manifestDigest: string; artifacts: Record<string, string> };
 }
@@ -20332,6 +20733,8 @@ export interface AppTurnRecord {
   summary: string | null;
   /** `landed`: the seats that built it and reviewed it (distinct). */
   builder: string | null;
+  /** Every seat that built it, `builder` (the last one) included. ABSENT while nothing was built, and on older turns. */
+  builders?: string[];
   reviewer: string | null;
   /** Not landed: a stable code (`check_failed`, `review_refused`, `launch_refused`, `cancelled`, …) and crew's words. */
   code: string | null;
@@ -20343,6 +20746,20 @@ export interface AppTurnRecord {
    * recorded before it.
    */
   rules?: AppTurnRule[];
+  /**
+   * (api-types 0.249.0, crew#2277) `running` and parked on a question only a person can answer. The run's open gate
+   * (`GET /runs/:id/gate`) lists the answers, Stop among them; the app stays read-only until one is given. ABSENT while
+   * the run works and once the turn has ended.
+   */
+  waiting?: AppTurnWaiting;
+}
+
+/** (api-types 0.249.0, crew#2277) What a running app turn waits for. */
+export interface AppTurnWaiting {
+  /** `review_refused` | `stand_in_needed` | `rules_unchecked` | `question` (any other gate) | `unknown` (its record can't be read now). */
+  code: string;
+  /** What happened and what the person can do, in crew's words (at most 2000 characters). */
+  reason: string;
 }
 
 /** (crew#1379) A steering rule a refused app turn broke. */

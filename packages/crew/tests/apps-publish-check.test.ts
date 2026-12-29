@@ -521,9 +521,12 @@ describe('the consent card', () => {
 
 
 describe('publish review regressions', () => {
+  // Keep the mandatory Python probe bounded inside the test's own deadline.
+  const intelMacPr = process.env['GITHUB_ACTIONS'] === 'true' && process.env['GITHUB_EVENT_NAME'] === 'pull_request'
+    && process.platform === 'darwin' && process.arch === 'x64';
   it('runs mandatory driver and allowlisted-server probes without a browser', () => {
-    expect(() => execFileSync('python3', [join(HERE, 'support', 'apps-render-probes.py'), RENDER_SCRIPT], { stdio: 'pipe', timeout: 20_000 })).not.toThrow();
-  });
+    expect(() => execFileSync('python3', [join(HERE, 'support', 'apps-render-probes.py'), RENDER_SCRIPT], { stdio: 'pipe', timeout: intelMacPr ? 40_000 : 20_000 })).not.toThrow();
+  }, intelMacPr ? 50_000 : undefined);
 
   it.each(['sources', 'queries', 'actions'] as const)('refuses a fresh %s contract that differs from the persisted tree', async (part) => {
     const deps = depsFor({ actions: [ASSIGN], digest: 'a'.repeat(64) });
