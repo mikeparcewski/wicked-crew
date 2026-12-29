@@ -80,8 +80,9 @@ jobs:
   check:
     name: ${{ matrix.check_name }}
     runs-on: ${{ matrix.os }}
-    # A slow macOS runner needs 32 to 42 minutes; 45 cancelled a run whose tests were all passing.
-    timeout-minutes: 60
+    # Intel PR runners can spend 30 minutes building Core before the suite starts.
+    # Keep a bound on the full job and preserve the limit on all other runners.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 90 || 60 }}
     strategy:
       fail-fast: false
       matrix:
