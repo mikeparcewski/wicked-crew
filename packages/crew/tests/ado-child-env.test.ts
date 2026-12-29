@@ -344,11 +344,14 @@ describe('crew#1843 STATIC: only the header helper and the post-hoc deliver scri
 });
 
 describe('crew#1843 STATIC (AST): every crew child-process call passes an env built by a crew child-env helper', () => {
+  // The full source scan can exceed 30 s on a hosted Intel Mac during the PR suite.
+  const intelMacPr = process.env['GITHUB_ACTIONS'] === 'true' && process.env['GITHUB_EVENT_NAME'] === 'pull_request'
+    && process.platform === 'darwin' && process.arch === 'x64';
   it('finds no call without one', () => {
     const { calls, uncovered } = uncoveredChildCalls(srcFiles());
     expect(calls, 'the scan saw the child-process calls').toBeGreaterThan(40);
     expect(uncovered, 'these calls hand a child the daemon env (the raw Azure DevOps credential among it)').toEqual([]);
-  });
+  }, intelMacPr ? 60_000 : undefined);
 
   it('recognizes the Estate scrubber while rejecting raw env reintroduction after it', () => {
     const S = 'spawn';
