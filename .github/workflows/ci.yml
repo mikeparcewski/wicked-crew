@@ -56,12 +56,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # The wicked-core revision crew is tested against. `main` is deliberate: these two repos move
-  # together, and the point of building from source is to catch drift the day it lands rather than at
-  # the next publish. Pin to a tag if crew ever needs to trail core. A pull_request may name a paired
-  # core branch instead (the `wicked-core-ref:` PR-body marker, resolved by the `core_ref` step below,
-  # crew#508); push to main and the release pipeline never do.
-  WICKED_CORE_REF: main
+  # Build the same Core release declared in packages/crew/package.json. Update this tag
+  # with the dependency, the release fetch script and the checkout policy. A paired
+  # pull request can still exercise a proposed Core branch using the resolver below.
+  WICKED_CORE_REF: core-ts-v0.19.2
   # Offline embedder — the memory engine must not download a model in CI (matches the tests' default).
   WICKED_MEMORY_EMBEDDER: hash
 
@@ -116,10 +114,10 @@ jobs:
       # Honoured ONLY on pull_request events, and ONLY when <branch> is the head of an OPEN PR on
       # mikeparcewski/wicked-core itself (not a fork): a typo, a stranger's ref or a branch with no PR
       # fails THIS step, loudly. A marker whose core PR has MERGED resolves to the default instead —
-      # that is the post-merge re-run against main the pairing needs, with no body edit. The effective
+      # a post-merge run then checks the declared release without a body edit. The effective
       # ref is a check annotation and the job summary, so a reviewer sees what the PR was judged
       # against. push to main, tags and the release pipeline never read the marker
-      # (scripts/fetch-core-checkout.mjs keeps main; tests/core-checkout-policy.test.ts pins all of it).
+      # (scripts/fetch-core-checkout.mjs uses the same release; tests/core-checkout-policy.test.ts pins all of it).
       - name: Resolve the wicked-core ref (`wicked-core-ref:` PR-body marker, crew#508)
         id: core_ref
         shell: bash
@@ -211,13 +209,13 @@ jobs:
         run: npm ci
 
       # crew#1903: typecheck against the wicked-core-ts the lockfile installs, before the next step
-      # links core main over it. A user's `npm ci` gets the published package, not core main. #1893
+      # links a Core source build over it. A user's `npm ci` gets the published package. #1893
       # used a field only core main had (TS2339 against the lockfile's 0.15.49), and crew main stopped
-      # compiling for 1h25m while every check here stayed green. The core-main typecheck below stays
+      # compiling for 1h25m while every check here stayed green. The source-build typecheck below stays
       # as the seam check. This runs inside the required ubuntu check, so it blocks a merge with no
       # ruleset change; the macOS leg skips it, as it skips the other static checks. The first line
       # fails the step unless node_modules holds the lockfile's own version as a real install, not a
-      # link, so a reordered job cannot turn this into a core-main typecheck. To use an engine field
+      # link, so a reordered job cannot turn this into a source-build typecheck. To use an engine field
       # that is not published yet, widen the type locally (see LaunchOptions in
       # src/core/adapter.ts) until the lockfile moves.
       - name: Typecheck against the lockfile's published wicked-core-ts (no core-main override)

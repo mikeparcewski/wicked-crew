@@ -125,7 +125,7 @@ describe('one resolver, one policy', () => {
 
 // crew#508: a lockstep PR may name the core ref it is built against — and ONLY a PR may. These audit
 // the workflow and the fetch script structurally (parsed YAML, not grep), so the override can never
-// quietly widen to main pushes or the release, and the default can never silently stop being main.
+// quietly widen to main pushes or the release, and every default must match the published dependency.
 describe('a lockstep PR may name the wicked-core ref it is built against (crew#508) — pull_request only', () => {
   interface Step {
     name?: string;
@@ -146,7 +146,13 @@ describe('a lockstep PR may name the wicked-core ref it is built against (crew#5
   const resolver = steps.find((s) => s.id === 'core_ref');
   const coreCheckout = steps.find((s) => s.uses?.startsWith('actions/checkout') && s.with?.['repository'] === 'mikeparcewski/wicked-core');
 
-  it('the workflow default is the same main every other environment uses', () => {
+  it('the workflow and local checkout default to the exact Core release Crew installs', () => {
+    const manifest = JSON.parse(readFileSync(join(CREW_REPO_ROOT, 'packages', 'crew', 'package.json'), 'utf8')) as {
+      dependencies: Record<string, string>;
+    };
+    const version = manifest.dependencies['wicked-core-ts'];
+    expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(CORE_DEFAULT_REF).toBe(`core-ts-v${version}`);
     expect(workflow.env?.['WICKED_CORE_REF']).toBe(CORE_DEFAULT_REF);
   });
 
@@ -177,7 +183,7 @@ describe('a lockstep PR may name the wicked-core ref it is built against (crew#5
     expect(run).toMatch(/is not a plausible branch name.*exit 1/);
   });
 
-  it('the release path keeps main: the fetch script defaults to it and the release workflow passes no override', () => {
+  it('the release fetch uses the same tag and the release workflow passes no override', () => {
     const script = readFileSync(join(CREW_REPO_ROOT, 'scripts', 'fetch-core-checkout.mjs'), 'utf8');
     expect(script).toMatch(new RegExp(`process\\.env\\['WICKED_CORE_REF'\\] \\?\\? '${CORE_DEFAULT_REF}'`));
     const release = readFileSync(join(CREW_REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8');
