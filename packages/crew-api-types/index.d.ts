@@ -19828,6 +19828,46 @@ export interface DefaultEvalReport {
   counts: { real: number; synthetic: number; modelLabelled: number; unscored: number; baseline: number };
   /** The minimum n a figure needs before it is called (and the calibration minimum). */
   minimums: { rate: number; calibration: number };
+  /** (api-types 0.250.0) The steering figure case by case: what fired, what it missed, what it blocked by mistake.
+   *  Absent when the run scored no steering case (the suite was not asked for, or it had no case). */
+  steering?: DefaultEvalSteeringDetail;
+}
+
+/** (api-types 0.250.0) One steering case named in a report. An eval sample gives its id, steering type and description
+ *  (the sample's label); a captured live governance decision gives its case id, the deny condition and the decision's
+ *  summary. Text is one line, without control characters or home paths, and capped. */
+export interface DefaultEvalSteeringSample {
+  id: string;
+  steeringType: string;
+  description: string | null;
+  /** `eval`: a sample of the pinned steering eval. `captured`: a live governance decision from the run store. */
+  origin: 'eval' | 'captured';
+}
+
+/**
+ * (api-types 0.250.0) What the steering figure is made of: exactly the cases it scores (the pinned steering eval's
+ * per-sample results, the same verdicts the Evaluate page shows, plus any captured live governance decisions), so
+ * every count here agrees with the figure's n. Agreement counts a good case left alone as right, so with no blocking
+ * rule firing it is the share of good cases.
+ */
+export interface DefaultEvalSteeringDetail {
+  /** The stored steering eval run the samples came from; `'mixed'` when they came from more than one. */
+  evalRunId: string | null;
+  /** Every steering eval run the samples came from, sorted. */
+  evalRunIds: string[];
+  /** The figure's cases: eval samples plus captured decisions. */
+  cases: number;
+  evalSamples: number;
+  captured: number;
+  /** Cases a blocking rule fired on. */
+  fired: number;
+  unscored: number;
+  /** Bad cases allowed (expected block, observed allow). */
+  missed: DefaultEvalSteeringSample[];
+  /** Good cases blocked (expected allow, observed block). */
+  unexpected: DefaultEvalSteeringSample[];
+  /** Said next to the figure, never hidden; `null` when the numbers need none. */
+  caveat: string | null;
 }
 
 export interface DefaultEvalSummary {

@@ -18,7 +18,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type { DefaultEvalReport } from './types.js';
+import type { DefaultEvalReport, SteeringDetail, SteeringSample } from './types.js';
 
 export interface CliArgs {
   /** `null` until named: the CLI never guesses a port, since a default could reach another daemon. */
@@ -62,6 +62,22 @@ function pct(v: number | null): string {
   return v === null ? '—' : `${Math.round(v * 100)}%`;
 }
 
+/** The steering figure case by case, from exactly the cases it scores: what fired, what was missed, what was
+ *  blocked by mistake, what was not scored, and the caveat the figure carries. */
+function steeringLines(d: SteeringDetail): string[] {
+  const sample = (x: SteeringSample): string =>
+    `      - ${x.id} (${x.steeringType}${x.origin === 'captured' ? ', captured live decision' : ''})${x.description !== null ? `: ${x.description}` : ''}`;
+  const from = d.evalRunIds.length === 0 ? 'no steering eval' : d.evalRunIds.length === 1 ? `steering eval ${d.evalRunIds[0]}` : `steering evals ${d.evalRunIds.join(', ')} (mixed)`;
+  return [
+    `    ${from}: ${d.cases} cases (${d.evalSamples} eval samples, ${d.captured} captured live decisions), ${d.fired} fired, ${d.unscored} not scored`,
+    ...(d.caveat !== null ? [`    caveat: ${d.caveat}`] : []),
+    `    missed denials (${d.missed.length}): bad cases allowed, no blocking rule fired`,
+    ...d.missed.map(sample),
+    `    unexpected blocks (${d.unexpected.length}): good cases blocked, false alarms on good work`,
+    ...d.unexpected.map(sample),
+  ];
+}
+
 /** The plain summary: one line per suite, too-few marked, then the drift keys. */
 export function summaryLines(r: DefaultEvalReport): string[] {
   const lines = [
@@ -72,6 +88,7 @@ export function summaryLines(r: DefaultEvalReport): string[] {
     const a = s.combined.agreement;
     const figure = a.n === 0 ? 'no cases' : a.tooFew ? `too few cases (n=${a.n})` : `${pct(a.value)} agree (${pct(a.lo)}–${pct(a.hi)}, n=${a.n})`;
     lines.push(`  ${s.suite}: ${figure}; trend ${s.trend.word}`);
+    if (s.suite === 'steering' && r.steering !== undefined) lines.push(...steeringLines(r.steering));
   }
   for (const d of r.drift) {
     lines.push(`  drift ${d.suite} ${d.inputKey} by ${d.axis}: ${Object.entries(d.observed).map(([p, v]) => `${p}=${v.join('|')}`).join(', ')}`);

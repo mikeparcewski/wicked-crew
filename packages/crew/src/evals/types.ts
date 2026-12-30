@@ -44,6 +44,9 @@ export type SliceScore = W.DefaultEvalSliceScore;
 export type TrendWord = W.DefaultEvalTrend;
 export type SuiteScore = W.DefaultEvalSuiteScore;
 export type DriftKey = W.DefaultEvalDriftKey;
+/** (api-types 0.250.0) The steering figure case by case, and one case named in it. */
+export type SteeringDetail = W.DefaultEvalSteeringDetail;
+export type SteeringSample = W.DefaultEvalSteeringSample;
 
 export type {
   DefaultEvalReport,

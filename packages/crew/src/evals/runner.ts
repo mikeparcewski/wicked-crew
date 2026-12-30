@@ -7,6 +7,7 @@
 import { driftKeys, normalizationRate, scoreSlice, slices } from './score.js';
 import { rate, trendOf, MIN_CALIBRATION, MIN_CASES } from './stats.js';
 import { generateSynthetic } from './synthetic.js';
+import { steeringDetailOf } from './steering.js';
 import type { ReplaySet } from './replay.js';
 import { SUITE_IDS, type DefaultEvalReport, type DefaultEvalSummary, type EvalCase, type SliceScore, type SuiteId, type SuiteScore } from './types.js';
 
@@ -178,6 +179,8 @@ export async function runDefaultEvals(input: RunInput): Promise<{ report: Defaul
     },
     minimums: { rate: MIN_CASES, calibration: MIN_CALIBRATION },
   };
+  const steering = wanted.has('steering') ? steeringDetailOf(cases) : undefined;
+  if (steering !== undefined) report.steering = steering;
   return { report, cases };
 }
 
