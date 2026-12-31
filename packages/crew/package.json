@@ -64,7 +64,7 @@
     "libpg-query": "^17.8.2",
     "mysql2": "^3.25.0",
     "postgres": "^3.4.9",
-    "semver": "^7.6.0",
+    "semver": "^7.8.6",
     "smol-toml": "^1.9.1",
     "wicked-core-ts": "0.19.2",
     "wicked-ledger": "^0.7.0",
