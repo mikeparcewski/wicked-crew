@@ -40,6 +40,7 @@ mentioned only where a daemon release depends on them.
 
 ### Added
 
+- **Optional fields for chat and decisions (api-types 0.250.0).** Clients can show why a chat returned an empty reply and which option an operator chose on a given attempt. Older daemons omit these fields.
 - **`GET /system` says which opening of a gate each waiting run is at (api-types 0.247.0).** `runs[].gate` now carries `gateSeq`, the number `GET /runs/:id/gate` already gives and a decision already sends back, so a client can tell a gate that was asked again from the one it is showing. It is absent when the engine does not number the opening. An additive field; nothing else changes.
 - **Crew reports whether the installed engine supports helper gates.** `GET /health` now carries `capabilities.chatHelperGates`. It is `true` only when chat job proposals are on and the engine says it supports helper gates. With the published `wicked-core-ts` 0.19.2 it is `false`.
 - **Studio serves the page shell again after an update.** Different builds can have the same file size and timestamp. The server no longer uses those validators for the page. Hashed assets keep their long cache lifetime.
