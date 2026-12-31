@@ -1531,6 +1531,9 @@ export interface AgentSession {
    * gate at a creator or research step, or after Continue in Build, is a real gate.
    */
   ask_turn?: true;
+  /** (api-types 0.250.0) On an ask turn, the last recorded seat reply failed with this system status.
+   *  Absent when there is no such status or the daemon predates it. */
+  ask_turn_system_status?: ChatSystemStatus;
   /** (item 73) {@link JobState}. ABSENT on older daemons. */
   job_state?: JobState;
   /**
@@ -1581,6 +1584,20 @@ export interface TeamPlanState {
    * will contain is not known yet. ABSENT once the plan is scoped (or when none needed scoping).
    */
   scope?: TeamPlanScopeHold;
+  /** (api-types 0.250.0) The deciding step requires a choice from the operator before this run can
+   *  finish. The engine omits this field on older runs and when no choice is required. */
+  requires_operator_pick?: boolean;
+  /** (api-types 0.250.0) Choices the operator made from the deciding step's offered options.
+   *  Absent when empty. A previous attempt's choice does not satisfy a new attempt. */
+  operator_picks?: OperatorPick[];
+}
+
+/** (api-types 0.250.0) One choice recorded by the engine for an operator's answer to an elicitation. */
+export interface OperatorPick {
+  ord: number;
+  attempt: number;
+  elicitation_id: string;
+  answer: string;
 }
 
 /** The launch plan the PA is scoping (the engine's `ScopeHold`). */
@@ -3324,6 +3341,8 @@ export interface CoreEvent {
   stepStatus?: 'ok' | 'failed' | 'cancelled' | 'elicitation_failed' | 'timed_out';
   /** `unitOutputDelta` (api-types 0.5.1): one streamed chunk of a worker's live output text. */
   text?: string;
+  /** (api-types 0.250.0) On a failed `chatReply`, the daemon's system status for this answer. */
+  system_status?: ChatSystemStatus;
   // unitPlanned enrichment fields — the wire spelling is camelCase (event_to_json);
   // the snake_case variants are kept for older daemons.
   stage?: string;
@@ -10804,6 +10823,13 @@ export interface ChatUsage {
   costUsd: number | null;
 }
 
+/** (api-types 0.250.0) The daemon found no visible answer after removing hidden blocks.
+ *  Display `reason` as a system message, separately from the seat's reply. */
+export interface ChatSystemStatus {
+  code: 'empty_reply';
+  reason: string;
+}
+
 /**
  * One record of a chat's persisted transcript (api-types 0.38.0; DES-L5 D-13): the daemon appends
  * the operator's message and every seat's reply to `<state home>/chats/<id>.jsonl` for the CHAT'S
@@ -10836,7 +10862,9 @@ export type ChatTranscriptRecord =
     }
   /** `partial` (additive): with `ok: false` only, the part of the unfinished answer that was shown before it was stopped or
    *  failed. ABSENT when nothing was shown. `text` says why there is no answer. */
-  | { at: number; turnId: string; kind: 'seat'; cliKey: string; text: string; ok: boolean; usage: ChatUsage | null; partial?: string }
+  | { at: number; turnId: string; kind: 'seat'; cliKey: string; text: string; ok: boolean; usage: ChatUsage | null; partial?: string;
+      /** (api-types 0.250.0) Present only on a failed reply. For `empty_reply`, `text` is empty. */
+      system_status?: ChatSystemStatus }
   /** (additive) The person declined the plan this chat's answer had proposed (`turnId`: the message it answered): nothing of
    *  it was done, and it is not open work. A skin that does not know this kind ignores it. */
   | { at: number; turnId: string; kind: 'plan_declined'; by: string; note: string | null }
@@ -19828,6 +19856,46 @@ export interface DefaultEvalReport {
   counts: { real: number; synthetic: number; modelLabelled: number; unscored: number; baseline: number };
   /** The minimum n a figure needs before it is called (and the calibration minimum). */
   minimums: { rate: number; calibration: number };
+  /** (api-types 0.250.0) The steering figure case by case: what fired, what it missed, what it blocked by mistake.
+   *  Absent when the run scored no steering case (the suite was not asked for, or it had no case). */
+  steering?: DefaultEvalSteeringDetail;
+}
+
+/** (api-types 0.250.0) One steering case named in a report. An eval sample gives its id, steering type and description
+ *  (the sample's label); a captured live governance decision gives its case id, the deny condition and the decision's
+ *  summary. Text is one line, without control characters or home paths, and capped. */
+export interface DefaultEvalSteeringSample {
+  id: string;
+  steeringType: string;
+  description: string | null;
+  /** `eval`: a sample of the pinned steering eval. `captured`: a live governance decision from the run store. */
+  origin: 'eval' | 'captured';
+}
+
+/**
+ * (api-types 0.250.0) What the steering figure is made of: exactly the cases it scores (the pinned steering eval's
+ * per-sample results, the same verdicts the Evaluate page shows, plus any captured live governance decisions), so
+ * every count here agrees with the figure's n. Agreement counts a good case left alone as right, so with no blocking
+ * rule firing it is the share of good cases.
+ */
+export interface DefaultEvalSteeringDetail {
+  /** The stored steering eval run the samples came from; `'mixed'` when they came from more than one. */
+  evalRunId: string | null;
+  /** Every steering eval run the samples came from, sorted. */
+  evalRunIds: string[];
+  /** The figure's cases: eval samples plus captured decisions. */
+  cases: number;
+  evalSamples: number;
+  captured: number;
+  /** Cases a blocking rule fired on. */
+  fired: number;
+  unscored: number;
+  /** Bad cases allowed (expected block, observed allow). */
+  missed: DefaultEvalSteeringSample[];
+  /** Good cases blocked (expected allow, observed block). */
+  unexpected: DefaultEvalSteeringSample[];
+  /** Said next to the figure, never hidden; `null` when the numbers need none. */
+  caveat: string | null;
 }
 
 export interface DefaultEvalSummary {

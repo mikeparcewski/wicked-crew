@@ -18,6 +18,7 @@ mentioned only where a daemon release depends on them.
 
 ### Fixed
 
+- **Evaluate rules names what the steering figure missed and what it blocked by mistake.** The `run-evals` report kept only the agreement figure, such as "41% agree, n=27". It now also saves and prints, for the cases that figure scores, how many a blocking rule fired on, each bad case let through and each good case blocked, and how many were not scored. When no blocking rule fired, it says that agreement is then only the share of good cases. Captured live governance decisions in the figure are listed and counted too. The report's new optional `steering` field (api-types 0.250.0) carries this. The score itself has not changed.
 - **When a chat change to a document is refused because a figure has no source, the message now names the figure.** It used to say only "1 uncited-number". It now shows the figure and the text around it, and says what you can do: ask again with the source or without that figure, and first remove by hand a figure you typed yourself. What is refused does not change.
 - **The domain model keeps the link from a value to the claim it belongs to.** `wicked-core-ts` 0.20.0 writes this link (`of`) as a list, and Crew read only a single number, so `GET /repos/:id/requirements` would have left it out. Crew now reads both and still answers one number.
 - **The message about an older Wicked Interactive service asks you to save first.** When someone started an older service for the same folder, Crew leaves it running and does not use it. Crew used to return only a stop command in its recovery hint, and stopping the service loses unsaved work. The message now names both versions and asks you to save open work, wait for document jobs, have the service stopped and open the document again.
@@ -39,6 +40,7 @@ mentioned only where a daemon release depends on them.
 
 ### Added
 
+- **Optional fields for chat and decisions (api-types 0.250.0).** Clients can show why a chat returned an empty reply and which option an operator chose on a given attempt. Older daemons omit these fields.
 - **`GET /system` says which opening of a gate each waiting run is at (api-types 0.247.0).** `runs[].gate` now carries `gateSeq`, the number `GET /runs/:id/gate` already gives and a decision already sends back, so a client can tell a gate that was asked again from the one it is showing. It is absent when the engine does not number the opening. An additive field; nothing else changes.
 - **Crew reports whether the installed engine supports helper gates.** `GET /health` now carries `capabilities.chatHelperGates`. It is `true` only when chat job proposals are on and the engine says it supports helper gates. With the published `wicked-core-ts` 0.19.2 it is `false`.
 - **Studio serves the page shell again after an update.** Different builds can have the same file size and timestamp. The server no longer uses those validators for the page. Hashed assets keep their long cache lifetime.

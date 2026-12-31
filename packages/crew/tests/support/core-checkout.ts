@@ -36,13 +36,12 @@
 // # Which REF (crew#508)
 //
 // WHERE the checkout is and WHICH REVISION of core it holds are two questions; this module owns the
-// policy for both. The revision default is `main` everywhere — CI's `WICKED_CORE_REF`, the release
-// pipeline's `scripts/fetch-core-checkout.mjs` — because the drift guards exist to catch the day
-// core main moves. The ONE override: a pull request may name a paired core branch with a PR-body
+// policy for both. The CI workflow and the release fetch script default to the tag
+// for Crew's declared Core version. A pull request may name a paired branch with the
 // line `wicked-core-ref: <branch>` ({@link CORE_REF_MARKER}); CI's `core_ref` step honours it only
 // on `pull_request` events and only when the branch is the head of an OPEN core PR (a merged one
 // resolves back to the default — the post-merge re-run). A guard green against a branch is green
-// against THAT branch; main's own run re-judges against core main after the pair merges.
+// against THAT branch; main's own run checks the declared release after the pair merges.
 // `tests/core-checkout-policy.test.ts` pins every clause of this against the workflow and the script.
 
 import { existsSync, readFileSync } from 'node:fs';
@@ -59,7 +58,7 @@ const REPO_ROOT = resolve(PKG_ROOT, '..', '..');
 export const CREW_REPO_ROOT: string = REPO_ROOT;
 
 /** The revision of core every automated environment defaults to (CI, release, local fetch). */
-export const CORE_DEFAULT_REF = 'main';
+export const CORE_DEFAULT_REF = 'core-ts-v0.19.2';
 
 /** The PR-body marker a lockstep PR uses to name the core branch it is built against (crew#508):
  *  one line, `wicked-core-ref: <branch>`. Honoured on pull_request events only. */

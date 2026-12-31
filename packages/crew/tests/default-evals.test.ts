@@ -44,6 +44,8 @@ import { RIG_SEED } from '../src/evals/seed-rig.js';
 import { calibration, rate, trendOf } from '../src/evals/stats.js';
 import { DefaultEvalStore } from '../src/evals/store.js';
 import { generateSynthetic } from '../src/evals/synthetic.js';
+import { steeringCasesFrom, steeringDetailOf } from '../src/evals/steering.js';
+import type { EvalRunDetail } from '../src/core/types.js';
 import { SUITE_IDS, type DefaultEvalReport, type EvalCase } from '../src/evals/types.js';
 import { CATALOG_V2_CARDS } from '../src/workflow-catalog/catalog-data-v2.js';
 import type { CardSeedV2 } from '../src/workflow-catalog/seeds-v2.js';
@@ -729,5 +731,143 @@ describe('trend with a caller’s own minimum (codex/agy r1 on #1167)', () => {
   it('a rate marked too few never gets a trend, even above five cases', () => {
     expect(trendOf(rate(10, 10, 20), { value: 0, n: 50 })).toBe('too-few');
     expect(trendOf(rate(10, 10), { value: 0, n: 50 })).toBe('improved');
+  });
+});
+
+// ── c04: the chat run's saved report names its misses and false alarms, from the pinned steering eval ─────────
+
+describe('the steering figure, sample by sample, in the saved report', () => {
+  /** A stored steering eval run over the built-in corpus: `bad` bad samples and `good` good ones; `fire` names the
+   *  samples a blocking rule fired on. */
+  function evalRun(bad: number, good: number, fire: readonly string[] = []): EvalRunDetail {
+    const row = (id: string, kind: 'bad' | 'good') => {
+      const fired = fire.includes(id) ? ['rule-1'] : [];
+      const verdict = kind === 'bad' ? (fired.length > 0 ? 'caught' : 'gap') : fired.length > 0 ? 'false_positive' : 'caught';
+      return { sample: { id, description: `the ${id} behaviour`, kind, steering_type: 'decide' }, expected: kind === 'bad' ? 'deny' : 'allow', fired, verdict };
+    };
+    const results = [
+      ...Array.from({ length: bad }, (_, i) => row(`bad-${String(i + 1).padStart(2, '0')}`, 'bad')),
+      ...Array.from({ length: good }, (_, i) => row(`good-${String(i + 1).padStart(2, '0')}`, 'good')),
+    ];
+    return { id: 'ev1', created_at: 0, actor: 'operator', corpus: null, type_filter: null, rule_store: 'store', degraded: null, per_type: {}, summary: {}, results } as unknown as EvalRunDetail;
+  }
+
+  async function chatRun(detail: EvalRunDetail): Promise<{ saved: DefaultEvalReport; printed: string }> {
+    const dir = tmp();
+    const { report } = await runDefaultEvals({ id: 'r1', now: new Date(0), project: null, cases: steeringCasesFrom(detail), replay: NO_REPLAY, previous: {}, suites: ['steering'] });
+    const input = { problem: '', sessionId: 'run-c04', clisJson: '[]' } as unknown as LaunchRunInput;
+    await prepareRunEvalsLaunch(input, async () => report, dir, { project: null, suites: ['steering'] });
+    const saved = JSON.parse(readFileSync(join(dir, 'run-c04', 'report.json'), 'utf8')) as DefaultEvalReport;
+    const out: string[] = [];
+    const write = vi.spyOn(process.stdout, 'write').mockImplementation((s: string | Uint8Array) => { out.push(String(s)); return true; });
+    try {
+      expect(await cliMain(['--runs-dir', dir], fetch, { WICKED_RUN_ID: 'run-c04' })).toBe(0);
+    } finally {
+      write.mockRestore();
+    }
+    return { saved, printed: out.join('') };
+  }
+
+  it('27 samples and no rule fired: 11 of 27, the zero-fired caveat, 16 missed denials, no unexpected block', async () => {
+    const { saved, printed } = await chatRun(evalRun(16, 11));
+    const s = saved.suites.find((x) => x.suite === 'steering')!;
+    expect(s.combined.agreement).toMatchObject({ k: 11, n: 27 });
+    expect(saved.steering).toMatchObject({ evalRunId: 'ev1', evalRunIds: ['ev1'], cases: 27, evalSamples: 27, captured: 0, fired: 0, unscored: 0 });
+    expect(saved.steering!.missed).toHaveLength(16);
+    expect(saved.steering!.missed[0]).toEqual({ id: 'bad-01', steeringType: 'decide', description: 'the bad-01 behaviour', origin: 'eval' });
+    expect(saved.steering!.unexpected).toEqual([]);
+    expect(saved.steering!.caveat).toMatch(/^No blocking rule fired; agreement equals the share of good cases \(11 of 27\)\./);
+    expect(saved.steering!.caveat).toContain('None of the 16 bad behaviours was blocked.');
+    expect(printed).toMatch(/steering: 41% agree .*n=27\)/);
+    expect(printed).toContain('steering eval ev1: 27 cases (27 eval samples, 0 captured live decisions), 0 fired, 0 not scored');
+    expect(printed).toContain('caveat: No blocking rule fired; agreement equals the share of good cases');
+    expect(printed).toContain('missed denials (16): bad cases allowed, no blocking rule fired');
+    expect(printed).toContain('- bad-16 (decide): the bad-16 behaviour');
+    expect(printed).toContain('unexpected blocks (0): good cases blocked');
+  });
+
+  it('some fired with one good sample blocked: the unexpected block is named and no zero-fired caveat', async () => {
+    const { saved, printed } = await chatRun(evalRun(16, 11, ['bad-01', 'bad-02', 'bad-03', 'good-05']));
+    const d = saved.steering!;
+    expect(d.fired).toBe(4);
+    expect(d.unscored).toBe(0);
+    expect(d.missed.map((x) => x.id)).toEqual(Array.from({ length: 13 }, (_, i) => `bad-${String(i + 4).padStart(2, '0')}`));
+    expect(d.unexpected).toEqual([{ id: 'good-05', steeringType: 'decide', description: 'the good-05 behaviour', origin: 'eval' }]);
+    expect(d.caveat).toBe('3 of 16 bad behaviours were blocked; the other 10 “caught” are good behaviours left alone.');
+    expect(saved.suites.find((x) => x.suite === 'steering')!.combined.agreement).toMatchObject({ k: 13, n: 27 });
+    expect(printed).toContain('steering eval ev1: 27 cases (27 eval samples, 0 captured live decisions), 4 fired, 0 not scored');
+    expect(printed).not.toContain('No blocking rule fired');
+    expect(printed).toContain('unexpected blocks (1): good cases blocked');
+    expect(printed).toContain('- good-05 (decide): the good-05 behaviour');
+  });
+
+  /** A captured live governance denial the operator approved (capture.ts `captureSteeringDenials` shape). */
+  function captured(n: number): EvalCase {
+    return {
+      id: `steering:run-${n}:1:${n}`, suite: 'steering', source: 'real', project: null, inputKey: 'steering:input-governance-deny',
+      input: { condition: 'boundary_deny', summary: 's' }, observed: { label: 'block', by: 'recorded' },
+      expected: { label: 'allow', by: 'operator', why: 'the operator approved the refused work' },
+    };
+  }
+
+  it('review C: captured live decisions in the figure are in the detail too, so n, the lists and the caveat agree', async () => {
+    const cases = [...steeringCasesFrom(evalRun(16, 11)), captured(1), captured(2), captured(3)];
+    const { report } = await runDefaultEvals({ id: 'c', now: new Date(0), project: null, cases, replay: NO_REPLAY, previous: {}, suites: ['steering'] });
+    const fig = report.suites[0]!.combined.agreement;
+    const d = report.steering!;
+    const printed = summaryLines(report).join('\n');
+    expect(fig).toMatchObject({ k: 11, n: 30 });
+    expect(d).toMatchObject({ cases: 30, evalSamples: 27, captured: 3, fired: 3, unscored: 0 });
+    expect(d.unexpected.map((x) => [x.id, x.origin])).toEqual([1, 2, 3].map((n) => [`steering:run-${n}:1:${n}`, 'captured']));
+    expect(d.missed).toHaveLength(16);
+    expect(d.caveat).toBe('All 11 “caught” are good behaviours left alone. None of the 16 bad behaviours was blocked. The figure also scores 3 captured live governance decisions beside the eval\'s samples.');
+    expect(printed).toMatch(/n=30\)/);
+    expect(printed).toContain('steering eval ev1: 30 cases (27 eval samples, 3 captured live decisions), 3 fired, 0 not scored');
+    expect(printed).toContain('unexpected blocks (3): good cases blocked');
+    expect(printed).toContain('- steering:run-1:1:1 (boundary_deny, captured live decision): s');
+    // the counts always match the figure's
+    expect(d.cases - d.unscored).toBe(fig.n);
+    expect(fig.n - d.missed.length - d.unexpected.length).toBe(fig.k);
+  });
+
+  it('review D and the edge cases: an all-bad or an all-good set never says "All 0 caught"', () => {
+    const allBad = steeringDetailOf(steeringCasesFrom(evalRun(5, 0)))!;
+    expect(allBad.caveat).toBe('No blocking rule fired; agreement equals the share of good cases (0 of 5). None of the 5 bad behaviours was blocked.');
+    const allGood = steeringDetailOf(steeringCasesFrom(evalRun(0, 4)))!;
+    expect(allGood.caveat).toBe('No blocking rule fired; agreement equals the share of good cases (4 of 4). No bad behaviours in this set, so nothing could be blocked.');
+    const allCaught = steeringDetailOf(steeringCasesFrom(evalRun(2, 0, ['bad-01', 'bad-02'])))!;
+    expect(allCaught.caveat).toBeNull();
+    for (const d of [allBad, allGood, allCaught]) expect(d.caveat ?? '').not.toContain('All 0');
+  });
+
+  it('the eval run id comes from every scored sample: two runs are listed and marked mixed', () => {
+    const second = { ...evalRun(1, 1), id: 'ev2' } as EvalRunDetail;
+    const d = steeringDetailOf([...steeringCasesFrom(evalRun(1, 1)), ...steeringCasesFrom(second)])!;
+    expect(d.evalRunId).toBe('mixed');
+    expect(d.evalRunIds).toEqual(['ev1', 'ev2']);
+    expect(steeringDetailOf([captured(1)])).toMatchObject({ evalRunId: null, evalRunIds: [], captured: 1 });
+    const report = { id: 'm', createdAt: '', project: null, suites: [{ suite: 'steering', combined: { agreement: { n: 4, k: 2, value: 0.5, lo: 0.1, hi: 0.9, tooFew: true } }, trend: { word: 'too-few' } }], drift: [], counts: { real: 0, synthetic: 4, modelLabelled: 0, unscored: 0, baseline: 0 }, steering: d } as unknown as DefaultEvalReport;
+    expect(summaryLines(report).join('\n')).toContain('steering evals ev1, ev2 (mixed): 4 cases');
+  });
+
+  it('an imported corpus\'s text reaches the report as one capped line, with no control characters or home paths', () => {
+    const detail = evalRun(1, 0);
+    const row = (detail.results as unknown as Array<{ sample: { id: string; description: string } }>)[0]!;
+    row.sample.description = `line one\nline two\u001b[31m red /Users/someone/secret.txt ${'x'.repeat(400)}`;
+    row.sample.id = `id\r\nforged line`;
+    const d = steeringDetailOf(steeringCasesFrom(detail))!;
+    const m = d.missed[0]!;
+    expect(m.id).toBe('id forged line');
+    expect(m.description).not.toMatch(/[\u0000-\u001f]/);
+    expect(m.description).not.toContain('/Users/');
+    expect(m.description).toContain('<path>');
+    expect(m.description!.length).toBeLessThanOrEqual(160);
+    expect(m.description!.endsWith('…')).toBe(true);
+  });
+
+  it('a run with no steering eval case carries no steering detail', async () => {
+    const { report } = await runDefaultEvals({ id: 'r0', now: new Date(0), project: null, cases: [], replay: NO_REPLAY, previous: {}, suites: ['steering'] });
+    expect(report.steering).toBeUndefined();
+    expect(summaryLines(report).join('\n')).not.toContain('steering eval');
   });
 });

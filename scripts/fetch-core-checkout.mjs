@@ -28,7 +28,7 @@
  *
  *   node scripts/fetch-core-checkout.mjs
  *   WICKED_CORE_DIR=/path/to/wicked-core node scripts/fetch-core-checkout.mjs   # use this instead
- *   WICKED_CORE_REF=some-branch node scripts/fetch-core-checkout.mjs            # default: main
+ *   WICKED_CORE_REF=some-branch node scripts/fetch-core-checkout.mjs            # default matches the declared release
  */
 
 import { spawnSync } from 'node:child_process';
@@ -39,13 +39,10 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 const DEST = process.env['WICKED_CORE_DIR'] ?? resolve(REPO_ROOT, '..', 'wicked-core');
-/** `main` matches crew's CI default (`WICKED_CORE_REF`), deliberately: the release must gate on the
- *  same revision of core that every merged PR was checked against, or the two disagree about what
- *  "green" is. Crew's CI may judge a PULL REQUEST against a paired core branch (the `wicked-core-ref:`
- *  PR-body marker, .github/workflows/ci.yml `core_ref` step, crew#508) — but a push to main and this
- *  script, which the release pipeline runs, never read that marker. `tests/core-checkout-policy.test.ts`
- *  pins this default; change it there too or not at all. */
-const REF = process.env['WICKED_CORE_REF'] ?? 'main';
+/** The release job and CI build the tag matching Crew's declared dependency.
+ *  The PR resolver in ci.yml may select a paired branch for that PR only.
+ *  tests/core-checkout-policy.test.ts checks the defaults against the manifest. */
+const REF = process.env['WICKED_CORE_REF'] ?? 'core-ts-v0.19.2';
 const URL = process.env['WICKED_CORE_URL'] ?? 'https://github.com/mikeparcewski/wicked-core.git';
 
 /** The same list `tests/support/core-checkout.ts` requires — a clone that exits 0 without these is
