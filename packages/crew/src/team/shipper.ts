@@ -205,6 +205,8 @@ export class AuditShipper {
   private stopped = true;
   private running = false;
   private delay = 2_000;
+  private failingSince: number | null = null;
+  private readonly deadIds = new Set<string>();
   private status: ShipperStatus = { unshippedBytes: 0, oldestUnshippedTs: null, lastAckAt: null, lastError: null, deadLetters: 0, epochs: 0 };
 
   constructor(private readonly deps: ShipperDeps) {
@@ -212,6 +214,16 @@ export class AuditShipper {
     this.log = deps.log ?? ((m) => console.warn(`[crew] ${m}`));
     this.source = this.loadSource();
     this.cursors = this.loadCursors();
+    try {
+      for (const l of readFileSync(this.path(DEAD_FILE), 'utf8').split('\n')) {
+        if (l.trim() === '') continue;
+        const id = (JSON.parse(l) as { id?: unknown }).id;
+        if (typeof id === 'string') this.deadIds.add(id);
+      }
+    } catch {
+      /* no dead-letter file yet */
+    }
+    this.status.deadLetters = this.deadIds.size;
   }
 
   private path(name: string): string {
@@ -288,8 +300,8 @@ export class AuditShipper {
         }
         let cur = this.cursors.files[src.file] ?? { offset: 0, epoch: 0 };
         if (src.kind === 'broker_call') {
-          if (cur.offset > 0 && !this.anchorHolds(abs, cur, size)) {
-            cur = { offset: this.relocate(abs, cur), epoch: 0 };
+          if (cur.offset > 0 && !anchorHolds(abs, cur, size)) {
+            cur = { offset: relocateAnchor(abs, cur), epoch: 0 };
             this.cursors.files[src.file] = cur;
             this.status.epochs += 1;
             this.log(`${src.file} was rewritten under its cursor: continuing from the last shipped call (content ids make a re-send a no-op)`);
@@ -320,8 +332,11 @@ export class AuditShipper {
             this.delay = Math.min(this.delay * 2, 60_000);
             const left = size - cur.offset;
             unshipped += left;
-            const ts = batch.lines[0]?.ts;
-            if (typeof ts === 'number' && (oldest === null || ts < oldest)) oldest = ts;
+            // The oldest waiting record's own stamp (`ts`, a decision's `at`, a broker call's `start`); a record with none
+            // counts from the first failure, so the lag warning waits its two minutes instead of firing on the first failed tick.
+            this.failingSince ??= this.now();
+            const ts = batch.lines[0]?.ts ?? this.failingSince;
+            if (oldest === null || ts < oldest) oldest = ts;
             this.status.unshippedBytes = unshipped;
             this.status.oldestUnshippedTs = oldest;
             return 'failed';
@@ -332,6 +347,7 @@ export class AuditShipper {
           this.saveCursors();
           this.status.lastAckAt = this.now();
           this.status.lastError = null;
+          this.failingSince = null;
           this.delay = 2_000;
           shipped = true;
         }
@@ -341,40 +357,6 @@ export class AuditShipper {
       this.status.oldestUnshippedTs = oldest;
       return shipped ? 'shipped' : 'idle';
     }
-  }
-
-  /** Whether the bytes just before the cursor are still the last line shipped (a rewritten file moves them). */
-  private anchorHolds(abs: string, cur: Cursor, size: number): boolean {
-    if (cur.anchor === undefined || size < cur.offset || cur.anchor.len > cur.offset) return false;
-    let fd: number;
-    try {
-      fd = openSync(abs, 'r');
-    } catch {
-      return false;
-    }
-    try {
-      const buf = Buffer.alloc(cur.anchor.len);
-      return readSync(fd, buf, 0, buf.length, cur.offset - cur.anchor.len) === buf.length && sha256(buf.subarray(0, buf.length - 1)) === cur.anchor.sha;
-    } finally {
-      closeSync(fd);
-    }
-  }
-
-  /** The offset after the last copy of the anchor line in the file, or 0 when it is gone (everything ships again, as no-ops). */
-  private relocate(abs: string, cur: Cursor): number {
-    if (cur.anchor === undefined) return 0;
-    let text: Buffer;
-    try {
-      text = readFileSync(abs);
-    } catch {
-      return 0;
-    }
-    let found = 0;
-    let start = 0;
-    for (let i = text.indexOf(0x0a); i !== -1; start = i + 1, i = text.indexOf(0x0a, start)) {
-      if (sha256(text.subarray(start, i)) === cur.anchor.sha) found = i + 1;
-    }
-    return found;
   }
 
   /**
@@ -390,9 +372,11 @@ export class AuditShipper {
       const bad = new Set(report.rejected.map(([i]) => i));
       for (const [i, why] of report.rejected) {
         const rec = batch[i];
-        if (rec !== undefined) {
+        if (rec !== undefined && !this.deadIds.has(rec.id)) {
+          // Once per id: a batch re-sent after a failed cursor write or an outage would otherwise add the same line again.
           appendFileSync(this.path(DEAD_FILE), `${JSON.stringify({ id: rec.id, kind: src.kind, reason: why, at: this.now() })}\n`, { mode: 0o600 });
-          this.status.deadLetters += 1;
+          this.deadIds.add(rec.id);
+          this.status.deadLetters = this.deadIds.size;
         }
       }
       batch = batch.filter((_, i) => !bad.has(i));
@@ -427,8 +411,8 @@ export class AuditShipper {
             // Never wedge on a torn or foreign line: it ships as a marked raw record, so the offset still moves.
             value = { malformed: true, raw: text.slice(0, 4096), bytes: i - start, sha256: sha256(chunk.subarray(start, i)) };
           }
-          const ts = (value as { ts?: unknown } | null)?.ts;
-          lines.push({ offset: offset + start, len: i + 1 - start, sha: sha256(chunk.subarray(start, i)), value, ...(typeof ts === 'number' ? { ts } : {}) });
+          const ts = stampOf(value);
+          lines.push({ offset: offset + start, len: i + 1 - start, sha: sha256(chunk.subarray(start, i)), value, ...(ts !== null ? { ts } : {}) });
         }
         start = i + 1;
         consumed = start;
@@ -520,6 +504,102 @@ function headHolds(abs: string, cur: Cursor): boolean {
 /** A non-broker file that is shorter than its cursor, or no longer starts as it did, is a replacement. */
 function replacedUnderCursor(abs: string, cur: Cursor, size: number): boolean {
   return size < cur.offset || (cur.offset > 0 && !headHolds(abs, cur));
+}
+
+/** When a record happened, in ms: the audit trail's `ts`, a decision line's `at`, a broker call's ISO `start`; `null` when it has none. */
+export function stampOf(value: unknown): number | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const v = value as Record<string, unknown>;
+  for (const k of ['ts', 'at', 'start']) {
+    const x = v[k];
+    if (typeof x === 'number' && Number.isFinite(x)) return x;
+    if (typeof x === 'string') {
+      const t = Date.parse(x);
+      if (!Number.isNaN(t)) return t;
+    }
+  }
+  return null;
+}
+
+/** Whether the bytes just before the cursor are still the last line shipped (a rewritten file moves them). */
+export function anchorHolds(abs: string, cur: { offset: number; anchor?: { len: number; sha: string } }, size: number): boolean {
+  if (cur.anchor === undefined || size < cur.offset || cur.anchor.len > cur.offset) return false;
+  let fd: number;
+  try {
+    fd = openSync(abs, 'r');
+  } catch {
+    return false;
+  }
+  try {
+    const buf = Buffer.alloc(cur.anchor.len);
+    return readSync(fd, buf, 0, buf.length, cur.offset - cur.anchor.len) === buf.length && sha256(buf.subarray(0, buf.length - 1)) === cur.anchor.sha;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The offset after the last copy of the anchor line in the file, or 0 when it is gone. Streams the file in pieces (a ledger can be large). */
+export function relocateAnchor(abs: string, cur: { anchor?: { len: number; sha: string } }): number {
+  if (cur.anchor === undefined) return 0;
+  let fd: number;
+  try {
+    fd = openSync(abs, 'r');
+  } catch {
+    return 0;
+  }
+  try {
+    const buf = Buffer.alloc(MAX_BATCH_BYTES);
+    let carry: Buffer = Buffer.alloc(0);
+    let pos = 0; // file offset of the start of `carry`
+    let found = 0;
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, pos + carry.length);
+      if (n <= 0) break;
+      let text: Buffer = carry.length > 0 ? Buffer.concat([carry, buf.subarray(0, n)]) : Buffer.from(buf.subarray(0, n));
+      let start = 0;
+      for (let i = text.indexOf(0x0a); i !== -1; i = text.indexOf(0x0a, start)) {
+        if (sha256(text.subarray(start, i)) === cur.anchor.sha) found = pos + i + 1;
+        start = i + 1;
+      }
+      pos += start;
+      text = text.subarray(start);
+      carry = Buffer.from(text);
+    }
+    return found;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Complete (newline-ended, non-blank) lines from `from` to the end of the file, counted in pieces: never the file in memory. */
+export function countLinesFrom(abs: string, from: number): number {
+  let fd: number;
+  try {
+    fd = openSync(abs, 'r');
+  } catch {
+    return 0;
+  }
+  try {
+    const buf = Buffer.alloc(MAX_BATCH_BYTES);
+    let pos = from;
+    let lines = 0;
+    let blank = true; // the current line holds only whitespace so far
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, pos);
+      if (n <= 0) break;
+      for (let i = 0; i < n; i++) {
+        const c = buf[i] as number;
+        if (c === 0x0a) {
+          if (!blank) lines += 1;
+          blank = true;
+        } else if (blank && c !== 0x20 && c !== 0x09 && c !== 0x0d) blank = false;
+      }
+      pos += n;
+    }
+    return lines;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function sha256(bytes: Buffer): string {
